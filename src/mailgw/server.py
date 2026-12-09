@@ -1,0 +1,147 @@
+"""Server su socket Unix. Una richiesta per connessione (CONTRACT.md §2)."""
+import json
+import logging
+import os
+import socket
+import stat
+import threading
+
+from . import frames
+from .errors import ConfigError, GatewayError
+from .peercred import peer_uid
+from .service import SCHEMA, MailService
+
+log = logging.getLogger("mailgw")
+
+REQUEST_DEADLINE = 10.0
+MAX_CONCURRENT = 4
+
+
+class UnixServer:
+    def __init__(self, path: str, service: MailService, allowed_uids, gid: int | None = None,
+                 peer_uid_of=peer_uid):
+        if not allowed_uids:
+            raise ConfigError("allowed_uids vuoto")
+        self.path = path
+        self._service = service
+        self._allowed = frozenset(allowed_uids)
+        self._gid = gid
+        self._peer_uid_of = peer_uid_of
+        self._slots = threading.BoundedSemaphore(MAX_CONCURRENT)
+        self._stop = threading.Event()
+        self._sock: socket.socket | None = None
+
+    def bind(self) -> None:
+        parent = os.stat(os.path.dirname(self.path))
+        if parent.st_uid != os.geteuid() or parent.st_mode & 0o022:
+            raise ConfigError("la cartella del socket deve essere del servizio "
+                              "e non scrivibile da altri")
+        try:
+            existing = os.lstat(self.path)
+        except FileNotFoundError:
+            pass
+        else:
+            if not stat.S_ISSOCK(existing.st_mode):
+                raise ConfigError("il percorso del socket esiste e non è un socket")
+            os.unlink(self.path)
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        old_umask = os.umask(0o117)
+        try:
+            sock.bind(self.path)
+        finally:
+            os.umask(old_umask)
+        if self._gid is not None:
+            os.chown(self.path, -1, self._gid)
+        os.chmod(self.path, 0o660)
+        sock.listen(16)
+        sock.settimeout(0.2)
+        self._sock = sock
+
+    def serve_forever(self) -> None:
+        assert self._sock is not None, "bind() prima di serve_forever()"
+        try:
+            while not self._stop.is_set():
+                try:
+                    conn, _ = self._sock.accept()
+                except TimeoutError:
+                    continue
+                if not self._slots.acquire(blocking=False):
+                    log.warning("connessione rifiutata: troppe richieste contemporanee")
+                    conn.close()
+                    continue
+                threading.Thread(target=self._handle, args=(conn,), daemon=True).start()
+        finally:
+            self._sock.close()
+            try:
+                os.unlink(self.path)
+            except FileNotFoundError:
+                pass
+
+    def stop(self) -> None:
+        self._stop.set()
+
+    def _handle(self, conn: socket.socket) -> None:
+        try:
+            with conn:
+                conn.settimeout(REQUEST_DEADLINE)
+                try:
+                    uid = self._peer_uid_of(conn)
+                except OSError:
+                    log.warning("rifiutato: peer non verificabile")
+                    return
+                if uid not in self._allowed:
+                    log.warning("rifiutato: uid=%s non autorizzato", uid)
+                    return
+                self._respond(conn, uid)
+        except OSError as exc:
+            log.info("connessione interrotta (%s)", type(exc).__name__)
+        finally:
+            self._slots.release()
+
+    def _respond(self, conn: socket.socket, uid: int) -> None:
+        operation, account, request_id = "?", "-", None
+        try:
+            request = self._read_request(conn)
+            request_id = request.get("id") if isinstance(request.get("id"), str) else None
+            request_id = request_id[:64] if request_id else None
+            if request.get("v") != 1:
+                raise GatewayError("UNSUPPORTED_VERSION")
+            if set(request) - {"v", "id", "op", "params"}:
+                raise GatewayError("INVALID_ARGUMENT", "campi non ammessi")
+            op, params = request.get("op"), request.get("params", {})
+            if isinstance(op, str) and op in SCHEMA:
+                operation = op
+            # Nel log entrano solo nomi di account configurati.
+            if isinstance(params, dict) and self._service.has_account(params.get("account_id")):
+                account = params["account_id"]
+            response = {"ok": True, "result": self._service.dispatch(op, params)}
+            outcome = "ok"
+        except GatewayError as exc:
+            response, outcome = {"ok": False, "error": exc.as_dict()}, exc.code
+        except Exception as exc:
+            # Solo il tipo: il testo dell'eccezione può contenere posta o credenziali.
+            log.error("errore interno op=%s tipo=%s", operation, type(exc).__name__)
+            response, outcome = {"ok": False, "error": GatewayError("INTERNAL").as_dict()}, "INTERNAL"
+        payload = json.dumps({"v": 1, "id": request_id, **response}).encode()
+        if len(payload) > frames.MAX_RESPONSE_BYTES:
+            outcome = "LIMIT_EXCEEDED"
+            payload = json.dumps({"v": 1, "id": request_id, "ok": False,
+                                  "error": GatewayError(outcome).as_dict()}).encode()
+        conn.settimeout(60)
+        frames.send(conn, payload)
+        log.info("uid=%s op=%s account=%s esito=%s byte=%d",
+                 uid, operation, account, outcome, len(payload))
+
+    @staticmethod
+    def _read_request(conn: socket.socket) -> dict:
+        try:
+            data = frames.receive(conn, frames.MAX_REQUEST_BYTES, REQUEST_DEADLINE)
+        except ValueError:
+            raise GatewayError("LIMIT_EXCEEDED") from None
+        try:
+            request = json.loads(data)
+        except (ValueError, RecursionError):
+            raise GatewayError("INVALID_ARGUMENT", "JSON non valido") from None
+        if not isinstance(request, dict):
+            raise GatewayError("INVALID_ARGUMENT", "richiesta non valida")
+        return request

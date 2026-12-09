@@ -1,0 +1,174 @@
+"""Le sole sei operazioni (CONTRACT.md §4). Chiavi sconosciute = rifiuto."""
+import base64
+import hashlib
+import secrets
+
+from . import mime, validate
+from .errors import GatewayError
+from .handles import Handles
+from .limits import Window
+from .providers.base import FOLDERS, MAX_MESSAGE_BYTES, Criteria, Draft
+from .sanitize import MAX_BODY_CHARS, one_line, untrusted_content
+
+DEFAULT_MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024
+MAX_LISTED_ATTACHMENTS = 50
+
+# operazione -> (obbligatori, facoltativi)
+SCHEMA = {
+    "list_accounts": ((), ()),
+    "search_messages": (("account_id",),
+                        ("folder", "text", "from", "subject", "after", "before", "limit", "cursor")),
+    "read_message": (("account_id", "message_id"), ("offset", "max_chars")),
+    "list_attachments": (("account_id", "message_id"), ()),
+    "fetch_attachment": (("account_id", "message_id", "attachment_id"), ()),
+    "create_draft": (("account_id", "to", "subject", "body_text"), ("cc", "reply_to_message_id")),
+}
+
+
+def check_keys(schema: tuple, params) -> None:
+    required, optional = schema
+    if not isinstance(params, dict):
+        raise GatewayError("INVALID_ARGUMENT", "params deve essere un oggetto")
+    if set(params) - set(required) - set(optional):
+        raise GatewayError("INVALID_ARGUMENT", "campi non ammessi")
+    if set(required) - set(params):
+        raise GatewayError("INVALID_ARGUMENT", "campi obbligatori mancanti")
+
+
+class MailService:
+    def __init__(self, accounts: dict, max_attachment_bytes: int = DEFAULT_MAX_ATTACHMENT_BYTES,
+                 requests: Window | None = None, drafts: Window | None = None):
+        self._accounts = accounts
+        self._max_attachment = max_attachment_bytes
+        self._requests = requests or Window(60, 60)
+        self._drafts = drafts or Window(10, 3600)
+        self._handles = Handles()
+        self._status: dict[str, str] = {}
+
+    def has_account(self, account) -> bool:
+        return isinstance(account, str) and account in self._accounts
+
+    def dispatch(self, operation, params) -> dict:
+        self._requests.take()
+        if not isinstance(operation, str) or operation not in SCHEMA:
+            raise GatewayError("INVALID_ARGUMENT", "operazione non supportata")
+        check_keys(SCHEMA[operation], params)
+        if operation == "list_accounts":
+            return self._list_accounts()
+        params = dict(params)
+        account = validate.account_id(params.pop("account_id"))
+        provider = self._accounts.get(account)
+        if provider is None:
+            raise GatewayError("UNKNOWN_ACCOUNT")
+        try:
+            result = getattr(self, "_" + operation)(account, provider, params)
+        except GatewayError as exc:
+            if exc.code == "AUTH_REQUIRED":
+                self._status[account] = "needs_reauth"
+            elif exc.code == "PROVIDER_UNAVAILABLE":
+                self._status[account] = "unavailable"
+            raise
+        self._status[account] = "ready"
+        return result
+
+    def _list_accounts(self):
+        return {"accounts": [
+            {"account_id": name, "provider": p.kind, "address": p.address,
+             "status": self._status.get(name, "ready")}
+            for name, p in sorted(self._accounts.items())]}
+
+    def _search_messages(self, account, provider, params):
+        criteria = Criteria(folder=params.get("folder", "inbox"))
+        if criteria.folder not in FOLDERS:
+            raise GatewayError("INVALID_ARGUMENT", "folder non valida")
+        criteria.text = validate.single_line(params.get("text", ""), "text", 200)
+        criteria.sender = validate.single_line(params.get("from", ""), "from", 320)
+        criteria.subject = validate.single_line(params.get("subject", ""), "subject", 200)
+        for name in ("after", "before"):
+            if name in params:
+                setattr(criteria, name, validate.date(params[name], name))
+        limit = validate.integer(params.get("limit", 20), "limit", 1, 50)
+        signature = repr(criteria)
+        cursor = None
+        if params.get("cursor") is not None:
+            stored = self._handles.resolve("c", validate.opaque(params["cursor"], "cursor"))
+            if stored is None or stored[:2] != (account, signature):
+                raise GatewayError("CURSOR_EXPIRED")
+            cursor = stored[2]
+        found, more = provider.search(criteria, limit, cursor)
+        return {"messages": [
+            {"message_id": self._handles.issue("m", account, s.native_id),
+             "received_at": s.received_at, "size_bytes": s.size_bytes,
+             "has_attachments": s.has_attachments,
+             "untrusted_content": untrusted_content(
+                 subject=s.subject, **{"from": s.sender}, to=s.to, snippet=s.snippet)}
+            for s in found],
+            "next_cursor": self._handles.issue("c", account, signature, more) if more else None}
+
+    def _load(self, account, provider, message_id):
+        stored = self._handles.resolve("m", validate.opaque(message_id, "message_id"))
+        if stored is None or stored[0] != account:
+            raise GatewayError("NOT_FOUND")
+        fetched = provider.fetch(stored[1])
+        if len(fetched.raw) > MAX_MESSAGE_BYTES:
+            raise GatewayError("LIMIT_EXCEEDED")
+        return fetched, mime.parse(fetched.raw, pec=provider.kind == "pec")
+
+    def _read_message(self, account, provider, params):
+        offset = validate.integer(params.get("offset", 0), "offset", 0, MAX_BODY_CHARS)
+        size = validate.integer(params.get("max_chars", 20_000), "max_chars", 1, 20_000)
+        fetched, msg = self._load(account, provider, params["message_id"])
+        end = offset + size
+        more = end < len(msg.body)
+        envelope = {"envelope_from": msg.envelope_from} if msg.envelope_from else {}
+        return {"message_id": params["message_id"], "received_at": fetched.received_at,
+                "total_chars": len(msg.body), "truncated": more,
+                "next_offset": end if more else None, "body_source": msg.body_source,
+                "untrusted_content": untrusted_content(
+                    subject=msg.subject, **{"from": msg.sender}, to=msg.to, cc=msg.cc,
+                    date_header=msg.date, body_text=msg.body[offset:end], **envelope)}
+
+    def _list_attachments(self, account, provider, params):
+        _, msg = self._load(account, provider, params["message_id"])
+        return {"truncated": len(msg.attachments) > MAX_LISTED_ATTACHMENTS, "attachments": [
+            {"attachment_id": self._handles.issue("a", account, params["message_id"], index),
+             "size_bytes": len(a.data), "downloadable": len(a.data) <= self._max_attachment,
+             "untrusted_content": untrusted_content(
+                 filename=one_line(a.name), mime_type=a.content_type)}
+            for index, a in enumerate(msg.attachments[:MAX_LISTED_ATTACHMENTS])]}
+
+    def _fetch_attachment(self, account, provider, params):
+        """Interna (usata da save_attachment): restituisce byte, non scrive file."""
+        stored = self._handles.resolve("a", validate.opaque(params["attachment_id"], "attachment_id"))
+        message_id = validate.opaque(params["message_id"], "message_id")
+        if stored is None or stored[:2] != (account, message_id):
+            raise GatewayError("NOT_FOUND")
+        _, msg = self._load(account, provider, message_id)
+        if stored[2] >= len(msg.attachments):
+            raise GatewayError("NOT_FOUND")
+        attachment = msg.attachments[stored[2]]
+        if len(attachment.data) > self._max_attachment:
+            raise GatewayError("LIMIT_EXCEEDED")
+        return {"filename": one_line(attachment.name), "mime_type": attachment.content_type,
+                "size_bytes": len(attachment.data),
+                "sha256": hashlib.sha256(attachment.data).hexdigest(),
+                "data_base64": base64.b64encode(attachment.data).decode("ascii")}
+
+    def _create_draft(self, account, provider, params):
+        draft = Draft(
+            to=validate.recipients(params["to"], "to", 1),
+            cc=validate.recipients(params.get("cc", []), "cc", 0),
+            subject=validate.draft_subject(params["subject"]),
+            body=validate.draft_body(params["body_text"]),
+        )
+        if "reply_to_message_id" in params:
+            if not provider.supports_reply:
+                raise GatewayError("INVALID_ARGUMENT",
+                                   "reply_to_message_id non supportato per questo account")
+            fetched, original = self._load(account, provider, params["reply_to_message_id"])
+            draft.in_reply_to, draft.thread_id = original.message_id, fetched.thread_id
+        self._drafts.take()
+        provider.create_draft(draft)
+        return {"draft_id": "d_" + secrets.token_hex(12), "account_id": account,
+                "to": draft.to, "cc": draft.cc,
+                "note": "Bozza non inviata. Controlla destinatari e testo prima di inviarla a mano."}

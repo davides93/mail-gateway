@@ -1,0 +1,85 @@
+"""Validazione degli input del chiamante (non fidati, proxy compreso)."""
+import datetime
+import re
+import unicodedata
+
+from .errors import GatewayError
+
+_ACCOUNT = re.compile(r"[a-z0-9_-]{1,32}")
+_OPAQUE = re.compile(r"[A-Za-z0-9_-]{1,512}")
+_ADDRESS = re.compile(
+    r"[A-Za-z0-9._%+-]{1,64}@(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,24}"
+)
+
+
+def _bad(message: str) -> GatewayError:
+    return GatewayError("INVALID_ARGUMENT", message)
+
+
+def _string(value, name: str) -> str:
+    if not isinstance(value, str):
+        raise _bad(f"{name} deve essere una stringa")
+    return value
+
+
+def account_id(value) -> str:
+    if not _ACCOUNT.fullmatch(_string(value, "account_id")):
+        raise _bad("account_id non valido")
+    return value
+
+
+def opaque(value, name: str) -> str:
+    if not _OPAQUE.fullmatch(_string(value, name)):
+        raise _bad(f"{name} non valido")
+    return value
+
+
+def single_line(value, name: str, limit: int) -> str:
+    """Rifiuta (non ripulisce) CR, LF, NUL e ogni altro separatore o controllo."""
+    if len(_string(value, name)) > limit:
+        raise _bad(f"{name} troppo lungo")
+    if any(unicodedata.category(c)[0] == "C" or unicodedata.category(c) in ("Zl", "Zp") for c in value):
+        raise _bad(f"{name} contiene a capo o caratteri di controllo")
+    return value
+
+
+def integer(value, name: str, low: int, high: int) -> int:
+    if type(value) is not int or not low <= value <= high:
+        raise _bad(f"{name} deve essere un intero tra {low} e {high}")
+    return value
+
+
+def date(value, name: str) -> datetime.date:
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", _string(value, name)):
+        try:
+            return datetime.date.fromisoformat(value)
+        except ValueError:
+            pass
+    raise _bad(f"{name} deve essere nel formato YYYY-MM-DD")
+
+
+def recipients(value, name: str, minimum: int) -> list[str]:
+    if not isinstance(value, list) or not minimum <= len(value) <= 20:
+        raise _bad(f"{name}: servono da {minimum} a 20 indirizzi")
+    for item in value:
+        if not _ADDRESS.fullmatch(single_line(item, name, 254)):
+            raise _bad(f"{name}: solo indirizzi semplici, senza nome visualizzato")
+    return value
+
+
+def draft_subject(value) -> str:
+    single_line(value, "subject", 200)
+    if "=?" in value:  # una parola codificata verrebbe decodificata nella bozza
+        raise _bad("subject non può contenere =?")
+    return value
+
+
+def draft_body(value) -> str:
+    value = _string(value, "body_text").replace("\r\n", "\n")
+    if len(value) > 20_000:
+        raise _bad("body_text troppo lungo")
+    # Ammessi solo i due "joiner" usati da emoji e alcune lingue.
+    if any(c not in "\n\t\u200c\u200d" and unicodedata.category(c) in ("Cc", "Cs", "Cf")
+           for c in value):
+        raise _bad("body_text contiene caratteri di controllo o invisibili")
+    return value
