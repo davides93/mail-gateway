@@ -12,7 +12,7 @@ VERSION=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" app/Inf
 if [ -n "${2:-}" ] && [ "$2" != "app-v$VERSION" ]; then
   echo "il tag $2 non corrisponde alla versione $VERSION di app/Info.plist" >&2; exit 1
 fi
-git diff --quiet HEAD -- app deploy || { echo "ci sono modifiche non registrate in app/ o deploy/" >&2; exit 1; }
+[ -z "$(git status --porcelain -- app deploy src)" ] || { echo "ci sono modifiche non registrate in app/ o deploy/" >&2; exit 1; }
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
 BUNDLE_ID=it.mailgw.console ACCESS_GROUP=it.mailgw.approver TEAM_ID=AAAAAAAAAA SIGN_ID=- \
