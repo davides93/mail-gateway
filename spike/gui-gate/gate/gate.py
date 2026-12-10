@@ -57,6 +57,13 @@ def app_message(action: str, nonce: str, ts: int, salt: str) -> bytes:
     return f"{APP_PREFIX}\n{action}\n{nonce}\n{ts}\n{salt}\n".encode()
 
 
+def _same_attachment(details: bytes, result) -> None:
+    """Il contenuto consegnato deve essere quello approvato; nel dubbio non si consegna nulla."""
+    approved = json.loads(details)["context"].get("sha256")
+    if not isinstance(approved, str) or not isinstance(result, dict) or result.get("sha256") != approved:
+        raise GateError("CONTENT_CHANGED")
+
+
 class _Window:
     def __init__(self, limit, seconds, monotonic):
         self._limit, self._seconds, self._monotonic = limit, seconds, monotonic
@@ -115,7 +122,10 @@ class Gate:
         identity = (requester, op, frozen)
         record = self._record_for(identity)
         self._await(identity, record)
-        return self._execute(op, json.loads(frozen))
+        result = self._execute(op, json.loads(frozen))
+        if op == "fetch_attachment":
+            _same_attachment(record["details"], result)
+        return result
 
     def _record_for(self, identity) -> dict:
         requester, op, frozen = identity

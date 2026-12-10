@@ -296,6 +296,89 @@ class Keys(Base):
             subprocess.run(["/bin/chmod", "-N", target], check=True)
 
 
+class Source(unittest.TestCase):
+    """build.sh deve costruire il commit chiesto, non ciò che il repository dice che sia."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.repo = Path(self.tmp.name, "repo")
+        self.repo.mkdir()
+        self.git("init", "-q")
+        Path(self.repo, "gate.py").write_text("buono\n")
+        self.git("add", "-A")
+        self.git("commit", "-qm", "buono")
+        self.commit = self.git("rev-parse", "HEAD")
+        self.tree = self.git("rev-parse", "HEAD^{tree}")
+
+    def git(self, *args):
+        env = {"PATH": "/usr/bin:/bin", "HOME": self.tmp.name, "GIT_CONFIG_NOSYSTEM": "1",
+               "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.test",
+               "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.test"}
+        return subprocess.run(["/usr/bin/git", "-C", str(self.repo), *args], env=env, check=True,
+                              capture_output=True, text=True).stdout.strip()
+
+    def export(self):
+        dest = Path(tempfile.mkdtemp(dir=self.tmp.name))
+        done = subprocess.run([str(HERE.parent / "export-commit.sh"), str(self.repo), self.commit, str(dest)],
+                              capture_output=True, text=True)
+        return done, dest
+
+    def test_clean_export(self):
+        done, dest = self.export()
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(Path(dest, "gate.py").read_text(), "buono\n")
+
+    def test_attack_git_replace(self):
+        good = self.git("rev-parse", "HEAD:gate.py")
+        Path(self.repo, "gate.py").write_text("alterato\n")
+        self.git("replace", good, self.git("hash-object", "-w", "gate.py"))
+        # senza protezioni l'attacco riesce: stesso commit, contenuto diverso
+        self.assertEqual(self.git("show", self.commit + ":gate.py"), "alterato")
+        done, dest = self.export()
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn("refs/replace", done.stderr)
+        self.assertEqual(list(dest.iterdir()), [])
+
+    def test_attack_info_attributes_and_grafts(self):
+        for name in ("attributes", "grafts"):
+            path = Path(self.repo, ".git", "info", name)
+            path.parent.mkdir(exist_ok=True)
+            path.write_text("gate.py export-ignore\n")
+            done, _ = self.export()
+            self.assertNotEqual(done.returncode, 0)
+            self.assertIn(name, done.stderr)
+            path.unlink()
+
+    def test_attack_rewritten_object(self):
+        good = self.git("rev-parse", "HEAD:gate.py")
+        Path(self.repo, "gate.py").write_text("alterato\n")
+        bad = self.git("hash-object", "-w", "gate.py")
+        target = Path(self.repo, ".git", "objects", good[:2], good[2:])
+        content = Path(self.repo, ".git", "objects", bad[:2], bad[2:]).read_bytes()
+        target.chmod(0o644)
+        target.write_bytes(content)
+        done, _ = self.export()
+        self.assertNotEqual(done.returncode, 0)
+
+    def test_tampered_copy_is_refused(self):
+        done, dest = self.export()
+        check = [str(HERE.parent / "verify-source.sh"), str(dest), self.tree]
+        self.assertEqual(subprocess.run(check, capture_output=True).returncode, 0)
+        for name in ("extra.swift", ".gitattributes"):
+            Path(dest, name).write_text("x\n")
+            self.assertNotEqual(subprocess.run(check, capture_output=True).returncode, 0)
+            Path(dest, name).unlink()
+        os.chmod(Path(dest, "gate.py"), 0o755)
+        self.assertNotEqual(subprocess.run(check, capture_output=True).returncode, 0)
+
+    def test_build_refuses_trusted_mode_on_user_owned_source(self):
+        done = subprocess.run([str(HERE.parent / "build.sh")], capture_output=True, text=True,
+                              env={"SIGN_ID": "nessuna", "TREE": self.tree, "PATH": "/usr/bin:/bin"})
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn("non è di root", done.stderr)
+
+
 @unittest.skipUnless(os.environ.get("SIGTOOL"), "serve SIGTOOL (vedi run-tests.sh)")
 class Swift(Base):
     def tool(self, *args):
@@ -355,6 +438,18 @@ class Swift(Base):
                                              "mime_type": "application/pdf", "size_bytes": 3, "sha256": "00"},
                                  "params": {"account_id": "x", "message_id": "m", "attachment_id": "a"}})
         self.assertIn("fattura.pdf", self.screen(attachment, op="fetch_attachment")["screen"]["touchID"])
+
+    def test_touch_id_text_is_cut_in_the_middle(self):
+        name = "fattura.pdf" + "_" * 80 + ".command"
+        attachment = json.dumps({"context": {"account_address": "d", "filename": name, "mime_type": "x",
+                                             "size_bytes": 1, "sha256": "00"},
+                                 "params": {"account_id": "x", "message_id": "m", "attachment_id": "a"}})
+        text = self.screen(attachment, op="fetch_attachment")["screen"]["touchID"]
+        self.assertIn("«fattura.pdf", text)
+        self.assertIn("….", text.replace("_", ""))
+        self.assertIn(".command»", text)
+        long_to = "a" * 60 + "@" + "b" * 40 + ".example.test"
+        self.assertIn(".example.test", self.screen(self.details(to=[long_to]))["screen"]["touchID"])
 
     def roundtrip(self, mode):
         gate = self.gate()
@@ -460,6 +555,29 @@ class RealService(Base):
         self.assertEqual(self.real.dispatch("A", "fetch_attachment", params)["size_bytes"], 3)
         reply = self.ask(self.real, {**self.good, "reply_to_message_id": mid})
         self.assertEqual(json.loads(reply["details"])["context"]["reply_subject"], "oggetto vero")
+
+    def test_attachment_changed_after_approval_is_not_delivered(self):
+        from email.message import EmailMessage
+
+        from mailgw.providers.base import Fetched
+
+        def mail(data):
+            message = EmailMessage()
+            message["From"], message["Subject"] = "x@example.test", "s"
+            message.set_content("ciao")
+            message.add_attachment(data, maintype="application", subtype="octet-stream", filename="a.bin")
+            return Fetched(raw=message.as_bytes(), received_at="", thread_id=None)
+
+        provider, current = self.service._accounts["demo"], [mail(b"approvato")]
+        provider.fetch = lambda native: current[0]
+        mid = self.service._handles.issue("m", "demo", "1")
+        listed = self.service.dispatch("list_attachments", {"account_id": "demo", "message_id": mid})
+        params = {"account_id": "demo", "message_id": mid,
+                  "attachment_id": listed["attachments"][0]["attachment_id"]}
+        item = self.ask(self.real, params, "fetch_attachment")
+        self.real.approve(item["nonce"], self.sign(item))
+        current[0] = mail(b"sostituito")
+        self.assertEqual(self.code(self.real.dispatch, "A", "fetch_attachment", params), "CONTENT_CHANGED")
 
     def test_socket_end_to_end(self):
         import server

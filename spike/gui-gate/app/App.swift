@@ -41,7 +41,7 @@ final class Model: ObservableObject {
         do {
             let approval = try keys.publicDER(.approval), channel = try keys.publicDER(.channel)
             fingerprintText = fingerprint(approval: approval, channel: channel)
-            registerCommand = "sudo " + quoted("/Library/Application Support/mailgw-spike/bin/register-key")
+            registerCommand = "/usr/bin/sudo " + quoted("/Library/Application Support/mailgw-spike/bin/register-key")
                 + " \(approval.base64EncodedString()) \(channel.base64EncodedString())"
             #if DEMO
             if let server {

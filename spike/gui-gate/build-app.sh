@@ -13,14 +13,16 @@ case $VARIANT in prod) FLAGS="" ;; demo) FLAGS="-D DEMO" ;; *) echo "variante: p
 mkdir -p "$APP/Contents/MacOS"
 cp app/Info.plist "$APP/Contents/Info.plist"
 # shellcheck disable=SC2086
-xcrun swiftc -O -parse-as-library -target arm64-apple-macos14.0 $FLAGS \
+MODULES=$(mktemp -d)
+xcrun swiftc -O -module-cache-path "$MODULES" -parse-as-library -target arm64-apple-macos14.0 $FLAGS \
   app/Approval.swift app/Keys.swift app/Request.swift app/Client.swift app/App.swift -o "$APP/Contents/MacOS/$NAME"
+rm -rf "$MODULES"
 [ "$VARIANT" = demo ] && /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier $BUNDLE_ID.demo" "$APP/Contents/Info.plist"
 
 ENTITLEMENTS=""
 if [ "$VARIANT" = prod ] && [ -n "${PROFILE:-}" ]; then
   TMP=$(mktemp -d)
-  security cms -D -i "$PROFILE" > "$TMP/profile.plist"
+  /usr/bin/security cms -D -i "$PROFILE" > "$TMP/profile.plist"
   TEAM=$(/usr/libexec/PlistBuddy -c "Print :TeamIdentifier:0" "$TMP/profile.plist")
   ALLOWED=$(/usr/libexec/PlistBuddy -c "Print :Entitlements:com.apple.application-identifier" "$TMP/profile.plist")
   [ "$ALLOWED" = "$TEAM.$BUNDLE_ID" ] || [ "$ALLOWED" = "$TEAM.*" ] || { echo "il profilo non è per $BUNDLE_ID" >&2; exit 1; }

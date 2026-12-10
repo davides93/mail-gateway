@@ -24,7 +24,8 @@ func visible(_ text: String, multiline: Bool = false) -> String {
 
 func shortened(_ text: String, _ limit: Int) -> String {
     let shown = visible(text)
-    return shown.count <= limit ? shown : String(shown.prefix(limit)) + "…"
+    // Taglio al centro: inizio e fine (dominio, estensione) restano sempre visibili.
+    return shown.count <= limit ? shown : String(shown.prefix(limit / 2)) + "…" + String(shown.suffix(limit - limit / 2))
 }
 
 struct Field: Codable {
