@@ -127,8 +127,11 @@ class MailService:
     def has_account(self, account) -> bool:
         return isinstance(account, str) and account in self._accounts
 
-    def dispatch(self, operation, params) -> dict:
-        self._requests.take()
+    def dispatch(self, operation, params, approved=False) -> dict:
+        """`approved`: solo dal gate, per una richiesta firmata dall'utente. Salta il limite al minuto
+        condiviso (resta quello orario sulle bozze)."""
+        if not approved:
+            self._requests.take()
         if not isinstance(operation, str) or operation not in SCHEMA:
             raise GatewayError("INVALID_ARGUMENT", "operazione non supportata")
         check_keys(SCHEMA[operation], params)

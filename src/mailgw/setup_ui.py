@@ -38,7 +38,6 @@ FLOW_SECONDS = 300
 MAX_FLOWS = 8
 MAX_BODY = 8192
 MAX_FIELD = 512
-TENANT_CHOICES = ("consumers", "common", "organizations")
 PROVIDER_LABEL = {"google": "Gmail (Google)", "microsoft": "Outlook / Hotmail (Microsoft)"}
 TOOL_LABEL = {
     "list_accounts": "Elenco caselle",
@@ -49,7 +48,6 @@ TOOL_LABEL = {
     "create_draft": "Crea bozza (non invia mai)",
 }
 _SECRET_VALUE = re.compile(r"[\x21-\x7e]{1,%d}" % MAX_FIELD)
-_TENANT_GUID = re.compile(r"[0-9a-fA-F-]{36}")
 
 CSS = """
 body{font:15px/1.45 -apple-system,system-ui,sans-serif;margin:0;background:#f5f5f7;color:#1d1d1f}
@@ -237,9 +235,10 @@ class SetupApp:
         except GatewayError:
             return self.say(f"Prima configura l'app {PROVIDER_LABEL[key]} (una sola volta).", "err")
         tenant = form.get("tenant") or app.get("tenant") or "consumers"
-        if key == "microsoft":
-            if tenant not in TENANT_CHOICES and not _TENANT_GUID.fullmatch(tenant):
-                return self.say("Tenant non valido.", "err")
+        # Solo conti personali: per quelli aziendali il campo email del login non è garantito.
+        if key == "microsoft" and tenant != "consumers":
+            return self.say("Sono ammessi solo i conti Microsoft personali (Hotmail / Outlook.com).",
+                            "err")
         now = self.clock()
         self.flows = {s: f for s, f in self.flows.items() if now - f.created < FLOW_SECONDS}
         if len(self.flows) >= MAX_FLOWS:
@@ -437,10 +436,7 @@ class SetupApp:
                 out.append("<p class='ok'>App configurata. Per aggiungere una casella basta il login.</p>")
                 tenant = ""
                 if key == "microsoft":
-                    tenant = ("<label>Tipo di account</label><select name='tenant'>"
-                              "<option value='consumers'>Personale (Hotmail / Outlook.com)</option>"
-                              "<option value='organizations'>Aziendale / scuola</option>"
-                              "<option value='common'>Qualsiasi</option></select>")
+                    tenant = "<p>Solo conti personali (Hotmail / Outlook.com).</p>"
                 out.append(form("/account/oauth-start",
                                 f"<input type='hidden' name='provider' value='{key}'>"
                                 "<label>Nome breve (es. gmail1)</label><input type='text' name='name' "

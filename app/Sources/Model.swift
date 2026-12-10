@@ -1,0 +1,270 @@
+@preconcurrency import LocalAuthentication
+import SwiftUI
+
+/// Il servizio installato. Nessun argomento o variabile d'ambiente può indicarne un altro.
+func installedServer() -> Server? {
+    guard let service = getpwnam("_mailgw") else { return nil }
+    return Server(socket: "/var/db/mailgw-run/mailgw.sock", uid: service.pointee.pw_uid)
+}
+
+let toolNames = [
+    ("list_accounts", "Elenco caselle"), ("search_messages", "Cerca messaggi"),
+    ("read_message", "Leggi messaggio"), ("list_attachments", "Elenco allegati"),
+    ("save_attachment", "Salva allegato"), ("create_draft", "Crea bozza"),
+]
+let modeNames = [("off", "Spento"), ("free", "Libero"), ("ask", "Chiedi")]
+/// L'operazione `fetch_attachment` è lo strumento `save_attachment`.
+func toolName(_ id: String) -> String {
+    toolNames.first { $0.0 == (id == "fetch_attachment" ? "save_attachment" : id) }?.1 ?? visible(id)
+}
+
+private func quoted(_ text: String) -> String { "'" + text.replacingOccurrences(of: "'", with: "'\\''") + "'" }
+
+@MainActor
+final class Model: ObservableObject {
+    @Published var status = "Avvio…"
+    @Published var state: ServiceState?
+    @Published var selected: String?
+    @Published var message = ""            // esito dell'ultima azione
+    @Published var busy = false
+    @Published var accounts: [[String: String]] = []
+    @Published var providers: [(name: String, configured: Bool, needsSecret: Bool)] = []
+    @Published var pecHosts: [String] = []
+    @Published var draftFolders: [String] = []
+    @Published var history: [[String: String]] = []
+    @Published var fingerprintText = ""
+    @Published var registerCommand = ""
+    private var historyEnd: Int?
+    private let keys: KeyStore = KeychainKeys()
+    private var api: Api?
+
+    func start() async {
+        do {
+            let approval = try keys.publicDER(.approval), channel = try keys.publicDER(.channel)
+            fingerprintText = fingerprint(approval: approval, channel: channel)
+            registerCommand = "/usr/bin/sudo " + quoted("/Library/Application Support/mailgw/app/register-key.sh")
+                + " \(approval.base64EncodedString()) \(channel.base64EncodedString())"
+        } catch {
+            status = "Chiavi non disponibili: \(error.localizedDescription)"
+            return
+        }
+        guard let server = installedServer() else { status = "Servizio non installato su questo Mac."; return }
+        let keys = keys
+        let api = Api(
+            server: server,
+            channelSign: { try keys.sign(.channel, $0, context: LAContext()) },
+            approvalSign: { message, reason in
+                let context = LAContext()  // nuovo a ogni firma: un Touch ID, una firma
+                context.localizedReason = reason
+                context.localizedFallbackTitle = ""
+                return try keys.sign(.approval, message, context: context)
+            })
+        self.api = api
+        await listen(api)
+    }
+
+    /// Attesa lunga: il servizio risponde appena qualcosa cambia.
+    private func listen(_ api: Api) async {
+        var version: Int?
+        while !Task.isCancelled {
+            let since = version
+            let result = await Task.detached { () -> Result<ServiceState, Error> in
+                Result {
+                    try ServiceState(since.map { try api.channel("app_events", ["since": $0], seconds: 45) }
+                                     ?? api.channel("app_status"))
+                }
+            }.value
+            switch result {
+            case .success(let fresh):
+                version = fresh.version
+                apply(fresh)
+            case .failure(let error):
+                version = nil
+                state = nil
+                status = "Servizio: \(error.localizedDescription)"
+                try? await Task.sleep(nanoseconds: 3_000_000_000)
+            }
+        }
+    }
+
+    private func apply(_ fresh: ServiceState) {
+        let arrived = fresh.pending.contains { item in !(state?.pending.contains { $0.nonce == item.nonce } ?? false) }
+        state = fresh
+        // La richiesta mostrata resta ferma finché è in attesa: nessuno scambio sotto il dito.
+        if !fresh.pending.contains(where: { $0.nonce == selected }) { selected = fresh.pending.first?.nonce }
+        status = fresh.pending.isEmpty ? "Nessuna richiesta in attesa." : "Richieste in attesa: \(fresh.pending.count)."
+        NSApplication.shared.dockTile.badgeLabel = fresh.pending.isEmpty ? nil : "\(fresh.pending.count)"
+        if arrived { NSApplication.shared.requestUserAttention(.informationalRequest) }
+    }
+
+    /// Esegue fuori dal thread principale (Touch ID e rete bloccano) e riporta l'esito.
+    private func run<T: Sendable>(_ work: @escaping @Sendable (Api) throws -> T,
+                                  then: @escaping @MainActor (T) -> Void = { (_: T) in }) {
+        guard let api, !busy else { return }
+        busy = true
+        message = ""
+        Task {
+            let result = await Task.detached { Result { try work(api) } }.value
+            busy = false
+            switch result {
+            case .success(let value): then(value)
+            case .failure(let error): message = "Non fatto: \(error.localizedDescription)"
+            }
+        }
+    }
+
+    func approve(_ item: PendingItem) {
+        run({ try $0.approve(item) }) { self.message = "Approvata. Si esegue quando il bot ripete la richiesta." }
+    }
+
+    func deny(_ item: PendingItem) {
+        run({ api -> Void in try api.channel("app_deny", ["nonce": item.nonce]) }) { self.message = "Rifiutata." }
+    }
+
+    func setMode(_ tool: String, _ mode: String) {
+        let label = modeNames.first { $0.0 == mode }?.1 ?? mode
+        run({ api -> Void in
+            try api.admin("app_set_mode", ["tool": tool, "mode": mode],
+                          reason: "impostare «\(toolName(tool))» su \(label)")
+        })
+    }
+
+    func loadAccounts() {
+        guard let api else { return }
+        Task {
+            let result = await Task.detached { () -> Result<AccountList, Error> in
+                Result { AccountList(try api.channel("app_accounts")) }
+            }.value
+            switch result {
+            case .success(let list):
+                accounts = list.accounts
+                providers = list.providers.map { ($0.name, $0.configured, $0.needsSecret) }
+                pecHosts = list.hosts
+                draftFolders = list.folders
+            case .failure(let error):
+                message = "Caselle non leggibili: \(error.localizedDescription)"
+            }
+        }
+    }
+
+    private func accountAction(_ op: String, _ args: [String: String], reason: String) {
+        run({ api -> AccountOutcome in AccountOutcome(try api.admin(op, args, reason: reason)) }) { outcome in
+            self.message = outcome.messages.map { visible($0) }.joined(separator: " ")
+            if let address = outcome.authURL {
+                if let url = loginURL(address) { NSWorkspace.shared.open(url) }
+                else { self.message = "Indirizzo di login inatteso: non lo apro." }
+            }
+            self.loadAccounts()
+        }
+    }
+
+    func saveProvider(_ provider: String, clientID: String, secret: String, replace: Bool) {
+        var args = ["provider": provider, "client_id": clientID]
+        if !secret.isEmpty { args["client_secret"] = secret }
+        if replace { args["replace"] = "yes" }
+        accountAction("app_provider_save", args, reason: "salvare la configurazione dell'app \(provider)")
+    }
+
+    func connect(_ provider: String, name: String, address: String) {
+        accountAction("app_oauth_start", ["provider": provider, "name": name, "address": address],
+                      reason: "collegare la casella «\(shortened(name, 20))» (\(shortened(address, 60)))")
+    }
+
+    func addPEC(name: String, address: String, host: String, folder: String, password: String) {
+        accountAction("app_pec_add", ["name": name, "address": address, "host": host,
+                                      "drafts_folder": folder, "password": password],
+                      reason: "aggiungere la PEC «\(shortened(name, 20))» (\(shortened(address, 60))) "
+                          + "su \(shortened(host, 40))")
+    }
+
+    func remove(_ name: String) {
+        accountAction("app_account_remove", ["name": name], reason: "scollegare la casella «\(shortened(name, 20))»")
+    }
+
+    func loadHistory(more: Bool = false) {
+        guard let api else { return }
+        let before = more ? historyEnd : nil
+        Task {
+            let result = await Task.detached { () -> Result<HistoryPage, Error> in
+                Result {
+                    HistoryPage(try api.channel("app_history", before.map { ["before_id": $0, "limit": 100] }
+                                                ?? ["limit": 100]))
+                }
+            }.value
+            switch result {
+            case .success(let page):
+                history = more ? history + page.rows : page.rows
+                historyEnd = page.last ?? (more ? historyEnd : nil)
+            case .failure(let error):
+                message = "Cronologia non leggibile: \(error.localizedDescription)"
+            }
+        }
+    }
+
+    func testKey() {
+        run({ api -> Void in _ = try api.approvalSign(Data("prova".utf8), "provare la chiave di approvazione") }) {
+            self.message = "La chiave firma con il Touch ID."
+        }
+    }
+
+    func deleteKeys() {
+        do {
+            try keys.deleteAll()
+            fingerprintText = ""
+            registerCommand = ""
+            message = "Chiavi eliminate. Chiudi l'app."
+        } catch {
+            message = error.localizedDescription
+        }
+    }
+}
+
+// Le risposte del servizio ridotte a valori che possono passare tra thread.
+
+private struct AccountList: Sendable {
+    let accounts: [[String: String]]
+    let providers: [(name: String, configured: Bool, needsSecret: Bool)]
+    let hosts: [String], folders: [String]
+
+    init(_ reply: [String: Any]) {
+        accounts = (reply["accounts"] as? [[String: Any]] ?? []).map { item in
+            var row = item.compactMapValues { $0 as? String }
+            row["managed"] = item["managed"] as? Bool == true ? "yes" : "no"
+            return row
+        }
+        providers = (reply["providers"] as? [[String: Any]] ?? []).compactMap { item in
+            guard let name = item["provider"] as? String else { return nil }
+            return (name, item["configured"] as? Bool ?? false, item["needs_secret"] as? Bool ?? false)
+        }
+        let pec = reply["pec"] as? [String: Any]
+        hosts = pec?["hosts"] as? [String] ?? []
+        folders = pec?["drafts_folders"] as? [String] ?? []
+    }
+}
+
+private struct AccountOutcome: Sendable {
+    let messages: [String], authURL: String?
+
+    init(_ reply: [String: Any]) {
+        messages = reply["messages"] as? [String] ?? []
+        authURL = reply["auth_url"] as? String
+    }
+}
+
+private struct HistoryPage: Sendable {
+    let rows: [[String: String]], last: Int?
+
+    init(_ reply: [String: Any]) {
+        let entries = reply["entries"] as? [[String: Any]] ?? []
+        let format = DateFormatter()
+        format.dateStyle = .short
+        format.timeStyle = .medium
+        rows = entries.map { entry in
+            var row = entry.compactMapValues { $0 as? String }
+            row["id"] = "\(entry["id"] as? Int ?? 0)"
+            row["when"] = format.string(from: Date(timeIntervalSince1970: TimeInterval(entry["ts"] as? Int ?? 0)))
+            return row
+        }
+        last = entries.last?["id"] as? Int
+    }
+}

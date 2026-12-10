@@ -8,6 +8,7 @@ import json
 import logging
 import os
 import secrets
+import socket
 import sqlite3
 import subprocess
 import threading
@@ -18,7 +19,8 @@ import pytest
 
 from conftest import FAKE_SECRET, Proxy, http_provider, imap_provider
 from fakes import fake_http, fake_imap, hostile_email
-from mailgw import config, gate as gatemod
+from mailgw import config, frames, gate as gatemod
+from mailgw import history as history_mod
 from mailgw.__main__ import HISTORY_NAME, build_app
 from mailgw.errors import GatewayError
 from mailgw.history import History
@@ -204,8 +206,8 @@ def test_draft_waits_runs_once_for_identical_request(w):
     failed, done = w.proxy.tool("create_draft", **DRAFT)
     assert not failed, done
     assert len(writes(w)) == 1
-    failed, again = w.proxy.tool("create_draft", **DRAFT)
-    assert failed and again["code"] == "APPROVAL_PENDING" and len(writes(w)) == 1
+    failed, again = w.proxy.tool("create_draft", **DRAFT)  # stesso esito, niente seconda bozza
+    assert not failed and again == done and len(writes(w)) == 1
 
 
 def test_waiting_call_returns_result_when_approved(make):
@@ -254,7 +256,7 @@ def test_content_changed_delivers_nothing(w, monkeypatch):
     [item] = pending(w)
     approve(w, item)
     original = w.service.dispatch
-    monkeypatch.setattr(w.service, "dispatch", lambda op, p: {**original(op, p), "sha256": "0" * 64})
+    monkeypatch.setattr(w.service, "dispatch", lambda op, p, **kw: {**original(op, p, **kw), "sha256": "0" * 64})
     failed, error = w.proxy.tool("save_attachment", **args)
     assert failed and error["code"] == "CONTENT_CHANGED"
 
@@ -284,10 +286,10 @@ def test_slow_provider_never_exceeds_wait_and_runs_once(make, monkeypatch):
     release, runs = threading.Event(), []
     original = w.service.dispatch
 
-    def slow(op, params):
+    def slow(op, params, **kwargs):
         runs.append(op)
         release.wait(10)
-        return original(op, params)
+        return original(op, params, **kwargs)
 
     monkeypatch.setattr(w.service, "dispatch", slow)
     for _ in range(2):
@@ -427,7 +429,9 @@ def test_expired_approval_is_not_used(make):
     time.sleep(2.2)
     failed, error = w.proxy.tool("create_draft", **DRAFT)
     assert failed and error["code"] == "APPROVAL_PENDING" and writes(w) == []
-    assert "APPROVAL_EXPIRED" in [e["outcome"] for e in history(w)]
+    assert "APPROVAL_UNUSED" in [e["outcome"] for e in history(w)]
+    [gone] = channel(w, "app_status")["result"]["expired"]
+    assert gone["nonce"] == item["nonce"] and gone["approved"] is True
 
 
 def test_history_has_no_content(w, caplog):
@@ -546,3 +550,80 @@ def test_oauth_without_confirmed_identity_saves_nothing(w, token_server):  # noq
     callback(url, f"state={state}&code=x")
     assert not channel(w, "app_status")["result"]["last_account_result"]["ok"]
     assert not (w.secrets / "g3-refresh").exists()
+
+
+# ---- 2b ------------------------------------------------------------------------------------------
+
+def test_changing_requester_cannot_flush_decisions_from_history(w, monkeypatch):
+    for kind in (history_mod.ROUTINE, history_mod.REQUEST):
+        monkeypatch.setitem(history_mod.MAX_ROWS, kind, 5)
+    w.proxy.tool("create_draft", **DRAFT)
+    [item] = pending(w)
+    assert approve(w, item)["ok"]
+    assert not w.proxy.tool("create_draft", **DRAFT)[0]
+    w.proxy.tool("create_draft", **{**DRAFT, "subject": "da rifiutare"})
+    assert channel(w, "app_deny", {"nonce": pending(w)[0]["nonce"]})["ok"]
+    assert admin(w, "app_set_mode", {"tool": "read_message", "mode": "ask"})["ok"]
+    # letture, richieste non valide e rifiuti per limite, sempre con un nome nuovo
+    for i in range(40):
+        call(w, "list_accounts", {}, requester=f"r{i}")
+        call(w, "create_draft", {"account_id": "pec"}, requester=f"s{i}")
+    for i in range(40):  # oltre il limite globale di 60/minuto
+        call(w, "list_accounts", {}, requester=f"t{i}")
+    rows = history(w, limit=200)
+    outcomes = [(r["tool"], r["requester"], r["outcome"]) for r in rows]
+    assert ("create_draft", "bot-a", "ok") in outcomes
+    assert ("create_draft", "bot-a", "APPROVAL_DENIED") in outcomes
+    assert ("read_message", "app", "MODE_ASK") in outcomes
+    assert any(o[2] == "RATE_LIMITED" for o in outcomes) and len(rows) <= 5 + 5 + 3
+
+
+def test_requester_app_is_reserved(w):
+    assert call(w, "list_accounts", {}, requester="app")["error"]["code"] == "INVALID_ARGUMENT"
+
+
+def test_approved_request_survives_saturated_limits(w):
+    w.proxy.tool("create_draft", **DRAFT)
+    [item] = pending(w)
+    assert approve(w, item)["ok"]
+    assert [a["nonce"] for a in channel(w, "app_status")["result"]["approved"]] == [item["nonce"]]
+    # un altro processo riempie i due limiti al minuto, anche usando il nome di chi ha chiesto
+    codes = {call(w, "list_accounts", {}, requester=name).get("error", {}).get("code")
+             for name in ["bot-a"] * 40 + [f"x{i}" for i in range(70)]}
+    assert "RATE_LIMITED" in codes
+    failed, done = w.proxy.tool("create_draft", **DRAFT)
+    assert not failed, done
+    assert len(writes(w)) == 1
+
+
+@pytest.mark.parametrize("approve_after_hangup", [True, False])
+def test_disconnected_bot_gets_the_outcome_already_produced(make, approve_after_hangup):
+    w = make(wait=20)
+    request = json.dumps({"v": 1, "id": "1", "op": "create_draft", "params": DRAFT,
+                          "requester": "bot-a"}).encode()
+    connection = socket.socket(socket.AF_UNIX)
+    connection.connect(w.server.path)
+    frames.send(connection, request)
+    deadline = time.monotonic() + 5
+    while not pending(w) and time.monotonic() < deadline:
+        time.sleep(0.05)
+    [item] = pending(w)
+    if approve_after_hangup:
+        connection.close()
+    assert approve(w, item)["ok"]
+    deadline = time.monotonic() + 5
+    while not writes(w) and time.monotonic() < deadline:
+        time.sleep(0.05)
+    connection.close()  # chiusa senza mai leggere la risposta
+    for _ in range(2):
+        failed, done = w.proxy.tool("create_draft", **DRAFT)
+        assert not failed, done
+    assert len(writes(w)) == 1 and pending(w) == []
+
+
+def test_finished_results_do_not_fill_the_open_limit(w):
+    for i in range(4):
+        draft = {**DRAFT, "subject": str(i)}
+        w.proxy.tool("create_draft", **draft)
+        assert approve(w, pending(w)[0])["ok"]
+        assert not w.proxy.tool("create_draft", **draft)[0]

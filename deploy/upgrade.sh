@@ -64,7 +64,7 @@ cp -R -P "$SRC/deploy/." "$STAGE/deploy/"
 find "$STAGE" -name __pycache__ -prune -exec rm -rf {} +
 [ -z "$(find "$STAGE/src" -name '*[[:space:]]*')" ] || { echo "nome di file non ammesso nel codice" >&2; exit 1; }
 got=$(cd "$STAGE" && { find src/mailgw -type f
-  printf '%s\n' deploy/launch.py deploy/it.mailgw.plist deploy/setup-ui.sh deploy/setup-app.applescript
+  printf '%s\n' deploy/launch.py deploy/it.mailgw.plist deploy/setup-ui.sh deploy/setup-app.applescript deploy/register-key.sh
 } | LC_ALL=C sort | while read -r f; do shasum -a 256 "$f" || exit 1; done | shasum -a 256 | cut -d' ' -f1)
 [ "$got" = "$MANIFEST_SHA" ] || { echo "il codice non coincide con quello revisionato" >&2; exit 1; }
 cmp -s "$STAGE/deploy/it.mailgw.plist" "$PLIST" \
@@ -78,6 +78,7 @@ install -d -o root -g wheel -m 0755 "$BASE/app.new"
 cp -R "$STAGE/src/mailgw" "$BASE/app.new/"
 cp "$STAGE/deploy/launch.py" "$BASE/app.new/"
 install -m 0755 "$STAGE/deploy/setup-ui.sh" "$BASE/app.new/setup-ui.sh"
+install -m 0755 "$STAGE/deploy/register-key.sh" "$BASE/app.new/register-key.sh"
 chown -R root:wheel "$BASE/app.new"
 chmod -R go-w "$BASE/app.new"
 mv "$BASE/app" "$BASE/app.prev"; SWAPPED=1; mv "$BASE/app.new" "$BASE/app"

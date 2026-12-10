@@ -65,7 +65,7 @@ def register(approval_b64: str, channel_b64: str, ask=ask_terminal, path: str = 
 
 def main(argv) -> int:
     if len(argv) != 3:
-        print("uso: python -I -m mailgw.register_key BASE64_APPROVAZIONE BASE64_CANALE", file=sys.stderr)
+        print("uso: register-key.sh BASE64_APPROVAZIONE BASE64_CANALE", file=sys.stderr)
         return 2
     try:
         check_trusted(os.path.realpath(sys.executable), 0)  # l'interprete deve essere di root

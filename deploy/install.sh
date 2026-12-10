@@ -68,7 +68,7 @@ find "$STAGE" -name __pycache__ -prune -exec rm -rf {} +
 # Stesso elenco di manifest.sh, ricalcolato QUI: nessun codice non verificato gira da root.
 [ -z "$(find "$STAGE/src" -name '*[[:space:]]*')" ] || { echo "nome di file non ammesso nel codice" >&2; exit 1; }
 got=$(cd "$STAGE" && { find src/mailgw -type f
-  printf '%s\n' deploy/launch.py deploy/it.mailgw.plist deploy/setup-ui.sh deploy/setup-app.applescript
+  printf '%s\n' deploy/launch.py deploy/it.mailgw.plist deploy/setup-ui.sh deploy/setup-app.applescript deploy/register-key.sh
 } | LC_ALL=C sort | while read -r f; do shasum -a 256 "$f" || exit 1; done | shasum -a 256 | cut -d' ' -f1)
 [ "$got" = "$MANIFEST_SHA" ] || { echo "il codice non coincide con quello revisionato" >&2; exit 1; }
 echo "$PY_SHA  $STAGE/python.tar.gz" | shasum -a 256 -c - >/dev/null
@@ -104,6 +104,7 @@ tar -xzf "$STAGE/python.tar.gz" -C "$BASE"      # crea $BASE/python
 cp -R "$STAGE/src/mailgw" "$BASE/app/"
 cp "$STAGE/deploy/launch.py" "$BASE/app/"
 install -m 0755 "$STAGE/deploy/setup-ui.sh" "$BASE/app/setup-ui.sh"
+install -m 0755 "$STAGE/deploy/register-key.sh" "$BASE/app/register-key.sh"
 chown -R root:wheel "$BASE"
 chmod -R go-w "$BASE"
 sudo -u _mailgw "$BASE/python/bin/python3" -I -B -c 'import sys,ssl,imaplib,ctypes; sys.exit(sys.version_info < (3,12))'

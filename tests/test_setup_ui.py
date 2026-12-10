@@ -568,8 +568,9 @@ def test_microsoft_flow_and_scope_rules(ui):
         ui.tokens.reply = (200, {**MS_REPLY, "scope": bad_scope})
         finish(ui, start(ui, provider="microsoft", name="outlook2"))
         assert "outlook2" not in accounts(ui) and "outlook2-refresh" not in listing(ui.root)
-    ui.b.post("/account/oauth-start", {"provider": "microsoft", "name": "o3", "tenant": "x/y"})
-    assert len(ui.app.flows) == 0
+    for tenant in ("x/y", "organizations", "common", "9188040d-6c67-4c5b-b112-36a304b66dad"):
+        ui.b.post("/account/oauth-start", {"provider": "microsoft", "name": "o3", "tenant": tenant})
+        assert len(ui.app.flows) == 0, tenant
 
 
 def test_provider_error_leaves_no_files_and_no_provider_text(ui):

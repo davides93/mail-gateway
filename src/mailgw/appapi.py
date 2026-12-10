@@ -15,6 +15,8 @@ from urllib.parse import parse_qs, urlsplit
 
 from . import config, consent
 from .errors import ConfigError, GatewayError
+from .gate import APP_REQUESTER
+from .history import DECISION
 from .providers.imap_pec import ALLOWED_DRAFTS, ALLOWED_ENDPOINTS
 from .setup_ui import FLOW_SECONDS, secret_exists
 
@@ -33,7 +35,7 @@ CHANNEL_OPS = {
 ADMIN_OPS = {
     "app_set_mode": (("tool", "mode"), ()),
     "app_provider_save": (("provider", "client_id"), ("client_secret", "replace")),
-    "app_oauth_start": (("provider", "name", "address"), ("tenant",)),
+    "app_oauth_start": (("provider", "name", "address"), ()),
     "app_pec_add": (("name", "address", "host", "drafts_folder", "password"), ()),
     "app_account_remove": (("name",), ()),
 }
@@ -91,6 +93,7 @@ class AppApi:
 
     def _state(self, version) -> dict:
         return {"version": version, "pending": self.gate.pending(), "modes": self.gate.modes(),
+                "approved": self.gate.approved(), "expired": self.gate.expired(),
                 "locked": self.gate.locked(), "last_account_result": self._last_result}
 
     def _status(self, args):
@@ -160,6 +163,11 @@ class AppApi:
         self.gate.bump()
         return result if value is None else {**result, "auth_url": value}
 
+    def _record(self, name: str, outcome: str, result: dict) -> None:
+        """Cambio di configurazione riuscito: resta in cronologia (nome già validato, mai segreti)."""
+        if result["ok"]:
+            self.gate.history.add(name, "account", APP_REQUESTER, outcome, DECISION)
+
     def _accounts(self, args):
         try:
             return self._account_list()
@@ -172,18 +180,23 @@ class AppApi:
 
     def _provider_save(self, args):
         form = _strings(args)
-        return self._run(lambda app: app.save_provider(form))
+        result = self._run(lambda app: app.save_provider(form))
+        self._record("-", "PROVIDER_SAVED", result)
+        return result
 
     def _pec_add(self, args):
         form = _strings(args)
         result = self._run(lambda app: app.add_pec(form))
         self.gate.drop_account(form["name"])
+        self._record(form["name"], "ACCOUNT_SAVED", result)
         return result
 
     def _account_remove(self, args):
         form = {**_strings(args), "confirm": "yes"}  # la conferma è la firma dell'approvatore
         self.gate.drop_account(form["name"])
-        return self._run(lambda app: app.remove_account(form))
+        result = self._run(lambda app: app.remove_account(form))
+        self._record(form["name"], "ACCOUNT_REMOVED", result)
+        return result
 
     def _oauth_start(self, args):
         form = _strings(args)
@@ -229,7 +242,8 @@ class AppApi:
             return False
         flow = app.flows[query["state"]]
         self.gate.drop_account(flow.name)
-        self._run(lambda a: a.finish_oauth(query))
+        result = self._run(lambda a: a.finish_oauth(query))
+        self._record(flow.name, "ACCOUNT_SAVED", result)
         return True
 
 

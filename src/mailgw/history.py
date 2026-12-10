@@ -10,7 +10,13 @@ import threading
 import time
 
 KEEP_SECONDS = 90 * 24 * 3600
-MAX_ROWS = 50_000          # un richiedente insistente non riempie il disco
+# Tre classi con tetti separati: una raffica in una classe non espelle le righe delle altre.
+ROUTINE, REQUEST, DECISION = 0, 1, 2
+MAX_ROWS = {
+    ROUTINE: 30_000,    # letture libere, rifiuti per limite o per richiesta non valida
+    REQUEST: 10_000,    # richieste arrivate all'app, o scadute senza risposta
+    DECISION: 50_000,   # approvate, rifiutate, scritture, cambi di configurazione
+}
 MAX_PAGE = 200
 
 log = logging.getLogger("mailgw")
@@ -29,8 +35,9 @@ class History:
             with self._db:
                 self._db.execute("CREATE TABLE IF NOT EXISTS history (id INTEGER PRIMARY KEY "
                                  "AUTOINCREMENT, ts INTEGER, account TEXT, tool TEXT, "
-                                 "requester TEXT, outcome TEXT)")
+                                 "requester TEXT, outcome TEXT, class INTEGER NOT NULL)")
                 self._db.execute("CREATE INDEX IF NOT EXISTS history_ts ON history (ts)")
+                self._db.execute("CREATE INDEX IF NOT EXISTS history_class ON history (class, id)")
                 self._purge()
         except (OSError, sqlite3.Error) as exc:
             log.error("cronologia non disponibile (%s)", type(exc).__name__)
@@ -38,18 +45,20 @@ class History:
 
     def _purge(self) -> None:
         self._db.execute("DELETE FROM history WHERE ts < ?", (int(self._clock()) - KEEP_SECONDS,))
-        self._db.execute("DELETE FROM history WHERE id <= (SELECT MAX(id) FROM history) - ?",
-                         (MAX_ROWS,))
+        for kind, cap in MAX_ROWS.items():  # per classe: via tutto ciò che è oltre le `cap` più recenti
+            self._db.execute("DELETE FROM history WHERE class = ? AND id <= (SELECT id FROM history "
+                             "WHERE class = ? ORDER BY id DESC LIMIT 1 OFFSET ?)", (kind, kind, cap))
 
-    def add(self, account: str, tool: str, requester: str, outcome: str) -> None:
+    def add(self, account: str, tool: str, requester: str, outcome: str,
+            kind: int = ROUTINE) -> None:
         with self._lock:
             if self._db is None:
                 return
             try:
                 with self._db:
-                    self._db.execute("INSERT INTO history (ts, account, tool, requester, outcome) "
-                                     "VALUES (?, ?, ?, ?, ?)",
-                                     (int(self._clock()), account, tool, requester, outcome))
+                    self._db.execute("INSERT INTO history (ts, account, tool, requester, outcome, "
+                                     "class) VALUES (?, ?, ?, ?, ?, ?)",
+                                     (int(self._clock()), account, tool, requester, outcome, kind))
                     self._purge()
             except sqlite3.Error as exc:
                 log.error("cronologia non scritta (%s)", type(exc).__name__)

@@ -4,7 +4,8 @@ Ogni strumento è Spento, Libero o Chiedi. In Chiedi la richiesta si valida, si 
 esegue UNA volta sola dopo la firma dell'approvatore, per la richiesta identica (stesso richiedente
 dichiarato, operazione e parametri). Preparazione ed esecuzione girano in un thread a parte: la
 chiamata del bot torna entro `wait` secondi anche se il provider è lento, e il risultato si ritira
-ripetendo la stessa richiesta.
+ripetendo la stessa richiesta. L'esito resta disponibile fino alla scadenza: chi si era scollegato lo
+ritrova, senza nuova approvazione né nuova esecuzione.
 """
 import hashlib
 import json
@@ -14,9 +15,11 @@ import re
 import secrets
 import threading
 import time
+from collections import deque
 
 from . import config
 from .errors import ConfigError, GatewayError
+from .history import DECISION, REQUEST, ROUTINE
 from .service import ALL_TOOLS, SCHEMA, TOOL_OF_OP, check_keys
 from .verify import KeyError_, verify
 
@@ -45,6 +48,8 @@ CALL_LIMIT = (30, 60)        # per richiedente (MailService ne ammette 60 in tut
 
 REQUESTER = re.compile(r"[a-z0-9_-]{1,32}")
 UNKNOWN_REQUESTER = "sconosciuto"
+APP_REQUESTER = "app"        # riservato alle righe di cronologia dell'app: un bot non può usarlo
+MAX_EXPIRED = 20
 _HEX32 = re.compile(r"[0-9a-f]{32}")
 
 log = logging.getLogger("mailgw")
@@ -110,6 +115,7 @@ class Gate:
         self._salts: dict = {}       # sale già usato -> scadenza
         self._challenges: dict = {}  # sfida monouso -> scadenza (monotonic)
         self._version = 0
+        self._expired: deque = deque(maxlen=MAX_EXPIRED)  # per l'app: scadute di recente
         self.changed = threading.Condition(threading.RLock())
 
     def has_account(self, name) -> bool:
@@ -176,26 +182,33 @@ class Gate:
             except OSError:
                 raise GatewayError("INTERNAL", "modo non salvato") from None
             self._drop(lambda r: r["tool"] == tool)
+            self.history.add("-", tool, APP_REQUESTER, "MODE_" + mode.upper(), DECISION)
             self.bump()
 
     # ---- lato bot ---------------------------------------------------------------------------
 
     def dispatch(self, op, params, requester=None) -> dict:
         requester = UNKNOWN_REQUESTER if requester is None else requester
-        if not isinstance(requester, str) or not REQUESTER.fullmatch(requester):
+        if (not isinstance(requester, str) or not REQUESTER.fullmatch(requester)
+                or requester == APP_REQUESTER):
             raise GatewayError("INVALID_ARGUMENT", "richiedente non valido")
         if not isinstance(op, str) or op not in SCHEMA:
             raise GatewayError("INVALID_ARGUMENT", "operazione non supportata")
         if op == "get_capabilities":
             check_keys(SCHEMA[op], params)
             return {"enabled_tools": [t for t, m in self.modes().items() if m != OFF]}
-        with self.changed:
-            self._calls.take(requester)
-        check_keys(SCHEMA[op], params)
         try:
             frozen = canonical(params)  # copia: ciò che si approva è ciò che si esegue
         except (TypeError, ValueError, RecursionError):  # include surrogati isolati
-            raise GatewayError("INVALID_ARGUMENT") from None
+            frozen = None
+        with self.changed:
+            # Ritirare una richiesta già aperta non consuma il limite: nessuno può far scadere
+            # un'approvazione riempiendolo con lo stesso nome dichiarato.
+            if (requester, op, frozen) not in self._jobs:
+                self._calls.take(requester)
+        check_keys(SCHEMA[op], params)
+        if frozen is None:
+            raise GatewayError("INVALID_ARGUMENT")
         if len(frozen) > MAX_PARAMS_BYTES:
             raise GatewayError("LIMIT_EXCEEDED")
         tool = TOOL_OF_OP[op]
@@ -217,7 +230,10 @@ class Gate:
             outcome = exc.code
             raise
         finally:
-            self.history.add(account, tool, requester, outcome)
+            # Solo la bozza creata (o forse creata) è una scrittura: ha il suo limite orario. Il resto,
+            # rifiuti compresi, non deve poter spingere fuori le decisioni.
+            written = tool == "create_draft" and outcome in ("ok", "DRAFT_STATE_UNKNOWN")
+            self.history.add(account, tool, requester, outcome, DECISION if written else ROUTINE)
 
     def _ask(self, identity, tool, account) -> dict:
         requester = identity[0]
@@ -246,7 +262,12 @@ class Gate:
                         record["state"] = "running"  # una sola esecuzione
                         threading.Thread(target=self._run, args=(identity, record), daemon=True).start()
                     elif state in ("done", "failed"):
-                        del self._jobs[identity]  # si ritira una volta sola
+                        # resta fino alla scadenza: una risposta persa non rifà la bozza
+                        context = record.get("context", {})
+                        if "account_address" in context and self.service.address_of(
+                                record["account"]) != context["account_address"]:
+                            del self._jobs[identity]
+                            raise GatewayError("CONTENT_CHANGED")
                         if state == "failed":
                             raise record["error"]
                         return record["result"]
@@ -266,7 +287,8 @@ class Gate:
         """Con il lock preso."""
         requester = identity[0]
         self._keys()  # senza chiavi registrate nessuno può approvare: si rifiuta subito
-        open_jobs = [r for r in self._jobs.values() if r["state"] != "denied"]
+        open_jobs = [r for r in self._jobs.values()
+                     if r["state"] not in ("denied", "done", "failed")]
         if (len(open_jobs) >= MAX_PENDING_TOTAL
                 or sum(r["requester"] == requester for r in open_jobs) >= MAX_PENDING
                 or self._all_opens.full("*")):
@@ -298,7 +320,8 @@ class Gate:
                 return
             record.update(state="pending", context=context, details=details)
             self._renew(record)
-            self.history.add(record["account"], record["tool"], record["requester"], "APPROVAL_PENDING")
+            self.history.add(record["account"], record["tool"], record["requester"],
+                             "APPROVAL_PENDING", REQUEST)
             self.bump()
 
     def _run(self, identity, record) -> None:
@@ -308,7 +331,8 @@ class Gate:
             if "account_address" in context and self.service.address_of(
                     record["account"]) != context["account_address"]:
                 raise GatewayError("CONTENT_CHANGED")  # il nome ora indica un'altra casella
-            result = self.service.dispatch(op, json.loads(frozen))
+            # approvata dall'utente: il limite al minuto, riempibile da altri, non la può bruciare
+            result = self.service.dispatch(op, json.loads(frozen), approved=True)
             if op == "fetch_attachment" and result.get("sha256") != context.get("sha256"):
                 raise GatewayError("CONTENT_CHANGED")
         except Exception as exc:
@@ -317,8 +341,10 @@ class Gate:
 
     def _finish(self, identity, record, expected, result=None, error=None) -> None:
         with self.changed:
+            # "preparing" = mai arrivata all'utente (richiesta non valida): riga ordinaria
             self.history.add(record["account"], record["tool"], record["requester"],
-                             error.code if error else "ok")
+                             error.code if error else "ok",
+                             DECISION if expected == "running" else ROUTINE)
             if self._jobs.get(identity) is record and record["state"] == expected:
                 record.update(state="failed" if error else "done", result=result, error=error)
                 self._renew(record)
@@ -329,9 +355,12 @@ class Gate:
             if record["state"] == "running":
                 continue
             if self._clock() >= record["expires"] or self._monotonic() >= record["deadline"]:
-                if record["state"] in ("pending", "approved"):
+                approved = record["state"] == "approved"
+                if approved or record["state"] == "pending":
                     self.history.add(record["account"], record["tool"], record["requester"],
-                                     "APPROVAL_EXPIRED")
+                                     "APPROVAL_UNUSED" if approved else "APPROVAL_EXPIRED",
+                                     DECISION if approved else REQUEST)
+                    self._expired.append({**_summary(record), "approved": approved})
                 del self._jobs[identity]
                 self.bump()
 
@@ -373,6 +402,17 @@ class Gate:
                      "expires": r["expires"], "details": r["details"].decode("utf-8")}
                     for r in self._jobs.values() if r["state"] == "pending"]
 
+    def approved(self) -> list:
+        """Approvate e non ancora ripetute dal bot: si eseguono solo quando lo fa, entro `expires`."""
+        with self.changed:
+            self._purge()
+            return [_summary(r) for r in self._jobs.values() if r["state"] == "approved"]
+
+    def expired(self) -> list:
+        with self.changed:
+            self._purge()
+            return list(self._expired)
+
     def _find(self, nonce) -> dict:
         self._purge()
         for record in self._jobs.values():
@@ -403,7 +443,8 @@ class Gate:
         with self.changed:
             record = self._find(nonce)
             record["state"] = "denied"
-            self.history.add(record["account"], record["tool"], record["requester"], "APPROVAL_DENIED")
+            self.history.add(record["account"], record["tool"], record["requester"],
+                             "APPROVAL_DENIED", DECISION)
             self.bump()
 
     def _keys(self):
@@ -444,6 +485,10 @@ class Gate:
         with self.changed:
             if self._challenges.pop(challenge, None) is None:
                 raise GatewayError("UNAUTHORIZED")
+
+
+def _summary(record) -> dict:
+    return {k: record[k] for k in ("nonce", "op", "requester", "expires")}
 
 
 def _safe(exc: Exception, op: str) -> GatewayError:

@@ -65,7 +65,11 @@ Un bot con shell e lo stesso utente può parlare al socket senza passare dal pro
 limitato alle sei operazioni (`fetch_attachment` gli dà i byte), ma la cartella fissa degli
 allegati è una protezione del proxy, non del servizio.
 
+## App
+App SwiftUI e pacchetto: `app/README.md` (compilati e provati con firma ad hoc, mai installati).
+
 ## Non ancora fatto
+- Provare l'app con profilo, Touch ID e installazione vera.
 - Consenso OAuth e rinnovo del token da provare dal vivo.
 - Il token di rinnovo ruotato da Microsoft resta solo in memoria: il lettore dei file segreti
   è di sola lettura. Quando quello salvato scade, l'account torna `needs_reauth`.

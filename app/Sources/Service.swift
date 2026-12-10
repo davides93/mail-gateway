@@ -1,0 +1,111 @@
+import Foundation
+
+/// Le operazioni dell'app sul servizio (CONTRACT.md §10). Le chiavi arrivano come funzioni di firma,
+/// così lo stesso codice si prova contro il servizio vero con chiavi software.
+struct Api: Sendable {
+    let server: Server
+    let channelSign: @Sendable (Data) throws -> Data
+    /// (messaggio, motivo mostrato nella finestra Touch ID)
+    let approvalSign: @Sendable (Data, String) throws -> Data
+
+    private func encoded(_ args: [String: Any]) throws -> Data {
+        try JSONSerialization.data(withJSONObject: args, options: [.sortedKeys])
+    }
+
+    private func send(_ op: String, _ params: [String: Any], seconds: Int = 15) throws -> [String: Any] {
+        try call(server, ["op": op, "params": params], seconds: seconds)
+    }
+
+    @discardableResult
+    func channel(_ op: String, _ args: [String: Any] = [:], seconds: Int = 15) throws -> [String: Any] {
+        let raw = try encoded(args), ts = Int(Date().timeIntervalSince1970), salt = randomSalt()
+        let signature = try channelSign(channelMessage(op: op, args: raw, ts: ts, salt: salt))
+        return try send(op, ["args": String(decoding: raw, as: UTF8.self), "ts": ts, "salt": salt,
+                             "signature": signature.base64EncodedString()], seconds: seconds)
+    }
+
+    /// Cambi di modo e caselle: sfida monouso del servizio, poi Touch ID sugli esatti byte inviati.
+    @discardableResult
+    func admin(_ op: String, _ args: [String: Any], reason: String) throws -> [String: Any] {
+        let raw = try encoded(args)
+        guard let challenge = try channel("app_challenge")["challenge"] as? String,
+              challenge.range(of: "^[0-9a-f]{32}$", options: .regularExpression) != nil else {
+            throw ServiceError(code: "sfida non valida")
+        }
+        let signature = try approvalSign(adminMessage(op: op, args: raw, challenge: challenge), reason)
+        // Aprire il login o salvare una PEC può parlare con la rete: attesa più lunga.
+        return try send(op, ["args": String(decoding: raw, as: UTF8.self), "challenge": challenge,
+                             "signature": signature.base64EncodedString()], seconds: 90)
+    }
+
+    func approve(_ item: PendingItem) throws {
+        guard let shown = item.screen else { throw ServiceError(code: "richiesta non leggibile: non si firma") }
+        let message = approvalMessage(requester: item.requester, op: item.op, details: item.details,
+                                      nonce: item.nonce, expires: item.expires)
+        let signature = try approvalSign(message, shown.touchID)
+        _ = try send("app_approve", ["nonce": item.nonce, "signature": signature.base64EncodedString()])
+    }
+}
+
+struct PendingItem: Identifiable, Sendable {
+    let nonce: String, op: String, requester: String, details: String, expires: Int
+    let screen: Screen?
+    let problem: String?
+    var id: String { nonce }
+
+    init?(_ item: [String: Any]) {
+        guard let nonce = item["nonce"] as? String, let op = item["op"] as? String,
+              let requester = item["requester"] as? String, let details = item["details"] as? String,
+              let expires = item["expires"] as? Int else { return nil }
+        self.nonce = nonce; self.op = op; self.requester = requester
+        self.details = details; self.expires = expires
+        do {
+            screen = try mailScreen(op: op, requester: requester, details: details)
+            problem = nil
+        } catch {
+            screen = nil
+            problem = error.localizedDescription
+        }
+    }
+}
+
+/// Approvata e non ancora ripetuta dal bot, oppure scaduta.
+struct Summary: Identifiable, Sendable {
+    let nonce: String, op: String, requester: String, expires: Int, approved: Bool
+    var id: String { nonce }
+
+    init?(_ item: [String: Any]) {
+        guard let nonce = item["nonce"] as? String, let op = item["op"] as? String,
+              let requester = item["requester"] as? String, let expires = item["expires"] as? Int else { return nil }
+        self.nonce = nonce; self.op = op; self.requester = requester; self.expires = expires
+        approved = item["approved"] as? Bool ?? true
+    }
+}
+
+struct ServiceState: Sendable {
+    let version: Int
+    let pending: [PendingItem]
+    let approved: [Summary], expired: [Summary]
+    let modes: [String: String]
+    let locked: [String]
+    let accountResult: [String]
+
+    init(_ reply: [String: Any]) throws {
+        guard let version = reply["version"] as? Int, let pending = reply["pending"] as? [[String: Any]],
+              let modes = reply["modes"] as? [String: String] else { throw ServiceError(code: "stato non valido") }
+        self.version = version
+        self.modes = modes
+        self.pending = pending.compactMap(PendingItem.init)
+        approved = (reply["approved"] as? [[String: Any]] ?? []).compactMap(Summary.init)
+        expired = (reply["expired"] as? [[String: Any]] ?? []).compactMap(Summary.init)
+        locked = reply["locked"] as? [String] ?? []
+        accountResult = (reply["last_account_result"] as? [String: Any])?["messages"] as? [String] ?? []
+    }
+}
+
+/// L'indirizzo di login arriva dal servizio: si apre solo se è di Google o Microsoft, in https.
+func loginURL(_ text: String) -> URL? {
+    guard let url = URL(string: text), url.scheme == "https", url.user == nil, url.port == nil,
+          ["accounts.google.com", "login.microsoftonline.com"].contains(url.host ?? "") else { return nil }
+    return url
+}

@@ -3,6 +3,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -158,3 +159,22 @@ def test_upgrade_dry_run_restores_previous_install_if_service_fails(box):
     assert (base / "app/mailgw/vecchio").exists() and "RIPRISTINO FALLITO" not in result.stderr
     assert json.loads((base / "etc/config.json").read_text()) == cfg
     assert not (box / "Configura.app").exists()
+
+
+def test_register_key_wrapper_finds_the_installed_module(tmp_path):
+    """`python -I` non vede la cartella corrente né PYTHONPATH: il lanciatore deve indicare il codice."""
+    base = tmp_path / "base"
+    (base / "python/bin").mkdir(parents=True)
+    (base / "python/bin/python3").symlink_to(sys.executable)
+    (base / "app").mkdir()
+    shutil.copytree(ROOT / "src/mailgw", base / "app/mailgw")
+    text = (DEPLOY / "register-key.sh").read_text()
+    old = 'BASE="/Library/Application Support/mailgw"'
+    assert old in text
+    script = tmp_path / "register-key.sh"
+    script.write_text(text.replace(old, f'BASE="{base}"'))
+    run = subprocess.run(["/bin/bash", str(script)], capture_output=True, text=True,
+                         env={"PYTHONPATH": "/nonexistent"}, cwd="/", timeout=30)
+    assert run.returncode == 2 and run.stderr.startswith("uso: register-key.sh"), run.stderr
+    for installer in ("install.sh", "upgrade.sh"):
+        assert "/register-key.sh" in (DEPLOY / installer).read_text()
