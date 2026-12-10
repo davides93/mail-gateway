@@ -437,6 +437,30 @@ class RealService(Base):
         self.real.dispatch("A", "create_draft", self.good)
         self.assertEqual(len(self.drafts), 1)
 
+    def test_attachment_and_reply_context(self):
+        from email.message import EmailMessage
+
+        from mailgw.providers.base import Fetched
+        mail = EmailMessage()
+        mail["From"], mail["Subject"], mail["Message-ID"] = "x@example.test", "oggetto vero", "<1@example.test>"
+        mail.set_content("ciao")
+        mail.add_attachment(b"abc", maintype="application", subtype="octet-stream", filename="../a\u202egpj.sh")
+        provider = self.service._accounts["demo"]
+        provider.supports_reply = True
+        provider.fetch = lambda native: Fetched(raw=mail.as_bytes(), received_at="", thread_id=None)
+        mid = self.service._handles.issue("m", "demo", "1")
+        listed = self.service.dispatch("list_attachments", {"account_id": "demo", "message_id": mid})
+        params = {"account_id": "demo", "message_id": mid,
+                  "attachment_id": listed["attachments"][0]["attachment_id"]}
+        item = self.ask(self.real, params, "fetch_attachment")
+        context = json.loads(item["details"])["context"]
+        self.assertEqual((context["size_bytes"], len(context["sha256"])), (3, 64))
+        self.assertNotIn("data_base64", item["details"])
+        self.real.approve(item["nonce"], self.sign(item))
+        self.assertEqual(self.real.dispatch("A", "fetch_attachment", params)["size_bytes"], 3)
+        reply = self.ask(self.real, {**self.good, "reply_to_message_id": mid})
+        self.assertEqual(json.loads(reply["details"])["context"]["reply_subject"], "oggetto vero")
+
     def test_socket_end_to_end(self):
         import server
         folder = tempfile.mkdtemp(dir="/tmp")
