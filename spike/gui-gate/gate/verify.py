@@ -2,6 +2,9 @@
 from __future__ import annotations
 
 import base64
+import ctypes
+import errno
+import json
 import os
 import stat
 import subprocess
@@ -37,11 +40,39 @@ def pem_to_der(pem: bytes) -> bytes:
     return der
 
 
-def check_trusted(path: str, owner_uid: int) -> None:
-    """File e cartelle sopra di lui: niente symlink, proprietario fidato, non scrivibili da altri.
+_ACL_TYPE_EXTENDED = 0x00000100
 
-    Limite: guarda solo i permessi POSIX, non le ACL di macOS.
-    """
+
+def acl_allows(path: str) -> bool:
+    """Vero se la ACL di macOS concede qualcosa a qualcuno (le sole voci `deny` vanno bene)."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.acl_get_link_np.restype = libc.acl_to_text.restype = ctypes.c_void_p
+    libc.acl_get_link_np.argtypes = [ctypes.c_char_p, ctypes.c_int]
+    libc.acl_to_text.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    libc.acl_free.argtypes = [ctypes.c_void_p]
+    acl = libc.acl_get_link_np(os.fsencode(path), _ACL_TYPE_EXTENDED)
+    if not acl:
+        if ctypes.get_errno() == errno.ENOENT:
+            return False
+        raise OSError(ctypes.get_errno(), "ACL non leggibile")
+    try:
+        text = libc.acl_to_text(acl, None)
+        if not text:
+            raise OSError("ACL non leggibile")
+        try:
+            lines = ctypes.string_at(text).decode("utf-8", "replace").splitlines()
+        finally:
+            libc.acl_free(text)
+    finally:
+        libc.acl_free(acl)
+    # formato: tipo:uuid:nome:id:allow|deny[,flag]:permessi
+    return any(not line.startswith("!#") and line.split(":")[4:5] != []
+               and line.split(":")[4].split(",")[0] != "deny" for line in lines if line)
+
+
+def check_trusted(path: str, owner_uid: int) -> None:
+    """File e cartelle sopra di lui: niente symlink, proprietario fidato, non scrivibili da altri,
+    né per permessi POSIX né per ACL."""
     if os.path.realpath(path) != os.path.abspath(path):
         raise KeyError_("il percorso attraversa un symlink")
     info = os.lstat(path)
@@ -55,23 +86,27 @@ def check_trusted(path: str, owner_uid: int) -> None:
             raise KeyError_("cartella di un altro utente nel percorso")
         if info.st_mode & 0o022 and not sticky_dir:
             raise KeyError_("percorso scrivibile da gruppo o altri")
+        if acl_allows(current):
+            raise KeyError_("una ACL concede permessi sul percorso")
         parent = os.path.dirname(current)
         if parent == current:
             return
         current = parent
 
 
-def load_approver_key(path: str, owner_uid: int = 0) -> bytes:
-    """PEM della chiave approvata. `owner_uid` diverso da 0 serve solo ai test."""
+def load_keys(path: str, owner_uid: int = 0) -> tuple[bytes, bytes]:
+    """(PEM approvazione, PEM canale). `owner_uid` diverso da 0 serve solo a test e demo."""
     try:
         check_trusted(path, owner_uid)
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
         with os.fdopen(fd, "rb") as handle:
-            pem = handle.read(1024)
-    except OSError:
-        raise KeyError_("chiave di approvazione non registrata") from None
-    pem_to_der(pem)
-    return pem
+            data = json.loads(handle.read(2048))
+        approval, channel = (base64.b64decode(data[k], validate=True) for k in ("approval", "channel"))
+    except (OSError, ValueError, KeyError, TypeError):
+        raise KeyError_("chiavi non registrate o file non valido") from None
+    if approval == channel:
+        raise KeyError_("le due chiavi devono essere diverse")
+    return der_to_pem(approval), der_to_pem(channel)
 
 
 def verify(pem: bytes, message: bytes, signature: bytes) -> bool:
