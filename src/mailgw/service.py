@@ -22,7 +22,25 @@ SCHEMA = {
     "list_attachments": (("account_id", "message_id"), ()),
     "fetch_attachment": (("account_id", "message_id", "attachment_id"), ()),
     "create_draft": (("account_id", "to", "subject", "body_text"), ("cc", "reply_to_message_id")),
+    # Interna, di sola lettura: NON è uno strumento MCP (il proxy la usa per tools/list).
+    "get_capabilities": ((), ()),
 }
+
+# I sei strumenti MCP di CONTRACT.md. `save_attachment` è servito dall'operazione `fetch_attachment`.
+TOOL_OF_OP = {"list_accounts": "list_accounts", "search_messages": "search_messages",
+              "read_message": "read_message", "list_attachments": "list_attachments",
+              "fetch_attachment": "save_attachment", "create_draft": "create_draft"}
+ALL_TOOLS = tuple(TOOL_OF_OP.values())
+
+
+def parse_enabled_tools(value) -> frozenset:
+    """None = tutti. Altrimenti una lista senza doppioni di soli nomi tra i sei: il resto è rifiuto."""
+    if value is None:
+        return frozenset(ALL_TOOLS)
+    if (not isinstance(value, list) or len(set(map(str, value))) != len(value)
+            or any(not isinstance(n, str) or n not in ALL_TOOLS for n in value)):
+        raise ValueError("enabled_tools: solo nomi (senza doppioni) tra i sei strumenti di CONTRACT.md")
+    return frozenset(value)
 
 
 def check_keys(schema: tuple, params) -> None:
@@ -37,13 +55,28 @@ def check_keys(schema: tuple, params) -> None:
 
 class MailService:
     def __init__(self, accounts: dict, max_attachment_bytes: int = DEFAULT_MAX_ATTACHMENT_BYTES,
-                 requests: Window | None = None, drafts: Window | None = None):
+                 requests: Window | None = None, drafts: Window | None = None,
+                 enabled_tools=None):
         self._accounts = accounts
+        self._enabled = parse_enabled_tools(enabled_tools)
         self._max_attachment = max_attachment_bytes
         self._requests = requests or Window(60, 60)
         self._drafts = drafts or Window(10, 3600)
         self._handles = Handles()
         self._status: dict[str, str] = {}
+
+    def set_enabled_tools(self, value) -> None:
+        """Sostituzione atomica (un riferimento): vale dalla richiesta successiva."""
+        self._enabled = parse_enabled_tools(value)
+
+    def reload(self, accounts: dict, enabled_tools, max_attachment_bytes: int) -> None:
+        """Sostituisce account e strumenti con riferimenti nuovi (nessun lock: una richiesta in volo
+        finisce con quelli vecchi). Lo stato delle caselle sparite si scorda."""
+        enabled = parse_enabled_tools(enabled_tools)
+        self._status = {n: v for n, v in self._status.items() if n in accounts}
+        self._max_attachment = max_attachment_bytes
+        self._accounts = accounts
+        self._enabled = enabled
 
     def has_account(self, account) -> bool:
         return isinstance(account, str) and account in self._accounts
@@ -53,6 +86,10 @@ class MailService:
         if not isinstance(operation, str) or operation not in SCHEMA:
             raise GatewayError("INVALID_ARGUMENT", "operazione non supportata")
         check_keys(SCHEMA[operation], params)
+        if operation == "get_capabilities":
+            return {"enabled_tools": [t for t in ALL_TOOLS if t in self._enabled]}
+        if TOOL_OF_OP[operation] not in self._enabled:
+            raise GatewayError("TOOL_DISABLED")
         if operation == "list_accounts":
             return self._list_accounts()
         params = dict(params)

@@ -1,4 +1,4 @@
-"""Regressioni dai rilievi di sicurezza (R1, R2, R6, R7)."""
+"""Regressioni dai rilievi di Rigel (R1, R2, R6, R7)."""
 import subprocess
 import time
 

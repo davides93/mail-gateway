@@ -134,7 +134,7 @@ def test_pec_only_receives_allowed_commands(world):
     world.proxy.tool("search_messages", account_id="pec", folder="drafts")
     world.proxy.tool("search_messages", account_id="pec", folder="sent")
     world.proxy.tool("save_attachment", **args)
-    failed, done = world.proxy.tool("create_draft", **{**DRAFT, "body_text": "Ciao\nUtente",
+    failed, done = world.proxy.tool("create_draft", **{**DRAFT, "body_text": "Ciao\nDavide",
                                                        "reply_to_message_id": args["message_id"]})
     assert not failed and done["draft_id"].startswith("d_") and "non inviata" in done["note"]
     allowed = ("CAPABILITY", "LOGIN ", "EXAMINE INBOX", "EXAMINE Bozze", "EXAMINE Sent",

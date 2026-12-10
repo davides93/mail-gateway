@@ -1,5 +1,5 @@
 #!/bin/bash
-# BOZZA v2 (segreti in file di _mailgw, niente Portachiavi) - NON ESEGUIRE prima della review di Rigel.
+# Prima installazione (segreti in file di _mailgw, niente Portachiavi) - NON ESEGUIRE prima della review di Rigel.
 #
 #   sudo ./install.sh --esegui PROGETTO MANIFEST_SHA256 PYTHON_TAR_GZ PYTHON_SHA256 UID_CLIENT
 #
@@ -27,10 +27,11 @@ CLIENT_USER=$(id -un "$CLIENT_UID")
 BASE="/Library/Application Support/mailgw"
 RUN=/var/db/mailgw-run
 PLIST=/Library/LaunchDaemons/it.mailgw.plist
+APP="/Applications/Configura Mail Gateway.app"
 # Prima installazione soltanto: nessuna sovrascrittura silenziosa.
 LOG=/var/log/mailgw.log
-for p in "$BASE" "$PLIST" "$RUN"; do
-  [ ! -e "$p" ] || { echo "esiste già: $p (vedi rimozione in deploy/README.md)" >&2; exit 1; }
+for p in "$BASE" "$PLIST" "$RUN" "$APP"; do
+  [ ! -e "$p" ] && [ ! -L "$p" ] || { echo "esiste già: $p (aggiornamento: upgrade.sh; rimozione: deploy/README.md)" >&2; exit 1; }
 done
 # Utenti o gruppi preesistenti non vengono riusati: attributi e membri sono ignoti.
 for g in _mailgw mailgwclients; do
@@ -41,7 +42,7 @@ done
 # 1. Copia in un'area di root e SOLO DOPO verifica (evita modifiche tra verifica e uso).
 STAGE=$(mktemp -d /var/root/mailgw-stage.XXXXXX)
 # Se qualcosa fallisce si rimuove solo ciò che QUESTA esecuzione ha creato.
-DONE=0 MADE_USER=0 MADE_GROUPS="" MADE_FILES=0 MADE_LOG=0
+DONE=0 MADE_USER=0 MADE_GROUPS="" MADE_FILES=0 MADE_LOG=0 MADE_APP=0
 finish() {
   set +e
   if [ "$DONE" != 1 ]; then
@@ -51,6 +52,7 @@ finish() {
       rm -f "$PLIST"; rm -rf "$BASE" "$RUN"
     fi
     [ "$MADE_LOG" = 1 ] && rm -f "$LOG"
+    [ "$MADE_APP" = 1 ] && rm -rf "$APP"
     [ "$MADE_USER" = 1 ] && dscl . -delete /Users/_mailgw
     for g in $MADE_GROUPS; do dseditgroup -o delete "$g"; done
   fi
@@ -64,9 +66,10 @@ cp "$PY_TAR" "$STAGE/python.tar.gz"
 [ -z "$(find "$STAGE" -type l)" ] || { echo "link simbolici non ammessi" >&2; exit 1; }
 find "$STAGE" -name __pycache__ -prune -exec rm -rf {} +
 # Stesso elenco di manifest.sh, ricalcolato QUI: nessun codice non verificato gira da root.
+[ -z "$(find "$STAGE/src" -name '*[[:space:]]*')" ] || { echo "nome di file non ammesso nel codice" >&2; exit 1; }
 got=$(cd "$STAGE" && { find src/mailgw -type f
-  printf '%s\n' deploy/launch.py deploy/it.mailgw.plist
-} | LC_ALL=C sort | while read -r f; do shasum -a 256 "$f"; done | shasum -a 256 | cut -d' ' -f1)
+  printf '%s\n' deploy/launch.py deploy/it.mailgw.plist deploy/setup-ui.sh deploy/setup-app.applescript
+} | LC_ALL=C sort | while read -r f; do shasum -a 256 "$f" || exit 1; done | shasum -a 256 | cut -d' ' -f1)
 [ "$got" = "$MANIFEST_SHA" ] || { echo "il codice non coincide con quello revisionato" >&2; exit 1; }
 echo "$PY_SHA  $STAGE/python.tar.gz" | shasum -a 256 -c - >/dev/null
 
@@ -100,20 +103,26 @@ install -d -o root -g wheel -m 0755 "$BASE" "$BASE/app" "$BASE/etc"
 tar -xzf "$STAGE/python.tar.gz" -C "$BASE"      # crea $BASE/python
 cp -R "$STAGE/src/mailgw" "$BASE/app/"
 cp "$STAGE/deploy/launch.py" "$BASE/app/"
+install -m 0755 "$STAGE/deploy/setup-ui.sh" "$BASE/app/setup-ui.sh"
 chown -R root:wheel "$BASE"
 chmod -R go-w "$BASE"
 sudo -u _mailgw "$BASE/python/bin/python3" -I -B -c 'import sys,ssl,imaplib,ctypes; sys.exit(sys.version_info < (3,12))'
 
-# 4. Cartella dei segreti: solo _mailgw (0700). I file li inserisce set-secret.sh (Passo 4).
-install -d -o _mailgw -g _mailgw -m 0700 "$BASE/secrets"
+# 4. Segreti e stato (caselle, strumenti scelti): solo _mailgw (0700). Li scrive la pagina di configurazione.
+install -d -o _mailgw -g _mailgw -m 0700 "$BASE/secrets" "$BASE/state"
 
-# 5. Configurazione senza account (si aggiungono al Passo 4), socket, log, launchd.
+# 5. Configurazione senza account (si aggiungono dalla app), socket, log, launchd.
 cat > "$BASE/etc/config.json" <<JSON
 {
   "socket_path": "$RUN/mailgw.sock",
   "socket_gid": $CLIENT_GID,
   "allowed_uids": [$CLIENT_UID],
   "secrets_dir": "$BASE/secrets",
+  "accounts_file": "$BASE/state/accounts.json",
+  "providers": {
+    "google": {"client_id_name": "google-client-id", "client_secret_name": "google-client-secret"},
+    "microsoft": {"client_id_name": "microsoft-client-id", "tenant": "consumers"}
+  },
   "accounts": {}
 }
 JSON
@@ -130,7 +139,13 @@ install -o root -g wheel -m 0644 "$STAGE/deploy/it.mailgw.plist" "$PLIST"
 launchctl bootstrap system "$PLIST"
 for _ in 1 2 3 4 5 6 7 8 9 10; do [ -S "$RUN/mailgw.sock" ] && break; sleep 1; done
 [ -S "$RUN/mailgw.sock" ] || { echo "il servizio non parte" >&2; tail -n 20 "$LOG" >&2; exit 1; }
+# 6. App «Configura Mail Gateway», di root (dal sorgente verificato).
+MADE_APP=1
+/usr/bin/osacompile -o "$APP" "$STAGE/deploy/setup-app.applescript"
+chown -R root:wheel "$APP"
+chmod -R go-w "$APP"
 DONE=1
 
+echo "Caselle e app OAuth: apri $APP."
 echo "Fatto. uid del servizio (il proxy lo ricava da solo): $(id -u _mailgw)"
 echo "Esci e rientra nella sessione per rendere effettivo il gruppo mailgwclients."

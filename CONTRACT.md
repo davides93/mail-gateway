@@ -1,6 +1,6 @@
 # Contratto mail-gateway v1: MCP (proxy stdio) <-> servizio `_mailgw` (socket Unix)
 
-Stato: specifica dell'interfaccia di `mail-gateway`. In caso di conflitto con altri documenti vale questo file per l'interfaccia.
+Stato (2026-12-08): scheletro implementato e provato solo contro server finti; non installato, mai collegato a caselle reali né a OpenMausBot. In caso di conflitto con `PROPOSTA-V1.md` vale questo file per l'interfaccia.
 
     bot --MCP/stdio--> proxy (utente del bot) --socket Unix--> servizio (_mailgw) --> provider
 
@@ -99,13 +99,14 @@ Tutto ciò che è scelto da un mittente (oggetto, indirizzi, nomi, data dichiara
 | `CURSOR_EXPIRED` | Ripetere la ricerca (anche per cambio UIDVALIDITY) | no |
 | `LIMIT_EXCEEDED` | Dimensione o lunghezza oltre il limite | no |
 | `RATE_LIMITED` | Oltre 60 richieste/min o 10 bozze/ora (totali) | sì |
-| `AUTH_REQUIRED` | Ricollegare l'account (azione manuale dell'utente) | no |
+| `AUTH_REQUIRED` | Ricollegare l'account (lo fa Davide) | no |
 | `PROVIDER_UNAVAILABLE` | Rete o provider | sì |
 | `ATTACHMENTS_DISABLED` | Cartella del task non fissata o non sicura | no |
 | `FILE_EXISTS` | Destinazione già presente | no |
 | `DRAFT_STATE_UNKNOWN` | Bozza forse creata | no |
 | `SERVICE_UNAVAILABLE` | Socket assente o proprietario inatteso | sì |
 | `UNSUPPORTED_VERSION` | `v` diverso da 1 | no |
+| `TOOL_DISABLED` | Strumento spento da Davide (`enabled_tools` in config.json) | no |
 | `INTERNAL` | Errore non previsto | no |
 
 I messaggi di errore sono frasi fisse: niente testo del provider, path interni, indirizzi o segreti.
@@ -114,11 +115,31 @@ Nel MCP un errore è un risultato con `isError: true` e `{code, message, retryab
 ## 6. Log
 Solo ora, UID chiamante, `op`, `account_id`, esito, byte. Mai oggetto, corpo, indirizzi, ricerche, token.
 
-## 7. Isolamento del client MCP e cartella allegati
+## 7. Isolamento del bot della posta (C1/C6)
+Analisi su OpenMausBot 0.1.199 (documentazione e codice del server), 2026-12-08. **Niente di questa sezione è stato provato dal vivo.**
 
-- **Cartella allegati:** il proxy accetta `--attachments-root` (o `MAILGW_ATTACHMENTS_ROOT`) per salvare gli allegati scaricati in una cartella dedicata di proprietà dell'utente (non scrivibile da gruppo o altri).
-- **Strumenti esposti:** il server MCP espone esclusivamente i 6 tool definiti in questo contratto (`list_accounts`, `search_messages`, `read_message`, `list_attachments`, `save_attachment`, `create_draft`).
+**Scelta:** un bot «Posta» dedicato su una **seconda istanza Claude** riservata a lui. Non serve installare Pi né pagare una chiave API.
 
-## 8. Limiti noti
-- Il servizio locale accetta connessioni dai processi dell'utente autorizzato nel gruppo `mailgwclients`: la restrizione della cartella allegati è applicata dal proxy MCP `mailgw_proxy`.
-- I risultati di `read_message` rispettano `max_chars` (default `20000`) per contenere l'output nei client MCP.
+1. Istanza dedicata in `config.json`: `tools: []` (nessuno strumento nativo: niente `Bash`, `Read`, `Write`, web, `Skill`, `RemoteTrigger`). La configurazione dell'istanza Claude accetta `tools` e `disallowedTools`; serve riavviare l'app.
+2. Tool selection del bot (la imposta solo Davide), «Only allow listed tools»: `native:*` e `mcp:mailgw:*`. `native:*` è obbligatorio su Claude: i nativi li toglie il punto 1. Così restano fuori Composio, browser, telefono, dati e gli strumenti interni (`agents`, `ogb`), comprese memoria, pubblicazione e deleghe.
+3. Server MCP `mailgw` (stdio), con interprete e percorsi assoluti verso la copia installata (non il workspace, modificabile dai bot).
+4. **Tutti gli altri bot** devono avere un elenco MCP che esclude `mailgw`: per impostazione predefinita ogni server abilitato va a tutti i bot, anche a quelli nuovi.
+5. Il bot Posta non sta in stanze con bot che hanno shell o invio: le sue risposte contengono testo non fidato.
+6. `features.claudeUserMcp` resta `false` (con `true` la Tool selection su Claude si rifiuta di avviare il turno).
+
+**Cartella allegati:** il proxy accetta `--attachments-root` (o `MAILGW_ATTACHMENTS_ROOT`) e un server stdio di OpenMausBot ha argomenti fissi, quindi si può passare **una cartella fissa**, non quella del singolo task: `~/.openmausbot/workspaces/<id-bot-posta>` (proprietario l'utente, non scrivibile da gruppo o altri). Questo sostituisce «dentro la cartella del task» in 4.5. Gli allegati li apre Davide: il bot, senza `Read`, non li legge.
+
+**C1 per gli altri bot Claude** (sulle istanze esistenti):
+- `RemoteTrigger`, `Skill(schedule)`: `disallowedTools: ["RemoteTrigger","Skill(schedule)"]` nella configurazione di ogni istanza Claude, poi riavvio.
+- 4 strumenti Composio: togliere le app collegate ai bot o escludere `mcp:composio:*` nella Tool selection di ciascuno.
+- Limite: `config.json` è scrivibile da un bot con shell. Un blocco non riattivabile richiede `managed-settings.json` di proprietà di root con `permissions.deny` (vale anche per il Claude Code personale di Davide).
+- Istanze non Claude: non coperte da queste voci, da verificare a parte.
+
+**Criterio di accettazione (Rigel), prima di collegare caselle reali:** in una sessione nuova il bot Posta vede esattamente i 6 tool `mailgw` e nient'altro; nessun altro bot li vede. Se compare altro, o se `tools: []` non viene applicato, si ripiega su un motore con selezione nativa (Pi o API), che va installato e può avere costi.
+
+## 8. Non coperto
+- Il servizio non distingue un bot dall'altro: un bot con shell e lo stesso utente parla al socket senza proxy (restano le sole operazioni della sezione 2, ma `fetch_attachment` gli dà i byte).
+- OpenMausBot taglia o riassume i risultati dei server stdio oltre 8000 caratteri (`OMB_MCP_RESULT_BUDGET`), meno del `max_chars` di 20000: da provare con `read_message`; se disturba, abbassare `max_chars`. Il bot vedrebbe anche lo strumento di sola interrogazione `query_result`, da ammettere nel criterio sopra.
+
+## Strumenti attivi (`enabled_tools`)
+`config.json` (root, 0644) può contenere `"enabled_tools": [...]`, lista senza doppioni di nomi tra i sei strumenti; assente = tutti. Qualunque altro nome fa rifiutare la configurazione. Il servizio rifiuta con `TOOL_DISABLED` l'operazione di uno strumento spento (per `save_attachment` l'operazione socket è `fetch_attachment`). L'operazione interna di sola lettura `get_capabilities` restituisce `{"enabled_tools": [...]}`: non è uno strumento MCP, e il proxy la usa per mostrare in `tools/list` solo gli strumenti accesi. `SIGHUP` al servizio rilegge solo `enabled_tools`.

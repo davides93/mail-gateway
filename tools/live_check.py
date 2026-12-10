@@ -2,7 +2,7 @@
 
     .venv/bin/python tools/live_check.py [--attachments-root DIR]
 
-Avvia il proxy esattamente come lo avvierebbe un client MCP, fa initialize, tools/list e
+Avvia il proxy esattamente come lo avvierebbe OpenMausBot, fa initialize, tools/list e
 list_accounts, e stampa solo l'esito. Non scrive file, non usa segreti.
 """
 import argparse

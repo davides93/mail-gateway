@@ -1,1 +1,1 @@
-"""Proxy MCP stdio. Non contiene credenziali né accede ai provider."""
+"""Proxy MCP stdio lato OpenMausBot. Non contiene credenziali né accede ai provider."""

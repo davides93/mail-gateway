@@ -7,7 +7,7 @@ from .errors import GatewayError
 
 _ACCOUNT = re.compile(r"[a-z0-9_-]{1,32}")
 _OPAQUE = re.compile(r"[A-Za-z0-9_-]{1,512}")
-_ADDRESS = re.compile(
+ADDRESS = _ADDRESS = re.compile(
     r"[A-Za-z0-9._%+-]{1,64}@(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,24}"
 )
 

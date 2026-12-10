@@ -206,7 +206,7 @@ def test_concurrent_failure_is_shared_then_retried(fake):
     tokens = source(fake.server_address[1])
     assert run_together(tokens.token) == ["AUTH_REQUIRED"] * 8
     assert len(fake.forms) == 1
-    fake.fail = None  # L'utente ha ricollegato l'account: la richiesta dopo riprova
+    fake.fail = None  # Davide ha ricollegato l'account: la richiesta dopo riprova
     assert tokens.token() == "FINTO-access-2"
 
 

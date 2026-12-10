@@ -9,7 +9,7 @@ from .errors import ConfigError, GatewayError
 from .providers import gmail, oauth, outlook
 from .providers.http import HttpTransport
 from .providers.imap_pec import ImapPecProvider
-from .service import DEFAULT_MAX_ATTACHMENT_BYTES
+from .service import ALL_TOOLS, DEFAULT_MAX_ATTACHMENT_BYTES, parse_enabled_tools
 
 
 @dataclass
@@ -19,6 +19,8 @@ class Config:
     allowed_uids: list[int]
     max_attachment_bytes: int
     accounts: dict
+    enabled_tools: frozenset = frozenset(ALL_TOOLS)   # effettivi = tetto di root ∩ scelta di Davide
+    tools_ceiling: frozenset = frozenset(ALL_TOOLS)   # tetto in config.json (root)
 
 
 MAX_SECRET_BYTES = 8192
@@ -65,45 +67,194 @@ def require_secrets_dir(path: str) -> None:
         raise ConfigError(f"{path}: deve essere una cartella del servizio, modo 0700")
 
 
-def oauth_account(kind: str, item: dict, secrets: str):
-    """Gmail e Outlook. Gli endpoint sono costanti: la configurazione non li cambia."""
-    def secret(key):
-        return file_secret(secrets, validate.account_id(item[key]))
+PROVIDER_OF = {"gmail": "google", "outlook": "microsoft"}
+SETTINGS_NAME, PID_NAME = "settings.json", "mailgw.pid"
+# Campi ammessi per ciascun tipo di casella in accounts.json (file di stato del servizio): un campo
+# sconosciuto è un rifiuto e le app OAuth NON si scelgono da lì (solo providers di config.json, di root).
+ACCOUNT_KEYS = {
+    "gmail": ({"type", "address", "refresh_token_name"}, set()),
+    "outlook": ({"type", "address", "refresh_token_name"}, {"tenant"}),
+    "pec": ({"type", "address", "host", "port", "drafts_folder", "secret_name"},
+            {"sent_folder"}),
+}
 
+
+def check_account_item(name: str, item, strict: bool = False) -> None:
+    validate.account_id(name)
+    if not isinstance(item, dict) or item.get("type") not in ACCOUNT_KEYS:
+        raise ConfigError(f"account {name}: tipo non supportato")
+    if not strict:   # config.json è di root: resta la vecchia forma, con i suoi campi
+        return
+    required, optional = ACCOUNT_KEYS[item["type"]]
+    if set(item) - required - optional:
+        raise ConfigError(f"account {name}: campi non ammessi")
+    if required - set(item):
+        raise ConfigError(f"account {name}: manca il campo {sorted(required - set(item))[0]}")
+
+
+def check_providers(raw) -> dict:
+    """providers: solo i NOMI dei segreti (e il tenant di Microsoft). Nessun URL: gli endpoint sono costanti."""
+    providers = raw if raw is not None else {}
+    shape = {"google": ({"client_id_name", "client_secret_name"}, set()),
+             "microsoft": ({"client_id_name"}, {"client_secret_name", "tenant"})}
+    if not isinstance(providers, dict) or set(providers) - set(shape):
+        raise ConfigError("providers: solo google e microsoft")
+    for key, item in providers.items():
+        required, optional = shape[key]
+        if not isinstance(item, dict) or set(item) - required - optional or required - set(item):
+            raise ConfigError(f"providers.{key}: campi non validi")
+        for field, value in item.items():
+            if field == "tenant":
+                oauth.microsoft_token_url(value)
+            else:
+                validate.account_id(value)
+    return providers
+
+
+def oauth_account(kind: str, item: dict, secrets: str, providers: dict | None = None):
+    """Gmail e Outlook. Gli endpoint sono costanti: la configurazione non li cambia.
+
+    Con `client_id_name` nella casella si usa la vecchia forma (un'app per casella); altrimenti
+    l'app OAuth è quella del provider (`providers.google` / `providers.microsoft`).
+    """
+    def secret(key):
+        return file_secret(secrets, validate.account_id(app[key]))
+
+    if "client_id_name" in item:
+        app = item
+    else:
+        app = (providers or {}).get(PROVIDER_OF[kind])
+        if app is None:
+            raise ConfigError(f"provider {PROVIDER_OF[kind]} non configurato")
+    # Vecchia forma: il tenant è obbligatorio nella casella. Nuova: casella, poi provider, poi personale.
+    tenant = item["tenant"] if app is item and kind == "outlook" else (
+        item.get("tenant") or app.get("tenant") or "consumers")
     if kind == "gmail":
         module, cls = gmail, gmail.GmailProvider
         url, hosts = oauth.GOOGLE_TOKEN_URL, oauth.GOOGLE_HOSTS
         client_secret = secret("client_secret_name")
     else:
         module, cls = outlook, outlook.OutlookProvider
-        url, hosts = oauth.microsoft_token_url(item["tenant"]), oauth.MICROSOFT_HOSTS
+        url, hosts = oauth.microsoft_token_url(tenant), oauth.MICROSOFT_HOSTS
         # Le app "public client" di Microsoft non hanno un client secret.
-        client_secret = secret("client_secret_name") if "client_secret_name" in item else None
-    source = oauth.OAuthToken(url, hosts, secret("client_id_name"),
-                              secret("refresh_token_name"), client_secret,
+        client_secret = secret("client_secret_name") if "client_secret_name" in app else None
+    refresh = file_secret(secrets, validate.account_id(item["refresh_token_name"]))
+    source = oauth.OAuthToken(url, hosts, secret("client_id_name"), refresh, client_secret,
                               forbid_send_scope=kind == "outlook")
     transport = HttpTransport(module.BASE_URL, module.ALLOWED_HOSTS, module.ROUTES,
                               source.token, refresh=source.refresh)
     return cls(item["address"], transport)
 
 
-def build(raw: dict) -> Config:
-    accounts = {}
-    for name, item in raw.get("accounts", {}).items():
-        validate.account_id(name)
-        if item.get("type") in ("gmail", "outlook"):
-            try:
-                accounts[name] = oauth_account(item["type"], item, raw["secrets_dir"])
-            except KeyError as exc:
-                raise ConfigError(f"account {name}: manca il campo {exc.args[0]}") from None
-            continue
-        if item.get("type") != "pec":
-            raise ConfigError(f"account {name}: tipo non supportato")
-        accounts[name] = ImapPecProvider(
-            address=item["address"], host=item["host"], port=item["port"],
-            drafts_folder=item["drafts_folder"], sent_folder=item.get("sent_folder", "Sent"),
-            password=file_secret(raw["secrets_dir"], validate.account_id(item["secret_name"])),
-        )
+def read_state_file(path: str, what: str):
+    """Legge un JSON dalla cartella di stato del servizio. Assente = None.
+
+    Cartella e file devono essere di chi esegue (_mailgw), modo 0700 / 0600, nessun link:
+    i bot (altro uid) non possono né leggerli né scriverli.
+    """
+    parent = os.path.dirname(path)
+    try:
+        info = os.lstat(parent)
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
+        raise ConfigError(f"{what}: cartella di stato non conforme (del servizio, modo 0700)")
+    fd = -1
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        raise ConfigError(f"{what}: file non apribile") from None
+    try:
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                or info.st_mode & 0o077 or info.st_size > MAX_STATE_BYTES):
+            raise ConfigError(f"{what}: file non conforme (del servizio, modo 0600)")
+        data = b""
+        while chunk := os.read(fd, 65536):
+            data += chunk
+        try:
+            return json.loads(data.decode("utf-8"))
+        except (ValueError, RecursionError):
+            raise ConfigError(f"{what}: JSON non valido") from None
+    finally:
+        os.close(fd)
+
+
+MAX_STATE_BYTES = 256 * 1024
+
+
+def validate_pec_item(name: str, item: dict) -> None:
+    from .providers.imap_pec import ALLOWED_DRAFTS, ALLOWED_ENDPOINTS
+    if ((item["host"], item["port"]) not in ALLOWED_ENDPOINTS
+            or item["drafts_folder"] not in ALLOWED_DRAFTS or not validate.ADDRESS.fullmatch(item["address"])):
+        raise ConfigError(f"account {name}: server o cartella PEC non ammessi")
+    validate.account_id(item["secret_name"])
+
+
+def load_accounts_file(path: str) -> dict:
+    raw = read_state_file(path, "accounts.json")
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict) or set(raw) != {"accounts"} or not isinstance(raw["accounts"], dict):
+        raise ConfigError("accounts.json: forma non valida")
+    for name, item in raw["accounts"].items():
+        check_account_item(name, item, strict=True)
+        if item["type"] == "pec":
+            validate_pec_item(name, item)
+    return raw["accounts"]
+
+
+def load_settings(accounts_file: str | None):
+    """Scelta di Davide dalla Setup UI (state/settings.json): per ora solo enabled_tools."""
+    if not accounts_file:
+        return None
+    raw = read_state_file(os.path.join(os.path.dirname(accounts_file), SETTINGS_NAME), "settings.json")
+    if raw is None:
+        return None
+    if not isinstance(raw, dict) or set(raw) - {"enabled_tools"}:
+        raise ConfigError("settings.json: campi non ammessi")
+    return raw
+
+
+def effective_tools(ceiling, settings) -> frozenset:
+    """Root fissa il tetto; la Setup UI può solo spegnere dentro il tetto, mai accendere oltre."""
+    if not settings or "enabled_tools" not in settings:
+        return ceiling
+    try:
+        return ceiling & parse_enabled_tools(settings["enabled_tools"])
+    except ValueError as exc:
+        raise ConfigError(str(exc)) from None
+
+
+def build_account(name: str, item: dict, secrets_dir: str, providers: dict | None = None):
+    check_account_item(name, item)
+    if item["type"] in ("gmail", "outlook"):
+        try:
+            return oauth_account(item["type"], item, secrets_dir, providers)
+        except KeyError as exc:
+            raise ConfigError(f"account {name}: manca il campo {exc.args[0]}") from None
+    return ImapPecProvider(
+        address=item["address"], host=item["host"], port=item["port"],
+        drafts_folder=item["drafts_folder"], sent_folder=item.get("sent_folder", "Sent"),
+        password=file_secret(secrets_dir, validate.account_id(item["secret_name"])),
+    )
+
+
+def build(raw: dict, extra_accounts: dict | None = None, settings: dict | None = None) -> Config:
+    try:
+        ceiling = parse_enabled_tools(raw.get("enabled_tools"))
+    except ValueError as exc:
+        raise ConfigError(str(exc)) from None
+    providers = check_providers(raw.get("providers"))
+    entries = dict(raw.get("accounts", {}))
+    for name in extra_accounts or {}:
+        if name in entries:
+            raise ConfigError(f"account {name}: definito sia in config.json sia in accounts.json")
+    entries.update(extra_accounts or {})
+    accounts = {name: build_account(name, item, raw["secrets_dir"], providers)
+                for name, item in entries.items()}
     return Config(
         socket_path=raw["socket_path"],
         socket_gid=raw.get("socket_gid"),
@@ -111,6 +262,8 @@ def build(raw: dict) -> Config:
         max_attachment_bytes=min(raw.get("max_attachment_bytes", DEFAULT_MAX_ATTACHMENT_BYTES),
                                  DEFAULT_MAX_ATTACHMENT_BYTES),
         accounts=accounts,
+        enabled_tools=effective_tools(ceiling, settings),
+        tools_ceiling=ceiling,
     )
 
 
@@ -118,6 +271,11 @@ def load(path: str) -> Config:
     require_root_owned(path)
     with open(path, encoding="utf-8") as handle:
         raw = json.load(handle)
-    if raw.get("accounts"):
+    accounts_file = raw.get("accounts_file")
+    if accounts_file is not None and (not isinstance(accounts_file, str)
+                                      or not os.path.isabs(accounts_file)):
+        raise ConfigError("accounts_file deve essere un percorso assoluto")
+    if raw.get("accounts") or accounts_file:
         require_secrets_dir(raw["secrets_dir"])
-    return build(raw)
+    extra = load_accounts_file(accounts_file) if accounts_file else {}
+    return build(raw, extra, load_settings(accounts_file))

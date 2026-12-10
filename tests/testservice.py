@@ -1,4 +1,4 @@
-"""SOLO TEST, per la suite di sicurezza: servizio con IMAP in chiaro su 127.0.0.1.
+"""SOLO TEST, per la suite di Rigel: servizio con IMAP in chiaro su 127.0.0.1.
 
     MAILGW_SOCKET=... MAILGW_TEST_CONFIG=... python tests/testservice.py
 

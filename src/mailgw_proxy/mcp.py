@@ -14,7 +14,7 @@ from .client import GatewayClient
 PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
 
 TOOL_SCHEMA = {("save_attachment" if name == "fetch_attachment" else name): keys
-               for name, keys in SCHEMA.items()}
+               for name, keys in SCHEMA.items() if name != "get_capabilities"}
 _S = {"type": "string"}
 _DATE = {"type": "string", "pattern": r"^\d{4}-\d{2}-\d{2}$"}
 _PROPERTIES = {
@@ -81,7 +81,11 @@ class McpProxy:
         if method == "ping":
             return _result(request_id, {})
         if method == "tools/list":
-            return _result(request_id, {"tools": TOOLS})
+            try:
+                enabled = set(self._client.call("get_capabilities", {})["enabled_tools"])
+            except (GatewayError, KeyError, TypeError):
+                return _error(request_id, -32000, "servizio di posta non disponibile")
+            return _result(request_id, {"tools": [t for t in TOOLS if t["name"] in enabled]})
         if method == "tools/call":
             name = params.get("name")
             if not isinstance(name, str) or name not in TOOL_SCHEMA:
