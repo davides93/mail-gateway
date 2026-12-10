@@ -26,3 +26,10 @@ servizio, sorgente verificato per impronta prima di `sudo`, app e sorgente in ca
 Se il sorgente dell'app cambia, serve di nuovo `prepara` con l'impronta rivista
 (`deploy/one-user.sh impronta-app .`). Commit, impronte e hash si prendono dal resoconto in chat dopo
 la review, non dai file del progetto.
+
+## Release
+La versione è `CFBundleShortVersionString` in `app/Info.plist` (visibile in alto nell'app). Per rilasciare:
+aggiorna il numero, registra il commit, crea il tag `app-vX.Y.Z` e invialo: `.github/workflows/release.yml`
+esegue i test, costruisce l'app **non firmata** e pubblica zip, sorgenti, `IMPRONTE.txt` e `SHA256SUMS`.
+La firma resta sul Mac. L'`impronta-app` della release è quella da passare a `one-user.sh prepara`.
+Solo su repository privato.

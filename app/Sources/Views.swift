@@ -7,12 +7,15 @@ private func clock(_ epoch: Int) -> String {
     Date(timeIntervalSince1970: TimeInterval(epoch)).formatted(date: .omitted, time: .standard)
 }
 
+private let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "sconosciuta"
+
 struct ContentView: View {
     @StateObject private var model = Model()
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             verbatim(model.status).font(.headline)
+            verbatim("Versione \(appVersion)").font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
             if !model.message.isEmpty { verbatim(model.message).foregroundStyle(.orange).textSelection(.enabled) }
             TabView {
                 RequestsTab(model: model).tabItem { verbatim("Richieste") }
