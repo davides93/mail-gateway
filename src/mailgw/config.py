@@ -1,6 +1,9 @@
 """Configurazione di produzione: JSON di root, senza segreti. Endpoint fissati nel codice."""
+import contextlib
+import fcntl
 import json
 import os
+import secrets as _random
 import stat
 from dataclasses import dataclass
 
@@ -54,6 +57,40 @@ def file_secret(directory: str, name: str):
             if fd >= 0:
                 os.close(fd)
     return read
+
+
+@contextlib.contextmanager
+def secrets_lock(directory: str):
+    """Un solo scrittore alla volta nella cartella dei segreti (thread e processi): così un rinnovo
+    non riscrive il token di una casella appena scollegata o ricollegata."""
+    fd = os.open(directory, os.O_RDONLY | os.O_CLOEXEC)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
+def write_secret(directory: str, name: str, value: str) -> None:
+    """File 0400 del servizio, scrittura atomica (temporaneo + rename). Il valore non va mai in log."""
+    validate.account_id(name)
+    tmp = os.path.join(directory, f".tmp-{_random.token_hex(8)}")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o400)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(value.encode("utf-8"))
+            handle.flush()
+            os.fsync(handle.fileno())
+        final = os.path.join(directory, name)
+        if os.path.isdir(final) or os.path.islink(final):
+            raise OSError("destinazione non valida")
+        os.replace(tmp, final)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except FileNotFoundError:
+            pass
+        raise
 
 
 def require_root_owned(path: str) -> None:
@@ -141,8 +178,14 @@ def oauth_account(kind: str, item: dict, secrets: str, providers: dict | None = 
         # Le app "public client" di Microsoft non hanno un client secret.
         client_secret = secret("client_secret_name") if "client_secret_name" in app else None
     refresh = file_secret(secrets, validate.account_id(item["refresh_token_name"]))
+
+    def keep(old: str, new: str) -> None:
+        with secrets_lock(secrets):
+            if refresh() == old:   # scollegata (errore) o ricollegata (diverso): non si scrive
+                write_secret(secrets, item["refresh_token_name"], new)
+
     source = oauth.OAuthToken(url, hosts, secret("client_id_name"), refresh, client_secret,
-                              forbid_send_scope=kind == "outlook")
+                              forbid_send_scope=kind == "outlook", keep_refresh=keep)
     transport = HttpTransport(module.BASE_URL, module.ALLOWED_HOSTS, module.ROUTES,
                               source.token, refresh=source.refresh)
     return cls(item["address"], transport)

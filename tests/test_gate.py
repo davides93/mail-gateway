@@ -65,7 +65,9 @@ def make(short_dir, keys, token_server):  # noqa: F811
                "secrets_dir": str(root / "secrets"),
                "accounts_file": str(root / "state" / "accounts.json"), "accounts": {},
                "providers": {"google": {"client_id_name": "google-client-id",
-                                        "client_secret_name": "google-client-secret"}}}
+                                        "client_secret_name": "google-client-secret"},
+                             "microsoft": {"client_id_name": "microsoft-client-id",
+                                           "tenant": "consumers"}}}
         if ceiling is not None:
             raw["enabled_tools"] = ceiling
         cfg_path = root / "etc" / "config.json"

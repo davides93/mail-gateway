@@ -28,6 +28,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.parse import parse_qs, urlsplit
 
 from . import config, consent, validate
+from .config import write_secret
 from .errors import ConfigError, GatewayError
 from .providers.base import Criteria
 from .providers.imap_pec import ALLOWED_DRAFTS, ALLOWED_ENDPOINTS
@@ -65,28 +66,6 @@ button.secondary{background:#e8e8ed;color:#1d1d1f} button.danger{background:#d70
 padding:8px 0;border-top:1px solid #eee} .row:first-of-type{border-top:0} small{color:#6e6e73}
 .tools label{display:flex;gap:8px;align-items:center;color:inherit;font-size:15px;margin:6px 0}
 """
-
-
-def write_secret(directory: str, name: str, value: str) -> None:
-    """File 0400 del servizio, scrittura atomica (temporaneo + rename). Il valore non va mai in log."""
-    validate.account_id(name)
-    tmp = os.path.join(directory, f".tmp-{secrets.token_hex(8)}")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o400)
-    try:
-        with os.fdopen(fd, "wb") as handle:
-            handle.write(value.encode("utf-8"))
-            handle.flush()
-            os.fsync(handle.fileno())
-        final = os.path.join(directory, name)
-        if os.path.isdir(final) or os.path.islink(final):
-            raise OSError("destinazione non valida")
-        os.replace(tmp, final)
-    except BaseException:
-        try:
-            os.unlink(tmp)
-        except FileNotFoundError:
-            pass
-        raise
 
 
 def secret_exists(directory: str, name: str) -> bool:
@@ -292,29 +271,30 @@ class SetupApp:
         self.commit_account(flow.name, item, token, secrets_dir, accounts_file, state_dir)
 
     def commit_account(self, name, item, secret_value, secrets_dir, accounts_file, state_dir):
-        secret_name = item.get("refresh_token_name") or item["secret_name"]
-        had_secret = secret_exists(secrets_dir, secret_name)
-        old_secret = None
-        accounts = config.load_accounts_file(accounts_file)
-        previous = dict(accounts)
-        try:
-            if had_secret:
-                old_secret = config.file_secret(secrets_dir, secret_name)()
-            write_secret(secrets_dir, secret_name, secret_value)
-            accounts[name] = item
-            config.check_account_item(name, item, strict=True)
-            write_json_atomic(accounts_file, {"accounts": accounts})
-            config.load_accounts_file(accounts_file)
-        except (OSError, ConfigError, GatewayError):
-            try:     # niente a metà: si torna a com'era
-                write_json_atomic(accounts_file, {"accounts": previous})
-                if old_secret is not None:
-                    write_secret(secrets_dir, secret_name, old_secret)
-                elif not had_secret:
-                    remove_secret(secrets_dir, secret_name)
-            except (OSError, GatewayError):
-                pass
-            return self.say("Salvataggio non riuscito: nulla è stato cambiato.", "err")
+        with config.secrets_lock(secrets_dir):
+            secret_name = item.get("refresh_token_name") or item["secret_name"]
+            had_secret = secret_exists(secrets_dir, secret_name)
+            old_secret = None
+            accounts = config.load_accounts_file(accounts_file)
+            previous = dict(accounts)
+            try:
+                if had_secret:
+                    old_secret = config.file_secret(secrets_dir, secret_name)()
+                write_secret(secrets_dir, secret_name, secret_value)
+                accounts[name] = item
+                config.check_account_item(name, item, strict=True)
+                write_json_atomic(accounts_file, {"accounts": accounts})
+                config.load_accounts_file(accounts_file)
+            except (OSError, ConfigError, GatewayError):
+                try:     # niente a metà: si torna a com'era
+                    write_json_atomic(accounts_file, {"accounts": previous})
+                    if old_secret is not None:
+                        write_secret(secrets_dir, secret_name, old_secret)
+                    elif not had_secret:
+                        remove_secret(secrets_dir, secret_name)
+                except (OSError, GatewayError):
+                    pass
+                return self.say("Salvataggio non riuscito: nulla è stato cambiato.", "err")
         self.say(f"Casella {name} ({item['address']}) collegata. " + self.reload(state_dir))
 
     def add_pec(self, form):
@@ -375,9 +355,11 @@ class SetupApp:
                 pass
         elif item["type"] == "outlook":
             note = " Revoca l'app anche da account.microsoft.com/privacy/app-access."
-        del accounts[name]
-        write_json_atomic(accounts_file, {"accounts": accounts})
-        remove_secret(secrets_dir, secret_name)
+        with config.secrets_lock(secrets_dir):
+            accounts = config.load_accounts_file(accounts_file)
+            accounts.pop(name, None)
+            write_json_atomic(accounts_file, {"accounts": accounts})
+            remove_secret(secrets_dir, secret_name)
         self.say(f"Casella {name} scollegata." + note + " " + self.reload(state_dir))
 
     def save_tools(self, form_lists):

@@ -1,10 +1,12 @@
-"""Rinnovo OAuth2 (grant `refresh_token`). L'access token resta solo in memoria.
+"""Rinnovo OAuth2 (grant `refresh_token`). L'access token resta solo in memoria; un token di rinnovo
+ruotato dal provider viene salvato al posto del vecchio.
 
 Nessun segreto in log, errori o eccezioni concatenate. Il testo delle risposte
 dell'endpoint non viene mai riportato al chiamante.
 """
 import http.client
 import json
+import logging
 import re
 import threading
 import time
@@ -38,7 +40,8 @@ class OAuthToken:
                  client_secret: Callable[[], str] | None = None,
                  allow_loopback_http: bool = False, timeout: float = 15,
                  forbid_send_scope: bool = False,
-                 clock: Callable[[], float] = time.monotonic):
+                 clock: Callable[[], float] = time.monotonic,
+                 keep_refresh: Callable[[str, str], None] | None = None):
         parts, port = check_endpoint(url, allowed_hosts, allow_loopback_http)
         if parts.query or parts.fragment:
             raise ConfigError("URL del token non valido")
@@ -46,6 +49,7 @@ class OAuthToken:
         self._path = parts.path
         self._client_id, self._client_secret = client_id, client_secret
         self._stored_refresh = refresh_token
+        self._keep = keep_refresh   # (salvato, ruotato): scrive il nuovo token di rinnovo
         self._timeout, self._clock = timeout, clock
         self._forbid_send = forbid_send_scope
         self._lock = threading.Lock()
@@ -123,6 +127,12 @@ class OAuthToken:
         rotated = reply.get("refresh_token")
         if isinstance(rotated, str) and _TOKEN.fullmatch(rotated):
             self._rotated = (stored, rotated)
+            if self._keep and rotated != stored:
+                try:
+                    self._keep(stored, rotated)
+                except (OSError, GatewayError) as exc:   # resta in memoria, si ritenta al prossimo rinnovo
+                    logging.getLogger("mailgw").warning(
+                        "token di rinnovo ruotato non salvato (%s)", type(exc).__name__)
         self._access = access
         margin = EXPIRY_MARGIN if lifetime > EXPIRY_MARGIN else 0
         self._expires = started + lifetime - margin

@@ -33,7 +33,7 @@ pagina che si apre nel browser.
 
 - **App OAuth, una sola volta per provider.** Google: client OAuth "App desktop" con Gmail API;
   stato **In production** (in "Test" i token scadono dopo 7 giorni). Microsoft: app registrata come
-  client pubblico con redirect `http://localhost`, permessi `Mail.ReadWrite` e `offline_access`,
+  client pubblico con redirect `http://localhost/oauth/callback`, permessi `Mail.ReadWrite` e `offline_access`,
   **senza `Mail.Send`**.
 - **Caselle:** nome breve, "Accedi con Google / Microsoft", consenso. Dopo un aggiornamento anche
   `gmail1` va collegata così (un login).
@@ -61,8 +61,9 @@ anche a chi parla direttamente al socket.
   usare un browser controllato dai bot.
 - Nessuna cifratura a riposo oltre FileVault; chi ha `sudo` legge tutto. Escludi `secrets/` da
   Time Machine e sincronizzazioni.
-- Il token di rinnovo ruotato da Microsoft resta in memoria: quando quello salvato scade, ricollega
-  la casella.
+- Il token di rinnovo ruotato da Microsoft è salvato dal servizio al posto del precedente
+  (`secrets/<casella>-refresh`, 0400). Se la scrittura fallisce resta valido solo in memoria e il
+  log lo segnala; se Microsoft lo revoca o scade, ricollega la casella.
 
 ## Strumenti da terminale (alternativa, non necessari)
 `add-account.sh`, `set-secret.sh`, `test-secrets.sh` e `tools/google_consent.py` restano per il

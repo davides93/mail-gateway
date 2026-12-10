@@ -71,8 +71,7 @@ App SwiftUI e pacchetto: `app/README.md` (compilati e provati con firma ad hoc, 
 ## Non ancora fatto
 - Provare l'app con profilo, Touch ID e installazione vera.
 - Consenso OAuth e rinnovo del token da provare dal vivo.
-- Il token di rinnovo ruotato da Microsoft resta solo in memoria: il lettore dei file segreti
-  è di sola lettura. Quando quello salvato scade, l'account torna `needs_reauth`.
+- Il salvataggio del token di rinnovo ruotato da Microsoft è provato solo con server finti.
 - Nomi delle cartelle Bozze e Inviata della PEC, e ricerca `CHARSET UTF-8`, da confermare.
 - Sintassi di ricerca Gmail e Graph da provare dal vivo.
 - Il proxy dentro OpenMausBot; l'installazione privilegiata (vedi `deploy/`).
