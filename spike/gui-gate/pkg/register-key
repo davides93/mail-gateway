@@ -1,0 +1,3 @@
+#!/bin/sh
+# Solo spike: il prodotto userà il Python di root di mailgw, non /usr/bin/python3.
+exec /usr/bin/env -i /usr/bin/python3 -I -B -c 'import sys; sys.path.insert(0, "/Library/Application Support/mailgw-spike/gate"); import register_key; sys.exit(register_key.main(["register-key", *sys.argv[1:]]))' "$@"
