@@ -8,13 +8,17 @@ from mailgw.peercred import peer_uid
 
 
 class GatewayClient:
-    def __init__(self, socket_path: str, server_uid: int | None):
+    def __init__(self, socket_path: str, server_uid: int | None, requester: str | None = None):
         self._path = socket_path
         self._server_uid = server_uid  # None = utente di servizio assente: si rifiuta tutto
+        self._requester = requester    # nome dichiarato: etichetta, non prova di identità
 
     def call(self, operation: str, params: dict) -> dict:
         request_id = str(uuid.uuid4())
-        payload = json.dumps({"v": 1, "id": request_id, "op": operation, "params": params}).encode()
+        request = {"v": 1, "id": request_id, "op": operation, "params": params}
+        if self._requester:
+            request["requester"] = self._requester
+        payload = json.dumps(request).encode()
         if len(payload) > frames.MAX_REQUEST_BYTES:
             raise GatewayError("LIMIT_EXCEEDED")
         sent = False

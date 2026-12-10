@@ -107,13 +107,21 @@ Tutto ciò che è scelto da un mittente (oggetto, indirizzi, nomi, data dichiara
 | `SERVICE_UNAVAILABLE` | Socket assente o proprietario inatteso | sì |
 | `UNSUPPORTED_VERSION` | `v` diverso da 1 | no |
 | `TOOL_DISABLED` | Strumento spento da Davide (`enabled_tools` in config.json) | no |
+| `APPROVAL_PENDING` | In attesa dell'utente (o del provider dopo l'approvazione): ripetere la richiesta identica | sì |
+| `APPROVAL_DENIED` | Rifiutata dall'utente | no |
+| `APPROVAL_UNAVAILABLE` | Chiavi dell'app non registrate | no |
+| `CONTENT_CHANGED` | Allegato o casella diversi da quelli approvati: nulla consegnato | no |
+| `UNAUTHORIZED` | App: canale, orario, sale o sfida non validi | no |
+| `BAD_SIGNATURE` | App: firma dell'approvatore non valida | no |
+| `UNKNOWN_REQUEST` / `ALREADY_DECIDED` | App: richiesta inesistente, scaduta o già decisa | no |
+| `TOOL_LOCKED` | Strumento escluso dal file di root | no |
 | `INTERNAL` | Errore non previsto | no |
 
 I messaggi di errore sono frasi fisse: niente testo del provider, path interni, indirizzi o segreti.
 Nel MCP un errore è un risultato con `isError: true` e `{code, message, retryable}`.
 
 ## 6. Log
-Solo ora, UID chiamante, `op`, `account_id`, esito, byte. Mai oggetto, corpo, indirizzi, ricerche, token.
+Solo ora, UID chiamante, `op`, `account_id`, esito, byte. Mai oggetto, corpo, indirizzi, ricerche, token, `args` dell'app, URL del callback. La cronologia mostrata all'app è in §9.4.
 
 ## 7. Isolamento del bot della posta (C1/C6)
 Analisi su OpenMausBot 0.1.199 (documentazione e codice del server), 2026-12-08. **Niente di questa sezione è stato provato dal vivo.**
@@ -138,8 +146,73 @@ Analisi su OpenMausBot 0.1.199 (documentazione e codice del server), 2026-12-08.
 **Criterio di accettazione (Rigel), prima di collegare caselle reali:** in una sessione nuova il bot Posta vede esattamente i 6 tool `mailgw` e nient'altro; nessun altro bot li vede. Se compare altro, o se `tools: []` non viene applicato, si ripiega su un motore con selezione nativa (Pi o API), che va installato e può avere costi.
 
 ## 8. Non coperto
-- Il servizio non distingue un bot dall'altro: un bot con shell e lo stesso utente parla al socket senza proxy (restano le sole operazioni della sezione 2, ma `fetch_attachment` gli dà i byte).
+- Il servizio non distingue un bot dall'altro (il richiedente di §9 è dichiarato, non provato): un bot con shell e lo stesso utente parla al socket senza proxy (restano le sole operazioni della sezione 2, ma `fetch_attachment` gli dà i byte).
 - OpenMausBot taglia o riassume i risultati dei server stdio oltre 8000 caratteri (`OMB_MCP_RESULT_BUDGET`), meno del `max_chars` di 20000: da provare con `read_message`; se disturba, abbassare `max_chars`. Il bot vedrebbe anche lo strumento di sola interrogazione `query_result`, da ammettere nel criterio sopra.
 
 ## Strumenti attivi (`enabled_tools`)
-`config.json` (root, 0644) può contenere `"enabled_tools": [...]`, lista senza doppioni di nomi tra i sei strumenti; assente = tutti. Qualunque altro nome fa rifiutare la configurazione. Il servizio rifiuta con `TOOL_DISABLED` l'operazione di uno strumento spento (per `save_attachment` l'operazione socket è `fetch_attachment`). L'operazione interna di sola lettura `get_capabilities` restituisce `{"enabled_tools": [...]}`: non è uno strumento MCP, e il proxy la usa per mostrare in `tools/list` solo gli strumenti accesi. `SIGHUP` al servizio rilegge solo `enabled_tools`.
+`config.json` (root, 0644) può contenere `"enabled_tools": [...]`, lista senza doppioni di nomi tra i sei strumenti; assente = tutti. Qualunque altro nome fa rifiutare la configurazione. Il servizio rifiuta con `TOOL_DISABLED` l'operazione di uno strumento spento (per `save_attachment` l'operazione socket è `fetch_attachment`). L'operazione interna di sola lettura `get_capabilities` restituisce `{"enabled_tools": [...]}`: non è uno strumento MCP, e il proxy la usa per mostrare in `tools/list` solo gli strumenti accesi. `SIGHUP` al servizio rilegge `config.json`, `accounts.json` e `settings.json`. I modi di §9 si sommano a questa lista: ciò che qui è spento resta spento.
+
+## 9. Gate: modi, approvazioni, cronologia
+Il gate sta davanti a `MailService.dispatch`: dal socket non c'è un'altra strada.
+
+### 9.1 Modi
+Per ognuno dei sei strumenti: `off` (Spento), `free` (Libero), `ask` (Chiedi). Predefiniti: `ask` per `create_draft` e `save_attachment` (operazione `fetch_attachment`), `free` per gli altri.
+- Stato in `modes.json`, nella cartella di stato di `_mailgw` (0700; file 0600). Assente = predefiniti. Illeggibile, con permessi larghi, link o forma sbagliata = **tutto spento**.
+- Modo effettivo = `off` se lo strumento non è in `enabled_tools` (migrazione: spento resta spento), altrimenti quello salvato. Uno strumento escluso dal `config.json` di root è bloccato (`locked`). Chi ha i diritti di amministratore può ancora accenderlo da `set-tools.sh` o dalla vecchia Setup UI se non è mai stato spento dall'app: prende il modo predefinito.
+- Cambia solo dall'app con firma dell'approvatore (§10).
+
+### 9.2 Richiedente
+La richiesta può avere `"requester": "[a-z0-9_-]{1,32}"` (proxy: `--requester` o `MAILGW_REQUESTER`); assente = `sconosciuto`. È un'etichetta per cronologia, limiti e schermata di approvazione, **non un'identità**: chi usa il socket può dichiarare qualsiasi nome. Per questo esistono anche limiti totali. I token per richiedente dello spike non sono stati portati.
+
+### 9.3 Chiedi
+1. La richiesta è validata come per l'esecuzione (una richiesta non valida non arriva all'utente) e mostrata all'app con il contesto letto dal provider.
+2. La chiamata del bot resta aperta al massimo **50 s** in tutto (validazione, attesa e provider compresi; il client scade a 60), poi risponde `APPROVAL_PENDING`. Il lavoro sul provider continua nel servizio.
+3. L'approvazione vale **una volta**, per la stessa terna richiedente, operazione, parametri. Si esegue e si consegna quando il bot ripete la richiesta; il risultato si ritira una volta sola. Una richiesta già in esecuzione o eseguita non viene rifatta, anche se intanto il modo diventa `free`.
+4. Validità 5 minuti (orologio di sistema e monotono). Rifiuto: `APPROVAL_DENIED` fino alla scadenza.
+5. Prima di consegnare: stesso indirizzo della casella e stesso SHA-256 dell'allegato, altrimenti `CONTENT_CHANGED`.
+6. Spegnere uno strumento o cambiare/scollegare una casella annulla le richieste non ancora in esecuzione. Un riavvio del servizio le annulla tutte.
+7. Limiti: 2 richieste aperte per richiedente e 6 in tutto; 10 nuove ogni 10 minuti per richiedente e 20 in tutto; 30 chiamate al minuto per richiedente (oltre al limite del servizio di 60 al minuto, comune a tutti).
+
+### 9.4 Cronologia
+`history.sqlite3` (0600) nella cartella di stato: `ts`, `account` (`-` se nessuna o sconosciuta), `tool`, `requester`, `outcome` (`ok` o un codice di errore; `APPROVAL_PENDING`, `APPROVAL_DENIED`, `APPROVAL_EXPIRED`). Nient'altro. 90 giorni, al massimo 50 000 righe. `get_capabilities` e le chiamate fermate dai limiti di frequenza non sono registrate. Se il database è guasto il servizio continua e `app_history` risponde `INTERNAL`.
+
+## 10. Protocollo dell'app
+Stesso socket e stessi frame di §2; richiesta `{"v":1,"id","op","params"}`. Chiavi pubbliche P-256 in `keys.json` accanto a `config.json` (di root, scritto da `mailgw.register_key`): **approvazione** (Secure Enclave, Touch ID) e **canale** (silenziosa). Senza, tutto ciò che è `ask` e tutte le operazioni app rispondono `APPROVAL_UNAVAILABLE`. Firme ECDSA SHA-256 in DER, base64.
+
+L'app deve verificare, prima di scrivere sul socket, che l'altro capo sia `_mailgw` (`LOCAL_PEERCRED`).
+
+`args` è una **stringa** con un oggetto JSON (massimo 16 KiB): si firma lo SHA-256 dei suoi byte esatti. Nei messaggi ogni riga termina con `\n`.
+
+| Tipo | `params` | Messaggio firmato |
+|---|---|---|
+| canale | `{args, ts, salt, signature}` | `mailgw-app-v1`, op, sha256(args), ts, salt (32 hex, mai riusato; ts entro 30 s) |
+| approvatore | `{args, challenge, signature}` | `mailgw-admin-v1`, op, sha256(args), challenge (da `app_challenge`, monouso, 120 s) |
+| decisione | `{nonce, signature}` | `mailgw-approval-v2`, requester, op, sha256(details), nonce, expires |
+
+| Op | Firma | `args` → risultato |
+|---|---|---|
+| `app_status` | canale | `{}` → stato |
+| `app_events` | canale | `{since}` → stato, appena `version != since` o dopo 25 s. Massimo 2 insieme. Il timeout di lettura dell'app deve superare 25 s |
+| `app_deny` | canale | `{nonce}` |
+| `app_history` | canale | `{limit?≤200, before_id?}` → `{entries}`, dalla più recente |
+| `app_accounts` | canale | `{}` → `{accounts:[{name,type,address,managed,status}], providers:[{provider,configured,needs_secret}], pec:{hosts,drafts_folders}}` |
+| `app_challenge` | canale | `{}` → `{challenge}` |
+| `app_approve` | decisione | — |
+| `app_set_mode` | approvatore | `{tool, mode}` → `{modes}` |
+| `app_provider_save` | approvatore | `{provider, client_id, client_secret?, replace?:"yes"}` |
+| `app_oauth_start` | approvatore | `{provider, name, address, tenant?}` → `{auth_url}`; `address` obbligatorio |
+| `app_pec_add` | approvatore | `{name, address, host, drafts_folder, password}` |
+| `app_account_remove` | approvatore | `{name}` |
+
+**Stato:** `{version, pending:[{nonce,op,requester,expires,details}], modes, locked, last_account_result}`. `details` è la stringa JSON `{"context","params"}` da mostrare e firmare. `version` riparte da 0 al riavvio. La risposta può arrivare a qualche MiB: il limite di lettura dell'app deve essere almeno 2 MiB.
+
+Le operazioni sulle caselle rispondono `{ok, messages}` (frasi per l'utente); un errore di contenuto è `ok:false` nel risultato, non un errore di protocollo.
+
+## 11. Segreti delle caselle: percorso e intercettazione
+Nessuna operazione dei bot li tocca; non stanno in log, argomenti di processo, risposte o cronologia. Restano in file 0400 di `_mailgw`.
+
+**Password PEC e client secret:** campo dell'app → `args` sul socket Unix → servizio, che prova il login e scrive il file. In chiaro in memoria nell'app e nel servizio. La firma impedisce di alterarli o rigiocarli, **non li cifra**. Il percorso del socket è in una cartella non scrivibile dall'utente, quindi non si sostituisce. Un processo dello stesso utente può però tentare di: mostrare una finestra falsa che chiede la password; leggere o registrare i tasti se ha i permessi Accessibilità, Monitoraggio input o Registrazione schermo; ispezionare l'app se è firmata senza hardened runtime o con `get-task-allow` (da escludere nel 2b).
+
+**OAuth:** il servizio genera `state` e il verificatore PKCE (che non esce mai) e ascolta su `127.0.0.1`, porta casuale, solo finché c'è un accesso in sospeso (5 minuti). L'app riceve `auth_url` e lo apre nel browser; il browser torna al servizio con `code`. Un processo dello stesso utente (estensioni e cronologia del browser comprese) può vedere `auth_url` e `code`. Il `code` senza verificatore non è scambiabile. Con `state` può far fallire l'accesso, oppure inviare un proprio `code`: viene scartato perché l'indirizzo confermato dal provider deve coincidere con quello firmato. Con Microsoft il ritorno è su `localhost`: un processo che occupasse `[::1]` sulla stessa porta riceverebbe il `code` (inutilizzabile) e l'accesso fallirebbe.
+
+**Residui:** processi dello stesso utente possono consumare i limiti, le connessioni (32) o le 6 richieste aperte e bloccare gli altri; possono far comparire richieste a nome di un altro bot. L'utente decide leggendo il contenuto, non il nome.

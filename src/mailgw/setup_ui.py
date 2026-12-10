@@ -167,6 +167,8 @@ class SetupApp:
         self.last_activity = clock()
         self.done = False
         self.port = 0
+        # Il servizio (app) lo mette a True: senza l'indirizzo confermato dal provider non si salva.
+        self.require_identity = False
 
     # ---- configurazione (sola lettura di root + file di stato del servizio) ----
     def raw(self) -> dict:
@@ -275,6 +277,8 @@ class SetupApp:
             return self.say(str(exc), "err")
         except (GatewayError, ConfigError, OSError, KeyError):
             return self.say("Configurazione non leggibile: il provider è configurato?", "err")
+        if self.require_identity and not found:
+            return self.say("Il provider non ha confermato l'indirizzo: nulla salvato.", "err")
         address = found or flow.address
         if not address:
             return self.say("Il provider non ha comunicato l'indirizzo: indicalo nel modulo.", "err")

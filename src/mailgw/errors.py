@@ -16,9 +16,18 @@ MESSAGES = {
     "SERVICE_UNAVAILABLE": "servizio di posta non disponibile o accesso negato",
     "UNSUPPORTED_VERSION": "versione del protocollo non supportata",
     "TOOL_DISABLED": "strumento disattivato da Davide",
+    "APPROVAL_PENDING": "in attesa di approvazione: ripetere la stessa identica richiesta",
+    "APPROVAL_DENIED": "richiesta rifiutata dall'utente",
+    "APPROVAL_UNAVAILABLE": "approvazione non disponibile: app non registrata",
+    "CONTENT_CHANGED": "il contenuto è cambiato dopo l'approvazione: nulla consegnato",
+    "UNAUTHORIZED": "app non autenticata",
+    "BAD_SIGNATURE": "firma non valida",
+    "UNKNOWN_REQUEST": "richiesta di approvazione inesistente o scaduta",
+    "ALREADY_DECIDED": "richiesta già decisa",
+    "TOOL_LOCKED": "strumento bloccato dalla configurazione di amministratore",
     "INTERNAL": "errore interno",
 }
-RETRYABLE = frozenset({"RATE_LIMITED", "PROVIDER_UNAVAILABLE", "SERVICE_UNAVAILABLE"})
+RETRYABLE = frozenset({"RATE_LIMITED", "PROVIDER_UNAVAILABLE", "SERVICE_UNAVAILABLE", "APPROVAL_PENDING"})
 
 
 class GatewayError(Exception):

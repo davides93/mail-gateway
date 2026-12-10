@@ -1,0 +1,454 @@
+"""Gate davanti a `MailService` (CONTRACT.md §9).
+
+Ogni strumento è Spento, Libero o Chiedi. In Chiedi la richiesta si valida, si mostra all'app e si
+esegue UNA volta sola dopo la firma dell'approvatore, per la richiesta identica (stesso richiedente
+dichiarato, operazione e parametri). Preparazione ed esecuzione girano in un thread a parte: la
+chiamata del bot torna entro `wait` secondi anche se il provider è lento, e il risultato si ritira
+ripetendo la stessa richiesta.
+"""
+import hashlib
+import json
+import logging
+import os
+import re
+import secrets
+import threading
+import time
+
+from . import config
+from .errors import ConfigError, GatewayError
+from .service import ALL_TOOLS, SCHEMA, TOOL_OF_OP, check_keys
+from .verify import KeyError_, verify
+
+APPROVAL_PREFIX = "mailgw-approval-v2"   # firma dell'approvatore su una richiesta di un bot
+CHANNEL_PREFIX = "mailgw-app-v1"         # chiave di canale (silenziosa): leggere e rifiutare
+ADMIN_PREFIX = "mailgw-admin-v1"         # approvatore (Touch ID): modi e caselle
+
+OFF, FREE, ASK = "off", "free", "ask"
+MODES = (OFF, FREE, ASK)
+DEFAULT_MODES = {t: ASK if t in ("create_draft", "save_attachment") else FREE for t in ALL_TOOLS}
+MODES_NAME = "modes.json"
+
+WAIT_SECONDS = 50            # sotto i 60 s del client
+TTL_SECONDS = 300
+CHANNEL_SKEW_SECONDS = 30
+CHALLENGE_SECONDS = 120
+MAX_CHALLENGES = 8
+MAX_PARAMS_BYTES = 128 * 1024
+MAX_PENDING = 2              # richieste aperte per richiedente
+MAX_PENDING_TOTAL = 6        # e in tutto: il nome è dichiarato, non provato
+MAX_WAITERS = 2
+MAX_WAITERS_TOTAL = 8
+OPEN_LIMIT = (10, 600)
+OPEN_LIMIT_TOTAL = (20, 600)
+CALL_LIMIT = (30, 60)        # per richiedente (MailService ne ammette 60 in tutto)
+
+REQUESTER = re.compile(r"[a-z0-9_-]{1,32}")
+UNKNOWN_REQUESTER = "sconosciuto"
+_HEX32 = re.compile(r"[0-9a-f]{32}")
+
+log = logging.getLogger("mailgw")
+
+
+def canonical(value) -> bytes:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False,
+                      allow_nan=False).encode("utf-8")
+
+
+def approval_message(requester: str, op: str, details: bytes, nonce: str, expires: int) -> bytes:
+    """Righe fisse: `requester` e `op` sono da insiemi chiusi, il resto esadecimale o intero."""
+    if not REQUESTER.fullmatch(requester) or op not in TOOL_OF_OP:
+        raise GatewayError("INVALID_ARGUMENT")
+    digest = hashlib.sha256(details).hexdigest()
+    return f"{APPROVAL_PREFIX}\n{requester}\n{op}\n{digest}\n{nonce}\n{expires}\n".encode()
+
+
+def channel_message(op: str, args: bytes, ts: int, salt: str) -> bytes:
+    return f"{CHANNEL_PREFIX}\n{op}\n{hashlib.sha256(args).hexdigest()}\n{ts}\n{salt}\n".encode()
+
+
+def admin_message(op: str, args: bytes, challenge: str) -> bytes:
+    return f"{ADMIN_PREFIX}\n{op}\n{hashlib.sha256(args).hexdigest()}\n{challenge}\n".encode()
+
+
+class _Windows:
+    """Al massimo `count` eventi ogni `seconds` per chiave."""
+
+    def __init__(self, limit, monotonic):
+        (self._count, self._seconds), self._monotonic = limit, monotonic
+        self._times: dict = {}
+
+    def full(self, key) -> bool:
+        now = self._monotonic()
+        # le chiavi inattive si scordano: i nomi dichiarati sono illimitati
+        self._times = {k: v for k, v in self._times.items() if now - v[-1] < self._seconds}
+        recent = [t for t in self._times.get(key, ()) if now - t < self._seconds]
+        return len(recent) >= self._count
+
+    def take(self, key) -> None:
+        if self.full(key):
+            raise GatewayError("RATE_LIMITED")
+        self._times.setdefault(key, []).append(self._monotonic())
+        del self._times[key][:-self._count]
+
+
+class Gate:
+    def __init__(self, service, load_keys, history, *, state_dir: str | None, ceiling=None,
+                 wait=WAIT_SECONDS, ttl=TTL_SECONDS, clock=time.time, monotonic=time.monotonic):
+        """load_keys() -> (PEM approvazione, PEM canale), o KeyError_ se non registrate.
+        ceiling() -> strumenti che il file di root permette. state_dir = cartella di _mailgw."""
+        self.service, self.history = service, history
+        self._load_keys, self._state_dir = load_keys, state_dir
+        self._ceiling = ceiling or (lambda: frozenset(ALL_TOOLS))
+        self._wait, self._ttl = wait, ttl
+        self._clock, self._monotonic = clock, monotonic
+        self._calls = _Windows(CALL_LIMIT, monotonic)
+        self._opens = _Windows(OPEN_LIMIT, monotonic)
+        self._all_opens = _Windows(OPEN_LIMIT_TOTAL, monotonic)
+        self._jobs: dict = {}        # (richiedente, op, parametri) -> record
+        self._waiters: dict = {}
+        self._salts: dict = {}       # sale già usato -> scadenza
+        self._challenges: dict = {}  # sfida monouso -> scadenza (monotonic)
+        self._version = 0
+        self.changed = threading.Condition(threading.RLock())
+
+    def has_account(self, name) -> bool:
+        return self.service.has_account(name)
+
+    # ---- modi -------------------------------------------------------------------------------
+
+    def _stored_modes(self) -> dict:
+        """Assente = predefiniti. Illeggibile o non valida = tutto spento, mai Libero."""
+        if not self._state_dir:
+            return dict(DEFAULT_MODES)
+        try:
+            if not os.path.isdir(self._state_dir):
+                raise ConfigError("cartella di stato assente")
+            raw = config.read_state_file(os.path.join(self._state_dir, MODES_NAME), MODES_NAME)
+            if raw is None:
+                return dict(DEFAULT_MODES)
+            if (not isinstance(raw, dict) or set(raw) != {"modes"} or not isinstance(raw["modes"], dict)
+                    or set(raw["modes"]) - set(ALL_TOOLS)
+                    or any(m not in MODES for m in raw["modes"].values())):
+                raise ConfigError("forma non valida")
+        except (ConfigError, OSError) as exc:
+            log.error("modi non leggibili (%s): tutto spento", type(exc).__name__)
+            return {t: OFF for t in ALL_TOOLS}
+        return {**DEFAULT_MODES, **raw["modes"]}
+
+    def modes(self) -> dict:
+        """Modi effettivi: ciò che è spento in `enabled_tools` (root o Setup UI) resta spento."""
+        stored, enabled = self._stored_modes(), self.service.enabled
+        return {t: stored[t] if t in enabled else OFF for t in ALL_TOOLS}
+
+    def locked(self) -> list:
+        ceiling = self._ceiling()
+        return [t for t in ALL_TOOLS if t not in ceiling]
+
+    def set_mode(self, tool, mode) -> None:
+        """Solo da AppApi, dopo la firma dell'approvatore."""
+        from .setup_ui import write_json_atomic
+        if tool not in ALL_TOOLS or mode not in MODES:
+            raise GatewayError("INVALID_ARGUMENT")
+        ceiling = self._ceiling()
+        if mode != OFF and tool not in ceiling:
+            raise GatewayError("TOOL_LOCKED")
+        if not self._state_dir:
+            raise GatewayError("INTERNAL", "nessuna cartella di stato: i modi non si possono salvare")
+        with self.changed:
+            modes = {**self._stored_modes(), tool: mode}
+            enabled = set(self.service.enabled) - {tool}
+            if mode != OFF:
+                enabled.add(tool)
+            names = [t for t in ALL_TOOLS if t in enabled and t in ceiling]
+
+            def save_enabled():
+                write_json_atomic(os.path.join(self._state_dir, config.SETTINGS_NAME),
+                                  {"enabled_tools": names})
+                self.service.set_enabled_tools(names)
+
+            def save_modes():
+                write_json_atomic(os.path.join(self._state_dir, MODES_NAME), {"modes": modes})
+
+            try:  # ordine tale che un guasto a metà lasci la situazione più chiusa
+                for save in ((save_enabled, save_modes) if mode == OFF else (save_modes, save_enabled)):
+                    save()
+            except OSError:
+                raise GatewayError("INTERNAL", "modo non salvato") from None
+            self._drop(lambda r: r["tool"] == tool)
+            self.bump()
+
+    # ---- lato bot ---------------------------------------------------------------------------
+
+    def dispatch(self, op, params, requester=None) -> dict:
+        requester = UNKNOWN_REQUESTER if requester is None else requester
+        if not isinstance(requester, str) or not REQUESTER.fullmatch(requester):
+            raise GatewayError("INVALID_ARGUMENT", "richiedente non valido")
+        if not isinstance(op, str) or op not in SCHEMA:
+            raise GatewayError("INVALID_ARGUMENT", "operazione non supportata")
+        if op == "get_capabilities":
+            check_keys(SCHEMA[op], params)
+            return {"enabled_tools": [t for t, m in self.modes().items() if m != OFF]}
+        with self.changed:
+            self._calls.take(requester)
+        check_keys(SCHEMA[op], params)
+        try:
+            frozen = canonical(params)  # copia: ciò che si approva è ciò che si esegue
+        except (TypeError, ValueError, RecursionError):  # include surrogati isolati
+            raise GatewayError("INVALID_ARGUMENT") from None
+        if len(frozen) > MAX_PARAMS_BYTES:
+            raise GatewayError("LIMIT_EXCEEDED")
+        tool = TOOL_OF_OP[op]
+        account = params.get("account_id")
+        account = account if self.service.has_account(account) else "-"
+        mode = self.modes()[tool]
+        with self.changed:  # già approvata ed eseguita, o in corso: si ritira, non si rifà
+            started = self._jobs.get((requester, op, frozen), {}).get("state") in ("running", "done")
+        if mode == ASK or (mode != OFF and started):
+            return self._ask((requester, op, frozen), tool, account)
+        outcome = "INTERNAL"
+        try:
+            if mode == OFF:
+                raise GatewayError("TOOL_DISABLED")
+            result = self.service.dispatch(op, json.loads(frozen))
+            outcome = "ok"
+            return result
+        except GatewayError as exc:
+            outcome = exc.code
+            raise
+        finally:
+            self.history.add(account, tool, requester, outcome)
+
+    def _ask(self, identity, tool, account) -> dict:
+        requester = identity[0]
+        until = self._monotonic() + self._wait
+        with self.changed:
+            self._purge()
+            record = self._jobs.get(identity)
+            if record is None:
+                record = self._open(identity, tool, account)
+            waiting = (self._waiters.get(requester, 0) < MAX_WAITERS
+                       and sum(self._waiters.values()) < MAX_WAITERS_TOTAL)
+            if waiting:
+                self._waiters[requester] = self._waiters.get(requester, 0) + 1
+            else:
+                until = self._monotonic()
+            try:
+                while True:
+                    self._purge()
+                    if self._jobs.get(identity) is not record:  # scaduta, annullata o ritirata
+                        raise GatewayError("APPROVAL_PENDING")
+                    state = record["state"]
+                    if state == "approved":
+                        if self.modes()[tool] == OFF:
+                            del self._jobs[identity]
+                            raise GatewayError("TOOL_DISABLED")
+                        record["state"] = "running"  # una sola esecuzione
+                        threading.Thread(target=self._run, args=(identity, record), daemon=True).start()
+                    elif state in ("done", "failed"):
+                        del self._jobs[identity]  # si ritira una volta sola
+                        if state == "failed":
+                            raise record["error"]
+                        return record["result"]
+                    elif state == "denied":
+                        raise GatewayError("APPROVAL_DENIED")
+                    left = until - self._monotonic()
+                    if left <= 0:
+                        raise GatewayError("APPROVAL_PENDING")
+                    self.changed.wait(min(left, 0.2))
+            finally:
+                if waiting:
+                    self._waiters[requester] -= 1
+                    if not self._waiters[requester]:
+                        del self._waiters[requester]
+
+    def _open(self, identity, tool, account) -> dict:
+        """Con il lock preso."""
+        requester = identity[0]
+        self._keys()  # senza chiavi registrate nessuno può approvare: si rifiuta subito
+        open_jobs = [r for r in self._jobs.values() if r["state"] != "denied"]
+        if (len(open_jobs) >= MAX_PENDING_TOTAL
+                or sum(r["requester"] == requester for r in open_jobs) >= MAX_PENDING
+                or self._all_opens.full("*")):
+            raise GatewayError("RATE_LIMITED")
+        self._opens.take(requester)
+        self._all_opens.take("*")
+        record = {"requester": requester, "op": identity[1], "tool": tool, "account": account,
+                  "state": "preparing", "nonce": secrets.token_hex(16)}
+        self._renew(record)
+        self._jobs[identity] = record
+        threading.Thread(target=self._prepare, args=(identity, record), daemon=True).start()
+        return record
+
+    def _renew(self, record) -> None:
+        # Due orologi: spostare l'ora di sistema indietro non allunga la validità.
+        record["expires"] = int(self._clock()) + self._ttl
+        record["deadline"] = self._monotonic() + self._ttl
+
+    def _prepare(self, identity, record) -> None:
+        """Valida PRIMA di chiedere, con le regole del servizio. Può parlare col provider."""
+        _, op, frozen = identity
+        try:
+            context = self.service.precheck(op, json.loads(frozen))
+            details = canonical({"context": context, "params": json.loads(frozen)})
+        except Exception as exc:
+            return self._finish(identity, record, "preparing", error=_safe(exc, op))
+        with self.changed:
+            if self._jobs.get(identity) is not record:
+                return
+            record.update(state="pending", context=context, details=details)
+            self._renew(record)
+            self.history.add(record["account"], record["tool"], record["requester"], "APPROVAL_PENDING")
+            self.bump()
+
+    def _run(self, identity, record) -> None:
+        _, op, frozen = identity
+        try:
+            context = record["context"]
+            if "account_address" in context and self.service.address_of(
+                    record["account"]) != context["account_address"]:
+                raise GatewayError("CONTENT_CHANGED")  # il nome ora indica un'altra casella
+            result = self.service.dispatch(op, json.loads(frozen))
+            if op == "fetch_attachment" and result.get("sha256") != context.get("sha256"):
+                raise GatewayError("CONTENT_CHANGED")
+        except Exception as exc:
+            return self._finish(identity, record, "running", error=_safe(exc, op))
+        self._finish(identity, record, "running", result=result)
+
+    def _finish(self, identity, record, expected, result=None, error=None) -> None:
+        with self.changed:
+            self.history.add(record["account"], record["tool"], record["requester"],
+                             error.code if error else "ok")
+            if self._jobs.get(identity) is record and record["state"] == expected:
+                record.update(state="failed" if error else "done", result=result, error=error)
+                self._renew(record)
+                self.bump()
+
+    def _purge(self) -> None:
+        for identity, record in list(self._jobs.items()):
+            if record["state"] == "running":
+                continue
+            if self._clock() >= record["expires"] or self._monotonic() >= record["deadline"]:
+                if record["state"] in ("pending", "approved"):
+                    self.history.add(record["account"], record["tool"], record["requester"],
+                                     "APPROVAL_EXPIRED")
+                del self._jobs[identity]
+                self.bump()
+
+    def _drop(self, matches) -> None:
+        """Annulla le richieste non ancora eseguite. Quelle in corso o concluse restano: scordarle
+        farebbe rifare (per esempio) la stessa bozza."""
+        for identity, record in list(self._jobs.items()):
+            if record["state"] not in ("running", "done") and matches(record):
+                del self._jobs[identity]
+
+    def drop_account(self, name: str) -> None:
+        with self.changed:
+            self._drop(lambda r: r["account"] == name)
+            self.bump()
+
+    # ---- lato app ---------------------------------------------------------------------------
+
+    def bump(self) -> None:
+        with self.changed:
+            self._version += 1
+            self.changed.notify_all()
+
+    def wait_version(self, since: int, timeout: float) -> int:
+        """Long-poll: torna appena la versione è diversa da `since`, o allo scadere."""
+        until = self._monotonic() + timeout
+        with self.changed:
+            while self._version == since:
+                self._purge()
+                left = until - self._monotonic()
+                if left <= 0:
+                    break
+                self.changed.wait(min(left, 0.5))
+            return self._version
+
+    def pending(self) -> list:
+        with self.changed:
+            self._purge()
+            return [{"nonce": r["nonce"], "op": r["op"], "requester": r["requester"],
+                     "expires": r["expires"], "details": r["details"].decode("utf-8")}
+                    for r in self._jobs.values() if r["state"] == "pending"]
+
+    def _find(self, nonce) -> dict:
+        self._purge()
+        for record in self._jobs.values():
+            if record["nonce"] == nonce:
+                if record["state"] != "pending":
+                    raise GatewayError("ALREADY_DECIDED")
+                return record
+        raise GatewayError("UNKNOWN_REQUEST")
+
+    def approve(self, nonce, signature: bytes) -> None:
+        with self.changed:
+            record = self._find(nonce)
+            message = approval_message(record["requester"], record["op"], record["details"],
+                                       record["nonce"], record["expires"])
+        valid = verify(self._keys()[0], message, signature)  # fuori dal lock
+        with self.changed:
+            if not valid:
+                raise GatewayError("BAD_SIGNATURE")
+            if self._find(nonce) is not record:
+                raise GatewayError("UNKNOWN_REQUEST")
+            record["state"] = "approved"
+            self.bump()
+
+    def deny(self, nonce) -> None:
+        """Solo da AppApi, dopo la prova della chiave di canale."""
+        if not isinstance(nonce, str) or not _HEX32.fullmatch(nonce):
+            raise GatewayError("INVALID_ARGUMENT")
+        with self.changed:
+            record = self._find(nonce)
+            record["state"] = "denied"
+            self.history.add(record["account"], record["tool"], record["requester"], "APPROVAL_DENIED")
+            self.bump()
+
+    def _keys(self):
+        try:
+            return self._load_keys()
+        except (KeyError_, OSError):
+            raise GatewayError("APPROVAL_UNAVAILABLE") from None
+
+    def auth_channel(self, op, args: bytes, ts, salt, signature: bytes) -> None:
+        if (type(ts) is not int or not isinstance(salt, str) or not _HEX32.fullmatch(salt)
+                or abs(self._clock() - ts) > CHANNEL_SKEW_SECONDS
+                or not verify(self._keys()[1], channel_message(op, args, ts, salt), signature)):
+            raise GatewayError("UNAUTHORIZED")
+        with self.changed:
+            now = self._clock()
+            self._salts = {s: until for s, until in self._salts.items() if until > now}
+            if salt in self._salts:
+                raise GatewayError("UNAUTHORIZED")
+            self._salts[salt] = ts + 2 * CHANNEL_SKEW_SECONDS
+
+    def new_challenge(self) -> str:
+        with self.changed:
+            now = self._monotonic()
+            self._challenges = {c: u for c, u in self._challenges.items() if u > now}
+            while len(self._challenges) >= MAX_CHALLENGES:
+                del self._challenges[next(iter(self._challenges))]
+            challenge = secrets.token_hex(16)
+            self._challenges[challenge] = now + CHALLENGE_SECONDS
+            return challenge
+
+    def auth_admin(self, op, args: bytes, challenge, signature: bytes) -> None:
+        """La sfida è del servizio e vale una volta: dopo un riavvio nessuna firma vecchia passa."""
+        with self.changed:
+            if not isinstance(challenge, str) or self._challenges.get(challenge, 0) <= self._monotonic():
+                raise GatewayError("UNAUTHORIZED")
+        if not verify(self._keys()[0], admin_message(op, args, challenge), signature):
+            raise GatewayError("BAD_SIGNATURE")
+        with self.changed:
+            if self._challenges.pop(challenge, None) is None:
+                raise GatewayError("UNAUTHORIZED")
+
+
+def _safe(exc: Exception, op: str) -> GatewayError:
+    if isinstance(exc, GatewayError):
+        return exc
+    # solo il tipo: il testo dell'eccezione può contenere posta o credenziali
+    log.error("errore interno op=%s tipo=%s", op, type(exc).__name__)
+    return GatewayError("DRAFT_STATE_UNKNOWN" if op == "create_draft" else "INTERNAL")

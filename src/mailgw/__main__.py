@@ -6,9 +6,38 @@ import signal
 import sys
 
 from . import config
+from .appapi import AppApi
 from .errors import ConfigError, GatewayError
+from .gate import Gate
+from .history import History
 from .server import UnixServer
 from .service import MailService
+from .setup_ui import SetupApp
+from .verify import load_keys
+
+HISTORY_NAME = "history.sqlite3"
+
+
+def build_app(config_path: str, cfg, service, load=None, setup_kwargs=None, **gate_kwargs) -> AppApi:
+    """Il gate davanti al servizio vero: è l'unica strada dal socket al servizio."""
+    load = load or (lambda: config.load(config_path))
+    state_dir = os.path.dirname(cfg.accounts_file) if cfg.accounts_file else None
+    current = {"cfg": cfg}
+
+    def reload(_state_dir=None):
+        def fresh():
+            current["cfg"] = load()
+            return current["cfg"]
+        return reload_all(service, fresh)
+
+    history = History(os.path.join(state_dir, HISTORY_NAME) if state_dir else None)
+    gate = Gate(service, gate_kwargs.pop("load_keys", lambda: load_keys(cfg.keys_file)), history,
+                state_dir=state_dir, ceiling=lambda: current["cfg"].tools_ceiling, **gate_kwargs)
+    accounts = SetupApp(config_path, reload_service=reload,
+                        **(setup_kwargs or {})) if state_dir else None
+    app = AppApi(gate, accounts)
+    app.reload = reload
+    return app
 
 
 def reload_all(service, load) -> bool:
@@ -63,8 +92,8 @@ def main(argv=None) -> int:
     try:
         cfg = config.load(args.config)
         service = MailService(cfg.accounts, cfg.max_attachment_bytes, enabled_tools=sorted(cfg.enabled_tools))
-        server = UnixServer(cfg.socket_path, service,
-                            cfg.allowed_uids, cfg.socket_gid)
+        app = build_app(args.config, cfg, service)
+        server = UnixServer(cfg.socket_path, service, cfg.allowed_uids, cfg.socket_gid, app_api=app)
         server.bind()
         with open(args.config, encoding="utf-8") as handle:
             write_pidfile(json.load(handle).get("accounts_file"))
@@ -75,7 +104,8 @@ def main(argv=None) -> int:
         log.error("avvio fallito: %s", type(exc).__name__)
         return 2
     def reload_tools(*_):
-        reload_all(service, lambda: config.load(args.config))
+        app.reload()
+        app.gate.bump()
 
     signal.signal(signal.SIGHUP, reload_tools)
     signal.signal(signal.SIGTERM, lambda *_: server.stop())

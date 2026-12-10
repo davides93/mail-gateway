@@ -21,6 +21,8 @@ class Config:
     accounts: dict
     enabled_tools: frozenset = frozenset(ALL_TOOLS)   # effettivi = tetto di root ∩ scelta di Davide
     tools_ceiling: frozenset = frozenset(ALL_TOOLS)   # tetto in config.json (root)
+    accounts_file: str | None = None
+    keys_file: str | None = None   # chiavi pubbliche dell'app, scritte da root (register_key)
 
 
 MAX_SECRET_BYTES = 8192
@@ -264,6 +266,8 @@ def build(raw: dict, extra_accounts: dict | None = None, settings: dict | None =
         accounts=accounts,
         enabled_tools=effective_tools(ceiling, settings),
         tools_ceiling=ceiling,
+        accounts_file=raw.get("accounts_file"),
+        keys_file=raw.get("keys_file"),
     )
 
 
@@ -277,5 +281,8 @@ def load(path: str) -> Config:
         raise ConfigError("accounts_file deve essere un percorso assoluto")
     if raw.get("accounts") or accounts_file:
         require_secrets_dir(raw["secrets_dir"])
+    keys_file = raw.setdefault("keys_file", os.path.join(os.path.dirname(path), "keys.json"))
+    if not isinstance(keys_file, str) or not os.path.isabs(keys_file):
+        raise ConfigError("keys_file deve essere un percorso assoluto")
     extra = load_accounts_file(accounts_file) if accounts_file else {}
     return build(raw, extra, load_settings(accounts_file))

@@ -7,6 +7,7 @@ import stat
 import threading
 
 from . import frames
+from .appapi import OPS as APP_OPS
 from .errors import ConfigError, GatewayError
 from .peercred import peer_uid
 from .service import SCHEMA, MailService
@@ -15,19 +16,22 @@ log = logging.getLogger("mailgw")
 
 REQUEST_DEADLINE = 10.0
 MAX_CONCURRENT = 4
+MAX_CONCURRENT_GATE = 32   # col gate le chiamate restano aperte in attesa (i limiti veri sono lì)
 
 
 class UnixServer:
     def __init__(self, path: str, service: MailService, allowed_uids, gid: int | None = None,
-                 peer_uid_of=peer_uid):
+                 peer_uid_of=peer_uid, app_api=None):
+        """Con `app_api` ogni richiesta passa dal gate; senza, va diritta al servizio (solo test)."""
         if not allowed_uids:
             raise ConfigError("allowed_uids vuoto")
         self.path = path
         self._service = service
+        self._app = app_api
         self._allowed = frozenset(allowed_uids)
         self._gid = gid
         self._peer_uid_of = peer_uid_of
-        self._slots = threading.BoundedSemaphore(MAX_CONCURRENT)
+        self._slots = threading.BoundedSemaphore(MAX_CONCURRENT_GATE if app_api else MAX_CONCURRENT)
         self._stop = threading.Event()
         self._sock: socket.socket | None = None
 
@@ -106,15 +110,21 @@ class UnixServer:
             request_id = request_id[:64] if request_id else None
             if request.get("v") != 1:
                 raise GatewayError("UNSUPPORTED_VERSION")
-            if set(request) - {"v", "id", "op", "params"}:
+            if set(request) - {"v", "id", "op", "params", "requester"}:
                 raise GatewayError("INVALID_ARGUMENT", "campi non ammessi")
             op, params = request.get("op"), request.get("params", {})
-            if isinstance(op, str) and op in SCHEMA:
+            if isinstance(op, str) and (op in SCHEMA or op in APP_OPS):
                 operation = op
             # Nel log entrano solo nomi di account configurati.
             if isinstance(params, dict) and self._service.has_account(params.get("account_id")):
                 account = params["account_id"]
-            response = {"ok": True, "result": self._service.dispatch(op, params)}
+            if self._app is None:
+                result = self._service.dispatch(op, params)
+            elif isinstance(op, str) and op.startswith("app_"):
+                result = self._app.handle(op, params)
+            else:
+                result = self._app.gate.dispatch(op, params, request.get("requester"))
+            response = {"ok": True, "result": result}
             outcome = "ok"
         except GatewayError as exc:
             response, outcome = {"ok": False, "error": exc.as_dict()}, exc.code

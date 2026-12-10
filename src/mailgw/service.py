@@ -12,6 +12,7 @@ from .sanitize import MAX_BODY_CHARS, one_line, untrusted_content
 
 DEFAULT_MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024
 MAX_LISTED_ATTACHMENTS = 50
+MAX_SHOWN = 300     # campi del contesto mostrato dall'app
 
 # operazione -> (obbligatori, facoltativi)
 SCHEMA = {
@@ -69,6 +70,51 @@ class MailService:
         """Sostituzione atomica (un riferimento): vale dalla richiesta successiva."""
         self._enabled = parse_enabled_tools(value)
 
+    @property
+    def enabled(self) -> frozenset:
+        return self._enabled
+
+    def address_of(self, account) -> str | None:
+        provider = self._accounts.get(account)
+        return provider.address if provider else None
+
+    def list_accounts(self) -> dict:
+        """Per l'app: non passa dal gate né dai limiti dei bot."""
+        return self._list_accounts()
+
+    def precheck(self, operation: str, params: dict) -> dict:
+        """Valida come `dispatch`, senza eseguire, e restituisce il contesto da mostrare all'utente
+        (coperto dalla firma). Può leggere dal provider. Chiavi sconosciute = rifiuto."""
+        check_keys(SCHEMA[operation], params)
+        if operation == "list_accounts":
+            return {}
+        params = dict(params)
+        account = validate.account_id(params.pop("account_id"))
+        provider = self._accounts.get(account)
+        if provider is None:
+            raise GatewayError("UNKNOWN_ACCOUNT")
+        context = {"account_address": provider.address}
+        if operation == "search_messages":
+            self._criteria(account, params)
+        elif operation in ("read_message", "list_attachments"):
+            if operation == "read_message":
+                self._page_of(params)
+            _, original = self._load(account, provider, params["message_id"])
+            context.update(message_from=one_line(original.sender)[:MAX_SHOWN],
+                           message_subject=one_line(original.subject)[:MAX_SHOWN])
+        elif operation == "fetch_attachment":
+            found = self._fetch_attachment(account, provider, params)
+            context.update(filename=found["filename"][:MAX_SHOWN],
+                           mime_type=found["mime_type"][:MAX_SHOWN],
+                           size_bytes=found["size_bytes"], sha256=found["sha256"])
+        else:
+            self._draft(provider, params)
+            if "reply_to_message_id" in params:
+                _, original = self._load(account, provider, params["reply_to_message_id"])
+                context.update(reply_from=one_line(original.sender)[:MAX_SHOWN],
+                               reply_subject=one_line(original.subject)[:MAX_SHOWN])
+        return context
+
     def reload(self, accounts: dict, enabled_tools, max_attachment_bytes: int) -> None:
         """Sostituisce account e strumenti con riferimenti nuovi (nessun lock: una richiesta in volo
         finisce con quelli vecchi). Lo stato delle caselle sparite si scorda."""
@@ -114,7 +160,7 @@ class MailService:
              "status": self._status.get(name, "ready")}
             for name, p in sorted(self._accounts.items())]}
 
-    def _search_messages(self, account, provider, params):
+    def _criteria(self, account, params):
         criteria = Criteria(folder=params.get("folder", "inbox"))
         if criteria.folder not in FOLDERS:
             raise GatewayError("INVALID_ARGUMENT", "folder non valida")
@@ -132,6 +178,10 @@ class MailService:
             if stored is None or stored[:2] != (account, signature):
                 raise GatewayError("CURSOR_EXPIRED")
             cursor = stored[2]
+        return criteria, limit, cursor, signature
+
+    def _search_messages(self, account, provider, params):
+        criteria, limit, cursor, signature = self._criteria(account, params)
         found, more = provider.search(criteria, limit, cursor)
         return {"messages": [
             {"message_id": self._handles.issue("m", account, s.native_id),
@@ -151,9 +201,13 @@ class MailService:
             raise GatewayError("LIMIT_EXCEEDED")
         return fetched, mime.parse(fetched.raw, pec=provider.kind == "pec")
 
+    @staticmethod
+    def _page_of(params):
+        return (validate.integer(params.get("offset", 0), "offset", 0, MAX_BODY_CHARS),
+                validate.integer(params.get("max_chars", 20_000), "max_chars", 1, 20_000))
+
     def _read_message(self, account, provider, params):
-        offset = validate.integer(params.get("offset", 0), "offset", 0, MAX_BODY_CHARS)
-        size = validate.integer(params.get("max_chars", 20_000), "max_chars", 1, 20_000)
+        offset, size = self._page_of(params)
         fetched, msg = self._load(account, provider, params["message_id"])
         end = offset + size
         more = end < len(msg.body)
@@ -191,17 +245,22 @@ class MailService:
                 "sha256": hashlib.sha256(attachment.data).hexdigest(),
                 "data_base64": base64.b64encode(attachment.data).decode("ascii")}
 
-    def _create_draft(self, account, provider, params):
+    @staticmethod
+    def _draft(provider, params) -> Draft:
         draft = Draft(
             to=validate.recipients(params["to"], "to", 1),
             cc=validate.recipients(params.get("cc", []), "cc", 0),
             subject=validate.draft_subject(params["subject"]),
             body=validate.draft_body(params["body_text"]),
         )
+        if "reply_to_message_id" in params and not provider.supports_reply:
+            raise GatewayError("INVALID_ARGUMENT",
+                               "reply_to_message_id non supportato per questo account")
+        return draft
+
+    def _create_draft(self, account, provider, params):
+        draft = self._draft(provider, params)
         if "reply_to_message_id" in params:
-            if not provider.supports_reply:
-                raise GatewayError("INVALID_ARGUMENT",
-                                   "reply_to_message_id non supportato per questo account")
             fetched, original = self._load(account, provider, params["reply_to_message_id"])
             draft.in_reply_to, draft.thread_id = original.message_id, fetched.thread_id
         self._drafts.take()

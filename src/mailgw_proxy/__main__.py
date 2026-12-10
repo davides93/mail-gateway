@@ -26,8 +26,9 @@ def main(argv=None, server_uid=service_uid) -> int:
     parser = argparse.ArgumentParser(prog="mailgw_proxy")
     parser.add_argument("--socket", default=os.environ.get("MAILGW_SOCKET", DEFAULT_SOCKET))
     parser.add_argument("--attachments-root", default=os.environ.get("MAILGW_ATTACHMENTS_ROOT"))
+    parser.add_argument("--requester", default=os.environ.get("MAILGW_REQUESTER"))
     args = parser.parse_args(argv)
-    proxy = McpProxy(GatewayClient(args.socket, server_uid()),
+    proxy = McpProxy(GatewayClient(args.socket, server_uid(), args.requester),
                      AttachmentStore(args.attachments_root, DEFAULT_MAX_ATTACHMENT_BYTES))
     proxy.run(io.TextIOWrapper(sys.stdin.buffer, encoding="utf-8", errors="replace"), sys.stdout)
     return 0
