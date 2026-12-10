@@ -43,7 +43,9 @@ def test_launcher_passes_token_only_on_stdin(tmp_path):
     (base / "app/mailgw/__init__.py").write_text(
         f"__path__ = [{str(ROOT / 'src/mailgw')!r}]\n"
         "from mailgw import config\n"
-        "config.require_root_owned = lambda path: None\n")
+        "config.require_root_owned = lambda path: None\n"
+        # HTTPServer risolve il nome di 127.0.0.1: sui runner macOS supera i 15 s del launcher
+        "import socket\nsocket.getfqdn = lambda name='': 'localhost'\n")
     (base / "etc/config.json").write_text(json.dumps({
         "socket_path": "/x/s", "allowed_uids": [501], "secrets_dir": str(base / "secrets"),
         "accounts_file": str(base / "state/accounts.json"), "accounts": {}}))
@@ -54,7 +56,8 @@ def test_launcher_passes_token_only_on_stdin(tmp_path):
            "MAILGW_TEST_OPEN": str(opener)}
     run = subprocess.run(["/bin/bash", str(DEPLOY / "setup-ui.sh")], env=env,
                          capture_output=True, text=True, timeout=30)
-    assert run.returncode == 0, run.stderr
+    log = base / "setup.log"
+    assert run.returncode == 0, run.stderr + (log.read_text() if log.exists() else "")
     line = (tmp_path / "stdin").read_text()
     url = re.fullmatch(r'open location "(http://127\.0\.0\.1:\d+/\?token=([A-Za-z0-9_-]+))"\n', line)
     assert url and (tmp_path / "argc").read_text() == "0\n"
