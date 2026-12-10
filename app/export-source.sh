@@ -1,6 +1,6 @@
 #!/bin/sh
-# Primo utente: mette in /Users/Shared l'archivio del commit, per il secondo utente. Non è una fonte
-# fidata (i bot possono cambiarlo): fa fede solo l'albero verificato a mano dall'altra parte.
+# Mette in /Users/Shared l'archivio di un commit. Non serve alla procedura con un solo utente
+# (app/README.md) e non è una fonte fidata: chi ha i permessi dell'utente può cambiarlo.
 #   app/export-source.sh <commit di 40 caratteri>
 set -eu
 export PATH=/usr/bin:/bin:/usr/sbin:/sbin

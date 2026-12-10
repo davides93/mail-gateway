@@ -1,0 +1,22 @@
+# Progetto minimo: serve solo a far generare a Xcode il profilo gratuito (7 giorni) con
+# Keychain Sharing. L'app vera la costruisce build-app.sh. Rigenerare: xcodegen -s project.yml
+name: Profilo
+targets:
+  Profilo:
+    type: application
+    platform: macOS
+    deploymentTarget: "14.0"
+    sources: [main.swift]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: it.mailgw.console
+        GENERATE_INFOPLIST_FILE: YES
+        CODE_SIGN_ENTITLEMENTS: Profilo.entitlements
+        CODE_SIGN_STYLE: Automatic
+        CODE_SIGN_IDENTITY: Apple Development
+        ENABLE_HARDENED_RUNTIME: YES
+        CODE_SIGN_INJECT_BASE_ENTITLEMENTS: NO
+        SWIFT_VERSION: "5"
+schemes:
+  Profilo:
+    build: {targets: {Profilo: all}}

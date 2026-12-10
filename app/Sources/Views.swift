@@ -280,6 +280,11 @@ private struct KeyTab: View {
                 Button("Prova la chiave") { model.testKey() }.disabled(model.busy)
                 Button("Elimina le chiavi") { confirmDelete = true }
             }
+            // Profilo gratuito: ogni 7 giorni. Lo script è di root e si apre in Terminale.
+            Button("Rinnova la firma (chiude l'app)") {
+                let renew = URL(fileURLWithPath: "/Library/Application Support/mailgw-app/Rinnova.command")
+                if NSWorkspace.shared.open(renew) { NSApplication.shared.terminate(nil) }
+            }
             Spacer()
         }
         .padding(8)
