@@ -629,3 +629,46 @@ def test_finished_results_do_not_fill_the_open_limit(w):
         w.proxy.tool("create_draft", **draft)
         assert approve(w, pending(w)[0])["ok"]
         assert not w.proxy.tool("create_draft", **draft)[0]
+
+
+def test_rotating_requesters_hit_global_call_limit_and_bound_windows(w):
+    rate_limited = 0
+    for i in range(1500):
+        resp = call(w, "list_accounts", {"invalid": 1}, requester=f"bot-{i}")
+        if resp.get("error", {}).get("code") == "RATE_LIMITED":
+            rate_limited += 1
+    assert rate_limited > 0
+    assert rate_limited == 1500 - gatemod.CALL_LIMIT_TOTAL[0]
+    assert len(w.gate._calls._times) <= gatemod.MAX_WINDOW_KEYS
+    assert len(w.gate._calls._times) == gatemod.CALL_LIMIT_TOTAL[0]
+    # get_capabilities e AppApi restano usabili anche con il limite globale saturo
+    assert call(w, "get_capabilities", {}, requester="bot-cap")["ok"]
+    assert channel(w, "app_status")["ok"]
+
+
+def test_single_requester_rate_limit_does_not_exhaust_global_call_limit(w):
+    for _ in range(gatemod.CALL_LIMIT[0] + 10):
+        call(w, "list_accounts", {"invalid": 1}, requester="bot-spam")
+    assert call(w, "list_accounts", {"invalid": 1}, requester="bot-spam")["error"]["code"] \
+        == "RATE_LIMITED"
+    assert call(w, "list_accounts", {}, requester="bot-ok")["ok"]
+
+
+def test_windows_evicts_expired_and_caps_keys():
+    now = [0.0]
+    win = gatemod._Windows((2, 10), monotonic=lambda: now[0], max_keys=4)
+    for i in range(10):
+        win.take(f"k{i}")
+        assert len(win._times) <= 4
+    assert list(win._times) == ["k6", "k7", "k8", "k9"]
+    win.take("k6")
+    assert win.full("k6")
+    with pytest.raises(GatewayError) as exc:
+        win.take("k6")
+    assert exc.value.code == "RATE_LIMITED"
+    # k6 è stata mossa in fondo, quindi k7 è la più vecchia e viene scartata per prima
+    win.take("k10")
+    assert list(win._times) == ["k8", "k9", "k6", "k10"]
+    now[0] += 10.0
+    assert not win.full("k6")
+    assert len(win._times) == 0

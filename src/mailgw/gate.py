@@ -15,7 +15,7 @@ import re
 import secrets
 import threading
 import time
-from collections import deque
+from collections import OrderedDict, deque
 
 from . import config
 from .errors import ConfigError, GatewayError
@@ -45,6 +45,8 @@ MAX_WAITERS_TOTAL = 8
 OPEN_LIMIT = (10, 600)
 OPEN_LIMIT_TOTAL = (20, 600)
 CALL_LIMIT = (30, 60)        # per richiedente (MailService ne ammette 60 in tutto)
+CALL_LIMIT_TOTAL = (120, 60)  # in tutto: ruotare il nome non aggira il limite
+MAX_WINDOW_KEYS = 256        # tetto di chiavi attive in `_Windows`
 
 REQUESTER = re.compile(r"[a-z0-9_-]{1,32}")
 UNKNOWN_REQUESTER = "sconosciuto"
@@ -79,22 +81,50 @@ def admin_message(op: str, args: bytes, challenge: str) -> bytes:
 class _Windows:
     """Al massimo `count` eventi ogni `seconds` per chiave."""
 
-    def __init__(self, limit, monotonic):
+    def __init__(self, limit, monotonic, max_keys: int = MAX_WINDOW_KEYS):
         (self._count, self._seconds), self._monotonic = limit, monotonic
-        self._times: dict = {}
+        self._max_keys = max_keys
+        self._times: OrderedDict[str, deque[float]] = OrderedDict()
+
+    def _evict_expired(self, now: float) -> None:
+        # le chiavi sono ordinate per ultimo evento: basta scartare in testa finché scadute
+        while self._times:
+            _, times = next(iter(self._times.items()))
+            if now - times[-1] < self._seconds:
+                break
+            self._times.popitem(last=False)
+
+    def _recent(self, key, now: float) -> deque | None:
+        times = self._times.get(key)
+        if times is None:
+            return None
+        while times and now - times[0] >= self._seconds:
+            times.popleft()
+        if not times:
+            del self._times[key]
+            return None
+        return times
 
     def full(self, key) -> bool:
         now = self._monotonic()
-        # le chiavi inattive si scordano: i nomi dichiarati sono illimitati
-        self._times = {k: v for k, v in self._times.items() if now - v[-1] < self._seconds}
-        recent = [t for t in self._times.get(key, ()) if now - t < self._seconds]
-        return len(recent) >= self._count
+        self._evict_expired(now)
+        times = self._recent(key, now)
+        return self._count <= 0 or (times is not None and len(times) >= self._count)
 
     def take(self, key) -> None:
-        if self.full(key):
+        now = self._monotonic()
+        self._evict_expired(now)
+        times = self._recent(key, now)
+        if self._count <= 0 or (times is not None and len(times) >= self._count):
             raise GatewayError("RATE_LIMITED")
-        self._times.setdefault(key, []).append(self._monotonic())
-        del self._times[key][:-self._count]
+        if times is None:
+            while len(self._times) >= self._max_keys and self._times:
+                self._times.popitem(last=False)
+            times = deque()
+            self._times[key] = times
+        else:
+            self._times.move_to_end(key)
+        times.append(now)
 
 
 class Gate:
@@ -108,6 +138,7 @@ class Gate:
         self._wait, self._ttl = wait, ttl
         self._clock, self._monotonic = clock, monotonic
         self._calls = _Windows(CALL_LIMIT, monotonic)
+        self._all_calls = _Windows(CALL_LIMIT_TOTAL, monotonic)
         self._opens = _Windows(OPEN_LIMIT, monotonic)
         self._all_opens = _Windows(OPEN_LIMIT_TOTAL, monotonic)
         self._jobs: dict = {}        # (richiedente, op, parametri) -> record
@@ -205,7 +236,10 @@ class Gate:
             # Ritirare una richiesta già aperta non consuma il limite: nessuno può far scadere
             # un'approvazione riempiendolo con lo stesso nome dichiarato.
             if (requester, op, frozen) not in self._jobs:
+                if self._all_calls.full("*"):
+                    raise GatewayError("RATE_LIMITED")
                 self._calls.take(requester)
+                self._all_calls.take("*")
         check_keys(SCHEMA[op], params)
         if frozen is None:
             raise GatewayError("INVALID_ARGUMENT")
