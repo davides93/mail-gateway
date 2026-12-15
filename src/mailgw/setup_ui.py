@@ -59,11 +59,18 @@ label{display:block;font-size:13px;color:#6e6e73;margin:10px 0 3px}
 input[type=text],input[type=password],select{width:100%;box-sizing:border-box;padding:8px;font:inherit;
 border:1px solid #c7c7cc;border-radius:8px}
 button{font:inherit;padding:8px 14px;border:0;border-radius:8px;background:#0071e3;color:#fff;cursor:pointer;margin-top:12px}
-button.secondary{background:#e8e8ed;color:#1d1d1f} button.danger{background:#d70015}
+button.secondary{background:#e8e8ed;color:#1d1d1f} button.danger{background:#d70015;color:#fff}
 .ok{color:#1a7f37}.warn{color:#b25e00}.err{color:#d70015}
 .flash{padding:10px 14px;border-radius:8px;margin:0 0 16px;background:#e8f1ff}
-.flash.err{background:#ffe9ec} .row{display:flex;justify-content:space-between;align-items:center;gap:12px;
-padding:8px 0;border-top:1px solid #eee} .row:first-of-type{border-top:0} small{color:#6e6e73}
+.flash.err{background:#ffe9ec}
+.row{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:12px;
+padding:10px 0;border-top:1px solid #eee} .row:first-of-type{border-top:0}
+.row>div{min-width:0;flex:1 1 220px;overflow-wrap:anywhere}
+.remove-form{display:flex;flex-direction:column;align-items:flex-end;gap:6px;margin-left:auto;max-width:100%}
+.remove-form label{margin:0} .remove-form button{margin-top:0}
+label.check{display:inline-flex;align-items:center;gap:6px;cursor:pointer}
+fieldset{border:0;margin:0;padding:0} legend{padding:0;margin:0 0 8px} legend h2{margin:0}
+small{color:#6e6e73}
 .tools label{display:flex;gap:8px;align-items:center;color:inherit;font-size:15px;margin:6px 0}
 """
 
@@ -387,6 +394,31 @@ class SetupApp:
                     f"<input type='hidden' name='csrf' value='{e(self.csrf)}'>{body}"
                     f"<button class='{cls}'>{e(button)}</button></form>")
 
+        def field(field_id, label_text, name, kind="text", attrs=""):
+            fid = e(field_id)
+            return (f"<label for='{fid}'>{e(label_text)}</label>"
+                    f"<input id='{fid}' type='{e(kind)}' name='{e(name)}'{attrs}>")
+
+        def select_field(field_id, label_text, name, options):
+            fid = e(field_id)
+            return (f"<label for='{fid}'>{e(label_text)}</label>"
+                    f"<select id='{fid}' name='{e(name)}'>{options}</select>")
+
+        def checkbox_field(field_id, label_text, name, value="yes", cls="check", attrs="", suffix=""):
+            fid = e(field_id)
+            cls_attr = f" class='{e(cls)}'" if cls else ""
+            return (f"<label{cls_attr} for='{fid}'><input id='{fid}' type='checkbox' "
+                    f"name='{e(name)}' value='{e(value)}'{attrs}> {e(label_text)}{suffix}</label>")
+
+        def remove_form(name):
+            body = (f"<input type='hidden' name='name' value='{e(name)}'>"
+                    + checkbox_field(f"remove-{name}-confirm", f"Conferma per {name}", "confirm"))
+            return form("/account/remove", body, f"Scollega {name}", "danger", " class='remove-form'")
+
+        def checkbox_fieldset(legend, boxes, heading=False):
+            title = f"<h2>{e(legend)}</h2>" if heading else e(legend)
+            return f"<fieldset><legend>{title}</legend>{boxes}</fieldset>"
+
         # Caselle
         accounts = config.load_accounts_file(accounts_file)
         out.append("<section><h2>Caselle collegate</h2>")
@@ -401,9 +433,7 @@ class SetupApp:
             row = (f"<div class='row'><div><b>{e(name)}</b> · {e(label)} · {e(str(item.get('address', '')))}"
                    f"<br>{state if managed else '<small>gestita da root (config.json)</small>'}</div>")
             if managed:
-                row += form("/account/remove", f"<input type='hidden' name='name' value='{e(name)}'>"
-                            "<label><input type='checkbox' name='confirm' value='yes'> conferma</label>",
-                            "Scollega", "secondary danger")
+                row += remove_form(name)
             out.append(row + "</div>")
         out.append("</section>")
 
@@ -419,40 +449,46 @@ class SetupApp:
                 tenant = ""
                 if key == "microsoft":
                     tenant = "<p>Solo conti personali (Hotmail / Outlook.com).</p>"
-                out.append(form("/account/oauth-start",
-                                f"<input type='hidden' name='provider' value='{key}'>"
-                                "<label>Nome breve (es. gmail1)</label><input type='text' name='name' "
-                                "maxlength='20' pattern='[a-z0-9_-]{1,20}' required>"
-                                "<label>Indirizzo (facoltativo: si legge dal login)</label>"
-                                "<input type='text' name='address' maxlength='254'>" + tenant,
-                                f"Accedi con {'Google' if key == 'google' else 'Microsoft'}",
-                                # Il login si apre a parte: questa scheda resta quella autorizzata.
-                                attrs=" target='_blank' rel='noopener'"))
+                out.append(form(
+                    "/account/oauth-start",
+                    f"<input type='hidden' name='provider' value='{e(key)}'>"
+                    + field(f"oauth-{key}-name", "Nome breve (es. gmail1)", "name",
+                            attrs=" maxlength='20' pattern='[a-z0-9_-]{1,20}' required")
+                    + field(f"oauth-{key}-address", "Indirizzo (facoltativo: si legge dal login)",
+                            "address", attrs=" maxlength='254'")
+                    + tenant,
+                    f"Accedi con {'Google' if key == 'google' else 'Microsoft'}",
+                    # Il login si apre a parte: questa scheda resta quella autorizzata.
+                    attrs=" target='_blank' rel='noopener'"))
             else:
                 out.append("<p class='warn'>Da configurare una prima volta (poi non serve più).</p>")
-            extra = "" if "client_secret_name" not in app else (
-                "<label>Client secret</label><input type='password' name='client_secret' "
-                "maxlength='512' required>")
-            replace = ("<label><input type='checkbox' name='replace' value='yes'> sostituisci l'app "
-                       "esistente</label>") if configured else ""
+            extra = "" if "client_secret_name" not in app else field(
+                f"provider-{key}-client-secret", "Client secret", "client_secret",
+                kind="password", attrs=" maxlength='512' required")
+            replace = (checkbox_field(
+                f"provider-{key}-replace", f"Sostituisci l'app esistente ({label})", "replace")
+                if configured else "")
             summary = "Sostituisci app" if configured else "Configura app"
             out.append(f"<details {'' if configured else 'open'}><summary>{summary}</summary>" +
                        form("/provider/save",
-                            f"<input type='hidden' name='provider' value='{key}'>"
-                            "<label>ID client / ID applicazione</label><input type='password' "
-                            "name='client_id' maxlength='512' required>" + extra + replace, "Salva app")
+                            f"<input type='hidden' name='provider' value='{e(key)}'>"
+                            + field(f"provider-{key}-client-id", "ID client / ID applicazione",
+                                    "client_id", kind="password", attrs=" maxlength='512' required")
+                            + extra + replace, "Salva app")
                        + "</details></section>")
 
         # PEC
         hosts = "".join(f"<option>{e(h)}</option>" for h, _ in sorted(ALLOWED_ENDPOINTS))
         folders = "".join(f"<option>{e(f)}</option>" for f in sorted(ALLOWED_DRAFTS))
         out.append("<section><h2>PEC (IMAP)</h2>" + form(
-            "/account/pec", "<label>Nome breve (es. pec1)</label><input type='text' name='name' "
-            "maxlength='20' pattern='[a-z0-9_-]{1,20}' required><label>Indirizzo PEC</label>"
-            "<input type='text' name='address' maxlength='254' required>"
-            f"<label>Server</label><select name='host'>{hosts}</select>"
-            f"<label>Cartella bozze</label><select name='drafts_folder'>{folders}</select>"
-            "<label>Password</label><input type='password' name='password' maxlength='512' required>",
+            "/account/pec",
+            field("pec-name", "Nome breve (es. pec1)", "name",
+                  attrs=" maxlength='20' pattern='[a-z0-9_-]{1,20}' required")
+            + field("pec-address", "Indirizzo PEC", "address", attrs=" maxlength='254' required")
+            + select_field("pec-host", "Server", "host", hosts)
+            + select_field("pec-drafts-folder", "Cartella bozze", "drafts_folder", folders)
+            + field("pec-password", "Password", "password", kind="password",
+                    attrs=" maxlength='512' required"),
             "Prova e collega") + "</section>")
 
         # Strumenti
@@ -462,11 +498,13 @@ class SetupApp:
         boxes = []
         for tool in ALL_TOOLS:
             locked = tool not in ceiling
-            boxes.append(f"<label><input type='checkbox' name='tool' value='{tool}'"
-                         f"{' checked' if tool in active else ''}{' disabled' if locked else ''}> "
-                         f"{e(TOOL_LABEL[tool])}{' <small>(bloccato da root)</small>' if locked else ''}</label>")
-        out.append("<section class='tools'><h2>Strumenti attivi per i bot</h2>" + form(
-            "/tools/save", "".join(boxes), "Salva strumenti") +
+            attrs = f"{' checked' if tool in active else ''}{' disabled' if locked else ''}"
+            suffix = " <small>(bloccato da root)</small>" if locked else ""
+            boxes.append(checkbox_field(f"tool-{tool}", TOOL_LABEL[tool], "tool",
+                                        value=tool, cls="", attrs=attrs, suffix=suffix))
+        out.append("<section class='tools'>" + form(
+            "/tools/save", checkbox_fieldset("Strumenti attivi per i bot", "".join(boxes), heading=True),
+            "Salva strumenti") +
             "<p><small>Spegnere create_draft e save_attachment = sola lettura pura. Vale dalla "
             "richiesta successiva.</small></p></section>")
         out.append(form("/refresh", "", "Aggiorna", "secondary") + " "
