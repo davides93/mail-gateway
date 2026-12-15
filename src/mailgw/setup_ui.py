@@ -56,7 +56,7 @@ main{max-width:760px;margin:0 auto;padding:24px 16px 64px}
 h1{font-size:22px;margin:0 0 4px} h2{font-size:17px;margin:0 0 8px} p.sub{color:#6e6e73;margin:0 0 20px}
 section{background:#fff;border-radius:12px;padding:16px 18px;margin:0 0 16px;box-shadow:0 1px 2px #0001}
 label{display:block;font-size:13px;color:#6e6e73;margin:10px 0 3px}
-input[type=text],input[type=password],select{width:100%;box-sizing:border-box;padding:8px;font:inherit;
+input[type=text],input[type=email],input[type=password],select{width:100%;box-sizing:border-box;padding:8px;font:inherit;
 border:1px solid #c7c7cc;border-radius:8px}
 button{font:inherit;padding:8px 14px;border:0;border-radius:8px;background:#0071e3;color:#fff;cursor:pointer;margin-top:12px}
 button.secondary{background:#e8e8ed;color:#1d1d1f} button.danger{background:#d70015}
@@ -382,8 +382,9 @@ class SetupApp:
         for kind, text in flashes:
             out.append(f"<div class='flash {'err' if kind == 'err' else ''}'>{e(text)}</div>")
 
-        def form(action, body, button, cls="", attrs=""):
-            return (f"<form method='post' action='{action}' autocomplete='off'{attrs}>"
+        def form(action, body, button, cls="", attrs="", autocomplete="off"):
+            ac = f" autocomplete='{e(autocomplete)}'" if autocomplete else ""
+            return (f"<form method='post' action='{action}'{ac}{attrs}>"
                     f"<input type='hidden' name='csrf' value='{e(self.csrf)}'>{body}"
                     f"<button class='{cls}'>{e(button)}</button></form>")
 
@@ -424,10 +425,11 @@ class SetupApp:
                                 "<label>Nome breve (es. gmail1)</label><input type='text' name='name' "
                                 "maxlength='20' pattern='[a-z0-9_-]{1,20}' required>"
                                 "<label>Indirizzo (facoltativo: si legge dal login)</label>"
-                                "<input type='text' name='address' maxlength='254'>" + tenant,
+                                "<input type='email' name='address' autocomplete='email' maxlength='254'>" + tenant,
                                 f"Accedi con {'Google' if key == 'google' else 'Microsoft'}",
                                 # Il login si apre a parte: questa scheda resta quella autorizzata.
-                                attrs=" target='_blank' rel='noopener'"))
+                                attrs=" target='_blank' rel='noopener'",
+                                autocomplete="on"))
             else:
                 out.append("<p class='warn'>Da configurare una prima volta (poi non serve più).</p>")
             extra = "" if "client_secret_name" not in app else (
@@ -449,11 +451,12 @@ class SetupApp:
         out.append("<section><h2>PEC (IMAP)</h2>" + form(
             "/account/pec", "<label>Nome breve (es. pec1)</label><input type='text' name='name' "
             "maxlength='20' pattern='[a-z0-9_-]{1,20}' required><label>Indirizzo PEC</label>"
-            "<input type='text' name='address' maxlength='254' required>"
+            "<input type='email' name='address' autocomplete='email' maxlength='254' required>"
             f"<label>Server</label><select name='host'>{hosts}</select>"
             f"<label>Cartella bozze</label><select name='drafts_folder'>{folders}</select>"
-            "<label>Password</label><input type='password' name='password' maxlength='512' required>",
-            "Prova e collega") + "</section>")
+            "<label>Password</label><input type='password' name='password' "
+            "autocomplete='current-password' maxlength='512' required>",
+            "Prova e collega", autocomplete="on") + "</section>")
 
         # Strumenti
         ceiling = config.parse_enabled_tools(raw.get("enabled_tools"))
