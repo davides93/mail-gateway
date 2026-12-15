@@ -18,7 +18,7 @@ cd /
 
 BASE="/Library/Application Support/mailgw"
 PLIST=/Library/LaunchDaemons/it.mailgw.plist
-APP="/Applications/Configura Mail Gateway.app"
+APP="$BASE/Configura Mail Gateway.app"
 CFG="$BASE/etc/config.json"; STATE="$BASE/state"; SECRETS="$BASE/secrets"
 PY="$BASE/python/bin/python3"
 [ -d "$BASE/app" ] && [ -f "$PLIST" ] && [ -f "$CFG" ] && [ ! -L "$CFG" ] && [ -x "$PY" ] \
@@ -71,6 +71,8 @@ cmp -s "$STAGE/deploy/it.mailgw.plist" "$PLIST" \
   || { echo "il plist è cambiato: serve disinstallare e reinstallare" >&2; exit 1; }
 # La mini-app si compila prima di toccare il servizio.
 /usr/bin/osacompile -o "$STAGE/setup.app" "$STAGE/deploy/setup-app.applescript"
+chown -R root:wheel "$STAGE/setup.app"
+chmod -R go-w "$STAGE/setup.app"
 
 # 2. Codice nuovo accanto al vecchio, poi scambio.
 rm -rf "$BASE/app.new" "$BASE/app.prev"
@@ -120,7 +122,9 @@ restart || { echo "il servizio non riparte" >&2; tail -n 20 /var/log/mailgw.log 
 DONE=1
 rm -rf "$BASE/app.prev"
 rm -rf "$APP"
-cp -R "$STAGE/setup.app" "$APP"
-chown -R root:wheel "$APP"
-chmod -R go-w "$APP"
+mv "$STAGE/setup.app" "$APP"
 echo "Aggiornato. Per collegare le caselle apri: $APP"
+LEGACY_APP="/Applications/Configura Mail Gateway.app"
+if [ -e "$LEGACY_APP" ] || [ -L "$LEGACY_APP" ]; then
+  echo "Nota: rimuovi manualmente la vecchia copia in $LEGACY_APP"
+fi
