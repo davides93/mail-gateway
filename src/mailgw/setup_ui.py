@@ -62,8 +62,9 @@ button{font:inherit;padding:8px 14px;border:0;border-radius:8px;background:#0071
 button.secondary{background:#e8e8ed;color:#1d1d1f} button.danger{background:#d70015}
 .ok{color:#1a7f37}.warn{color:#b25e00}.err{color:#d70015}
 .flash{padding:10px 14px;border-radius:8px;margin:0 0 16px;background:#e8f1ff}
-.flash.err{background:#ffe9ec} .row{display:flex;justify-content:space-between;align-items:center;gap:12px;
+.flash.err{background:#ffe9ec} .row{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:12px;
 padding:8px 0;border-top:1px solid #eee} .row:first-of-type{border-top:0} small{color:#6e6e73}
+.row>div{flex:1 1 200px;min-width:0;overflow-wrap:anywhere} .row>form{flex-shrink:0;max-width:100%}
 .tools label{display:flex;gap:8px;align-items:center;color:inherit;font-size:15px;margin:6px 0}
 """
 
