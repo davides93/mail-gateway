@@ -330,12 +330,16 @@ class SetupApp:
 
     @staticmethod
     def _pec_check(item, secrets_dir, probe) -> bool:
+        provider = None
         try:
             provider = config.build_account("probe", {**item, "secret_name": probe}, secrets_dir)
             provider.search(Criteria(folder="inbox"), 1, None)
             return True
         except Exception:
             return False
+        finally:
+            if provider is not None and hasattr(provider, "close"):
+                provider.close()
 
     def remove_account(self, form):
         raw, secrets_dir, accounts_file, state_dir, providers = self.ctx()
