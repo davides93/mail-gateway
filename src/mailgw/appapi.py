@@ -10,7 +10,7 @@ import json
 import logging
 import sys
 import threading
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
 from . import config, consent
@@ -51,6 +51,7 @@ class AppApi:
         self._pollers = threading.BoundedSemaphore(MAX_POLLERS)
         self._admin = threading.Lock()
         self._listener = None
+        self._active_callbacks = 0
         self._last_result = None  # esito dell'ultima operazione sulle caselle
         if accounts is not None:
             accounts.require_identity = True
@@ -145,21 +146,24 @@ class AppApi:
                     "drafts_folders": sorted(ALLOWED_DRAFTS)},
         }
 
-    def _run(self, action) -> dict:
+    def _run(self, action, *, lock: bool = True) -> dict:
         """Esegue un'azione di SetupApp (che parla con messaggi `say`) e ne raccoglie l'esito."""
         app = self._setup()
-        with self._admin:
-            app.flash.clear()
+        with app.collect_messages() as messages:
             try:
-                value = action(app)
+                if lock:
+                    with self._admin:
+                        value = action(app)
+                else:
+                    value = action(app)
             except (ConfigError, OSError, ValueError, KeyError) as exc:
                 log.error("operazione caselle fallita (%s)", type(exc).__name__)
                 app.say("Operazione non riuscita (configurazione non leggibile).", "err")
                 value = None
-            result = {"ok": not any(kind == "err" for kind, _ in app.flash),
-                      "messages": [text for _, text in app.flash]}
-            app.flash.clear()
-        self._last_result = result
+            result = {"ok": not any(kind == "err" for kind, _ in messages),
+                      "messages": [text for _, text in messages]}
+        with self._admin:
+            self._last_result = result
         self.gate.bump()
         return result if value is None else {**result, "auth_url": value}
 
@@ -186,7 +190,16 @@ class AppApi:
 
     def _pec_add(self, args):
         form = _strings(args)
-        result = self._run(lambda app: app.add_pec(form))
+
+        def run(app):
+            with self._admin:
+                prepared = app.prepare_pec(form)
+            if prepared is None or not app.probe_pec(prepared):
+                return
+            with self._admin:
+                app.commit_account(*prepared)
+
+        result = self._run(run, lock=False)
         self.gate.drop_account(form["name"])
         self._record(form["name"], "ACCOUNT_SAVED", result)
         return result
@@ -194,7 +207,17 @@ class AppApi:
     def _account_remove(self, args):
         form = {**_strings(args), "confirm": "yes"}  # la conferma è la firma dell'approvatore
         self.gate.drop_account(form["name"])
-        result = self._run(lambda app: app.remove_account(form))
+
+        def run(app):
+            with self._admin:
+                prepared = app.prepare_remove(form)
+            if prepared is None:
+                return
+            note = app.revoke_account(prepared)
+            with self._admin:
+                app.commit_remove(prepared, note)
+
+        result = self._run(run, lock=False)
         self._record(form["name"], "ACCOUNT_REMOVED", result)
         return result
 
@@ -230,7 +253,8 @@ class AppApi:
             with self._admin:
                 now = app.clock()
                 app.flows = {s: f for s, f in app.flows.items() if now - f.created < FLOW_SECONDS}
-                if not app.flows and (now - started > 1 or server.handled):
+                if (not app.flows and self._active_callbacks == 0
+                        and (now - started > 1 or server.handled)):
                     self._listener = None
                     break
         server.server_close()
@@ -238,16 +262,37 @@ class AppApi:
     def finish_callback(self, query: dict) -> bool:
         """False = richiesta sconosciuta (nessun effetto)."""
         app = self._setup()
-        if query.get("state") not in app.flows:
-            return False
-        flow = app.flows[query["state"]]
-        self.gate.drop_account(flow.name)
-        result = self._run(lambda a: a.finish_oauth(query))
-        self._record(flow.name, "ACCOUNT_SAVED", result)
-        return True
+        with self._admin:
+            flow = app.flows.pop(query.get("state", ""), None)
+            if flow is None:
+                return False
+            self._active_callbacks += 1
+        try:
+            self.gate.drop_account(flow.name)
+
+            def run(a):
+                with self._admin:
+                    prepared = a.prepare_oauth_exchange(flow, query)
+                if prepared is None:
+                    return
+                ready = a.exchange_oauth(prepared)
+                if ready is None:
+                    return
+                with self._admin:
+                    a.commit_account(*ready)
+
+            result = self._run(run, lock=False)
+            self._record(flow.name, "ACCOUNT_SAVED", result)
+            return True
+        finally:
+            with self._admin:
+                if self._listener is not None:
+                    self._listener.handled = True
+                self._active_callbacks -= 1
 
 
-class _Server(HTTPServer):
+class _Server(ThreadingHTTPServer):
+    daemon_threads = True
     handled = False
 
     def handle_error(self, request, client_address):  # il traceback potrebbe citare dati dell'accesso

@@ -219,6 +219,11 @@ class ImapPecProvider:
         _, validity = conn.response("UIDVALIDITY")
         return validity[0].decode("ascii") if validity and validity[0] else "0"
 
+    def probe(self) -> None:
+        """Verifica credenziali e accesso in sola lettura a INBOX senza cercare o scaricare messaggi."""
+        with self._session() as conn:
+            self._examine(conn, "inbox")
+
     @staticmethod
     def _fetch(conn, uid: str, item: str):
         status, data = conn.uid("FETCH", uid, item)
