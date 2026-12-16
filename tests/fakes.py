@@ -132,6 +132,12 @@ class _HttpHandler(BaseHTTPRequestHandler):
         self.server.requests.append((self.command, path, self.path, body))
         raw = self.server.raw
         if self.command == "POST":
+            if self.server.post_status != 201:
+                return self._reply(self.server.post_status, b"{}")
+            if path == "/v1.0/me/messages/AAMk=1/createReply":
+                return self._reply(201, b'{"id":"AAMk=reply"}')
+            if path.startswith("/v1.0/me/messages/") and path.endswith("/createReply"):
+                return self._reply(404, b"{}")
             return self._reply(201, b"{}")
         if path.endswith("/redirect-me"):
             return self._reply(302, b"")
@@ -232,4 +238,5 @@ def fake_http(raw: bytes = b""):
     server.gmail_messages = None
     server.gmail_threads = None
     server.outlook_messages = None
+    server.post_status = 201
     return _serve(server)

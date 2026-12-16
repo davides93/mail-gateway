@@ -89,7 +89,7 @@ Tutto ciò che è scelto da un mittente (oggetto, indirizzi, nomi, data dichiara
 - Input: `account_id`*; `to`* (1-20); `cc` (0-20); `subject`* (≤200); `body_text`* (≤20000 caratteri); `reply_to_message_id`.
 - Destinatari: solo indirizzo semplice ASCII (`utente@dominio.tld`), senza nome visualizzato, virgole o `<>`.
 - `reply_to_message_id` (Gmail e PEC): il servizio ricava `In-Reply-To`, `References` e, se disponibile, il thread. Non copia destinatari né testo.
-- Outlook: `reply_to_message_id` è rifiutato con `INVALID_ARGUMENT` e nessuna bozza viene creata (Graph non imposta `In-Reply-To` senza copiare destinatari e testo).
+- Outlook: con `reply_to_message_id` il servizio esegue una singola chiamata Graph `POST /v1.0/me/messages/{id}/createReply` con `message` (`subject`, `body` `Text`, `toRecipients`, `ccRecipients`) e senza `comment`, mantenendo la bozza nel thread originale senza `PATCH` e sostituendo corpo e destinatari (senza citare il testo originale).
 - Il servizio costruisce il MIME con una libreria. Gmail: `drafts.create`. Outlook: creazione messaggio in Bozze. PEC: `APPEND` con flag `\Draft` nella sola cartella Bozze (nome fissato in configurazione).
 - `draft_id` è un riferimento opaco del servizio (`d_` + casuale), non l'ID del provider: non è persistito e nessun tool lo accetta.
 - Output: `{"draft_id","account_id","to","cc","note":"Bozza non inviata. Controlla destinatari e testo prima di inviarla a mano."}`

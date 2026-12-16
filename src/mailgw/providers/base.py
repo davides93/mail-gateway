@@ -47,6 +47,7 @@ class Draft:
     body: str
     in_reply_to: str = ""
     thread_id: str | None = None
+    reply_to_native_id: str | None = None
 
 
 class Provider(Protocol):

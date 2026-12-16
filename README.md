@@ -6,6 +6,19 @@ Interfaccia: `CONTRACT.md`. Sei tool: `list_accounts`, `search_messages`, `read_
 `list_attachments`, `save_attachment`, `create_draft`. Nessun invio, cancellazione,
 spostamento o flag.
 
+## Avvio rapido (installazione completa)
+
+Sequenza unica dal deploy del demone `_mailgw` fino alla verifica MCP:
+
+1. **Copia verificata degli script di deploy**: prepara `/var/root/mailgw-deploy` e controlla gli hash SHA-256 seguendo [`deploy/README.md` — Prima di qualunque `sudo`](deploy/README.md#prima-di-qualunque-sudo).
+2. **Installazione (o aggiornamento) del servizio `_mailgw`**: esegui `install.sh` (o `upgrade.sh` su un'installazione v2 esistente) come descritto in [`deploy/README.md`](deploy/README.md#prima-installazione).
+3. **Esci e rientra nella sessione macOS**: obbligatorio affinché il tuo utente acquisisca l'appartenenza al gruppo `mailgwclients` per parlare al socket `/var/db/mailgw-run/mailgw.sock`.
+4. **Installazione e firma di `MailGateway.app`**: prepara e installa l'app SwiftUI di approvazione seguendo [`app/README.md` — Un solo utente macOS](app/README.md#un-solo-utente-macos).
+5. **Registrazione delle chiavi dell'app**: apri `MailGateway.app`, copia il comando `register-key.sh` dalla schermata iniziale (o dalla scheda `Chiave`) ed eseguilo in Terminale con `sudo`; l'app si connette automaticamente entro pochi secondi.
+6. **App OAuth e prima casella**: apri `/Applications/Configura Mail Gateway` ([`deploy/README.md` — Collegare le caselle](deploy/README.md#collegare-le-caselle-senza-terminale)) oppure usa la scheda `Caselle` di `MailGateway.app` per configurare il provider (una sola volta) e collegare Gmail, Outlook o PEC.
+7. **Registrazione in OpenMausBot**: configura il server MCP `mailgw_proxy` con i parametri nella sezione [Registrazione in OpenMausBot](#registrazione-in-openmausbot-server-mcp) qui sotto.
+8. **Verifica end-to-end (senza `sudo`)**: controlla che proxy, socket e caselle rispondano con `.venv/bin/python tools/live_check.py`.
+
 ## Test (solo server finti)
 
     UV_CACHE_DIR=.uv-cache uv run --python 3.12 pytest
@@ -52,8 +65,9 @@ Permessi minimi da concedere al consenso (da ricontrollare sulla documentazione 
   riavvio e `_mailgw` non può ricreare la cartella.
 - `size_bytes` e `has_attachments` possono essere `null` nella ricerca (il provider non li dà,
   oppure messaggio PEC oltre 256 KiB, che non viene scaricato per l'anteprima).
-- Outlook: `reply_to_message_id` rifiutato (Graph non imposta In-Reply-To senza copiare
-  destinatari e testo).
+- Outlook: `reply_to_message_id` crea una bozza di risposta nel thread tramite singola chiamata
+  Graph `POST /v1.0/me/messages/{id}/createReply` con `message` (`Text`, senza `comment` né `PATCH`),
+  sostituendo corpo e destinatari senza citare il messaggio originale.
 - Allegati con estensione eseguibile salvati con suffisso `.bloccato`; tutti in quarantena macOS.
 - PEC: in ricerca mittente e oggetto sono quelli della busta; in lettura il contenuto interno
   è usato solo con `X-Trasporto: posta-certificata` e porta anche `envelope_from`.
@@ -73,5 +87,5 @@ App SwiftUI e pacchetto: `app/README.md` (compilati e provati con firma ad hoc, 
 - Consenso OAuth e rinnovo del token da provare dal vivo.
 - Il salvataggio del token di rinnovo ruotato da Microsoft è provato solo con server finti.
 - Nomi delle cartelle Bozze e Inviata della PEC, e ricerca `CHARSET UTF-8`, da confermare.
-- Sintassi di ricerca Gmail e Graph da provare dal vivo.
+- Sintassi di ricerca Gmail e Graph, e sostituzione di `message` in `createReply` su conto personale Microsoft (`consumers`), da provare dal vivo.
 - Il proxy dentro OpenMausBot; l'installazione privilegiata (vedi `deploy/`).

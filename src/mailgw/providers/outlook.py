@@ -14,6 +14,7 @@ ROUTES = (
     ("GET", r"/v1\.0/me/messages/[A-Za-z0-9_%=-]+"),
     ("GET", r"/v1\.0/me/messages/[A-Za-z0-9_%=-]+/\$value"),
     ("POST", r"/v1\.0/me/messages"),  # POST sulla collezione = nuova bozza
+    ("POST", r"/v1\.0/me/messages/[A-Za-z0-9_%=-]+/createReply"),
 )
 
 
@@ -43,7 +44,7 @@ def _address(entry) -> str:
 
 class OutlookProvider:
     kind = "outlook"
-    supports_reply = False  # Graph non permette In-Reply-To senza copiare testo e destinatari
+    supports_reply = True
 
     def __init__(self, address: str, transport: HttpTransport):
         self.address = address
@@ -99,9 +100,14 @@ class OutlookProvider:
         def recipients(values):
             return [{"emailAddress": {"address": a}} for a in values]
 
-        self._http.request("POST", "/v1.0/me/messages", payload={
+        message = {
             "subject": draft.subject,
             "body": {"contentType": "Text", "content": draft.body},
             "toRecipients": recipients(draft.to),
             "ccRecipients": recipients(draft.cc),
-        })
+        }
+        if draft.reply_to_native_id:
+            path = f"/v1.0/me/messages/{quote(draft.reply_to_native_id, safe='=')}/createReply"
+            self._http.request("POST", path, payload={"message": message})
+            return
+        self._http.request("POST", "/v1.0/me/messages", payload=message)
