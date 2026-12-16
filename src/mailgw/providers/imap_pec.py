@@ -2,11 +2,14 @@
 
 Il vincolo è imposto in `_command`, il punto da cui imaplib invia ogni comando.
 """
+import collections
 import contextlib
 import datetime
 import imaplib
 import re
 import ssl
+import threading
+import time
 from typing import Callable
 
 from .. import mime
@@ -66,8 +69,21 @@ class GuardedIMAP4SSL(_CommandGuard, imaplib.IMAP4_SSL):
     pass
 
 
+_SSL_CONTEXT_LOCK = threading.Lock()
+_SSL_CONTEXT: ssl.SSLContext | None = None
+
+
+def _default_ssl_context() -> ssl.SSLContext:
+    global _SSL_CONTEXT
+    if _SSL_CONTEXT is None:
+        with _SSL_CONTEXT_LOCK:
+            if _SSL_CONTEXT is None:
+                _SSL_CONTEXT = ssl.create_default_context()
+    return _SSL_CONTEXT
+
+
 def tls_connect(host: str, port: int) -> imaplib.IMAP4:
-    return GuardedIMAP4SSL(host, port, ssl_context=ssl.create_default_context(), timeout=30)
+    return GuardedIMAP4SSL(host, port, ssl_context=_default_ssl_context(), timeout=30)
 
 
 def _quoted(folder: str) -> str:
@@ -85,7 +101,9 @@ class ImapPecProvider:
     def __init__(self, address: str, host: str, port: int, drafts_folder: str,
                  password: Callable[[], str], sent_folder: str = "Sent",
                  allowed_endpoints=ALLOWED_ENDPOINTS,
-                 connect: Callable[[str, int], imaplib.IMAP4] = tls_connect):
+                 connect: Callable[[str, int], imaplib.IMAP4] = tls_connect,
+                 max_idle: int = 4, idle_ttl: float = 60.0,
+                 clock: Callable[[], float] = time.monotonic):
         if (host, port) not in allowed_endpoints:
             raise ConfigError("host IMAP non in allowlist")
         if drafts_folder not in ALLOWED_DRAFTS or sent_folder not in ALLOWED_SENT:
@@ -95,9 +113,19 @@ class ImapPecProvider:
         self._folders = {"inbox": "INBOX", "sent": sent_folder, "drafts": drafts_folder}
         self._password = password
         self._connect = connect
+        self._max_idle = max_idle
+        self._idle_ttl = idle_ttl
+        self._clock = clock
+        self._idle: collections.deque[tuple[imaplib.IMAP4, float]] = collections.deque()
+        self._pool_lock = threading.Lock()
+        self._closed = False
 
-    @contextlib.contextmanager
-    def _session(self):
+    @staticmethod
+    def _logout(conn: imaplib.IMAP4) -> None:
+        with contextlib.suppress(Exception):
+            conn.logout()  # mai CLOSE: eseguirebbe EXPUNGE
+
+    def _open(self) -> imaplib.IMAP4:
         try:
             conn = self._connect(*self._endpoint)
         except (OSError, imaplib.IMAP4.error):
@@ -110,17 +138,79 @@ class ImapPecProvider:
             password = self._password()
             try:
                 conn.login(self.address, password)
-            except imaplib.IMAP4.abort:
+            except (OSError, imaplib.IMAP4.abort):
                 raise GatewayError("PROVIDER_UNAVAILABLE") from None
             except imaplib.IMAP4.error:
                 raise GatewayError("AUTH_REQUIRED") from None
+            return conn
+        except BaseException:
+            self._logout(conn)
+            raise
+
+    def _checkout(self) -> imaplib.IMAP4:
+        while True:
+            expired: list[imaplib.IMAP4] = []
+            conn = None
+            now = self._clock()
+            with self._pool_lock:
+                while self._idle and now - self._idle[0][1] >= self._idle_ttl:
+                    expired.append(self._idle.popleft()[0])
+                if self._idle:
+                    candidate, last_used = self._idle.pop()
+                    if now - last_used >= self._idle_ttl:
+                        expired.append(candidate)
+                    else:
+                        conn = candidate
+            for old in expired:
+                self._logout(old)
+            if conn is None:
+                return self._open()
+            try:
+                status, _ = conn.capability()
+                if status == "OK":
+                    return conn
+            except (OSError, imaplib.IMAP4.error):
+                pass
+            self._logout(conn)
+
+    def _release(self, conn: imaplib.IMAP4) -> None:
+        discard: list[imaplib.IMAP4] = []
+        now = self._clock()
+        with self._pool_lock:
+            if self._closed or self._max_idle <= 0:
+                discard.append(conn)
+            else:
+                while self._idle and now - self._idle[0][1] >= self._idle_ttl:
+                    discard.append(self._idle.popleft()[0])
+                if len(self._idle) >= self._max_idle:
+                    discard.append(self._idle.popleft()[0])
+                self._idle.append((conn, now))
+        for old in discard:
+            self._logout(old)
+
+    def close(self) -> None:
+        with self._pool_lock:
+            self._closed = True
+            idle = list(self._idle)
+            self._idle.clear()
+        for conn, _ in idle:
+            self._logout(conn)
+
+    @contextlib.contextmanager
+    def _session(self):
+        conn = self._checkout()
+        healthy = False
+        try:
             try:
                 yield conn
             except (OSError, imaplib.IMAP4.error):
                 raise GatewayError("PROVIDER_UNAVAILABLE") from None
+            healthy = True
         finally:
-            with contextlib.suppress(Exception):
-                conn.logout()  # mai CLOSE: eseguirebbe EXPUNGE
+            if healthy:
+                self._release(conn)
+            else:
+                self._logout(conn)
 
     def _examine(self, conn, folder: str) -> str:
         status, _ = conn.select(_quoted(self._folders[folder]), readonly=True)  # EXAMINE
