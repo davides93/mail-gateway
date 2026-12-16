@@ -853,3 +853,181 @@ def test_main_runs_serves_and_exits_on_quit(env, monkeypatch):
     q.close()
     thread.join(timeout=5)
     assert not thread.is_alive()
+
+
+# ------------------------------------------------------------------ accessibilità moduli HTML
+class _FormAuditParser:
+    """Analizza l'HTML reso da SetupApp.page() usando solo html.parser della stdlib."""
+
+    def __init__(self, markup: str):
+        from html.parser import HTMLParser
+
+        self.ids: list[str] = []
+        self.controls: list[dict] = []
+        self.labels: list[dict] = []
+        self.buttons: list[dict] = []
+        self.fieldsets: list[dict] = []
+
+        outer = self
+        form_stack: list[str] = []
+        label_stack: list[dict] = []
+        button_stack: list[dict] = []
+        fieldset_stack: list[dict] = []
+        legend_active = [False]
+
+        class _Parser(HTMLParser):
+            def handle_starttag(self, tag, attrs):
+                attr = dict(attrs)
+                if "id" in attr:
+                    outer.ids.append(attr["id"])
+                if tag == "form":
+                    form_stack.append(attr.get("action", ""))
+                elif tag == "fieldset":
+                    fs = {"action": form_stack[-1] if form_stack else "", "legend": [], "checkboxes": []}
+                    fieldset_stack.append(fs)
+                    outer.fieldsets.append(fs)
+                elif tag == "legend" and fieldset_stack:
+                    legend_active[0] = True
+                elif tag == "label":
+                    lbl = {"for": attr.get("for"), "text": [], "action": form_stack[-1] if form_stack else ""}
+                    label_stack.append(lbl)
+                    outer.labels.append(lbl)
+                elif tag == "button":
+                    btn = {"action": form_stack[-1] if form_stack else "", "text": []}
+                    button_stack.append(btn)
+                    outer.buttons.append(btn)
+                elif tag in ("input", "select"):
+                    kind = attr.get("type", "text") if tag == "input" else "select"
+                    if tag == "input" and kind == "hidden":
+                        return
+                    ctrl = {
+                        "tag": tag,
+                        "type": kind,
+                        "id": attr.get("id"),
+                        "name": attr.get("name"),
+                        "value": attr.get("value"),
+                        "action": form_stack[-1] if form_stack else "",
+                        "wrapped_label": bool(label_stack),
+                        "in_fieldset": bool(fieldset_stack),
+                    }
+                    outer.controls.append(ctrl)
+                    if fieldset_stack and kind == "checkbox":
+                        fieldset_stack[-1]["checkboxes"].append(ctrl)
+
+            def handle_endtag(self, tag):
+                if tag == "form" and form_stack:
+                    form_stack.pop()
+                elif tag == "fieldset" and fieldset_stack:
+                    fieldset_stack.pop()
+                elif tag == "legend":
+                    legend_active[0] = False
+                elif tag == "label" and label_stack:
+                    label_stack.pop()
+                elif tag == "button" and button_stack:
+                    button_stack.pop()
+
+            def handle_data(self, data):
+                if label_stack:
+                    label_stack[-1]["text"].append(data)
+                if button_stack:
+                    button_stack[-1]["text"].append(data)
+                if legend_active[0] and fieldset_stack:
+                    fieldset_stack[-1]["legend"].append(data)
+
+        _Parser().feed(markup)
+        for lbl in self.labels:
+            lbl["text"] = " ".join("".join(lbl["text"]).split())
+        for btn in self.buttons:
+            btn["text"] = " ".join("".join(btn["text"]).split())
+        for fs in self.fieldsets:
+            fs["legend"] = " ".join("".join(fs["legend"]).split())
+
+
+def test_form_controls_have_unique_ids_and_valid_labels(ui):
+    ui.b.login()
+    # Stato iniziale: provider non configurati (<details open>)
+    unconfigured_audit = _FormAuditParser(ui.b.page())
+    assert len(unconfigured_audit.ids) == len(set(unconfigured_audit.ids))
+    unconf_labels = {lbl["for"]: lbl["text"] for lbl in unconfigured_audit.labels}
+    for ctrl in unconfigured_audit.controls:
+        assert ctrl["id"], f"controllo senza id: {ctrl}"
+        assert ctrl["id"] in unconf_labels and unconf_labels[ctrl["id"]], f"label mancante per {ctrl}"
+
+    # Stato configurato: entrambi i provider configurati (<details> chiuso + /account/oauth-start)
+    # e due caselle gestite + una gestita da root
+    configure_google(ui)
+    ui.b.post("/provider/save", {"provider": "microsoft", "client_id": "MS-APP-ID"})
+    write_accounts(ui.root, {"accounts": {
+        "gmail1": {"type": "gmail", "address": "u@gmail.com", "refresh_token_name": "gmail1-refresh"},
+        "outlook1": {"type": "outlook", "address": "u@outlook.com", "refresh_token_name": "outlook1-refresh"},
+    }})
+    ui.raw["accounts"] = {"pec_root": {"type": "pec", "address": "u@pec.it", "host": "mail.postecert.it",
+                                       "port": 993, "drafts_folder": "Bozze", "secret_name": "pec-root"}}
+    ui.cfg.write_text(json.dumps(ui.raw))
+
+    audit = _FormAuditParser(ui.b.page())
+    assert len(audit.ids) == len(set(audit.ids))
+    control_ids = {ctrl["id"] for ctrl in audit.controls}
+    labels_by_for = {}
+    for lbl in audit.labels:
+        assert lbl["for"] and lbl["for"] in control_ids, f"for non valido: {lbl}"
+        assert lbl["text"], f"label vuota: {lbl}"
+        labels_by_for[lbl["for"]] = lbl["text"]
+
+    for ctrl in audit.controls:
+        assert ctrl["id"] in labels_by_for, f"controllo senza label for: {ctrl}"
+
+    expected_ids = {
+        "remove-gmail1-confirm", "remove-outlook1-confirm",
+        "oauth-google-name", "oauth-google-address",
+        "provider-google-client-id", "provider-google-client-secret", "provider-google-replace",
+        "oauth-microsoft-name", "oauth-microsoft-address",
+        "provider-microsoft-client-id", "provider-microsoft-replace",
+        "pec-name", "pec-address", "pec-host", "pec-drafts-folder", "pec-password",
+        *{f"tool-{t}" for t in ALL_TOOLS},
+    }
+    assert expected_ids <= control_ids
+    assert "Gmail (Google)" in labels_by_for["provider-google-replace"]
+    assert "Outlook / Hotmail (Microsoft)" in labels_by_for["provider-microsoft-replace"]
+    assert labels_by_for["provider-google-replace"] != labels_by_for["provider-microsoft-replace"]
+
+
+def test_account_remove_controls_show_escaped_account_names(ui, monkeypatch):
+    write_accounts(ui.root, {"accounts": {
+        "gmail1": {"type": "gmail", "address": "u@gmail.com", "refresh_token_name": "gmail1-refresh"},
+        "outlook1": {"type": "outlook", "address": "u@outlook.com", "refresh_token_name": "outlook1-refresh"},
+    }})
+    ui.raw["accounts"] = {"pec_root": {"type": "pec", "address": "u@pec.it", "host": "mail.postecert.it",
+                                       "port": 993, "drafts_folder": "Bozze", "secret_name": "pec-root"}}
+    ui.cfg.write_text(json.dumps(ui.raw))
+    ui.b.login()
+    audit = _FormAuditParser(ui.b.page())
+
+    remove_labels = {lbl["for"]: lbl["text"] for lbl in audit.labels if lbl["action"] == "/account/remove"}
+    assert remove_labels == {
+        "remove-gmail1-confirm": "Conferma per gmail1",
+        "remove-outlook1-confirm": "Conferma per outlook1",
+    }
+    remove_buttons = [btn["text"] for btn in audit.buttons if btn["action"] == "/account/remove"]
+    assert remove_buttons == ["Scollega gmail1", "Scollega outlook1"]
+
+    # Verifica escaping HTML su nomi con caratteri speciali
+    hostile = "a'\"<script>"
+    monkeypatch.setattr(config, "load_accounts_file", lambda _: {
+        hostile: {"type": "gmail", "address": "a@gmail.com", "refresh_token_name": "a-refresh"}
+    })
+    page = ui.b.page()
+    assert "<script>" not in page
+    assert "Conferma per a&#x27;&quot;&lt;script&gt;" in page
+    assert "Scollega a&#x27;&quot;&lt;script&gt;" in page
+
+
+def test_tools_form_groups_checkboxes_in_fieldset_with_legend(ui):
+    ui.b.login()
+    audit = _FormAuditParser(ui.b.page())
+    tools_fieldsets = [fs for fs in audit.fieldsets if fs["action"] == "/tools/save"]
+    assert len(tools_fieldsets) == 1
+    fs = tools_fieldsets[0]
+    assert fs["legend"] == "Strumenti attivi per i bot"
+    assert [c["value"] for c in fs["checkboxes"]] == list(ALL_TOOLS)
+
