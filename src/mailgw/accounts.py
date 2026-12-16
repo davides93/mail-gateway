@@ -149,12 +149,14 @@ class AccountStore:
             return consent.google_auth_url(client_id, redirect, state, challenge, address)
         return consent.microsoft_auth_url(client_id, redirect, state, challenge, tenant, address)
 
-    def finish_oauth(self, query: dict) -> None:
+    def finish_oauth(self, query: dict) -> bool:
         flow = self.flows.pop(query.get("state", ""), None)
         if flow is None or self.clock() - flow.created >= FLOW_SECONDS:
-            return self.say("Accesso scaduto o non riconosciuto: ricomincia.", "err")
+            self.say("Accesso scaduto o non riconosciuto: ricomincia.", "err")
+            return False
         if "error" in query or not query.get("code"):
-            return self.say("Consenso negato o incompleto.", "err")
+            self.say("Consenso negato o incompleto.", "err")
+            return False
         try:
             raw, secrets_dir, accounts_file, state_dir, providers = self.ctx()
             app = providers[flow.provider]
@@ -170,25 +172,31 @@ class AccountStore:
                     query["code"], flow.verifier, flow.redirect_uri, client_id, client_secret,
                     flow.tenant, **self.microsoft_kwargs)
         except consent.ConsentError as exc:
-            return self.say(str(exc), "err")
+            self.say(str(exc), "err")
+            return False
         except (GatewayError, ConfigError, OSError, KeyError):
-            return self.say("Configurazione non leggibile: il provider è configurato?", "err")
+            self.say("Configurazione non leggibile: il provider è configurato?", "err")
+            return False
         if self.require_identity and not found:
-            return self.say("Il provider non ha confermato l'indirizzo: nulla salvato.", "err")
+            self.say("Il provider non ha confermato l'indirizzo: nulla salvato.", "err")
+            return False
         address = found or flow.address
         if not address:
-            return self.say("Il provider non ha comunicato l'indirizzo: indicalo nel modulo.", "err")
+            self.say("Il provider non ha comunicato l'indirizzo: indicalo nel modulo.", "err")
+            return False
         if flow.address and found and found != flow.address:
-            return self.say(f"Hai fatto il login con {found}, non con {flow.address}: nulla salvato.", "err")
+            self.say(f"Hai fatto il login con {found}, non con {flow.address}: nulla salvato.", "err")
+            return False
         if not validate.ADDRESS.fullmatch(address):
-            return self.say("Indirizzo non valido.", "err")
+            self.say("Indirizzo non valido.", "err")
+            return False
         kind = "gmail" if flow.provider == "google" else "outlook"
         item = {"type": kind, "address": address, "refresh_token_name": f"{flow.name}-refresh"}
         if kind == "outlook":
             item["tenant"] = flow.tenant
-        self.commit_account(flow.name, item, token, secrets_dir, accounts_file, state_dir)
+        return self.commit_account(flow.name, item, token, secrets_dir, accounts_file, state_dir)
 
-    def commit_account(self, name, item, secret_value, secrets_dir, accounts_file, state_dir):
+    def commit_account(self, name, item, secret_value, secrets_dir, accounts_file, state_dir) -> bool:
         with config.secrets_lock(secrets_dir):
             secret_name = item.get("refresh_token_name") or item["secret_name"]
             had_secret = secret_exists(secrets_dir, secret_name)
@@ -212,8 +220,10 @@ class AccountStore:
                         remove_secret(secrets_dir, secret_name)
                 except (OSError, GatewayError):
                     pass
-                return self.say("Salvataggio non riuscito: nulla è stato cambiato.", "err")
+                self.say("Salvataggio non riuscito: nulla è stato cambiato.", "err")
+                return False
         self.say(f"Casella {name} ({item['address']}) collegata. " + self.reload(state_dir))
+        return True
 
     def add_pec(self, form):
         raw, secrets_dir, accounts_file, state_dir, providers = self.ctx()
@@ -235,24 +245,37 @@ class AccountStore:
                 "drafts_folder": drafts, "secret_name": f"{name}-pec"}
         # La password si prova (sola lettura) PRIMA di collegare la casella.
         probe = f"probe-{secrets.token_hex(6)}"
+        err_code = None
         try:
             write_secret(secrets_dir, probe, password)
-            ok = self.pec_check(item, secrets_dir, probe)
-        except (OSError, GatewayError):
-            ok = False
+            result = self.pec_check(item, secrets_dir, probe)
+        except GatewayError as exc:
+            err_code = exc.code
+            result = False
+        except OSError:
+            err_code = "UNKNOWN"
+            result = False
         finally:
             remove_secret(secrets_dir, probe)
-        if not ok:
+        if err_code is None and result is not True:
+            err_code = result if isinstance(result, str) else "UNKNOWN"
+        if err_code is not None:
+            if err_code == "AUTH_REQUIRED":
+                return self.say("PEC: credenziali non valide. Controlla indirizzo e password. Nulla salvato.", "err")
+            if err_code == "PROVIDER_UNAVAILABLE":
+                return self.say("PEC: server IMAP non raggiungibile o connessione TLS fallita. Riprova tra poco. Nulla salvato.", "err")
             return self.say("PEC: login non riuscito o server non raggiungibile. Nulla salvato.", "err")
         self.commit_account(name, item, password, secrets_dir, accounts_file, state_dir)
 
     @staticmethod
-    def _pec_check(item, secrets_dir, probe) -> bool:
+    def _pec_check(item, secrets_dir, probe):
         provider = None
         try:
             provider = config.build_account("probe", {**item, "secret_name": probe}, secrets_dir)
             provider.search(Criteria(folder="inbox"), 1, None)
             return True
+        except GatewayError as exc:
+            return exc.code if exc.code in ("AUTH_REQUIRED", "PROVIDER_UNAVAILABLE") else False
         except Exception:
             return False
         finally:

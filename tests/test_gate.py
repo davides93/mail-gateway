@@ -576,7 +576,7 @@ def test_connect_gmail_with_loopback_callback(w, token_server, caplog):  # noqa:
     assert callback(url, "state=inventato&code=x")[0] == 400
     assert callback(url, f"state={state}&code=x", host="evil.example")[0] == 404
     status, page = callback(url, f"state={state}&code=CODICE-CANARINO")
-    assert status == 200 and REFRESH not in page
+    assert status == 200 and REFRESH not in page and "Casella collegata" in page and "/style.css" in page
     result = channel(w, "app_status")["result"]["last_account_result"]
     assert result["ok"], result
     assert (w.secrets / "g2-refresh").read_text() == REFRESH and w.service.has_account("g2")
@@ -596,7 +596,8 @@ def test_oauth_without_confirmed_identity_saves_nothing(w, token_server):  # noq
     url = admin(w, "app_oauth_start", {"provider": "google", "name": "g3",
                                        "address": "me@gmail.com"})["result"]["auth_url"]
     state = parse_qs(urlsplit(url).query)["state"][0]
-    callback(url, f"state={state}&code=x")
+    status, page = callback(url, f"state={state}&code=x")
+    assert status == 400 and "Collegamento non riuscito" in page and "/style.css" in page
     assert not channel(w, "app_status")["result"]["last_account_result"]["ok"]
     assert not (w.secrets / "g3-refresh").exists()
 

@@ -630,3 +630,104 @@ def test_nothing_secret_reaches_log_stderr_or_env(store, capsys, caplog):
     for secret in (CLIENT_ID, CLIENT_SECRET, REFRESH, "FINTA-PASSWORD", "FINTO-code"):
         assert secret not in blob
     assert dict(os.environ) == before_env
+
+
+def test_pec_probe_distinguishes_auth_required_and_provider_unavailable(store, monkeypatch):
+    class FakeProvider:
+        def __init__(self, code):
+            self.code = code
+
+        def search(self, *a):
+            raise GatewayError(self.code, "PROVIDER-SECRET-DETAIL")
+
+    monkeypatch.setattr(config, "build_account", lambda *a, **k: FakeProvider("AUTH_REQUIRED"))
+    store.app.add_pec(PEC)
+    msg_auth = flash_text(store)
+    assert "credenziali non valide" in msg_auth and "PROVIDER-SECRET-DETAIL" not in msg_auth
+    assert listing(store.root) == []
+
+    monkeypatch.setattr(config, "build_account", lambda *a, **k: FakeProvider("PROVIDER_UNAVAILABLE"))
+    store.app.add_pec(PEC)
+    msg_net = flash_text(store)
+    assert "server IMAP non raggiungibile" in msg_net and "PROVIDER-SECRET-DETAIL" not in msg_net
+    assert listing(store.root) == []
+
+
+def test_appapi_callback_truthful_status_codes_and_stylesheet(env, token_server):
+    import http.client
+    from mailgw import appapi
+
+    root, cfg, _ = env
+    put(root, "google-client-id", CLIENT_ID)
+    put(root, "google-client-secret", CLIENT_SECRET)
+    port = token_server.server_address[1]
+    hosts = frozenset({("127.0.0.1", port)})
+    account_store = accounts_mod.AccountStore(
+        str(cfg), root_check=lambda p: None, reload_service=lambda d: True,
+        google_kwargs=dict(url=f"http://127.0.0.1:{port}/g", hosts=hosts, loopback=True),
+    )
+
+    class DummyHistory:
+        def __init__(self):
+            self.entries = []
+
+        def add(self, *a):
+            self.entries.append(a)
+
+    class DummyGate:
+        def __init__(self):
+            self.history = DummyHistory()
+            self.dropped = []
+
+        def drop_account(self, name):
+            self.dropped.append(name)
+
+        def bump(self):
+            pass
+
+    api = appapi.AppApi(DummyGate(), accounts=account_store)
+
+    def start_flow(name):
+        res = api._oauth_start({"provider": "google", "name": name, "address": "me@gmail.com"})
+        assert res["ok"] and "auth_url" in res
+        return res["auth_url"]
+
+    def get(cb_port, path, host=None):
+        conn = http.client.HTTPConnection("127.0.0.1", cb_port, timeout=5)
+        conn.request("GET", path, headers={"Host": host or f"127.0.0.1:{cb_port}"})
+        resp = conn.getresponse()
+        out = (resp.status, dict(resp.getheaders()), resp.read().decode())
+        conn.close()
+        return out
+
+    def assert_styled_status(text):
+        assert "<!doctype html>" in text and "/style.css" in text and "status-card" in text
+
+    # Failed OAuth (missing verified email in id_token) -> HTTP 400 with failure copy & /style.css
+    token_server.reply = (200, {"refresh_token": REFRESH, "scope": G_SCOPE, "id_token": "x.e30.y"})
+    url_fail = start_flow("g_fail")
+    redirect_fail = urlsplit(parse_qs(urlsplit(url_fail).query)["redirect_uri"][0])
+    state_fail = parse_qs(urlsplit(url_fail).query)["state"][0]
+
+    css_status, css_headers, css_body = get(redirect_fail.port, "/style.css")
+    assert css_status == 200 and "text/css" in css_headers["Content-Type"] and ".status-card" in css_body
+
+    status, headers, body = get(redirect_fail.port, f"/oauth/callback?state={state_fail}&code=x")
+    assert status == 400
+    assert headers["Content-Security-Policy"] == "default-src 'none'; style-src 'self'"
+    assert_styled_status(body)
+    assert "Collegamento non riuscito: torna all&#x27;app per i dettagli." in body
+    assert "Fatto" not in body
+    assert not (root / "secrets" / "g_fail-refresh").exists()
+
+    # Successful OAuth -> HTTP 200 with success copy & /style.css
+    token_server.reply = (200, {"refresh_token": REFRESH, "scope": G_SCOPE, "id_token": id_token("me@gmail.com")})
+    url_ok = start_flow("g_ok")
+    redirect_ok = urlsplit(parse_qs(urlsplit(url_ok).query)["redirect_uri"][0])
+    state_ok = parse_qs(urlsplit(url_ok).query)["state"][0]
+    status, headers, body = get(redirect_ok.port, f"/oauth/callback?state={state_ok}&code=x")
+    assert status == 200
+    assert headers["Content-Security-Policy"] == "default-src 'none'; style-src 'self'"
+    assert_styled_status(body)
+    assert "Casella collegata: torna all&#x27;app." in body
+    assert (root / "secrets" / "g_ok-refresh").read_text() == REFRESH
