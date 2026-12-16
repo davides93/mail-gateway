@@ -695,6 +695,61 @@ def test_page_escapes_hostile_values(ui):
     assert "<script" not in text
 
 
+def test_forms_expose_autocomplete_tokens_and_keep_provider_secrets_off(ui):
+    from html.parser import HTMLParser
+
+    class FormParser(HTMLParser):
+        def __init__(self):
+            super().__init__()
+            self.forms = []
+            self._current = None
+
+        def handle_starttag(self, tag, attrs):
+            attr_map = dict(attrs)
+            if tag == "form":
+                self._current = {"attrs": attr_map, "inputs": []}
+                self.forms.append(self._current)
+            elif tag == "input" and self._current is not None:
+                self._current["inputs"].append(attr_map)
+
+        def handle_endtag(self, tag):
+            if tag == "form":
+                self._current = None
+
+    ui.b.login()
+    configure_google(ui)
+    ui.b.post("/provider/save", {"provider": "microsoft", "client_id": "MS-APP-ID"})
+    parser = FormParser()
+    parser.feed(ui.b.page())
+
+    oauth_forms = [f for f in parser.forms if f["attrs"].get("action") == "/account/oauth-start"]
+    assert len(oauth_forms) == 2
+    for form in oauth_forms:
+        assert form["attrs"].get("autocomplete") != "off"
+        address = next(i for i in form["inputs"] if i.get("name") == "address")
+        assert address.get("type") == "email"
+        assert address.get("autocomplete") == "email"
+        assert "required" not in address
+
+    pec_forms = [f for f in parser.forms if f["attrs"].get("action") == "/account/pec"]
+    assert len(pec_forms) == 1
+    pec = pec_forms[0]
+    assert pec["attrs"].get("autocomplete") != "off"
+    pec_address = next(i for i in pec["inputs"] if i.get("name") == "address")
+    assert pec_address.get("type") == "email"
+    assert pec_address.get("autocomplete") == "email"
+    pec_password = next(i for i in pec["inputs"] if i.get("name") == "password")
+    assert pec_password.get("type") == "password"
+    assert pec_password.get("autocomplete") == "current-password"
+
+    provider_forms = [f for f in parser.forms if f["attrs"].get("action") == "/provider/save"]
+    assert len(provider_forms) == 2
+    for form in provider_forms:
+        assert form["attrs"].get("autocomplete") == "off"
+
+    assert "input[type=email]" in setup_ui.CSS
+
+
 def test_nothing_secret_reaches_log_stderr_or_env(ui, capsys, caplog):
     before_env = dict(os.environ)
     ui.b.login()
