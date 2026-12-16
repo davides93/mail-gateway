@@ -773,3 +773,32 @@ def test_main_runs_serves_and_exits_on_quit(env, monkeypatch):
     q.close()
     thread.join(timeout=5)
     assert not thread.is_alive()
+
+
+def test_first_run_onboarding_banner_provider_hints_and_visible_client_id(ui):
+    ui.b.login()
+    text = ui.b.page()
+    # First-run progress banner shown when no accounts exist
+    assert "Primo avvio: collega la tua prima casella" in text
+    assert "1. Configura l'app del provider (una sola volta)" in text
+    assert "2. Accedi per collegare la casella" in text
+    # Inline provider setup checklists shown before form submission
+    assert "App desktop" in text and "In production" in text
+    assert "client pubblico" in text and "http&#58;//localhost/oauth/callback" in text
+    assert "Mail.ReadWrite" in text and "Mail.Send" in text
+    # client_id is visible plain text with spellcheck disabled; secrets remain masked
+    assert re.search(r"<input type='text' name='client_id'[^>]*spellcheck='false'", text)
+    assert not re.search(r"<input type='password' name='client_id'", text)
+    assert re.search(r"<input type='password' name='client_secret'", text)
+    assert re.search(r"<input type='password' name='password'", text)
+    # After configuring a provider, step 2 becomes active while still on first run
+    configure_google(ui)
+    step2 = ui.b.page()
+    assert "Primo avvio: collega la tua prima casella" in step2
+    assert "<div class='step'><span class='badge active'>2</span>" in step2
+    # After connecting an account, first-run banner is replaced by Caselle collegate
+    finish(ui, start(ui))
+    connected = ui.b.page()
+    assert "Caselle collegate" in connected
+    assert "Primo avvio: collega la tua prima casella" not in connected
+

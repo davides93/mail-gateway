@@ -52,19 +52,30 @@ _SECRET_VALUE = re.compile(r"[\x21-\x7e]{1,%d}" % MAX_FIELD)
 
 CSS = """
 body{font:15px/1.45 -apple-system,system-ui,sans-serif;margin:0;background:#f5f5f7;color:#1d1d1f}
-main{max-width:760px;margin:0 auto;padding:24px 16px 64px}
-h1{font-size:22px;margin:0 0 4px} h2{font-size:17px;margin:0 0 8px} p.sub{color:#6e6e73;margin:0 0 20px}
-section{background:#fff;border-radius:12px;padding:16px 18px;margin:0 0 16px;box-shadow:0 1px 2px #0001}
-label{display:block;font-size:13px;color:#6e6e73;margin:10px 0 3px}
-input[type=text],input[type=password],select{width:100%;box-sizing:border-box;padding:8px;font:inherit;
-border:1px solid #c7c7cc;border-radius:8px}
-button{font:inherit;padding:8px 14px;border:0;border-radius:8px;background:#0071e3;color:#fff;cursor:pointer;margin-top:12px}
+main{max-width:740px;margin:0 auto;padding:28px 16px 64px}
+h1{font-size:22px;margin:0 0 4px} h2{font-size:17px;margin:0 0 8px} p.sub{color:#6e6e73;font-size:14px;margin:0 0 20px}
+section{background:#fff;border:1px solid #e5e5ea;border-radius:12px;padding:18px 20px;margin:0 0 18px;box-shadow:0 1px 2px #0001}
+label{display:block;font-size:13px;color:#6e6e73;margin:10px 0 4px}
+input[type=text],input[type=password],select{width:100%;box-sizing:border-box;padding:8px 10px;font:inherit;
+border:1px solid #c7c7cc;border-radius:8px;background:#fff;color:#1d1d1f}
+button{font:inherit;padding:8px 14px;border:0;border-radius:8px;background:#006ee6;color:#fff;cursor:pointer;margin-top:12px}
 button.secondary{background:#e8e8ed;color:#1d1d1f} button.danger{background:#d70015}
-.ok{color:#1a7f37}.warn{color:#b25e00}.err{color:#d70015}
+.ok{color:#1a7f37}.warn{color:#b45309}.err{color:#d70015}
 .flash{padding:10px 14px;border-radius:8px;margin:0 0 16px;background:#e8f1ff}
 .flash.err{background:#ffe9ec} .row{display:flex;justify-content:space-between;align-items:center;gap:12px;
 padding:8px 0;border-top:1px solid #eee} .row:first-of-type{border-top:0} small{color:#6e6e73}
 .tools label{display:flex;gap:8px;align-items:center;color:inherit;font-size:15px;margin:6px 0}
+.steps{display:flex;flex-wrap:wrap;gap:12px 24px;margin:12px 0 10px}
+.step{display:flex;align-items:center;gap:8px;font-size:13.5px;font-weight:500;color:#1d1d1f}
+.step.muted{font-weight:400;color:#6e6e73}
+.badge{display:inline-flex;align-items:center;justify-content:center;width:24px;height:24px;border-radius:999px;
+font-size:12px;font-weight:600;flex-shrink:0;background:#e5e5ea;color:#48484a}
+.badge.active{background:#006ee6;color:#fff}
+.hint{background:#f0f7ff;border-left:4px solid #006ee6;border-radius:8px;padding:10px 14px;margin:10px 0 12px;
+color:#1e3a5f;font-size:13px}
+.hint ul{margin:0;padding-left:18px}.hint li{margin:3px 0}
+details summary{cursor:pointer;font-size:13.5px;font-weight:500;color:#1d1d1f;margin:8px 0 6px}
+code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12.5px}
 """
 
 
@@ -389,25 +400,61 @@ class SetupApp:
 
         # Caselle
         accounts = config.load_accounts_file(accounts_file)
-        out.append("<section><h2>Caselle collegate</h2>")
         if not accounts and not raw.get("accounts"):
-            out.append("<p><small>Nessuna casella: aggiungine una qui sotto.</small></p>")
-        for name, item in sorted({**raw.get("accounts", {}), **accounts}.items()):
-            managed = name in accounts
-            sname = item.get("refresh_token_name") or item.get("secret_name") or ""
-            ok = secret_exists(secrets_dir, sname) if managed else True
-            state = "<span class='ok'>collegata</span>" if ok else "<span class='warn'>token mancante</span>"
-            label = {"gmail": "Gmail", "outlook": "Outlook", "pec": "PEC"}.get(item.get("type"), "?")
-            row = (f"<div class='row'><div><b>{e(name)}</b> · {e(label)} · {e(str(item.get('address', '')))}"
-                   f"<br>{state if managed else '<small>gestita da root (config.json)</small>'}</div>")
-            if managed:
-                row += form("/account/remove", f"<input type='hidden' name='name' value='{e(name)}'>"
-                            "<label><input type='checkbox' name='confirm' value='yes'> conferma</label>",
-                            "Scollega", "secondary danger")
-            out.append(row + "</div>")
-        out.append("</section>")
+            any_provider = any(secret_exists(secrets_dir, app["client_id_name"]) for app in providers.values())
+            s1_cls = " muted" if any_provider else ""
+            b1_cls = "" if any_provider else " active"
+            s2_cls = "" if any_provider else " muted"
+            b2_cls = " active" if any_provider else ""
+            out.append(
+                "<section><h2>Primo avvio: collega la tua prima casella</h2>"
+                "<div class='steps'>"
+                f"<div class='step{s1_cls}'><span class='badge{b1_cls}'>1</span>"
+                "<span>1. Configura l'app del provider (una sola volta)</span></div>"
+                f"<div class='step{s2_cls}'><span class='badge{b2_cls}'>2</span>"
+                "<span>2. Accedi per collegare la casella</span></div>"
+                "</div>"
+                "<p><small>Nessuna casella collegata. Inizia da Gmail, Outlook o PEC qui sotto.</small></p>"
+                "</section>"
+            )
+        else:
+            out.append("<section><h2>Caselle collegate</h2>")
+            for name, item in sorted({**raw.get("accounts", {}), **accounts}.items()):
+                managed = name in accounts
+                sname = item.get("refresh_token_name") or item.get("secret_name") or ""
+                ok = secret_exists(secrets_dir, sname) if managed else True
+                state = "<span class='ok'>collegata</span>" if ok else "<span class='warn'>token mancante</span>"
+                label = {"gmail": "Gmail", "outlook": "Outlook", "pec": "PEC"}.get(item.get("type"), "?")
+                row = (f"<div class='row'><div><b>{e(name)}</b> · {e(label)} · {e(str(item.get('address', '')))}"
+                       f"<br>{state if managed else '<small>gestita da root (config.json)</small>'}</div>")
+                if managed:
+                    row += form("/account/remove", f"<input type='hidden' name='name' value='{e(name)}'>"
+                                "<label><input type='checkbox' name='confirm' value='yes'> conferma</label>",
+                                "Scollega", "secondary danger")
+                out.append(row + "</div>")
+            out.append("</section>")
 
         # App provider + nuova casella OAuth
+        provider_hints = {
+            "google": (
+                "<div class='hint'><ul>"
+                "<li>Tipo client OAuth: App desktop (con Gmail API attiva)</li>"
+                "<li>Stato pubblicazione: In production (in Test i token scadono dopo 7 giorni)</li>"
+                "<li>Permessi richiesti al login: sola lettura e creazione bozze (nessun invio)</li>"
+                "</ul></div>"
+            ),
+            "microsoft": (
+                "<div class='hint'><ul>"
+                "<li>Solo conti Microsoft personali: client pubblico con redirect "
+                "<code>http&#58;//localhost/oauth/callback</code></li>"
+                "<li>Permessi: <code>Mail.ReadWrite</code> e <code>offline_access</code> (senza <code>Mail.Send</code>)</li>"
+                "</ul></div>"
+            ),
+        }
+        provider_placeholders = {
+            "google": "1234567890-abc.apps.googleusercontent.com",
+            "microsoft": "00000000-0000-0000-0000-000000000000",
+        }
         for key, label in PROVIDER_LABEL.items():
             if key not in providers:
                 continue
@@ -436,11 +483,14 @@ class SetupApp:
             replace = ("<label><input type='checkbox' name='replace' value='yes'> sostituisci l'app "
                        "esistente</label>") if configured else ""
             summary = "Sostituisci app" if configured else "Configura app"
-            out.append(f"<details {'' if configured else 'open'}><summary>{summary}</summary>" +
+            hint = "" if configured else provider_hints.get(key, "")
+            placeholder = e(provider_placeholders.get(key, ""))
+            out.append(f"<details {'' if configured else 'open'}><summary>{summary}</summary>" + hint +
                        form("/provider/save",
                             f"<input type='hidden' name='provider' value='{key}'>"
-                            "<label>ID client / ID applicazione</label><input type='password' "
-                            "name='client_id' maxlength='512' required>" + extra + replace, "Salva app")
+                            "<label>ID client / ID applicazione</label><input type='text' "
+                            f"name='client_id' maxlength='512' spellcheck='false' placeholder='{placeholder}' required>"
+                            + extra + replace, "Salva app")
                        + "</details></section>")
 
         # PEC
