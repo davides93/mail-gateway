@@ -71,26 +71,35 @@ def secrets_lock(directory: str):
         os.close(fd)
 
 
-def write_secret(directory: str, name: str, value: str) -> None:
-    """File 0400 del servizio, scrittura atomica (temporaneo + rename). Il valore non va mai in log."""
-    validate.account_id(name)
-    tmp = os.path.join(directory, f".tmp-{_random.token_hex(8)}")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o400)
+def write_atomic(path: str, data: bytes, *, mode: int = 0o600) -> None:
+    """Scrittura atomica su file (temporaneo esclusivo nella stessa cartella + fsync + replace)."""
+    tmp = os.path.join(os.path.dirname(path), f".tmp-{_random.token_hex(8)}")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, mode)
     try:
         with os.fdopen(fd, "wb") as handle:
-            handle.write(value.encode("utf-8"))
+            handle.write(data)
             handle.flush()
             os.fsync(handle.fileno())
-        final = os.path.join(directory, name)
-        if os.path.isdir(final) or os.path.islink(final):
+        if os.path.isdir(path) or os.path.islink(path):
             raise OSError("destinazione non valida")
-        os.replace(tmp, final)
+        os.replace(tmp, path)
     except BaseException:
         try:
             os.unlink(tmp)
         except FileNotFoundError:
             pass
         raise
+
+
+def write_secret(directory: str, name: str, value: str) -> None:
+    """File 0400 del servizio, scrittura atomica (temporaneo + rename). Il valore non va mai in log."""
+    validate.account_id(name)
+    write_atomic(os.path.join(directory, name), value.encode("utf-8"), mode=0o400)
+
+
+def write_json_atomic(path: str, data) -> None:
+    payload = (json.dumps(data, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    write_atomic(path, payload, mode=0o600)
 
 
 def require_root_owned(path: str) -> None:
