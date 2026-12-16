@@ -217,6 +217,27 @@ def test_http_drafts_never_send(world, account):
 
 
 @pytest.mark.macos
+def test_outlook_reply_draft_uses_single_create_reply(world):
+    message_id = first_message(world, "outlook")
+    failed, done = world.proxy.tool(
+        "create_draft", account_id="outlook", to=["a@example.test"], cc=["b@example.test"],
+        subject="Re: Oggetto", body_text="Risposta", reply_to_message_id=message_id)
+    assert not failed and done["draft_id"].startswith("d_"), done
+    posts = [(method, path, body) for method, path, _, body in world.outlook.requests
+             if method == "POST"]
+    assert len(posts) == 1
+    assert posts[0][1] == "/v1.0/me/messages/AAMk=1/createReply"
+    payload = json.loads(posts[0][2])
+    assert set(payload) == {"message"} and "comment" not in payload
+    assert payload["message"] == {
+        "subject": "Re: Oggetto",
+        "body": {"contentType": "Text", "content": "Risposta"},
+        "toRecipients": [{"emailAddress": {"address": "a@example.test"}}],
+        "ccRecipients": [{"emailAddress": {"address": "b@example.test"}}],
+    }
+
+
+@pytest.mark.macos
 @pytest.mark.parametrize("change", [
     {"subject": "x\r\nBcc: spia@example.test"},
     {"subject": "x y"},
