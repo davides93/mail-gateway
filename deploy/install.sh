@@ -27,7 +27,7 @@ CLIENT_USER=$(id -un "$CLIENT_UID")
 BASE="/Library/Application Support/mailgw"
 RUN=/var/db/mailgw-run
 PLIST=/Library/LaunchDaemons/it.mailgw.plist
-APP="/Applications/Configura Mail Gateway.app"
+APP="$BASE/Configura Mail Gateway.app"
 # Prima installazione soltanto: nessuna sovrascrittura silenziosa.
 LOG=/var/log/mailgw.log
 for p in "$BASE" "$PLIST" "$RUN" "$APP"; do
@@ -141,10 +141,11 @@ launchctl bootstrap system "$PLIST"
 for _ in 1 2 3 4 5 6 7 8 9 10; do [ -S "$RUN/mailgw.sock" ] && break; sleep 1; done
 [ -S "$RUN/mailgw.sock" ] || { echo "il servizio non parte" >&2; tail -n 20 "$LOG" >&2; exit 1; }
 # 6. App «Configura Mail Gateway», di root (dal sorgente verificato).
+/usr/bin/osacompile -o "$STAGE/setup.app" "$STAGE/deploy/setup-app.applescript"
+chown -R root:wheel "$STAGE/setup.app"
+chmod -R go-w "$STAGE/setup.app"
 MADE_APP=1
-/usr/bin/osacompile -o "$APP" "$STAGE/deploy/setup-app.applescript"
-chown -R root:wheel "$APP"
-chmod -R go-w "$APP"
+mv "$STAGE/setup.app" "$APP"
 DONE=1
 
 echo "Caselle e app OAuth: apri $APP."

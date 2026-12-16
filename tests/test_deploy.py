@@ -114,7 +114,7 @@ def _fake_v2(box: Path, healthy: bool):
         ("export PATH=", f"export PATH={stubs}:"),
         ('BASE="/Library/Application Support/mailgw"', f'BASE="{base}"'),
         ("PLIST=/Library/LaunchDaemons/it.mailgw.plist", f"PLIST={box}/it.mailgw.plist"),
-        ('APP="/Applications/Configura Mail Gateway.app"', f'APP="{box}/Configura.app"'),
+        ('APP="$BASE/Configura Mail Gateway.app"', f'APP="{box}/Configura.app"'),
         ("/var/root/mailgw-stage", f"{box}/stage"),
         ("/var/log/mailgw.log", f"{box}/log"),
         ("from mailgw import config\nconfig.load", "from mailgw import config\nconfig.require_root_owned = lambda p: None\nconfig.load"),
@@ -183,3 +183,16 @@ def test_register_key_wrapper_finds_the_installed_module(tmp_path):
     assert run.returncode == 2 and run.stderr.startswith("uso: register-key.sh"), run.stderr
     for installer in ("install.sh", "upgrade.sh"):
         assert "/register-key.sh" in (DEPLOY / installer).read_text()
+
+
+@pytest.mark.parametrize("script", ["install.sh", "upgrade.sh"])
+def test_installers_place_setup_app_inside_root_owned_base(script):
+    text = (DEPLOY / script).read_text()
+    assert 'APP="$BASE/Configura Mail Gateway.app"' in text
+    assert not re.search(r'^\s*APP="/Applications/', text, re.MULTILINE)
+    assert not re.search(r'(?:osacompile|cp|mv|install)\b[^\n]*/Applications/[^\n]*\.app', text)
+    assert 'osacompile -o "$STAGE/setup.app"' in text
+    assert 'chown -R root:wheel "$STAGE/setup.app"' in text
+    assert 'chmod -R go-w "$STAGE/setup.app"' in text
+    assert 'mv "$STAGE/setup.app" "$APP"' in text
+
