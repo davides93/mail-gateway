@@ -38,6 +38,15 @@ private struct RequestsTab: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             let pending = model.state?.pending ?? []
+            let approved = model.state?.approved ?? []
+            let expired = model.state?.expired ?? []
+            if pending.isEmpty && approved.isEmpty && expired.isEmpty {
+                verbatim("Nessuna richiesta in attesa. Quando un bot chiede un'operazione in modalità «Chiedi», "
+                    + "la richiesta comparirà qui per l'approvazione con Touch ID. Usa «Caselle» per collegare "
+                    + "gli account e «Strumenti» per scegliere le operazioni consentite.")
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             if pending.count > 1 {
                 Picker("In attesa", selection: $model.selected) {
                     ForEach(pending) { item in
@@ -145,6 +154,14 @@ private struct ToolsTab: View {
     }
 }
 
+private func oauthProvider(for type: String?) -> String? {
+    switch type {
+    case "gmail": return "google"
+    case "outlook": return "microsoft"
+    default: return nil
+    }
+}
+
 private struct AccountsTab: View {
     @ObservedObject var model: Model
     @State private var removing: String?
@@ -169,6 +186,14 @@ private struct AccountsTab: View {
                             .joined(separator: " · ")).textSelection(.enabled)
                         Spacer()
                         if account["managed"] == "yes" {
+                            if account["status"] == "needs_reauth",
+                               let provider = oauthProvider(for: account["type"]),
+                               let name = account["name"], !name.isEmpty,
+                               let address = account["address"], !address.isEmpty {
+                                Button("Ricollega (Touch ID)") {
+                                    model.connect(provider, name: name, address: address)
+                                }.disabled(model.busy)
+                            }
                             Button("Scollega") { removing = account["name"] }.disabled(model.busy)
                         }
                     }
@@ -197,6 +222,18 @@ private struct AccountsTab: View {
                 verbatim("Google").tag("google")
                 verbatim("Microsoft").tag("microsoft")
             }.pickerStyle(.segmented)
+            if provider == "google" {
+                verbatim("Requisiti app Google: client OAuth «App desktop» con Gmail API e stato "
+                    + "«In production» (in Test i token scadono dopo 7 giorni).")
+                    .font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else {
+                verbatim("Requisiti app Microsoft: solo conti personali, client pubblico, redirect "
+                    + "http://localhost/oauth/callback, permessi Mail.ReadWrite e offline_access "
+                    + "(senza Mail.Send).")
+                    .font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             if current?.configured == true { verbatim("App già configurata.").font(.caption) }
             TextField("Client ID dell'app", text: $clientID)
             if current?.needsSecret == true { SecureField("Client secret", text: $clientSecret) }

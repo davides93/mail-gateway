@@ -17,9 +17,12 @@ APP = Path(__file__).resolve().parent.parent / "app"
 PARAMS = {"BUNDLE_ID": "example.mailgw.app", "ACCESS_GROUP": "example.mailgw.approver",
           "TEAM_ID": "AAAAAAAAAA", "SIGN_ID": "-"}
 
-pytestmark = pytest.mark.skipif(
-    not shutil.which("xcrun") or subprocess.run(["xcrun", "-f", "swiftc"], capture_output=True).returncode,
-    reason="serve swiftc")
+pytestmark = [
+    pytest.mark.macos,
+    pytest.mark.skipif(
+        not shutil.which("xcrun") or subprocess.run(["xcrun", "-f", "swiftc"], capture_output=True).returncode,
+        reason="serve swiftc"),
+]
 
 
 @pytest.fixture(scope="module")

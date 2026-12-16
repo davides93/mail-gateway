@@ -16,6 +16,13 @@ app e pacchetto con firma ad hoc (`SIGN_ID=-`).
 ## Release
 La versione è `CFBundleShortVersionString` in `app/Info.plist` (visibile in alto nell'app). Per rilasciare:
 aggiorna il numero, registra il commit, crea il tag `app-vX.Y.Z` e invialo: `.github/workflows/release.yml`
-esegue i test, costruisce l'app **non firmata** e pubblica zip, sorgenti, `IMPRONTE.txt` e `SHA256SUMS`.
+esegue i test, costruisce l'app **non firmata**, genera le attestazioni di provenienza GitHub per entrambi
+gli archivi e pubblica zip, sorgenti, `IMPRONTE.txt` e `SHA256SUMS`.
 La firma resta sul Mac. L'`impronta-app` della release è quella da passare a `one-user.sh prepara`.
-Solo su repository privato.
+
+Prima di firmare in locale o eseguire `one-user.sh prepara`, verifica le attestazioni degli archivi scaricati
+(richiede GitHub CLI `gh` con supporto `attestation`):
+
+    gh attestation verify MailGateway-X.Y.Z-non-firmata.zip --repo davides93/mail-gateway
+    gh attestation verify mail-gateway-X.Y.Z-sorgenti.tar.gz --repo davides93/mail-gateway
+    sha256sum -c SHA256SUMS

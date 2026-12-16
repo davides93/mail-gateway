@@ -9,7 +9,7 @@ da **`MailGateway.app`**.
 Mai `sudo` su un file dentro il progetto: si copia in un'area di root e si verifica lì.
 
     sudo install -d -o root -g wheel -m 0700 /var/root/mailgw-deploy
-    sudo install -o root -g wheel -m 0700 deploy/install.sh deploy/upgrade.sh deploy/uninstall.sh deploy/set-tools.sh deploy/one-user.sh /var/root/mailgw-deploy/
+    sudo install -o root -g wheel -m 0700 deploy/install.sh deploy/upgrade.sh deploy/manifest.sh deploy/uninstall.sh deploy/set-tools.sh deploy/one-user.sh /var/root/mailgw-deploy/
     sudo sh -c 'shasum -a 256 /var/root/mailgw-deploy/*.sh'   # devono coincidere con la review
 
 Le impronte da annotare alla review (non dal progetto non verificato):
@@ -70,7 +70,7 @@ Salva il servizio attuale in `/var/root/mailgw-backup` ed esegue `upgrade.sh --e
   `gmail1-secret` in `google-client-id` / `google-client-secret`;
 - migra eventuali strumenti spenti da `state/settings.json` in `state/modes.json` prima di
   rimuovere `settings.json`;
-- rimuove la vecchia `/Applications/Configura Mail Gateway.app`;
+- rimuove eventuali copie residue della vecchia `Configura Mail Gateway.app`;
 - riavvia il servizio e ripristina automaticamente codice e configurazione precedenti se non parte.
 
 Per tornare al salvataggio precedente: `sudo /var/root/mailgw-deploy/one-user.sh ripristina`.

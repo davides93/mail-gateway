@@ -7,7 +7,7 @@ import json
 import os
 import sys
 
-from . import accounts, config
+from . import config
 from .errors import ConfigError
 from .gate import DEFAULT_MODES, MODES, MODES_NAME, OFF
 from .service import ALL_TOOLS, parse_enabled_tools
@@ -56,7 +56,7 @@ def migrate_settings(state_dir: str) -> bool:
             merged = {**DEFAULT_MODES, **raw_modes["modes"]}
         for tool in disabled:
             merged[tool] = OFF
-        accounts.write_json_atomic(modes_path, {"modes": merged})
+        config.write_json_atomic(modes_path, {"modes": merged})
     os.unlink(settings_path)
     return True
 

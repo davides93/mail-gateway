@@ -202,6 +202,7 @@ def test_pec_inner_message():
     assert forged.body_source == "message" and forged.sender == "busta@pec.example.test"
 
 
+@pytest.mark.macos
 def test_peer_uid_is_real():
     left, right = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
     with left, right:
@@ -232,6 +233,7 @@ def test_safe_name(name, expected):
     assert safe_name(name) == expected
 
 
+@pytest.mark.macos
 def test_attachment_store_limits(tmp_path):
     root = tmp_path / "task"
     root.mkdir(mode=0o700)
@@ -251,3 +253,265 @@ def test_malformed_mail_does_not_crash():
     parsed = mime.parse(b"Subject: =?bogus?q?x\r\nFrom: <<<\r\nContent-Type: text/html; "
                         b"charset=inesistente\r\n\r\n<head><p>x<body><script>no</p>")
     assert "no" not in parsed.body
+
+
+def test_tls_connect_caches_ssl_context(monkeypatch):
+    import ssl
+    import threading
+    from mailgw.providers import imap_pec
+
+    created = []
+    passed_contexts = []
+
+    def fake_create_default_context():
+        ctx = object()
+        created.append(ctx)
+        return ctx
+
+    class DummyIMAP4SSL:
+        def __init__(self, host, port, ssl_context=None, timeout=None):
+            passed_contexts.append(ssl_context)
+
+    monkeypatch.setattr(imap_pec, "_SSL_CONTEXT", None)
+    monkeypatch.setattr(ssl, "create_default_context", fake_create_default_context)
+    monkeypatch.setattr(imap_pec, "GuardedIMAP4SSL", DummyIMAP4SSL)
+
+    barrier = threading.Barrier(8)
+
+    def worker():
+        barrier.wait()
+        imap_pec.tls_connect("mail.postecert.it", 993)
+
+    threads = [threading.Thread(target=worker) for _ in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert len(created) == 1
+    assert len(passed_contexts) == 8
+    assert all(ctx is created[0] for ctx in passed_contexts)
+
+
+def test_imap_pool_reuses_connection_and_closes():
+    from mailgw.providers.base import Draft
+
+    fake = fake_imap(hostile_email("http://127.0.0.1:9"))
+    connects = 0
+    secret_reads = 0
+
+    def connect(host, port):
+        nonlocal connects
+        connects += 1
+        return GuardedIMAP4(host, port, timeout=5)
+
+    def password():
+        nonlocal secret_reads
+        secret_reads += 1
+        return "pw"
+
+    endpoint = ("127.0.0.1", fake.server_address[1])
+    provider = ImapPecProvider("io@pec.example.test", *endpoint, "Bozze", password,
+                               allowed_endpoints=frozenset({endpoint}), connect=connect)
+    try:
+        summaries, _ = provider.search(Criteria(folder="inbox"), 10, None)
+        nid = summaries[0].native_id
+        provider.fetch(nid)
+        provider.fetch(nid)
+        provider.create_draft(Draft(to=["a@example.test"], cc=[], subject="s", body="b"))
+        assert connects == 1
+        assert secret_reads == 1
+        assert sum(1 for c in fake.commands if c == "LOGOUT") == 0
+        assert sum(1 for c in fake.commands if c.startswith("LOGIN ")) == 1
+
+        # _CommandGuard still blocks forbidden commands on a pooled connection
+        with provider._session() as conn:
+            sent = list(fake.commands)
+            with pytest.raises((GatewayError, imaplib.IMAP4.error)):
+                conn.store("1", "+FLAGS", "\\Deleted")
+            assert fake.commands == sent
+
+        provider.close()
+        assert sum(1 for c in fake.commands if c == "LOGOUT") == 1
+        assert not any(c.startswith("CLOSE") for c in fake.commands)
+    finally:
+        provider.close()
+        fake.shutdown()
+        fake.server_close()
+
+
+def test_imap_pool_ttl_expiry_and_max_idle():
+    fake = fake_imap(hostile_email("http://127.0.0.1:9"))
+    now = [0.0]
+    connects = 0
+
+    def connect(host, port):
+        nonlocal connects
+        connects += 1
+        return GuardedIMAP4(host, port, timeout=5)
+
+    endpoint = ("127.0.0.1", fake.server_address[1])
+    provider = ImapPecProvider("io@pec.example.test", *endpoint, "Bozze", lambda: "pw",
+                               allowed_endpoints=frozenset({endpoint}), connect=connect,
+                               max_idle=1, idle_ttl=60.0, clock=lambda: now[0])
+    try:
+        provider.search(Criteria(folder="inbox"), 10, None)
+        assert connects == 1
+        now[0] = 60.0
+        provider.search(Criteria(folder="inbox"), 10, None)
+        assert connects == 2
+        assert sum(1 for c in fake.commands if c == "LOGOUT") == 1
+
+        # Two simultaneous sessions returning to max_idle=1 must log out the excess one
+        with provider._session():
+            with provider._session():
+                assert connects == 3
+        assert len(provider._idle) == 1
+        assert sum(1 for c in fake.commands if c == "LOGOUT") == 2
+    finally:
+        provider.close()
+        fake.shutdown()
+        fake.server_close()
+
+
+def test_imap_pool_stale_socket_reconnects_before_append():
+    from mailgw.providers.base import Draft
+
+    fake = fake_imap(hostile_email("http://127.0.0.1:9"))
+    created = []
+
+    def connect(host, port):
+        conn = GuardedIMAP4(host, port, timeout=5)
+        created.append(conn)
+        return conn
+
+    endpoint = ("127.0.0.1", fake.server_address[1])
+    provider = ImapPecProvider("io@pec.example.test", *endpoint, "Bozze", lambda: "pw",
+                               allowed_endpoints=frozenset({endpoint}), connect=connect)
+    try:
+        provider.search(Criteria(folder="inbox"), 10, None)
+        assert len(created) == 1
+        # Simulate remote/network drop of the idle socket before create_draft
+        created[0].sock.shutdown(socket.SHUT_RDWR)
+
+        provider.create_draft(Draft(to=["a@example.test"], cc=[], subject="s", body="b"))
+        assert len(created) == 2
+        assert sum(1 for c in fake.commands if c.startswith("APPEND")) == 1
+    finally:
+        provider.close()
+        fake.shutdown()
+        fake.server_close()
+
+
+def test_imap_pool_discards_errored_connections():
+    from mailgw.providers.base import Draft
+
+    fake = fake_imap(hostile_email("http://127.0.0.1:9"))
+    created = []
+
+    def connect(host, port):
+        conn = GuardedIMAP4(host, port, timeout=5)
+        created.append(conn)
+        return conn
+
+    endpoint = ("127.0.0.1", fake.server_address[1])
+    provider = ImapPecProvider("io@pec.example.test", *endpoint, "Bozze", lambda: "pw",
+                               allowed_endpoints=frozenset({endpoint}), connect=connect)
+    try:
+        # Force an abort during APPEND -> DRAFT_STATE_UNKNOWN, connection must not be pooled
+        provider.search(Criteria(folder="inbox"), 10, None)
+
+        def fail_append(*args, **kwargs):
+            raise imaplib.IMAP4.abort("connection dropped mid-append")
+
+        created[0].append = fail_append
+        with pytest.raises(GatewayError) as caught:
+            provider.create_draft(Draft(to=["a@example.test"], cc=[], subject="s", body="b"))
+        assert caught.value.code == "DRAFT_STATE_UNKNOWN"
+        assert len(provider._idle) == 0
+
+        # Next call must open a fresh connection
+        provider.search(Criteria(folder="inbox"), 10, None)
+        assert len(created) == 2
+    finally:
+        provider.close()
+        fake.shutdown()
+        fake.server_close()
+
+
+def test_imap_pool_thread_safety():
+    import threading
+    from mailgw.providers.base import Draft
+
+    fake = fake_imap(hostile_email("http://127.0.0.1:9"))
+    endpoint = ("127.0.0.1", fake.server_address[1])
+    provider = ImapPecProvider("io@pec.example.test", *endpoint, "Bozze", lambda: "pw",
+                               allowed_endpoints=frozenset({endpoint}),
+                               connect=lambda h, p: GuardedIMAP4(h, p, timeout=5),
+                               max_idle=2)
+    errors = []
+    barrier = threading.Barrier(6)
+
+    def worker(i):
+        try:
+            barrier.wait()
+            for _ in range(3):
+                summaries, _ = provider.search(Criteria(folder="inbox"), 10, None)
+                provider.fetch(summaries[0].native_id)
+                if i % 2 == 0:
+                    provider.create_draft(Draft(to=["a@example.test"], cc=[], subject="s", body="b"))
+        except Exception as exc:
+            errors.append(exc)
+
+    try:
+        threads = [threading.Thread(target=worker, args=(i,)) for i in range(6)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        assert errors == []
+        assert len(provider._idle) <= 2
+    finally:
+        provider.close()
+        assert len(provider._idle) == 0
+        fake.shutdown()
+        fake.server_close()
+
+
+def test_service_reload_and_pec_check_close_providers(tmp_path, monkeypatch):
+    from mailgw.accounts import AccountStore
+
+    fake = fake_imap(hostile_email("http://127.0.0.1:9"))
+    try:
+        p1 = imap_provider(fake)
+        p2 = imap_provider(fake)
+        p1.search(Criteria(folder="inbox"), 10, None)
+        assert len(p1._idle) == 1
+
+        service = MailService({"pec1": p1})
+        # Reload keeping p1 must NOT close p1
+        service.reload({"pec1": p1}, None, 1024)
+        assert len(p1._idle) == 1
+
+        # Reload replacing p1 with p2 MUST close p1
+        service.reload({"pec1": p2}, None, 1024)
+        assert len(p1._idle) == 0
+        assert sum(1 for c in fake.commands if c == "LOGOUT") == 1
+
+        # AccountStore._pec_check must close its probe provider
+        built = []
+
+        def fake_build_account(name, item, secrets_dir):
+            prov = imap_provider(fake)
+            built.append(prov)
+            return prov
+
+        monkeypatch.setattr(config, "build_account", fake_build_account)
+        assert AccountStore._pec_check({"type": "pec"}, str(tmp_path), "probe") is True
+        assert len(built) == 1
+        assert len(built[0]._idle) == 0
+        assert sum(1 for c in fake.commands if c == "LOGOUT") == 2
+        p2.close()
+    finally:
+        fake.shutdown()
+        fake.server_close()

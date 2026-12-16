@@ -17,6 +17,8 @@ from mailgw.providers import oauth, outlook
 from test_gate import (DRAFT, admin, approve, callback, channel, keys, make, pending, w)  # noqa: F401
 from test_accounts import REFRESH, id_token, token_server  # noqa: F401
 
+pytestmark = pytest.mark.macos
+
 MS_REPLY = {"access_token": "MS-ACCESS", "refresh_token": "MS-REFRESH-1",
             "id_token": id_token("me@hotmail.it"),
             "scope": "https://graph.microsoft.com/Mail.ReadWrite openid profile email"}
@@ -156,8 +158,11 @@ def test_postecert_add_use_remove(w, monkeypatch, caplog):  # noqa: F811
 
     use(w, "postecert")
     assert any("PASSWORD-CANARINO" in c for c in server.commands if c.startswith("LOGIN"))
+    # search + read + draft riusano la sessione IMAP in pool: al massimo un login per sessione, mai uno per chiamata
+    assert 1 <= sum(1 for c in server.commands if c.startswith("LOGIN")) <= 2
 
     assert admin(w, "app_account_remove", {"name": "postecert"})["result"]["ok"]
+    assert sum(1 for c in server.commands if c == "LOGOUT") >= 1  # il provider rimosso chiude la sessione in pool
     assert not (w.secrets / "postecert-pec").exists() and "postecert" not in accounts(w)
     assert w.proxy.tool("search_messages", account_id="postecert")[0]
     assert "PASSWORD-CANARINO" not in caplog.text

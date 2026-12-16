@@ -8,7 +8,11 @@ export PATH=/usr/bin:/bin:/usr/sbin:/sbin
   || { echo "esegui la copia di root verificata (deploy/README.md)" >&2; exit 1; }
 launchctl bootout system/it.mailgw 2>/dev/null
 rm -f /Library/LaunchDaemons/it.mailgw.plist /var/log/mailgw.log /var/root/mailgw-test.expected
-rm -rf "/Library/Application Support/mailgw" /var/db/mailgw-run "/Applications/Configura Mail Gateway.app"
+rm -rf "/Library/Application Support/mailgw/Configura Mail Gateway.app" "/Library/Application Support/mailgw" /var/db/mailgw-run
+LEGACY_APP="/Applications/Configura Mail Gateway.app"
+if [ -d "$LEGACY_APP" ] && [ ! -L "$LEGACY_APP" ]; then
+  rm -rf "$LEGACY_APP"
+fi
 security delete-generic-password -s it.mailgw -a test-finto /Library/Keychains/System.keychain >/dev/null 2>&1
 dscl . -read /Users/_mailgw >/dev/null 2>&1 && dscl . -delete /Users/_mailgw
 for g in _mailgw mailgwclients; do
