@@ -1,11 +1,11 @@
 #!/bin/bash
-# Sceglie quali dei 6 strumenti sono attivi (campo "enabled_tools" di config.json) e li applica
+# Sceglie quali dei 7 strumenti sono attivi (campo "enabled_tools" di config.json) e li applica
 # subito al servizio con SIGHUP (senza riavvio, senza toccare account e segreti).
 #   sudo /var/root/mailgw-deploy/set-tools.sh show
 #   sudo /var/root/mailgw-deploy/set-tools.sh all
 #   sudo /var/root/mailgw-deploy/set-tools.sh set list_accounts,search_messages,read_message
 #   sudo /var/root/mailgw-deploy/set-tools.sh set none          # tutto spento
-# Strumenti: list_accounts search_messages read_message list_attachments save_attachment create_draft
+# Strumenti: list_accounts search_messages read_message read_thread list_attachments save_attachment create_draft
 # Prova senza privilegi: MAILGW_TEST_ROOT=/cartella/temporanea (solo se non si è root).
 set -euo pipefail
 export PATH=/usr/bin:/bin:/usr/sbin:/sbin
@@ -18,7 +18,7 @@ else
     || { echo "esegui la copia di root verificata (deploy/README.md)" >&2; exit 1; }
   BASE="/Library/Application Support/mailgw"; TEST=0; PY="$BASE/python/bin/python3"
 fi
-ALL="list_accounts search_messages read_message list_attachments save_attachment create_draft"
+ALL="list_accounts search_messages read_message read_thread list_attachments save_attachment create_draft"
 CMD="${1:-}"; LIST=""
 case "$CMD" in
   show|all) [ $# -eq 1 ] || { echo "uso: set-tools.sh show|all|set ELENCO" >&2; exit 2; } ;;

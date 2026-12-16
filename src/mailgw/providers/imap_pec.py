@@ -28,7 +28,8 @@ SNIPPET_MAX_BYTES = 256 * 1024
 _MONTHS = "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split()
 _DATE = r"\d{2}-[A-Z][a-z]{2}-\d{4}"
 _SEARCH = re.compile(
-    rf"ALL|SINCE {_DATE}(?: BEFORE {_DATE})?|BEFORE {_DATE}|CHARSET UTF-8 (?:TEXT|FROM|SUBJECT)")
+    rf"ALL|SINCE {_DATE}(?: BEFORE {_DATE})?|BEFORE {_DATE}"
+    r"|CHARSET UTF-8 (?:TEXT|FROM|SUBJECT|HEADER (?:MESSAGE-ID|IN-REPLY-TO|REFERENCES))")
 
 
 def _plain(arg) -> str:
@@ -284,7 +285,8 @@ class ImapPecProvider:
                 results.append(Summary(
                     f"{criteria.folder}:{validity}:{uid}", received, size,
                     bool(parsed.attachments) if small else None, parsed.subject, parsed.sender,
-                    parsed.to, one_line(parsed.body, 300) if small else ""))
+                    parsed.to, one_line(parsed.body, 300) if small else "",
+                    thread_id=mime.thread_root(parsed)))
             more = f"{validity}:{page[-1]}" if len(uids) > limit else None
             return results, more
 
@@ -299,7 +301,49 @@ class ImapPecProvider:
             raw = self._literal(conn, uid, FETCH_FULL)
             if len(raw) > MAX_MESSAGE_BYTES:
                 raise GatewayError("LIMIT_EXCEEDED")
-            return Fetched(raw, received)
+            return Fetched(raw, received, mime.thread_root_headers(raw), native_id=native_id)
+
+    def fetch_thread(self, native_thread_id: str, limit: int) -> list[Fetched]:
+        if not mime._MESSAGE_ID.fullmatch(native_thread_id):
+            raise GatewayError("NOT_FOUND")
+        candidates: list[tuple[str, str, str, int, int | None]] = []
+        with self._session() as conn:
+            for folder in ("inbox", "sent"):
+                validity = self._examine(conn, folder)
+                found: set[int] = set()
+                for header in ("MESSAGE-ID", "IN-REPLY-TO", "REFERENCES"):
+                    conn.literal = native_thread_id.encode("utf-8")
+                    status, data = conn.uid("SEARCH", "CHARSET", "UTF-8", "HEADER", header)
+                    if status != "OK":
+                        raise GatewayError("PROVIDER_UNAVAILABLE")
+                    found.update(int(u) for u in (data[0] or b"").split())
+                for uid in sorted(found):
+                    size, received = self._meta(conn, str(uid))
+                    candidates.append((received or "", folder, validity, uid, size))
+            candidates.sort(key=lambda item: (item[0], item[3]))
+            selected = candidates[:limit]
+            results: list[Fetched] = []
+            seen_ids: set[str] = set()
+            current_folder: str | None = None
+            for received, folder, validity, uid, size in selected:
+                if size is not None and size > MAX_MESSAGE_BYTES:
+                    raise GatewayError("LIMIT_EXCEEDED")
+                if folder != current_folder:
+                    if self._examine(conn, folder) != validity:
+                        raise GatewayError("NOT_FOUND")
+                    current_folder = folder
+                raw = self._literal(conn, str(uid), FETCH_FULL)
+                if len(raw) > MAX_MESSAGE_BYTES:
+                    raise GatewayError("LIMIT_EXCEEDED")
+                parsed_mid = mime.message_id_header(raw)
+                if parsed_mid:
+                    if parsed_mid in seen_ids:
+                        continue
+                    seen_ids.add(parsed_mid)
+                results.append(Fetched(
+                    raw, received or None, native_thread_id,
+                    native_id=f"{folder}:{validity}:{uid}"))
+            return results
 
     def create_draft(self, draft: Draft) -> None:
         message = build_rfc822(self.address, draft)

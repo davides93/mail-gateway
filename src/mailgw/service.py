@@ -1,4 +1,4 @@
-"""Le sole sei operazioni (CONTRACT.md §4). Chiavi sconosciute = rifiuto."""
+"""Le sole sette operazioni (CONTRACT.md §4). Chiavi sconosciute = rifiuto."""
 import base64
 import hashlib
 import secrets
@@ -13,6 +13,8 @@ from .sanitize import MAX_BODY_CHARS, one_line, untrusted_content
 DEFAULT_MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024
 MAX_LISTED_ATTACHMENTS = 50
 MAX_SHOWN = 300     # campi del contesto mostrato dall'app
+MAX_THREAD_PAGE = 20
+MAX_THREAD_MESSAGES = 100
 
 # operazione -> (obbligatori, facoltativi)
 SCHEMA = {
@@ -20,6 +22,7 @@ SCHEMA = {
     "search_messages": (("account_id",),
                         ("folder", "text", "from", "subject", "after", "before", "limit", "cursor")),
     "read_message": (("account_id", "message_id"), ("offset", "max_chars")),
+    "read_thread": (("account_id", "thread_id"), ("max_messages", "max_chars", "cursor")),
     "list_attachments": (("account_id", "message_id"), ()),
     "fetch_attachment": (("account_id", "message_id", "attachment_id"), ()),
     "create_draft": (("account_id", "to", "subject", "body_text"), ("cc", "reply_to_message_id")),
@@ -27,20 +30,21 @@ SCHEMA = {
     "get_capabilities": ((), ()),
 }
 
-# I sei strumenti MCP di CONTRACT.md. `save_attachment` è servito dall'operazione `fetch_attachment`.
+# I sette strumenti MCP di CONTRACT.md. `save_attachment` è servito dall'operazione `fetch_attachment`.
 TOOL_OF_OP = {"list_accounts": "list_accounts", "search_messages": "search_messages",
-              "read_message": "read_message", "list_attachments": "list_attachments",
+              "read_message": "read_message", "read_thread": "read_thread",
+              "list_attachments": "list_attachments",
               "fetch_attachment": "save_attachment", "create_draft": "create_draft"}
 ALL_TOOLS = tuple(TOOL_OF_OP.values())
 
 
 def parse_enabled_tools(value) -> frozenset:
-    """None = tutti. Altrimenti una lista senza doppioni di soli nomi tra i sei: il resto è rifiuto."""
+    """None = tutti. Altrimenti una lista senza doppioni di soli nomi tra i sette: il resto è rifiuto."""
     if value is None:
         return frozenset(ALL_TOOLS)
     if (not isinstance(value, list) or len(set(map(str, value))) != len(value)
             or any(not isinstance(n, str) or n not in ALL_TOOLS for n in value)):
-        raise ValueError("enabled_tools: solo nomi (senza doppioni) tra i sei strumenti di CONTRACT.md")
+        raise ValueError("enabled_tools: solo nomi (senza doppioni) tra i sette strumenti di CONTRACT.md")
     return frozenset(value)
 
 
@@ -102,6 +106,15 @@ class MailService:
             _, original = self._load(account, provider, params["message_id"])
             context.update(message_from=one_line(original.sender)[:MAX_SHOWN],
                            message_subject=one_line(original.subject)[:MAX_SHOWN])
+        elif operation == "read_thread":
+            _, native_thread_id, _, _, _ = self._thread_params(account, params)
+            fetched_list = provider.fetch_thread(native_thread_id, 1)
+            if not fetched_list:
+                raise GatewayError("NOT_FOUND")
+            if len(fetched_list[0].raw) > MAX_MESSAGE_BYTES:
+                raise GatewayError("LIMIT_EXCEEDED")
+            original = mime.parse(fetched_list[0].raw, pec=provider.kind == "pec")
+            context.update(thread_subject=one_line(original.subject)[:MAX_SHOWN])
         elif operation == "fetch_attachment":
             found = self._fetch_attachment(account, provider, params)
             context.update(filename=found["filename"][:MAX_SHOWN],
@@ -196,6 +209,7 @@ class MailService:
         found, more = provider.search(criteria, limit, cursor)
         return {"messages": [
             {"message_id": self._handles.issue("m", account, s.native_id),
+             "thread_id": self._handles.issue("t", account, s.thread_id) if s.thread_id else None,
              "received_at": s.received_at, "size_bytes": s.size_bytes,
              "has_attachments": s.has_attachments,
              "untrusted_content": untrusted_content(
@@ -223,12 +237,88 @@ class MailService:
         end = offset + size
         more = end < len(msg.body)
         envelope = {"envelope_from": msg.envelope_from} if msg.envelope_from else {}
-        return {"message_id": params["message_id"], "received_at": fetched.received_at,
+        thread_id = (self._handles.issue("t", account, fetched.thread_id)
+                     if fetched.thread_id else None)
+        return {"message_id": params["message_id"], "thread_id": thread_id,
+                "received_at": fetched.received_at,
                 "total_chars": len(msg.body), "truncated": more,
                 "next_offset": end if more else None, "body_source": msg.body_source,
                 "untrusted_content": untrusted_content(
                     subject=msg.subject, **{"from": msg.sender}, to=msg.to, cc=msg.cc,
                     date_header=msg.date, body_text=msg.body[offset:end], **envelope)}
+
+    def _thread_params(self, account, params):
+        thread_id = validate.opaque(params["thread_id"], "thread_id")
+        max_messages = validate.integer(params.get("max_messages", 10), "max_messages", 1, MAX_THREAD_PAGE)
+        max_chars = validate.integer(params.get("max_chars", 20_000), "max_chars", 1, 20_000)
+        stored = self._handles.resolve("t", thread_id)
+        if stored is None or stored[0] != account:
+            raise GatewayError("NOT_FOUND")
+        start_index = 0
+        if params.get("cursor") is not None:
+            cursor_stored = self._handles.resolve("tc", validate.opaque(params["cursor"], "cursor"))
+            if cursor_stored is None or cursor_stored[:2] != (account, thread_id):
+                raise GatewayError("CURSOR_EXPIRED")
+            start_index = cursor_stored[2]
+            if start_index < 0 or start_index >= MAX_THREAD_MESSAGES:
+                raise GatewayError("CURSOR_EXPIRED")
+        return thread_id, stored[1], max_messages, max_chars, start_index
+
+    def _read_thread(self, account, provider, params):
+        thread_id, native_thread_id, max_messages, max_chars, start_index = self._thread_params(
+            account, params)
+        fetch_limit = min(MAX_THREAD_MESSAGES, max(MAX_THREAD_PAGE, start_index + max_messages + 1))
+        fetched_list = provider.fetch_thread(native_thread_id, fetch_limit)
+        if not fetched_list:
+            raise GatewayError("NOT_FOUND")
+        for f in fetched_list:
+            if len(f.raw) > MAX_MESSAGE_BYTES:
+                raise GatewayError("LIMIT_EXCEEDED")
+        fetched_list.sort(key=lambda f: f.received_at or "")
+        total_messages = len(fetched_list)
+        messages = []
+        used_chars = 0
+        truncated = False
+        next_index = start_index
+        for idx in range(start_index, total_messages):
+            if len(messages) >= max_messages:
+                truncated = True
+                break
+            f = fetched_list[idx]
+            msg = mime.parse(f.raw, pec=provider.kind == "pec")
+            body = msg.body
+            remaining = max_chars - used_chars
+            if messages and len(body) > remaining:
+                truncated = True
+                break
+            if len(body) > remaining:
+                body = body[:remaining]
+                truncated = True
+            used_chars += len(body)
+            envelope = {"envelope_from": msg.envelope_from} if msg.envelope_from else {}
+            msg_id = self._handles.issue("m", account, f.native_id) if f.native_id else None
+            messages.append({
+                "message_id": msg_id,
+                "received_at": f.received_at,
+                "body_source": msg.body_source,
+                "untrusted_content": untrusted_content(
+                    subject=msg.subject, **{"from": msg.sender}, to=msg.to, cc=msg.cc,
+                    date_header=msg.date, body_text=body, **envelope),
+            })
+            next_index = idx + 1
+        has_more = next_index < total_messages
+        if has_more:
+            truncated = True
+        next_cursor = (self._handles.issue("tc", account, thread_id, next_index)
+                       if has_more else None)
+        return {
+            "thread_id": thread_id,
+            "total_messages": total_messages,
+            "returned_messages": len(messages),
+            "truncated": truncated,
+            "next_cursor": next_cursor,
+            "messages": messages,
+        }
 
     def _list_attachments(self, account, provider, params):
         _, msg = self._load(account, provider, params["message_id"])

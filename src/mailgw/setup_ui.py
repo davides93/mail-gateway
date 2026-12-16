@@ -51,6 +51,7 @@ TOOL_LABEL = {
     "list_accounts": "Elenco caselle",
     "search_messages": "Cerca messaggi",
     "read_message": "Leggi messaggio",
+    "read_thread": "Leggi conversazione",
     "list_attachments": "Elenco allegati",
     "save_attachment": "Salva allegato su disco",
     "create_draft": "Crea bozza (non invia mai)",

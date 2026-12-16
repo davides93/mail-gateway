@@ -699,7 +699,7 @@ def test_tools_choice_saved_inside_root_ceiling_and_reloaded(ui):
     ui.cfg.write_text(json.dumps(ui.raw))
     ui.b.login()
     text = ui.b.page()
-    assert "bloccato da root" in text and text.count("disabled") == 2
+    assert "bloccato da root" in text and text.count("disabled") == len(ALL_TOOLS) - 4
     ui.b.post("/tools/save", {"tool": ["read_message", "create_draft", "fetch_attachment", "save_attachment", "zzz"]})
     saved = json.loads((ui.root / "state" / "settings.json").read_text())
     assert saved == {"enabled_tools": ["read_message", "create_draft"]}     # save_attachment: oltre il tetto
