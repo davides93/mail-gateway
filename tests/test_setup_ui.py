@@ -773,3 +773,224 @@ def test_main_runs_serves_and_exits_on_quit(env, monkeypatch):
     q.close()
     thread.join(timeout=5)
     assert not thread.is_alive()
+
+
+# ------------------------------------------------------------------ recovery, top-bar, reconnect, callbacks
+def _assert_styled_status(text: str, csrf: str | None = None) -> None:
+    assert "<!doctype html>" in text.lower()
+    assert "<title>" in text and "</title>" in text
+    assert "name='viewport'" in text
+    assert "href='/style.css'" in text
+    assert "<script" not in text.lower()
+    if csrf:
+        assert csrf not in text
+
+
+def test_reload_403_quit_and_500_render_styled_status_pages(ui):
+    ui.b.login()
+    status, headers, text = ui.b.req("GET", "/")
+    assert status == 403 and "Set-Cookie" not in headers
+    _assert_styled_status(text, ui.app.csrf)
+    assert "Aggiorna" in text and "Configura Mail Gateway" in text
+
+    # /quit returns styled status card without CSRF
+    status, _, quit_text = ui.b.post("/quit")
+    assert status == 200 and ui.app.done
+    _assert_styled_status(quit_text, ui.app.csrf)
+    assert "Chiuso" in quit_text
+
+
+def test_500_config_error_renders_styled_status_page(ui):
+    ui.b.login()
+    ui.cfg.write_text("{broken json")
+    status, _, text = ui.b.post("/refresh")
+    assert status == 500
+    _assert_styled_status(text, ui.app.csrf)
+    assert "Configurazione non leggibile" in text
+
+
+def test_top_bar_has_refresh_and_quit_above_accounts(ui):
+    ui.b.login()
+    text = ui.b.page()
+    header_pos = text.index("header-actions")
+    refresh_pos = text.index("action='/refresh'")
+    quit_pos = text.index("action='/quit'")
+    accounts_pos = text.index("Caselle collegate")
+    assert header_pos < refresh_pos < accounts_pos
+    assert header_pos < quit_pos < accounts_pos
+    assert text.count("action='/refresh'") == 1
+    assert text.count("action='/quit'") == 1
+
+
+def test_oauth_start_validation_error_returns_400_styled_card_without_csrf(ui):
+    ui.b.login()
+    configure_google(ui)
+    status, headers, text = ui.b.post("/account/oauth-start", {"provider": "google", "name": "Bad Name"})
+    assert status == 400 and "Set-Cookie" not in headers
+    _assert_styled_status(text, ui.app.csrf)
+    assert "Nome non valido" in text
+    assert "<form" not in text and "Caselle collegate" not in text
+
+
+def test_oauth_callback_returns_400_on_failure_and_200_on_success(ui):
+    ui.b.login()
+    configure_google(ui)
+    # Failure case: provider error_description must not leak, HTTP 400, styled card, no CSRF
+    ui.tokens.reply = (400, {"error": "invalid_grant", "error_description": "LEAK-TEST"})
+    status, headers, text = finish(ui, start(ui))
+    assert status == 400 and "Set-Cookie" not in headers
+    _assert_styled_status(text, ui.app.csrf)
+    assert "status-card err" in text and "Aggiorna" in text and "LEAK-TEST" not in text
+
+    # Success case: HTTP 200, styled ok card, no CSRF
+    ui.tokens.reply = (200, {"refresh_token": REFRESH, "scope": G_SCOPE, "id_token": id_token("me@gmail.com")})
+    status, headers, text = finish(ui, start(ui))
+    assert status == 200 and "Set-Cookie" not in headers
+    _assert_styled_status(text, ui.app.csrf)
+    assert "status-card ok" in text and "Aggiorna" in text and "collegata" in text
+
+
+def test_inline_reconnect_for_missing_token_gmail_outlook_and_pec(ui):
+    ui.b.login()
+    configure_google(ui)
+    ui.b.post("/provider/save", {"provider": "microsoft", "client_id": "MS-APP-ID"})
+    write_accounts(ui.root, {"accounts": {
+        "g_lost": {"type": "gmail", "address": "me@gmail.com", "refresh_token_name": "g_lost-refresh"},
+        "o_lost": {"type": "outlook", "address": "me@hotmail.it", "refresh_token_name": "o_lost-refresh",
+                   "tenant": "consumers"},
+        "p_lost": {"type": "pec", "address": "me@pec.it", "host": "mail.postecert.it",
+                   "port": 993, "drafts_folder": "Bozze", "secret_name": "p_lost-pec"},
+    }})
+    text = ui.b.page()
+    assert text.count("token mancante") == 3
+    assert text.count("Ricollega") == 3
+    assert "name='name' value='g_lost'" in text and "name='address' value='me@gmail.com'" in text
+    assert "name='name' value='o_lost'" in text and "name='address' value='me@hotmail.it'" in text
+    assert "<details class='reconnect-pec'><summary>Ricollega</summary>" in text
+    assert "name='host' value='mail.postecert.it'" in text and "name='drafts_folder' value='Bozze'" in text
+
+    # Reconnect Gmail end-to-end
+    loc_g = start(ui, provider="google", name="g_lost", address="me@gmail.com")
+    assert finish(ui, loc_g)[0] == 200
+    assert (ui.root / "secrets" / "g_lost-refresh").read_text() == REFRESH
+
+    # Reconnect Outlook end-to-end
+    ui.tokens.reply = (200, MS_REPLY)
+    loc_o = start(ui, provider="microsoft", name="o_lost", address="me@hotmail.it", tenant="consumers")
+    assert finish(ui, loc_o)[0] == 200
+    assert (ui.root / "secrets" / "o_lost-refresh").read_text() == "MS-REFRESH"
+
+    # Reconnect PEC end-to-end
+    ui.app.pec_check = lambda *a: True
+    status, _, _ = ui.b.post("/account/pec", {
+        "name": "p_lost", "address": "me@pec.it", "host": "mail.postecert.it",
+        "drafts_folder": "Bozze", "password": "NUOVA-PASSWORD",
+    })
+    assert status == 200
+    assert (ui.root / "secrets" / "p_lost-pec").read_text() == "NUOVA-PASSWORD"
+
+    # Once reconnected, no token mancante or Ricollega controls remain
+    final_page = ui.b.page()
+    assert "token mancante" not in final_page and "Ricollega" not in final_page
+
+
+def test_pec_probe_distinguishes_auth_required_and_provider_unavailable(ui, monkeypatch):
+    from mailgw.errors import GatewayError
+    ui.b.login()
+
+    class FakeProvider:
+        def __init__(self, code):
+            self.code = code
+
+        def search(self, *a):
+            raise GatewayError(self.code, "PROVIDER-SECRET-DETAIL")
+
+    monkeypatch.setattr(config, "build_account", lambda *a, **k: FakeProvider("AUTH_REQUIRED"))
+    ui.b.post("/account/pec", PEC)
+    page_auth = ui.b.page()
+    assert "credenziali non valide" in page_auth and "PROVIDER-SECRET-DETAIL" not in page_auth
+    assert listing(ui.root) == []
+
+    monkeypatch.setattr(config, "build_account", lambda *a, **k: FakeProvider("PROVIDER_UNAVAILABLE"))
+    ui.b.post("/account/pec", PEC)
+    page_net = ui.b.page()
+    assert "server IMAP non raggiungibile" in page_net and "PROVIDER-SECRET-DETAIL" not in page_net
+    assert listing(ui.root) == []
+
+
+def test_appapi_callback_truthful_status_codes_and_stylesheet(env, token_server):
+    from mailgw import appapi
+
+    root, cfg, _ = env
+    put(root, "google-client-id", CLIENT_ID)
+    put(root, "google-client-secret", CLIENT_SECRET)
+    port = token_server.server_address[1]
+    hosts = frozenset({("127.0.0.1", port)})
+    setup = setup_ui.SetupApp(
+        str(cfg), root_check=lambda p: None, reload_service=lambda d: True,
+        google_kwargs=dict(url=f"http://127.0.0.1:{port}/g", hosts=hosts, loopback=True),
+    )
+
+    class DummyHistory:
+        def __init__(self):
+            self.entries = []
+
+        def add(self, *a):
+            self.entries.append(a)
+
+    class DummyGate:
+        def __init__(self):
+            self.history = DummyHistory()
+            self.dropped = []
+
+        def drop_account(self, name):
+            self.dropped.append(name)
+
+        def bump(self):
+            pass
+
+    api = appapi.AppApi(DummyGate(), accounts=setup)
+
+    def start_flow(name):
+        res = api._oauth_start({"provider": "google", "name": name, "address": "me@gmail.com"})
+        assert res["ok"] and "auth_url" in res
+        return res["auth_url"]
+
+    def get(cb_port, path, host=None):
+        conn = http.client.HTTPConnection("127.0.0.1", cb_port, timeout=5)
+        conn.request("GET", path, headers={"Host": host or f"127.0.0.1:{cb_port}"})
+        resp = conn.getresponse()
+        out = (resp.status, dict(resp.getheaders()), resp.read().decode())
+        conn.close()
+        return out
+
+    # Failed OAuth (missing verified email in id_token) -> HTTP 400 with failure copy & /style.css
+    token_server.reply = (200, {"refresh_token": REFRESH, "scope": G_SCOPE, "id_token": "x.e30.y"})
+    url_fail = start_flow("g_fail")
+    redirect_fail = urlsplit(parse_qs(urlsplit(url_fail).query)["redirect_uri"][0])
+    state_fail = parse_qs(urlsplit(url_fail).query)["state"][0]
+
+    # Stylesheet served on callback server
+    css_status, css_headers, css_body = get(redirect_fail.port, "/style.css")
+    assert css_status == 200 and "text/css" in css_headers["Content-Type"] and ".status-card" in css_body
+
+    status, headers, body = get(redirect_fail.port, f"/oauth/callback?state={state_fail}&code=x")
+    assert status == 400
+    assert headers["Content-Security-Policy"] == "default-src 'none'; style-src 'self'"
+    _assert_styled_status(body)
+    assert "Collegamento non riuscito: torna all&#x27;app per i dettagli." in body
+    assert "Fatto" not in body
+    assert not (root / "secrets" / "g_fail-refresh").exists()
+
+    # Successful OAuth -> HTTP 200 with success copy & /style.css
+    token_server.reply = (200, {"refresh_token": REFRESH, "scope": G_SCOPE, "id_token": id_token("me@gmail.com")})
+    url_ok = start_flow("g_ok")
+    redirect_ok = urlsplit(parse_qs(urlsplit(url_ok).query)["redirect_uri"][0])
+    state_ok = parse_qs(urlsplit(url_ok).query)["state"][0]
+    status, headers, body = get(redirect_ok.port, f"/oauth/callback?state={state_ok}&code=x")
+    assert status == 200
+    assert headers["Content-Security-Policy"] == "default-src 'none'; style-src 'self'"
+    _assert_styled_status(body)
+    assert "Casella collegata: torna all&#x27;app." in body
+    assert (root / "secrets" / "g_ok-refresh").read_text() == REFRESH
+

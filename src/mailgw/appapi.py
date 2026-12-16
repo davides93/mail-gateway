@@ -5,7 +5,6 @@ canonica da ricostruire in due linguaggi. Le caselle riusano la logica di `setup
 I segreti (client secret, password PEC) arrivano solo qui, non finiscono in log, argv o risposte.
 """
 import base64
-import html
 import json
 import logging
 import sys
@@ -18,7 +17,7 @@ from .errors import ConfigError, GatewayError
 from .gate import APP_REQUESTER
 from .history import DECISION
 from .providers.imap_pec import ALLOWED_DRAFTS, ALLOWED_ENDPOINTS
-from .setup_ui import FLOW_SECONDS, secret_exists
+from .setup_ui import CSS, FLOW_SECONDS, _status_page, secret_exists
 
 EVENT_SECONDS = 25
 MAX_POLLERS = 2
@@ -230,25 +229,34 @@ class AppApi:
             with self._admin:
                 now = app.clock()
                 app.flows = {s: f for s, f in app.flows.items() if now - f.created < FLOW_SECONDS}
-                if not app.flows and (now - started > 1 or server.handled):
-                    self._listener = None
-                    break
+                if not app.flows:
+                    if server.handled:
+                        if server.handled_at is None:
+                            server.handled_at = now
+                        if server.css_served or now - server.handled_at >= 0.5:
+                            self._listener = None
+                            break
+                    elif now - started > 1:
+                        self._listener = None
+                        break
         server.server_close()
 
-    def finish_callback(self, query: dict) -> bool:
-        """False = richiesta sconosciuta (nessun effetto)."""
+    def finish_callback(self, query: dict) -> tuple[bool, bool]:
+        """(known, ok): known=False significa richiesta sconosciuta (nessun effetto)."""
         app = self._setup()
-        if query.get("state") not in app.flows:
-            return False
-        flow = app.flows[query["state"]]
+        flow = app.flows.get(query.get("state", ""))
+        if flow is None:
+            return False, False
         self.gate.drop_account(flow.name)
-        result = self._run(lambda a: a.finish_oauth(query))
+        result = self._run(lambda a: (a.finish_oauth(query), None)[1])
         self._record(flow.name, "ACCOUNT_SAVED", result)
-        return True
+        return True, bool(result["ok"])
 
 
 class _Server(HTTPServer):
     handled = False
+    handled_at = None
+    css_served = False
 
     def handle_error(self, request, client_address):  # il traceback potrebbe citare dati dell'accesso
         log.error("errore interno nel callback OAuth (%s)", type(sys.exc_info()[1]).__name__)
@@ -262,28 +270,44 @@ class _Callback(BaseHTTPRequestHandler):
     def log_message(self, *args):  # l'URL contiene il codice: nessun log
         pass
 
+    def _send(self, status: int, body: str, content_type: str = "text/html; charset=utf-8") -> None:
+        data = body.encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Security-Policy", "default-src 'none'; style-src 'self'")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.end_headers()
+        self.wfile.write(data)
+
     def do_GET(self):
         port = self.server.server_address[1]
         parts = urlsplit(self.path)
-        status, text = 404, "Non trovato."
-        if self.headers.get("Host") in (f"127.0.0.1:{port}", f"localhost:{port}") \
-                and parts.path == "/oauth/callback":
+        host_ok = self.headers.get("Host") in (f"127.0.0.1:{port}", f"localhost:{port}")
+        if host_ok and parts.path == "/style.css":
+            if self.server.handled:
+                self.server.css_served = True
+            return self._send(200, CSS, "text/css; charset=utf-8")
+        status, title, kind, text = 404, "Non trovato", "err", "Non trovato."
+        if host_ok and parts.path == "/oauth/callback":
             try:
                 query = {k: v[0] for k, v in parse_qs(parts.query, max_num_fields=20).items()}
-                known = self.server.api.finish_callback(query)
+                known, ok = self.server.api.finish_callback(query)
             except (ValueError, consent.ConsentError, GatewayError):
-                known = False
-            status, text = (200, "Fatto: torna all'app per vedere l'esito.") if known else (
-                400, "Accesso scaduto o non riconosciuto: ricomincia dall'app.")
+                known, ok = False, False
+            if known and ok:
+                status, title, kind = 200, "Casella collegata", "ok"
+                text = "Casella collegata: torna all'app."
+            elif known:
+                status, title, kind = 400, "Collegamento non riuscito", "err"
+                text = "Collegamento non riuscito: torna all'app per i dettagli."
+            else:
+                status, title, kind = 400, "Accesso non riconosciuto", "err"
+                text = "Accesso scaduto o non riconosciuto: ricomincia dall'app."
             self.server.handled = self.server.handled or known
-        data = f"<!doctype html><meta charset='utf-8'><p>{html.escape(text)}</p>".encode()
-        self.send_response(status)
-        self.send_header("Content-Type", "text/html; charset=utf-8")
-        self.send_header("Content-Length", str(len(data)))
-        self.send_header("Cache-Control", "no-store")
-        self.send_header("Content-Security-Policy", "default-src 'none'")
-        self.end_headers()
-        self.wfile.write(data)
+        self._send(status, _status_page(title, text, kind=kind))
 
 
 def _exact(params: dict, keys) -> None:

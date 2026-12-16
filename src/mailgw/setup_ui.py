@@ -51,21 +51,59 @@ TOOL_LABEL = {
 _SECRET_VALUE = re.compile(r"[\x21-\x7e]{1,%d}" % MAX_FIELD)
 
 CSS = """
-body{font:15px/1.45 -apple-system,system-ui,sans-serif;margin:0;background:#f5f5f7;color:#1d1d1f}
-main{max-width:760px;margin:0 auto;padding:24px 16px 64px}
-h1{font-size:22px;margin:0 0 4px} h2{font-size:17px;margin:0 0 8px} p.sub{color:#6e6e73;margin:0 0 20px}
-section{background:#fff;border-radius:12px;padding:16px 18px;margin:0 0 16px;box-shadow:0 1px 2px #0001}
+*{box-sizing:border-box}
+body{font:14px/1.45 -apple-system,BlinkMacSystemFont,system-ui,sans-serif;margin:0;background:#f5f5f7;color:#1d1d1f}
+main{max-width:760px;margin:0 auto;padding:32px 16px 64px}
+h1{font-size:24px;margin:0 0 4px;letter-spacing:-.02em} h2{font-size:17px;margin:0 0 10px;letter-spacing:-.01em}
+p.sub{color:#6e6e73;font-size:13px;margin:0}
+.header-row{display:flex;justify-content:space-between;align-items:flex-start;gap:16px;flex-wrap:wrap;margin:0 0 20px}
+.header-actions{display:flex;gap:8px;flex-shrink:0}
+.header-actions form{margin:0} .header-actions button{margin-top:0}
+section{background:#fff;border-radius:12px;padding:18px 20px;margin:0 0 16px;box-shadow:0 1px 3px #0001;border:1px solid #0000000a}
 label{display:block;font-size:13px;color:#6e6e73;margin:10px 0 3px}
-input[type=text],input[type=password],select{width:100%;box-sizing:border-box;padding:8px;font:inherit;
-border:1px solid #c7c7cc;border-radius:8px}
-button{font:inherit;padding:8px 14px;border:0;border-radius:8px;background:#0071e3;color:#fff;cursor:pointer;margin-top:12px}
-button.secondary{background:#e8e8ed;color:#1d1d1f} button.danger{background:#d70015}
-.ok{color:#1a7f37}.warn{color:#b25e00}.err{color:#d70015}
-.flash{padding:10px 14px;border-radius:8px;margin:0 0 16px;background:#e8f1ff}
-.flash.err{background:#ffe9ec} .row{display:flex;justify-content:space-between;align-items:center;gap:12px;
-padding:8px 0;border-top:1px solid #eee} .row:first-of-type{border-top:0} small{color:#6e6e73}
-.tools label{display:flex;gap:8px;align-items:center;color:inherit;font-size:15px;margin:6px 0}
+input[type=text],input[type=password],select{width:100%;padding:8px 10px;font:inherit;
+border:1px solid #d2d2d7;border-radius:8px;background:#fff;color:#1d1d1f}
+button{font:inherit;font-size:13px;font-weight:500;padding:7px 14px;border:0;border-radius:8px;background:#007aff;color:#fff;cursor:pointer;margin-top:12px}
+button.secondary{background:#e5e5ea;color:#1d1d1f} button.danger{background:#ff3b30;color:#fff}
+.ok{color:#248a3d;font-weight:500}.warn{color:#b25000;font-weight:500}.err{color:#a80015;font-weight:500}
+.flash{padding:12px 16px;border-radius:10px;margin:0 0 12px;background:#eef5ff;border:1px solid #cde0ff;color:#004085;font-size:13.5px;font-weight:500}
+.flash.err{background:#fff0f1;border-color:#ffd2d5;color:#a80015}
+.row{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;
+padding:12px 0;border-top:1px solid #e5e5ea} .row:first-of-type{border-top:0} small{color:#6e6e73}
+.row-actions{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.row-actions form{margin:0;display:inline-flex;align-items:center;gap:8px;flex-wrap:wrap}
+.row-actions button{margin-top:0}
+.inline-check{display:inline-flex;align-items:center;gap:5px;margin:0;font-size:13px;color:#6e6e73;cursor:pointer}
+.reconnect-pec{display:inline-block}
+.reconnect-pec summary{list-style:none;display:inline-block;padding:7px 14px;border-radius:8px;background:#007aff;color:#fff;font-size:13px;font-weight:500;cursor:pointer}
+.reconnect-pec summary::-webkit-details-marker{display:none}
+.reconnect-pec[open]{width:100%;margin-top:8px;padding:10px 12px;background:#f5f5f7;border:1px solid #e5e5ea;border-radius:8px}
+.reconnect-pec[open] summary{margin-bottom:8px;background:#e5e5ea;color:#1d1d1f}
+.reconnect-pec form{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.reconnect-pec input[type=password]{width:auto;min-width:180px;flex:1}
+.tools label{display:flex;gap:8px;align-items:center;color:inherit;font-size:14px;margin:6px 0}
+.status-main{max-width:560px;margin:48px auto;padding:0 16px}
+.status-card{background:#fff;border-radius:12px;padding:24px;box-shadow:0 1px 3px #0001;border:1px solid #e5e5ea}
+.status-card.ok{border-top:4px solid #248a3d}
+.status-card.err{border-top:4px solid #ff3b30}
+.status-card h1{font-size:20px;margin:0 0 10px}
+.status-card p{margin:0 0 10px}
+.status-card .hint{color:#6e6e73;font-size:13px;margin:14px 0 0}
 """
+
+
+def _status_page(title: str, messages, *, kind: str = "err", hint: str | None = None) -> str:
+    """Pagina di stato autonoma (errori, /quit, callback OAuth): senza CSRF né moduli."""
+    e = html.escape
+    items = [messages] if isinstance(messages, str) else list(messages)
+    cls = "ok" if kind == "ok" else "err"
+    paragraphs = "".join(f"<p class='{cls}'>{e(text)}</p>" for text in items)
+    hint_html = f"<p class='hint'>{e(hint)}</p>" if hint else ""
+    return (f"<!doctype html><html lang='it'><meta charset='utf-8'><title>{e(title)}</title>"
+            "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+            "<link rel='stylesheet' href='/style.css'>"
+            f"<main class='status-main'><section class='status-card {cls}'>"
+            f"<h1>{e(title)}</h1>{paragraphs}{hint_html}</section></main></html>")
 
 
 def secret_exists(directory: str, name: str) -> bool:
@@ -231,12 +269,14 @@ class SetupApp:
             return consent.google_auth_url(client_id, redirect, state, challenge, address)
         return consent.microsoft_auth_url(client_id, redirect, state, challenge, tenant, address)
 
-    def finish_oauth(self, query: dict) -> None:
+    def finish_oauth(self, query: dict) -> bool:
         flow = self.flows.pop(query.get("state", ""), None)
         if flow is None or self.clock() - flow.created >= FLOW_SECONDS:
-            return self.say("Accesso scaduto o non riconosciuto: ricomincia.", "err")
+            self.say("Accesso scaduto o non riconosciuto: ricomincia.", "err")
+            return False
         if "error" in query or not query.get("code"):
-            return self.say("Consenso negato o incompleto.", "err")
+            self.say("Consenso negato o incompleto.", "err")
+            return False
         try:
             raw, secrets_dir, accounts_file, state_dir, providers = self.ctx()
             app = providers[flow.provider]
@@ -252,25 +292,31 @@ class SetupApp:
                     query["code"], flow.verifier, flow.redirect_uri, client_id, client_secret,
                     flow.tenant, **self.microsoft_kwargs)
         except consent.ConsentError as exc:
-            return self.say(str(exc), "err")
+            self.say(str(exc), "err")
+            return False
         except (GatewayError, ConfigError, OSError, KeyError):
-            return self.say("Configurazione non leggibile: il provider è configurato?", "err")
+            self.say("Configurazione non leggibile: il provider è configurato?", "err")
+            return False
         if self.require_identity and not found:
-            return self.say("Il provider non ha confermato l'indirizzo: nulla salvato.", "err")
+            self.say("Il provider non ha confermato l'indirizzo: nulla salvato.", "err")
+            return False
         address = found or flow.address
         if not address:
-            return self.say("Il provider non ha comunicato l'indirizzo: indicalo nel modulo.", "err")
+            self.say("Il provider non ha comunicato l'indirizzo: indicalo nel modulo.", "err")
+            return False
         if flow.address and found and found != flow.address:
-            return self.say(f"Hai fatto il login con {found}, non con {flow.address}: nulla salvato.", "err")
+            self.say(f"Hai fatto il login con {found}, non con {flow.address}: nulla salvato.", "err")
+            return False
         if not validate.ADDRESS.fullmatch(address):
-            return self.say("Indirizzo non valido.", "err")
+            self.say("Indirizzo non valido.", "err")
+            return False
         kind = "gmail" if flow.provider == "google" else "outlook"
         item = {"type": kind, "address": address, "refresh_token_name": f"{flow.name}-refresh"}
         if kind == "outlook":
             item["tenant"] = flow.tenant
-        self.commit_account(flow.name, item, token, secrets_dir, accounts_file, state_dir)
+        return self.commit_account(flow.name, item, token, secrets_dir, accounts_file, state_dir)
 
-    def commit_account(self, name, item, secret_value, secrets_dir, accounts_file, state_dir):
+    def commit_account(self, name, item, secret_value, secrets_dir, accounts_file, state_dir) -> bool:
         with config.secrets_lock(secrets_dir):
             secret_name = item.get("refresh_token_name") or item["secret_name"]
             had_secret = secret_exists(secrets_dir, secret_name)
@@ -294,8 +340,10 @@ class SetupApp:
                         remove_secret(secrets_dir, secret_name)
                 except (OSError, GatewayError):
                     pass
-                return self.say("Salvataggio non riuscito: nulla è stato cambiato.", "err")
+                self.say("Salvataggio non riuscito: nulla è stato cambiato.", "err")
+                return False
         self.say(f"Casella {name} ({item['address']}) collegata. " + self.reload(state_dir))
+        return True
 
     def add_pec(self, form):
         raw, secrets_dir, accounts_file, state_dir, providers = self.ctx()
@@ -317,23 +365,36 @@ class SetupApp:
                 "drafts_folder": drafts, "secret_name": f"{name}-pec"}
         # La password si prova (sola lettura) PRIMA di collegare la casella.
         probe = f"probe-{secrets.token_hex(6)}"
+        err_code = None
         try:
             write_secret(secrets_dir, probe, password)
-            ok = self.pec_check(item, secrets_dir, probe)
-        except (OSError, GatewayError):
-            ok = False
+            result = self.pec_check(item, secrets_dir, probe)
+        except GatewayError as exc:
+            err_code = exc.code
+            result = False
+        except OSError:
+            err_code = "UNKNOWN"
+            result = False
         finally:
             remove_secret(secrets_dir, probe)
-        if not ok:
+        if err_code is None and result is not True:
+            err_code = result if isinstance(result, str) else "UNKNOWN"
+        if err_code is not None:
+            if err_code == "AUTH_REQUIRED":
+                return self.say("PEC: credenziali non valide. Controlla indirizzo e password. Nulla salvato.", "err")
+            if err_code == "PROVIDER_UNAVAILABLE":
+                return self.say("PEC: server IMAP non raggiungibile o connessione TLS fallita. Riprova tra poco. Nulla salvato.", "err")
             return self.say("PEC: login non riuscito o server non raggiungibile. Nulla salvato.", "err")
         self.commit_account(name, item, password, secrets_dir, accounts_file, state_dir)
 
     @staticmethod
-    def _pec_check(item, secrets_dir, probe) -> bool:
+    def _pec_check(item, secrets_dir, probe):
         try:
             provider = config.build_account("probe", {**item, "secret_name": probe}, secrets_dir)
             provider.search(Criteria(folder="inbox"), 1, None)
             return True
+        except GatewayError as exc:
+            return exc.code if exc.code in ("AUTH_REQUIRED", "PROVIDER_UNAVAILABLE") else False
         except Exception:
             return False
 
@@ -374,18 +435,22 @@ class SetupApp:
         raw, secrets_dir, accounts_file, state_dir, providers = self.ctx()
         e = html.escape
         flashes, self.flash = self.flash, []
-        out = ["<!doctype html><html lang='it'><meta charset='utf-8'><title>Configura Mail Gateway</title>"
-               "<meta name='viewport' content='width=device-width,initial-scale=1'>"
-               "<link rel='stylesheet' href='/style.css'><main>"
-               "<h1>Configura Mail Gateway</h1><p class='sub'>Pagina locale, si chiude da sola dopo "
-               "5 minuti di inattività.</p>"]
-        for kind, text in flashes:
-            out.append(f"<div class='flash {'err' if kind == 'err' else ''}'>{e(text)}</div>")
-
         def form(action, body, button, cls="", attrs=""):
             return (f"<form method='post' action='{action}' autocomplete='off'{attrs}>"
                     f"<input type='hidden' name='csrf' value='{e(self.csrf)}'>{body}"
                     f"<button class='{cls}'>{e(button)}</button></form>")
+
+        out = ["<!doctype html><html lang='it'><meta charset='utf-8'><title>Configura Mail Gateway</title>"
+               "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+               "<link rel='stylesheet' href='/style.css'><main>"
+               "<header class='header-row'><div class='header-text'>"
+               "<h1>Configura Mail Gateway</h1><p class='sub'>Pagina locale, si chiude da sola dopo "
+               "5 minuti di inattività.</p></div><div class='header-actions'>"
+               + form("/refresh", "", "Aggiorna", "secondary")
+               + form("/quit", "", "Chiudi", "secondary")
+               + "</div></header>"]
+        for kind, text in flashes:
+            out.append(f"<div class='flash {'err' if kind == 'err' else ''}'>{e(text)}</div>")
 
         # Caselle
         accounts = config.load_accounts_file(accounts_file)
@@ -401,9 +466,33 @@ class SetupApp:
             row = (f"<div class='row'><div><b>{e(name)}</b> · {e(label)} · {e(str(item.get('address', '')))}"
                    f"<br>{state if managed else '<small>gestita da root (config.json)</small>'}</div>")
             if managed:
-                row += form("/account/remove", f"<input type='hidden' name='name' value='{e(name)}'>"
-                            "<label><input type='checkbox' name='confirm' value='yes'> conferma</label>",
-                            "Scollega", "secondary danger")
+                actions = []
+                if not ok:
+                    acc_type = item.get("type")
+                    if acc_type in ("gmail", "outlook"):
+                        pkey = "google" if acc_type == "gmail" else "microsoft"
+                        if pkey in providers and secret_exists(secrets_dir, providers[pkey]["client_id_name"]):
+                            hidden = (f"<input type='hidden' name='provider' value='{pkey}'>"
+                                      f"<input type='hidden' name='name' value='{e(name)}'>"
+                                      f"<input type='hidden' name='address' value='{e(str(item.get('address', '')))}'>")
+                            if acc_type == "outlook" and item.get("tenant"):
+                                hidden += f"<input type='hidden' name='tenant' value='{e(str(item['tenant']))}'>"
+                            actions.append(form("/account/oauth-start", hidden, "Ricollega", "",
+                                                attrs=" target='_blank' rel='noopener'"))
+                    elif acc_type == "pec":
+                        pec_hidden = (f"<input type='hidden' name='name' value='{e(name)}'>"
+                                      f"<input type='hidden' name='address' value='{e(str(item.get('address', '')))}'>"
+                                      f"<input type='hidden' name='host' value='{e(str(item.get('host', '')))}'>"
+                                      f"<input type='hidden' name='drafts_folder' value='{e(str(item.get('drafts_folder', '')))}'>"
+                                      "<input type='password' name='password' placeholder='Password PEC' "
+                                      "aria-label='Password PEC' maxlength='512' required>")
+                        actions.append("<details class='reconnect-pec'><summary>Ricollega</summary>"
+                                       + form("/account/pec", pec_hidden, "Prova e ricollega")
+                                       + "</details>")
+                actions.append(form("/account/remove", f"<input type='hidden' name='name' value='{e(name)}'>"
+                                    "<label class='inline-check'><input type='checkbox' name='confirm' value='yes'> conferma</label>",
+                                    "Scollega", "danger"))
+                row += f"<div class='row-actions'>{''.join(actions)}</div>"
             out.append(row + "</div>")
         out.append("</section>")
 
@@ -468,9 +557,7 @@ class SetupApp:
         out.append("<section class='tools'><h2>Strumenti attivi per i bot</h2>" + form(
             "/tools/save", "".join(boxes), "Salva strumenti") +
             "<p><small>Spegnere create_draft e save_attachment = sola lettura pura. Vale dalla "
-            "richiesta successiva.</small></p></section>")
-        out.append(form("/refresh", "", "Aggiorna", "secondary") + " "
-                   + form("/quit", "", "Chiudi", "secondary") + "</main></html>")
+            "richiesta successiva.</small></p></section></main></html>")
         return "".join(out)
 
     def expired(self) -> bool:
@@ -522,11 +609,14 @@ class Handler(BaseHTTPRequestHandler):
         try:
             self.send_page(200, self.app.page())
         except (ConfigError, GatewayError, OSError, ValueError):
-            self.send_page(500, "<!doctype html><meta charset='utf-8'><p>Configurazione non leggibile "
-                           "(vedi /var/log/mailgw.log).</p>")
+            self.send_page(500, _status_page(
+                "Errore di configurazione",
+                "Configurazione non leggibile (vedi /var/log/mailgw.log).",
+                kind="err",
+            ))
 
-    def deny(self, status=403, text="Accesso negato."):
-        self.send_page(status, f"<!doctype html><meta charset='utf-8'><p>{html.escape(text)}</p>")
+    def deny(self, status=403, text="Accesso negato.", title=None, hint=None):
+        self.send_page(status, _status_page(title or "Accesso negato", text, kind="err", hint=hint))
 
     # ---- controlli ----
     def host_ok(self) -> bool:
@@ -549,20 +639,40 @@ class Handler(BaseHTTPRequestHandler):
             # Raggiunto da un redirect del provider: protetto da state + PKCE. La risposta NON contiene
             # la chiave di sessione, quindi chi chiama questo indirizzo non ottiene la pagina.
             if query.get("state") not in app.flows:
-                return self.deny(400, "Accesso scaduto o non riconosciuto: ricomincia dalla pagina.")
+                return self.deny(400, "Accesso scaduto o non riconosciuto: ricomincia dalla pagina.",
+                                 title="Accesso non riconosciuto")
             app.last_activity = app.clock()
             before = len(app.flash)
-            app.finish_oauth(query)
-            result = "".join(f"<p>{html.escape(text)}</p>" for _, text in app.flash[before:])
-            return self.send_page(200, "<!doctype html><meta charset='utf-8'>" + result +
-                                  "<p>Chiudi questa scheda, torna a quella precedente e premi "
-                                  "«Aggiorna».</p>")
+            ok = app.finish_oauth(query)
+            messages = [text for _, text in app.flash[before:]]
+            if not messages:
+                messages = ["Casella collegata."] if ok else ["Collegamento non riuscito."]
+            return self.send_page(
+                200 if ok else 400,
+                _status_page(
+                    "Casella collegata" if ok else "Collegamento non riuscito",
+                    messages,
+                    kind="ok" if ok else "err",
+                    hint="Chiudi questa scheda, torna a quella precedente e premi «Aggiorna» in alto.",
+                ),
+            )
         if (parts.path == "/" and not app.opened
                 and hmac.compare_digest(query.get("token", "").encode(), app.token.encode())):
             app.opened = True
             app.last_activity = app.clock()
             return self.show_app()
-        return self.deny(text="Accesso negato. Per riaprire la pagina rilancia «Configura Mail Gateway».")
+        if parts.path == "/" and app.opened:
+            return self.deny(
+                403,
+                "Il ricaricamento del browser è bloccato per sicurezza (il collegamento iniziale vale una sola volta).",
+                title="Ricaricamento bloccato",
+                hint="Usa il pulsante «Aggiorna» in alto nella scheda aperta, oppure rilancia «Configura Mail Gateway» per aprire una nuova sessione.",
+            )
+        return self.deny(
+            403,
+            "Accesso negato.",
+            hint="Per riaprire la pagina rilancia «Configura Mail Gateway».",
+        )
 
     # ---- POST ----
     def do_POST(self):
@@ -592,10 +702,33 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if path == "/quit":
                 app.done = True
-                return self.send_page(200, "<!doctype html><meta charset='utf-8'><p>Chiuso. Puoi chiudere la scheda.</p>")
+                return self.send_page(200, _status_page(
+                    "Configurazione chiusa",
+                    "Chiuso. Puoi chiudere questa scheda.",
+                    kind="ok",
+                ))
             if path == "/account/oauth-start":
-                target = app.start_oauth(form)
-                return self.redirect(target) if target else self.show_app()
+                before = len(app.flash)
+                try:
+                    target = app.start_oauth(form)
+                except (ConfigError, GatewayError, OSError, ValueError, KeyError):
+                    msg = "Operazione non riuscita (configurazione non leggibile)."
+                    app.say(msg, "err")
+                    return self.send_page(500, _status_page(
+                        "Accesso non avviato",
+                        msg,
+                        kind="err",
+                        hint="Chiudi questa scheda e riprova dalla scheda precedente.",
+                    ))
+                if target:
+                    return self.redirect(target)
+                messages = [text for _, text in app.flash[before:]] or ["Richiesta non valida."]
+                return self.send_page(400, _status_page(
+                    "Accesso non avviato",
+                    messages,
+                    kind="err",
+                    hint="Chiudi questa scheda, correggi i dati nella scheda precedente e riprova.",
+                ))
             actions = {"/provider/save": app.save_provider, "/account/pec": app.add_pec,
                        "/account/remove": app.remove_account}
             if path in actions:
