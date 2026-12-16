@@ -21,13 +21,16 @@ SRC=$2 MANIFEST_SHA=$3 PY_TAR=$4 PY_SHA=$5 CLIENT_UID=$6
 # Contro le sviste (il vero controllo è lo SHA-256 sulla copia): niente avvio dal progetto.
 [ "$(stat -f '%u' "$0")" = 0 ] && [ "$(stat -f '%u' "$(dirname "$0")")" = 0 ] \
   || { echo "esegui la copia di root verificata (deploy/README.md)" >&2; exit 1; }
+HERE=$(cd "$(dirname "$0")" && pwd)
+[ -f "$HERE/manifest.sh" ] && [ ! -L "$HERE/manifest.sh" ] && [ "$(stat -f '%u' "$HERE/manifest.sh")" = 0 ] \
+  || { echo "manifest.sh mancante o non verificato in $HERE (deploy/README.md)" >&2; exit 1; }
 [[ "$CLIENT_UID" =~ ^[0-9]+$ ]] || { echo "uid non valido" >&2; exit 1; }
 CLIENT_USER=$(id -un "$CLIENT_UID")
 
 BASE="/Library/Application Support/mailgw"
 RUN=/var/db/mailgw-run
 PLIST=/Library/LaunchDaemons/it.mailgw.plist
-APP="/Applications/Configura Mail Gateway.app"
+APP="$BASE/Configura Mail Gateway.app"
 # Prima installazione soltanto: nessuna sovrascrittura silenziosa.
 LOG=/var/log/mailgw.log
 for p in "$BASE" "$PLIST" "$RUN" "$APP"; do
@@ -65,11 +68,8 @@ cp -R -P "$SRC/deploy/." "$STAGE/deploy/"
 cp "$PY_TAR" "$STAGE/python.tar.gz"
 [ -z "$(find "$STAGE" -type l)" ] || { echo "link simbolici non ammessi" >&2; exit 1; }
 find "$STAGE" -name __pycache__ -prune -exec rm -rf {} +
-# Stesso elenco di manifest.sh, ricalcolato QUI: nessun codice non verificato gira da root.
-[ -z "$(find "$STAGE/src" -name '*[[:space:]]*')" ] || { echo "nome di file non ammesso nel codice" >&2; exit 1; }
-got=$(cd "$STAGE" && { find src/mailgw -type f
-  printf '%s\n' deploy/launch.py deploy/it.mailgw.plist deploy/setup-ui.sh deploy/setup-app.applescript deploy/register-key.sh
-} | LC_ALL=C sort | while read -r f; do shasum -a 256 "$f" || exit 1; done | shasum -a 256 | cut -d' ' -f1)
+# Calcolo del manifest con la copia di root verificata di manifest.sh (mai quella del progetto).
+got=$("$HERE/manifest.sh" "$STAGE" | shasum -a 256 | cut -d' ' -f1)
 [ "$got" = "$MANIFEST_SHA" ] || { echo "il codice non coincide con quello revisionato" >&2; exit 1; }
 echo "$PY_SHA  $STAGE/python.tar.gz" | shasum -a 256 -c - >/dev/null
 
@@ -141,10 +141,11 @@ launchctl bootstrap system "$PLIST"
 for _ in 1 2 3 4 5 6 7 8 9 10; do [ -S "$RUN/mailgw.sock" ] && break; sleep 1; done
 [ -S "$RUN/mailgw.sock" ] || { echo "il servizio non parte" >&2; tail -n 20 "$LOG" >&2; exit 1; }
 # 6. App «Configura Mail Gateway», di root (dal sorgente verificato).
+/usr/bin/osacompile -o "$STAGE/setup.app" "$STAGE/deploy/setup-app.applescript"
+chown -R root:wheel "$STAGE/setup.app"
+chmod -R go-w "$STAGE/setup.app"
 MADE_APP=1
-/usr/bin/osacompile -o "$APP" "$STAGE/deploy/setup-app.applescript"
-chown -R root:wheel "$APP"
-chmod -R go-w "$APP"
+mv "$STAGE/setup.app" "$APP"
 DONE=1
 
 echo "Caselle e app OAuth: apri $APP."

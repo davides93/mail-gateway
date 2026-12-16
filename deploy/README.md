@@ -7,7 +7,7 @@ I segreti sono file in `/Library/Application Support/mailgw/secrets/` (di `_mail
 Mai `sudo` su un file dentro il progetto: si copia in un'area di root e si verifica lì.
 
     sudo install -d -o root -g wheel -m 0700 /var/root/mailgw-deploy
-    sudo install -o root -g wheel -m 0700 deploy/install.sh deploy/upgrade.sh deploy/uninstall.sh deploy/set-tools.sh /var/root/mailgw-deploy/
+    sudo install -o root -g wheel -m 0700 deploy/install.sh deploy/upgrade.sh deploy/manifest.sh deploy/uninstall.sh deploy/set-tools.sh /var/root/mailgw-deploy/
     sudo sh -c 'shasum -a 256 /var/root/mailgw-deploy/*.sh'   # devono coincidere con la review
 
 Il codice installato è coperto dal manifest: `bash deploy/manifest.sh | shasum -a 256`
@@ -28,7 +28,7 @@ Gli originali dei segreti restano.
 pubblicato dall'editore. Poi esci e rientra nella sessione (gruppo `mailgwclients`).
 
 ## Collegare le caselle (senza terminale)
-Apri **/Applications/Configura Mail Gateway**, autorizza con la password di amministratore e usa la
+Apri **/Library/Application Support/mailgw/Configura Mail Gateway.app**, autorizza con la password di amministratore e usa la
 pagina che si apre nel browser.
 
 - **App OAuth, una sola volta per provider.** Google: client OAuth "App desktop" con Gmail API;
@@ -54,9 +54,10 @@ anche a chi parla direttamente al socket.
 
 ## Limiti noti
 - `gmail.compose` consente tecnicamente anche l'invio: "mai inviare" lo garantisce il codice.
-- La richiesta di amministratore protegge l'apertura della pagina. Un programma del tuo utente può
-  però mostrare una finestra simile, o sostituire la voce in `/Applications` (cartella scrivibile
-  dagli amministratori): autorizza solo quando l'hai aperta tu.
+- La richiesta di amministratore protegge l'apertura della pagina. `Configura Mail Gateway.app` è
+  installata in `/Library/Application Support/mailgw/Configura Mail Gateway.app` (di `root:wheel`,
+  non scrivibile dagli amministratori), ma un programma del tuo utente può comunque mostrare una
+  finestra simile: autorizza solo quando l'hai aperta tu.
 - Mentre la pagina è aperta, il browser che la usa ha accesso a configurazione e strumenti: non
   usare un browser controllato dai bot.
 - Nessuna cifratura a riposo oltre FileVault; chi ha `sudo` legge tutto. Escludi `secrets/` da

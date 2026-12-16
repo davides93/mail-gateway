@@ -1,6 +1,0 @@
-#!/bin/sh
-# Usa il Python di root installato da mailgw: mai quello di Xcode, Homebrew o del PATH.
-set -eu
-PY="/Library/Application Support/mailgw/python/bin/python3"
-[ -x "$PY" ] && [ "$(/usr/bin/stat -L -f %u "$PY")" = 0 ] || { echo "Python di root di mailgw assente" >&2; exit 1; }
-exec /usr/bin/env -i "$PY" -I -B -c 'import sys; sys.path.insert(0, "/Library/Application Support/mailgw-spike/gate"); import register_key; sys.exit(register_key.main(["register-key", *sys.argv[1:]]))' "$@"

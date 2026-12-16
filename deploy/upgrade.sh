@@ -13,12 +13,15 @@ umask 022
 [ "$(id -u)" -eq 0 ] || { echo "serve root" >&2; exit 1; }
 [ "$(stat -f '%u' "$0")" = 0 ] && [ "$(stat -f '%u' "$(dirname "$0")")" = 0 ] \
   || { echo "esegui la copia di root verificata (deploy/README.md)" >&2; exit 1; }
+HERE=$(cd "$(dirname "$0")" && pwd)
+[ -f "$HERE/manifest.sh" ] && [ ! -L "$HERE/manifest.sh" ] && [ "$(stat -f '%u' "$HERE/manifest.sh")" = 0 ] \
+  || { echo "manifest.sh mancante o non verificato in $HERE (deploy/README.md)" >&2; exit 1; }
 SRC=$(cd "$2" && pwd) MANIFEST_SHA=$3
 cd /
 
 BASE="/Library/Application Support/mailgw"
 PLIST=/Library/LaunchDaemons/it.mailgw.plist
-APP="/Applications/Configura Mail Gateway.app"
+APP="$BASE/Configura Mail Gateway.app"
 CFG="$BASE/etc/config.json"; STATE="$BASE/state"; SECRETS="$BASE/secrets"
 PY="$BASE/python/bin/python3"
 [ -d "$BASE/app" ] && [ -f "$PLIST" ] && [ -f "$CFG" ] && [ ! -L "$CFG" ] && [ -x "$PY" ] \
@@ -62,15 +65,15 @@ cp -R -P "$SRC/src/mailgw" "$STAGE/src/"
 cp -R -P "$SRC/deploy/." "$STAGE/deploy/"
 [ -z "$(find "$STAGE" -type l)" ] || { echo "link simbolici non ammessi" >&2; exit 1; }
 find "$STAGE" -name __pycache__ -prune -exec rm -rf {} +
-[ -z "$(find "$STAGE/src" -name '*[[:space:]]*')" ] || { echo "nome di file non ammesso nel codice" >&2; exit 1; }
-got=$(cd "$STAGE" && { find src/mailgw -type f
-  printf '%s\n' deploy/launch.py deploy/it.mailgw.plist deploy/setup-ui.sh deploy/setup-app.applescript deploy/register-key.sh
-} | LC_ALL=C sort | while read -r f; do shasum -a 256 "$f" || exit 1; done | shasum -a 256 | cut -d' ' -f1)
+# Calcolo del manifest con la copia di root verificata di manifest.sh (mai quella del progetto).
+got=$("$HERE/manifest.sh" "$STAGE" | shasum -a 256 | cut -d' ' -f1)
 [ "$got" = "$MANIFEST_SHA" ] || { echo "il codice non coincide con quello revisionato" >&2; exit 1; }
 cmp -s "$STAGE/deploy/it.mailgw.plist" "$PLIST" \
   || { echo "il plist è cambiato: serve disinstallare e reinstallare" >&2; exit 1; }
 # La mini-app si compila prima di toccare il servizio.
 /usr/bin/osacompile -o "$STAGE/setup.app" "$STAGE/deploy/setup-app.applescript"
+chown -R root:wheel "$STAGE/setup.app"
+chmod -R go-w "$STAGE/setup.app"
 
 # 2. Codice nuovo accanto al vecchio, poi scambio.
 rm -rf "$BASE/app.new" "$BASE/app.prev"
@@ -120,7 +123,9 @@ restart || { echo "il servizio non riparte" >&2; tail -n 20 /var/log/mailgw.log 
 DONE=1
 rm -rf "$BASE/app.prev"
 rm -rf "$APP"
-cp -R "$STAGE/setup.app" "$APP"
-chown -R root:wheel "$APP"
-chmod -R go-w "$APP"
+mv "$STAGE/setup.app" "$APP"
 echo "Aggiornato. Per collegare le caselle apri: $APP"
+LEGACY_APP="/Applications/Configura Mail Gateway.app"
+if [ -e "$LEGACY_APP" ] || [ -L "$LEGACY_APP" ]; then
+  echo "Nota: rimuovi manualmente la vecchia copia in $LEGACY_APP"
+fi
