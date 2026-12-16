@@ -184,7 +184,6 @@ class Gate:
 
     def set_mode(self, tool, mode) -> None:
         """Solo da AppApi, dopo la firma dell'approvatore."""
-        from .setup_ui import write_json_atomic
         if tool not in ALL_TOOLS or mode not in MODES:
             raise GatewayError("INVALID_ARGUMENT")
         ceiling = self._ceiling()
@@ -200,12 +199,12 @@ class Gate:
             names = [t for t in ALL_TOOLS if t in enabled and t in ceiling]
 
             def save_enabled():
-                write_json_atomic(os.path.join(self._state_dir, config.SETTINGS_NAME),
-                                  {"enabled_tools": names})
+                config.write_json_atomic(os.path.join(self._state_dir, config.SETTINGS_NAME),
+                                         {"enabled_tools": names})
                 self.service.set_enabled_tools(names)
 
             def save_modes():
-                write_json_atomic(os.path.join(self._state_dir, MODES_NAME), {"modes": modes})
+                config.write_json_atomic(os.path.join(self._state_dir, MODES_NAME), {"modes": modes})
 
             try:  # ordine tale che un guasto a metà lasci la situazione più chiusa
                 for save in ((save_enabled, save_modes) if mode == OFF else (save_modes, save_enabled)):

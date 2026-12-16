@@ -28,7 +28,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.parse import parse_qs, urlsplit
 
 from . import config, consent, validate
-from .config import write_secret
+from .config import write_json_atomic, write_secret
 from .errors import ConfigError, GatewayError
 from .providers.base import Criteria
 from .providers.imap_pec import ALLOWED_DRAFTS, ALLOWED_ENDPOINTS
@@ -89,24 +89,6 @@ def remove_secret(directory: str, name: str) -> None:
         os.unlink(os.path.join(directory, validate.account_id(name)))
     except FileNotFoundError:
         pass
-
-
-def write_json_atomic(path: str, data) -> None:
-    tmp = f"{path}.tmp-{secrets.token_hex(6)}"
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            json.dump(data, handle, indent=2, sort_keys=True)
-            handle.write("\n")
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(tmp, path)
-    except BaseException:
-        try:
-            os.unlink(tmp)
-        except FileNotFoundError:
-            pass
-        raise
 
 
 def signal_service(state_dir: str) -> bool:

@@ -63,11 +63,7 @@ def write_pidfile(accounts_file) -> None:
         return
     path = os.path.join(os.path.dirname(accounts_file), config.PID_NAME)
     try:
-        tmp = f"{path}.{os.getpid()}"
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-        with os.fdopen(fd, "w") as handle:
-            handle.write(str(os.getpid()))
-        os.replace(tmp, path)
+        config.write_atomic(path, str(os.getpid()).encode("ascii"), mode=0o600)
     except OSError as exc:
         logging.getLogger("mailgw").warning("pid file non scritto (%s)", type(exc).__name__)
 
