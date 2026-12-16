@@ -1,8 +1,10 @@
 """MCP su stdio (JSON-RPC 2.0, un messaggio per riga), solo `tools`."""
 import base64
 import binascii
+import concurrent.futures
 import hashlib
 import json
+import threading
 
 from mailgw.errors import GatewayError
 from mailgw.sanitize import untrusted_content
@@ -12,6 +14,7 @@ from .attachments import AttachmentStore
 from .client import GatewayClient
 
 PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
+DEFAULT_MAX_WORKERS = 8
 
 TOOL_SCHEMA = {("save_attachment" if name == "fetch_attachment" else name): keys
                for name, keys in SCHEMA.items() if name != "get_capabilities"}
@@ -45,9 +48,24 @@ TOOLS = [
 
 
 class McpProxy:
-    def __init__(self, client: GatewayClient, store: AttachmentStore):
+    def __init__(
+        self,
+        client: GatewayClient,
+        store: AttachmentStore,
+        max_workers: int = DEFAULT_MAX_WORKERS,
+        max_inflight: int | None = None,
+    ):
+        if max_workers < 1:
+            raise ValueError("max_workers deve essere >= 1")
+        if max_inflight is None:
+            max_inflight = max_workers * 2
+        if max_inflight < 1:
+            raise ValueError("max_inflight deve essere >= 1")
         self._client = client
         self._store = store
+        self._max_workers = max_workers
+        self._max_inflight = max_inflight
+        self._write_lock = threading.Lock()
 
     def call_tool(self, name: str, arguments) -> dict:
         check_keys(TOOL_SCHEMA[name], arguments)
@@ -101,17 +119,51 @@ class McpProxy:
                 "isError": failed})
         return _error(request_id, -32601, "metodo non supportato")
 
+    def _write_response(self, stdout, response: dict | None) -> None:
+        if response is None:
+            return
+        line = json.dumps(response) + "\n"  # ASCII: niente problemi di locale
+        with self._write_lock:
+            stdout.write(line)
+            stdout.flush()
+
     def run(self, stdin, stdout) -> None:
-        for line in stdin:
-            if not line.strip():
-                continue
+        inflight = threading.BoundedSemaphore(self._max_inflight)
+
+        def _dispatch(message) -> None:
             try:
-                response = self.handle(json.loads(line))
-            except (ValueError, RecursionError):
-                response = _error(None, -32700, "JSON non valido")
-            if response is not None:
-                stdout.write(json.dumps(response) + "\n")  # ASCII: niente problemi di locale
-                stdout.flush()
+                self._write_response(stdout, self.handle(message))
+            finally:
+                inflight.release()
+
+        with concurrent.futures.ThreadPoolExecutor(
+            max_workers=self._max_workers, thread_name_prefix="mailgw-proxy"
+        ) as executor:
+            for line in stdin:
+                if not line.strip():
+                    continue
+                try:
+                    message = json.loads(line)
+                except (ValueError, RecursionError):
+                    self._write_response(stdout, _error(None, -32700, "JSON non valido"))
+                    continue
+                if _is_gateway_request(message):
+                    inflight.acquire()
+                    try:
+                        executor.submit(_dispatch, message)
+                    except Exception:
+                        inflight.release()
+                        raise
+                else:
+                    self._write_response(stdout, self.handle(message))
+
+
+def _is_gateway_request(message) -> bool:
+    return (
+        isinstance(message, dict)
+        and "id" in message
+        and message.get("method") in ("tools/list", "tools/call")
+    )
 
 
 def _result(request_id, result):
