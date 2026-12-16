@@ -1,6 +1,6 @@
 #!/bin/bash
-# Aggiorna un'installazione v2 esistente: codice, cartella di stato, app per provider, mini-app.
-# Non cancella account né segreti. Si può rieseguire.
+# Aggiorna un'installazione v2 esistente: codice, cartella di stato, app per provider, migrazione modi.
+# Rimuove la vecchia mini-app browser. Non cancella account né segreti. Si può rieseguire.
 #
 #   sudo ./upgrade.sh --esegui PROGETTO MANIFEST_SHA256
 #
@@ -64,20 +64,17 @@ cp -R -P "$SRC/deploy/." "$STAGE/deploy/"
 find "$STAGE" -name __pycache__ -prune -exec rm -rf {} +
 [ -z "$(find "$STAGE/src" -name '*[[:space:]]*')" ] || { echo "nome di file non ammesso nel codice" >&2; exit 1; }
 got=$(cd "$STAGE" && { find src/mailgw -type f
-  printf '%s\n' deploy/launch.py deploy/it.mailgw.plist deploy/setup-ui.sh deploy/setup-app.applescript deploy/register-key.sh
+  printf '%s\n' deploy/launch.py deploy/it.mailgw.plist deploy/register-key.sh
 } | LC_ALL=C sort | while read -r f; do shasum -a 256 "$f" || exit 1; done | shasum -a 256 | cut -d' ' -f1)
 [ "$got" = "$MANIFEST_SHA" ] || { echo "il codice non coincide con quello revisionato" >&2; exit 1; }
 cmp -s "$STAGE/deploy/it.mailgw.plist" "$PLIST" \
   || { echo "il plist è cambiato: serve disinstallare e reinstallare" >&2; exit 1; }
-# La mini-app si compila prima di toccare il servizio.
-/usr/bin/osacompile -o "$STAGE/setup.app" "$STAGE/deploy/setup-app.applescript"
 
 # 2. Codice nuovo accanto al vecchio, poi scambio.
 rm -rf "$BASE/app.new" "$BASE/app.prev"
 install -d -o root -g wheel -m 0755 "$BASE/app.new"
 cp -R "$STAGE/src/mailgw" "$BASE/app.new/"
 cp "$STAGE/deploy/launch.py" "$BASE/app.new/"
-install -m 0755 "$STAGE/deploy/setup-ui.sh" "$BASE/app.new/setup-ui.sh"
 install -m 0755 "$STAGE/deploy/register-key.sh" "$BASE/app.new/register-key.sh"
 chown -R root:wheel "$BASE/app.new"
 chmod -R go-w "$BASE/app.new"
@@ -85,17 +82,19 @@ mv "$BASE/app" "$BASE/app.prev"; SWAPPED=1; mv "$BASE/app.new" "$BASE/app"
 
 # 3. Stato e segreti: tutto ciò che sta in cartelle di _mailgw si scrive COME _mailgw.
 [ -d "$STATE" ] || install -d -o _mailgw -g _mailgw -m 0700 "$STATE"
-sudo -u _mailgw "$PY" -I -B - "$BASE/app" "$SECRETS" "$STATE/accounts.json" <<'PYEOF'
+sudo -u _mailgw "$PY" -I -B - "$BASE/app" "$SECRETS" "$STATE/accounts.json" "$STATE" <<'PYEOF'
 import os, sys
 sys.path.insert(0, sys.argv[1])
-from mailgw import config, migrate, setup_ui
-secrets_dir, accounts = sys.argv[2:4]
+from mailgw import accounts, config, migrate
+secrets_dir, accounts_file, state_dir = sys.argv[2:5]
 for old, new in migrate.REUSE:   # copia (l'originale resta): l'app Google già salvata si riusa
-    if setup_ui.secret_exists(secrets_dir, old) and not setup_ui.secret_exists(secrets_dir, new):
-        setup_ui.write_secret(secrets_dir, new, config.file_secret(secrets_dir, old)())
+    if accounts.secret_exists(secrets_dir, old) and not accounts.secret_exists(secrets_dir, new):
+        accounts.write_secret(secrets_dir, new, config.file_secret(secrets_dir, old)())
         print(f"{old} copiato in {new}")
-if not os.path.lexists(accounts):
-    setup_ui.write_json_atomic(accounts, {"accounts": {}})
+if not os.path.lexists(accounts_file):
+    accounts.write_json_atomic(accounts_file, {"accounts": {}})
+if migrate.migrate_settings(state_dir):
+    print("settings.json migrato in modes.json e rimosso")
 PYEOF
 
 # 4. Configurazione: aggiunge accounts_file e providers, validata come _mailgw prima di sostituire.
@@ -115,12 +114,9 @@ PYEOF
 cp -p "$CFG" "$CFG.prev"
 mv -f "$WORK" "$CFG"; WORK=""; NEWCFG=1
 
-# 5. Riavvio con controllo, poi la mini-app.
+# 5. Riavvio con controllo, poi rimozione della vecchia mini-app browser.
 restart || { echo "il servizio non riparte" >&2; tail -n 20 /var/log/mailgw.log >&2; exit 1; }
 DONE=1
 rm -rf "$BASE/app.prev"
 rm -rf "$APP"
-cp -R "$STAGE/setup.app" "$APP"
-chown -R root:wheel "$APP"
-chmod -R go-w "$APP"
-echo "Aggiornato. Per collegare le caselle apri: $APP"
+echo "Aggiornato. Gestisci caselle, modi e approvazioni da MailGateway.app."

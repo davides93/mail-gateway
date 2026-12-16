@@ -143,9 +143,9 @@ class Gate:
         return {**DEFAULT_MODES, **raw["modes"]}
 
     def modes(self) -> dict:
-        """Modi effettivi: ciò che è spento in `enabled_tools` (root o Setup UI) resta spento."""
-        stored, enabled = self._stored_modes(), self.service.enabled
-        return {t: stored[t] if t in enabled else OFF for t in ALL_TOOLS}
+        """Modi effettivi: ciò che è escluso dal tetto di root (`tools_ceiling`) resta spento."""
+        stored, ceiling = self._stored_modes(), self._ceiling()
+        return {t: stored[t] if t in ceiling else OFF for t in ALL_TOOLS}
 
     def locked(self) -> list:
         ceiling = self._ceiling()
@@ -153,7 +153,7 @@ class Gate:
 
     def set_mode(self, tool, mode) -> None:
         """Solo da AppApi, dopo la firma dell'approvatore."""
-        from .setup_ui import write_json_atomic
+        from .accounts import write_json_atomic
         if tool not in ALL_TOOLS or mode not in MODES:
             raise GatewayError("INVALID_ARGUMENT")
         ceiling = self._ceiling()
@@ -163,22 +163,8 @@ class Gate:
             raise GatewayError("INTERNAL", "nessuna cartella di stato: i modi non si possono salvare")
         with self.changed:
             modes = {**self._stored_modes(), tool: mode}
-            enabled = set(self.service.enabled) - {tool}
-            if mode != OFF:
-                enabled.add(tool)
-            names = [t for t in ALL_TOOLS if t in enabled and t in ceiling]
-
-            def save_enabled():
-                write_json_atomic(os.path.join(self._state_dir, config.SETTINGS_NAME),
-                                  {"enabled_tools": names})
-                self.service.set_enabled_tools(names)
-
-            def save_modes():
+            try:
                 write_json_atomic(os.path.join(self._state_dir, MODES_NAME), {"modes": modes})
-
-            try:  # ordine tale che un guasto a metà lasci la situazione più chiusa
-                for save in ((save_enabled, save_modes) if mode == OFF else (save_modes, save_enabled)):
-                    save()
             except OSError:
                 raise GatewayError("INTERNAL", "modo non salvato") from None
             self._drop(lambda r: r["tool"] == tool)
@@ -196,7 +182,9 @@ class Gate:
             raise GatewayError("INVALID_ARGUMENT", "operazione non supportata")
         if op == "get_capabilities":
             check_keys(SCHEMA[op], params)
-            return {"enabled_tools": [t for t, m in self.modes().items() if m != OFF]}
+            has_keys = self._has_keys()
+            return {"enabled_tools": [t for t, m in self.modes().items()
+                                      if m == FREE or (m == ASK and has_keys)]}
         try:
             frozen = canonical(params)  # copia: ciò che si approva è ciò che si esegue
         except (TypeError, ValueError, RecursionError):  # include surrogati isolati
@@ -446,6 +434,13 @@ class Gate:
             self.history.add(record["account"], record["tool"], record["requester"],
                              "APPROVAL_DENIED", DECISION)
             self.bump()
+
+    def _has_keys(self) -> bool:
+        try:
+            self._load_keys()
+            return True
+        except (KeyError_, OSError):
+            return False
 
     def _keys(self):
         try:

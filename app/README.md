@@ -1,31 +1,17 @@
-# App di approvazione (SwiftUI)
+# App di approvazione (`MailGateway.app`, SwiftUI)
 
-Richieste in attesa, Spento/Libero/Chiedi per strumento, caselle, cronologia, chiave. Parla solo col
-servizio `_mailgw`. I test (`tests/test_app.py`) la provano contro il servizio finto con chiavi
-software e costruiscono app e pacchetto con firma ad hoc (`SIGN_ID=-`).
+Unico pannello quotidiano per richieste in attesa, modi `Spento` / `Libero` / `Chiedi` per strumento,
+caselle, cronologia e registrazione chiavi. Parla solo col servizio `_mailgw`.
+
+Per installazione, preparazione con `deploy/one-user.sh`, rinnovo del profilo, registrazione delle
+chiavi e collegamento delle caselle vedi la guida unica in **`deploy/README.md`**.
+
+## Sviluppo e test
+I test (`tests/test_app.py`) la provano contro il servizio finto con chiavi software e costruiscono
+app e pacchetto con firma ad hoc (`SIGN_ID=-`).
 
     app/build-app.sh DEST.app   # BUNDLE_ID ACCESS_GROUP TEAM_ID SIGN_ID [PROFILE]
-    app/build-pkg.sh            # gli stessi più TREE (non usato dalla procedura qui sotto)
-
-## Un solo utente macOS
-
-Certificato Apple Development di un Personal Team gratuito, nel portachiavi dell'utente.
-
-**Che cosa non protegge.** Un bot dello stesso utente può firmare un'app gemella e ingannare l'utente
-sul Touch ID (dettagli: `CONTRACT.md` §12). Rischio accettato. Le altre protezioni restano: gate nel
-servizio, sorgente verificato per impronta prima di `sudo`, app e sorgente in cartelle di root.
-
-1. **Una volta:** copia di root verificata di `deploy/one-user.sh`, `upgrade.sh`, `uninstall.sh`
-   (`deploy/README.md`, «Prima di qualunque sudo»), poi `one-user.sh prepara`.
-2. **Installare o rinnovare:** doppio clic su `/Library/Application Support/mailgw-app/Rinnova.command`
-   (o il pulsante «Rinnova la firma» nell'app finché non è scaduta). Chiede la password di
-   amministratore. Il profilo gratuito dura 7 giorni.
-3. **Servizio:** `one-user.sh aggiorna` (salva e aggiorna), poi registrare la chiave dal comando che
-   l'app copia. `one-user.sh ripristina` torna indietro.
-
-Se il sorgente dell'app cambia, serve di nuovo `prepara` con l'impronta rivista
-(`deploy/one-user.sh impronta-app .`). Commit, impronte e hash si prendono dal resoconto in chat dopo
-la review, non dai file del progetto.
+    app/build-pkg.sh            # gli stessi più TREE (non usato dalla procedura one-user.sh)
 
 ## Release
 La versione è `CFBundleShortVersionString` in `app/Info.plist` (visibile in alto nell'app). Per rilasciare:

@@ -27,7 +27,7 @@ Il proxy accetta il servizio solo se gira come `_mailgw`.
 
 ## Account e app OAuth
 
-Le caselle si collegano dalla mini-app «Configura Mail Gateway» (`deploy/README.md`). L'app OAuth si
+Le caselle e i modi degli strumenti si gestiscono da `MailGateway.app` (`deploy/README.md`). L'app OAuth si
 salva una volta per provider (`providers` in `config.json`, di root: solo i nomi dei file segreti);
 le caselle stanno in `state/accounts.json` (di `_mailgw`). Gli endpoint sono fissi nel codice.
 

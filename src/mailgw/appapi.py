@@ -1,7 +1,7 @@
 """Operazioni riservate all'app (CONTRACT.md §10): eventi, approvazioni, modi, cronologia, caselle.
 
 L'app firma sempre gli ESATTI byte di `args` (una stringa JSON che ha scritto lei): nessuna forma
-canonica da ricostruire in due linguaggi. Le caselle riusano la logica di `setup_ui.SetupApp`.
+canonica da ricostruire in due linguaggi. Le caselle riusano `accounts.AccountStore`.
 I segreti (client secret, password PEC) arrivano solo qui, non finiscono in log, argv o risposte.
 """
 import base64
@@ -18,7 +18,7 @@ from .errors import ConfigError, GatewayError
 from .gate import APP_REQUESTER
 from .history import DECISION
 from .providers.imap_pec import ALLOWED_DRAFTS, ALLOWED_ENDPOINTS
-from .setup_ui import FLOW_SECONDS, secret_exists
+from .accounts import FLOW_SECONDS, secret_exists
 
 EVENT_SECONDS = 25
 MAX_POLLERS = 2
@@ -44,7 +44,7 @@ OPS = frozenset(CHANNEL_OPS) | frozenset(ADMIN_OPS) | {"app_approve"}
 
 class AppApi:
     def __init__(self, gate, accounts=None, event_seconds=EVENT_SECONDS):
-        """accounts: `SetupApp` (configurazione e segreti), o None se non c'è un file di caselle."""
+        """accounts: `AccountStore` (configurazione e segreti), o None se non c'è un file di caselle."""
         self.gate = gate
         self._store = accounts
         self._event_seconds = event_seconds
@@ -146,7 +146,7 @@ class AppApi:
         }
 
     def _run(self, action) -> dict:
-        """Esegue un'azione di SetupApp (che parla con messaggi `say`) e ne raccoglie l'esito."""
+        """Esegue un'azione di AccountStore (che parla con messaggi `say`) e ne raccoglie l'esito."""
         app = self._setup()
         with self._admin:
             app.flash.clear()

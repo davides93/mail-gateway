@@ -22,7 +22,7 @@ class Config:
     allowed_uids: list[int]
     max_attachment_bytes: int
     accounts: dict
-    enabled_tools: frozenset = frozenset(ALL_TOOLS)   # effettivi = tetto di root ∩ scelta di Davide
+    enabled_tools: frozenset = frozenset(ALL_TOOLS)   # tetto in config.json (root)
     tools_ceiling: frozenset = frozenset(ALL_TOOLS)   # tetto in config.json (root)
     accounts_file: str | None = None
     keys_file: str | None = None   # chiavi pubbliche dell'app, scritte da root (register_key)
@@ -107,7 +107,7 @@ def require_secrets_dir(path: str) -> None:
 
 
 PROVIDER_OF = {"gmail": "google", "outlook": "microsoft"}
-SETTINGS_NAME, PID_NAME = "settings.json", "mailgw.pid"
+PID_NAME = "mailgw.pid"
 # Campi ammessi per ciascun tipo di casella in accounts.json (file di stato del servizio): un campo
 # sconosciuto è un rifiuto e le app OAuth NON si scelgono da lì (solo providers di config.json, di root).
 ACCOUNT_KEYS = {
@@ -251,28 +251,6 @@ def load_accounts_file(path: str) -> dict:
     return raw["accounts"]
 
 
-def load_settings(accounts_file: str | None):
-    """Scelta di Davide dalla Setup UI (state/settings.json): per ora solo enabled_tools."""
-    if not accounts_file:
-        return None
-    raw = read_state_file(os.path.join(os.path.dirname(accounts_file), SETTINGS_NAME), "settings.json")
-    if raw is None:
-        return None
-    if not isinstance(raw, dict) or set(raw) - {"enabled_tools"}:
-        raise ConfigError("settings.json: campi non ammessi")
-    return raw
-
-
-def effective_tools(ceiling, settings) -> frozenset:
-    """Root fissa il tetto; la Setup UI può solo spegnere dentro il tetto, mai accendere oltre."""
-    if not settings or "enabled_tools" not in settings:
-        return ceiling
-    try:
-        return ceiling & parse_enabled_tools(settings["enabled_tools"])
-    except ValueError as exc:
-        raise ConfigError(str(exc)) from None
-
-
 def build_account(name: str, item: dict, secrets_dir: str, providers: dict | None = None):
     check_account_item(name, item)
     if item["type"] in ("gmail", "outlook"):
@@ -287,7 +265,7 @@ def build_account(name: str, item: dict, secrets_dir: str, providers: dict | Non
     )
 
 
-def build(raw: dict, extra_accounts: dict | None = None, settings: dict | None = None) -> Config:
+def build(raw: dict, extra_accounts: dict | None = None) -> Config:
     try:
         ceiling = parse_enabled_tools(raw.get("enabled_tools"))
     except ValueError as exc:
@@ -307,7 +285,7 @@ def build(raw: dict, extra_accounts: dict | None = None, settings: dict | None =
         max_attachment_bytes=min(raw.get("max_attachment_bytes", DEFAULT_MAX_ATTACHMENT_BYTES),
                                  DEFAULT_MAX_ATTACHMENT_BYTES),
         accounts=accounts,
-        enabled_tools=effective_tools(ceiling, settings),
+        enabled_tools=ceiling,
         tools_ceiling=ceiling,
         accounts_file=raw.get("accounts_file"),
         keys_file=raw.get("keys_file"),
@@ -328,4 +306,4 @@ def load(path: str) -> Config:
     if not isinstance(keys_file, str) or not os.path.isabs(keys_file):
         raise ConfigError("keys_file deve essere un percorso assoluto")
     extra = load_accounts_file(accounts_file) if accounts_file else {}
-    return build(raw, extra, load_settings(accounts_file))
+    return build(raw, extra)

@@ -15,7 +15,7 @@ from fakes import fake_http, fake_imap, hostile_email
 from mailgw import config
 from mailgw.providers import oauth, outlook
 from test_gate import (DRAFT, admin, approve, callback, channel, keys, make, pending, w)  # noqa: F401
-from test_setup_ui import REFRESH, id_token, token_server  # noqa: F401
+from test_accounts import REFRESH, id_token, token_server  # noqa: F401
 
 MS_REPLY = {"access_token": "MS-ACCESS", "refresh_token": "MS-REFRESH-1",
             "id_token": id_token("me@hotmail.it"),
