@@ -13,7 +13,7 @@ from .history import History
 from .server import UnixServer
 from .service import MailService
 from .setup_ui import SetupApp
-from .verify import load_keys
+from .verify import KeyCache
 
 HISTORY_NAME = "history.sqlite3"
 
@@ -23,15 +23,17 @@ def build_app(config_path: str, cfg, service, load=None, setup_kwargs=None, **ga
     load = load or (lambda: config.load(config_path))
     state_dir = os.path.dirname(cfg.accounts_file) if cfg.accounts_file else None
     current = {"cfg": cfg}
+    key_cache = KeyCache(lambda: current["cfg"].keys_file)
 
     def reload(_state_dir=None):
+        key_cache.invalidate()
         def fresh():
             current["cfg"] = load()
             return current["cfg"]
         return reload_all(service, fresh)
 
     history = History(os.path.join(state_dir, HISTORY_NAME) if state_dir else None)
-    gate = Gate(service, gate_kwargs.pop("load_keys", lambda: load_keys(cfg.keys_file)), history,
+    gate = Gate(service, gate_kwargs.pop("load_keys", key_cache), history,
                 state_dir=state_dir, ceiling=lambda: current["cfg"].tools_ceiling, **gate_kwargs)
     accounts = SetupApp(config_path, reload_service=reload,
                         **(setup_kwargs or {})) if state_dir else None

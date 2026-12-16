@@ -272,55 +272,62 @@ class Gate:
     def _ask(self, identity, tool, account) -> dict:
         requester = identity[0]
         until = self._monotonic() + self._wait
-        with self.changed:
-            self._purge()
-            record = self._jobs.get(identity)
-            if record is None:
-                record = self._open(identity, tool, account)
-            waiting = (self._waiters.get(requester, 0) < MAX_WAITERS
-                       and sum(self._waiters.values()) < MAX_WAITERS_TOTAL)
-            if waiting:
-                self._waiters[requester] = self._waiters.get(requester, 0) + 1
-            else:
-                until = self._monotonic()
-            try:
-                while True:
-                    self._purge()
-                    if self._jobs.get(identity) is not record:  # scaduta, annullata o ritirata
-                        raise GatewayError("APPROVAL_PENDING")
-                    state = record["state"]
-                    if state == "approved":
-                        if self.modes()[tool] == OFF:
-                            del self._jobs[identity]
-                            raise GatewayError("TOOL_DISABLED")
-                        record["state"] = "running"  # una sola esecuzione
-                        threading.Thread(target=self._run, args=(identity, record), daemon=True).start()
-                    elif state in ("done", "failed"):
-                        # resta fino alla scadenza: una risposta persa non rifà la bozza
-                        context = record.get("context", {})
-                        if "account_address" in context and self.service.address_of(
-                                record["account"]) != context["account_address"]:
-                            del self._jobs[identity]
-                            raise GatewayError("CONTENT_CHANGED")
-                        if state == "failed":
-                            raise record["error"]
-                        return record["result"]
-                    elif state == "denied":
-                        raise GatewayError("APPROVAL_DENIED")
-                    left = until - self._monotonic()
-                    if left <= 0:
-                        raise GatewayError("APPROVAL_PENDING")
-                    self.changed.wait(min(left, 0.2))
-            finally:
-                if waiting:
-                    self._waiters[requester] -= 1
-                    if not self._waiters[requester]:
-                        del self._waiters[requester]
+        checked_keys = False
+        while True:
+            with self.changed:
+                self._purge()
+                record = self._jobs.get(identity)
+                if record is None:
+                    if not checked_keys:
+                        pass  # verifica le chiavi fuori dal lock
+                    else:
+                        record = self._open(identity, tool, account)
+                if record is not None:
+                    waiting = (self._waiters.get(requester, 0) < MAX_WAITERS
+                               and sum(self._waiters.values()) < MAX_WAITERS_TOTAL)
+                    if waiting:
+                        self._waiters[requester] = self._waiters.get(requester, 0) + 1
+                    else:
+                        until = self._monotonic()
+                    try:
+                        while True:
+                            self._purge()
+                            if self._jobs.get(identity) is not record:  # scaduta, annullata o ritirata
+                                raise GatewayError("APPROVAL_PENDING")
+                            state = record["state"]
+                            if state == "approved":
+                                if self.modes()[tool] == OFF:
+                                    del self._jobs[identity]
+                                    raise GatewayError("TOOL_DISABLED")
+                                record["state"] = "running"  # una sola esecuzione
+                                threading.Thread(target=self._run, args=(identity, record), daemon=True).start()
+                            elif state in ("done", "failed"):
+                                # resta fino alla scadenza: una risposta persa non rifà la bozza
+                                context = record.get("context", {})
+                                if "account_address" in context and self.service.address_of(
+                                        record["account"]) != context["account_address"]:
+                                    del self._jobs[identity]
+                                    raise GatewayError("CONTENT_CHANGED")
+                                if state == "failed":
+                                    raise record["error"]
+                                return record["result"]
+                            elif state == "denied":
+                                raise GatewayError("APPROVAL_DENIED")
+                            left = until - self._monotonic()
+                            if left <= 0:
+                                raise GatewayError("APPROVAL_PENDING")
+                            self.changed.wait(min(left, 0.2))
+                    finally:
+                        if waiting:
+                            self._waiters[requester] -= 1
+                            if not self._waiters[requester]:
+                                del self._waiters[requester]
+            self._keys()  # fuori dal lock: senza chiavi registrate nessuno può approvare
+            checked_keys = True
 
     def _open(self, identity, tool, account) -> dict:
-        """Con il lock preso."""
+        """Con il lock preso (chiavi già verificate fuori dal lock)."""
         requester = identity[0]
-        self._keys()  # senza chiavi registrate nessuno può approvare: si rifiuta subito
         open_jobs = [r for r in self._jobs.values()
                      if r["state"] not in ("denied", "done", "failed")]
         if (len(open_jobs) >= MAX_PENDING_TOTAL
