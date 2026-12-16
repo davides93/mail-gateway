@@ -28,7 +28,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.parse import parse_qs, urlsplit
 
 from . import config, consent, validate
-from .config import write_secret
+from .config import write_json_atomic, write_secret
 from .errors import ConfigError, GatewayError
 from .providers.base import Criteria
 from .providers.imap_pec import ALLOWED_DRAFTS, ALLOWED_ENDPOINTS
@@ -40,6 +40,13 @@ MAX_FLOWS = 8
 MAX_BODY = 8192
 MAX_FIELD = 512
 PROVIDER_LABEL = {"google": "Gmail (Google)", "microsoft": "Outlook / Hotmail (Microsoft)"}
+PROVIDER_GUIDANCE = {
+    "google": ("Requisiti app Google: client OAuth «App desktop» con Gmail API e stato "
+               "«In production» (in Test i token scadono dopo 7 giorni)."),
+    "microsoft": ("Requisiti app Microsoft: solo conti personali, client pubblico, redirect "
+                  "http://localhost/oauth/callback, permessi Mail.ReadWrite e offline_access "
+                  "(senza Mail.Send)."),
+}
 TOOL_LABEL = {
     "list_accounts": "Elenco caselle",
     "search_messages": "Cerca messaggi",
@@ -61,7 +68,7 @@ p.sub{color:#6e6e73;font-size:13px;margin:0}
 .header-actions form{margin:0} .header-actions button{margin-top:0}
 section{background:#fff;border-radius:12px;padding:18px 20px;margin:0 0 16px;box-shadow:0 1px 3px #0001;border:1px solid #0000000a}
 label{display:block;font-size:13px;color:#6e6e73;margin:10px 0 3px}
-input[type=text],input[type=password],select{width:100%;padding:8px 10px;font:inherit;
+input[type=text],input[type=email],input[type=password],select{width:100%;padding:8px 10px;font:inherit;
 border:1px solid #d2d2d7;border-radius:8px;background:#fff;color:#1d1d1f}
 button{font:inherit;font-size:13px;font-weight:500;padding:7px 14px;border:0;border-radius:8px;background:#007aff;color:#fff;cursor:pointer;margin-top:12px}
 button.secondary{background:#e5e5ea;color:#1d1d1f} button.danger{background:#ff3b30;color:#fff}
@@ -70,7 +77,8 @@ button.secondary{background:#e5e5ea;color:#1d1d1f} button.danger{background:#ff3
 .flash.err{background:#fff0f1;border-color:#ffd2d5;color:#a80015}
 .row{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;
 padding:12px 0;border-top:1px solid #e5e5ea} .row:first-of-type{border-top:0} small{color:#6e6e73}
-.row-actions{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.row>div{flex:1 1 200px;min-width:0;overflow-wrap:anywhere} .row>form{flex-shrink:0;max-width:100%}
+.row>.row-actions{flex:0 1 auto;display:flex;align-items:center;gap:10px;flex-wrap:wrap}
 .row-actions form{margin:0;display:inline-flex;align-items:center;gap:8px;flex-wrap:wrap}
 .row-actions button{margin-top:0}
 .inline-check{display:inline-flex;align-items:center;gap:5px;margin:0;font-size:13px;color:#6e6e73;cursor:pointer}
@@ -119,24 +127,6 @@ def remove_secret(directory: str, name: str) -> None:
         os.unlink(os.path.join(directory, validate.account_id(name)))
     except FileNotFoundError:
         pass
-
-
-def write_json_atomic(path: str, data) -> None:
-    tmp = f"{path}.tmp-{secrets.token_hex(6)}"
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            json.dump(data, handle, indent=2, sort_keys=True)
-            handle.write("\n")
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(tmp, path)
-    except BaseException:
-        try:
-            os.unlink(tmp)
-        except FileNotFoundError:
-            pass
-        raise
 
 
 def signal_service(state_dir: str) -> bool:
@@ -388,7 +378,8 @@ class SetupApp:
         self.commit_account(name, item, password, secrets_dir, accounts_file, state_dir)
 
     @staticmethod
-    def _pec_check(item, secrets_dir, probe):
+    def _pec_check(item, secrets_dir, probe) -> bool | str:
+        provider = None
         try:
             provider = config.build_account("probe", {**item, "secret_name": probe}, secrets_dir)
             provider.search(Criteria(folder="inbox"), 1, None)
@@ -397,6 +388,9 @@ class SetupApp:
             return exc.code if exc.code in ("AUTH_REQUIRED", "PROVIDER_UNAVAILABLE") else False
         except Exception:
             return False
+        finally:
+            if provider is not None and hasattr(provider, "close"):
+                provider.close()
 
     def remove_account(self, form):
         raw, secrets_dir, accounts_file, state_dir, providers = self.ctx()
@@ -435,8 +429,9 @@ class SetupApp:
         raw, secrets_dir, accounts_file, state_dir, providers = self.ctx()
         e = html.escape
         flashes, self.flash = self.flash, []
-        def form(action, body, button, cls="", attrs=""):
-            return (f"<form method='post' action='{action}' autocomplete='off'{attrs}>"
+        def form(action, body, button, cls="", attrs="", autocomplete="off"):
+            ac = f" autocomplete='{e(autocomplete)}'" if autocomplete else ""
+            return (f"<form method='post' action='{action}'{ac}{attrs}>"
                     f"<input type='hidden' name='csrf' value='{e(self.csrf)}'>{body}"
                     f"<button class='{cls}'>{e(button)}</button></form>")
 
@@ -503,6 +498,8 @@ class SetupApp:
             app = providers[key]
             configured = secret_exists(secrets_dir, app["client_id_name"])
             out.append(f"<section><h2>{e(label)}</h2>")
+            if key in PROVIDER_GUIDANCE:
+                out.append(f"<p><small>{e(PROVIDER_GUIDANCE[key])}</small></p>")
             if configured:
                 out.append("<p class='ok'>App configurata. Per aggiungere una casella basta il login.</p>")
                 tenant = ""
@@ -513,10 +510,11 @@ class SetupApp:
                                 "<label>Nome breve (es. gmail1)</label><input type='text' name='name' "
                                 "maxlength='20' pattern='[a-z0-9_-]{1,20}' required>"
                                 "<label>Indirizzo (facoltativo: si legge dal login)</label>"
-                                "<input type='text' name='address' maxlength='254'>" + tenant,
+                                "<input type='email' name='address' autocomplete='email' maxlength='254'>" + tenant,
                                 f"Accedi con {'Google' if key == 'google' else 'Microsoft'}",
                                 # Il login si apre a parte: questa scheda resta quella autorizzata.
-                                attrs=" target='_blank' rel='noopener'"))
+                                attrs=" target='_blank' rel='noopener'",
+                                autocomplete="on"))
             else:
                 out.append("<p class='warn'>Da configurare una prima volta (poi non serve più).</p>")
             extra = "" if "client_secret_name" not in app else (
@@ -538,11 +536,12 @@ class SetupApp:
         out.append("<section><h2>PEC (IMAP)</h2>" + form(
             "/account/pec", "<label>Nome breve (es. pec1)</label><input type='text' name='name' "
             "maxlength='20' pattern='[a-z0-9_-]{1,20}' required><label>Indirizzo PEC</label>"
-            "<input type='text' name='address' maxlength='254' required>"
+            "<input type='email' name='address' autocomplete='email' maxlength='254' required>"
             f"<label>Server</label><select name='host'>{hosts}</select>"
             f"<label>Cartella bozze</label><select name='drafts_folder'>{folders}</select>"
-            "<label>Password</label><input type='password' name='password' maxlength='512' required>",
-            "Prova e collega") + "</section>")
+            "<label>Password</label><input type='password' name='password' "
+            "autocomplete='current-password' maxlength='512' required>",
+            "Prova e collega", autocomplete="on") + "</section>")
 
         # Strumenti
         ceiling = config.parse_enabled_tools(raw.get("enabled_tools"))
