@@ -1035,3 +1035,427 @@ def test_concurrent_one_time_token_login_only_succeeds_once(ui):
     for t in threads:
         t.join(timeout=5)
     assert sorted(statuses) == [200] + [403] * (n - 1)
+
+
+# ------------------------------------------------------------------ accessibilità moduli HTML
+class _FormAuditParser:
+    """Analizza l'HTML reso da SetupApp.page() usando solo html.parser della stdlib."""
+
+    def __init__(self, markup: str):
+        from html.parser import HTMLParser
+
+        self.ids: list[str] = []
+        self.controls: list[dict] = []
+        self.labels: list[dict] = []
+        self.buttons: list[dict] = []
+        self.fieldsets: list[dict] = []
+
+        outer = self
+        form_stack: list[str] = []
+        label_stack: list[dict] = []
+        button_stack: list[dict] = []
+        fieldset_stack: list[dict] = []
+        legend_active = [False]
+
+        class _Parser(HTMLParser):
+            def handle_starttag(self, tag, attrs):
+                attr = dict(attrs)
+                if "id" in attr:
+                    outer.ids.append(attr["id"])
+                if tag == "form":
+                    form_stack.append(attr.get("action", ""))
+                elif tag == "fieldset":
+                    fs = {"action": form_stack[-1] if form_stack else "", "legend": [], "checkboxes": []}
+                    fieldset_stack.append(fs)
+                    outer.fieldsets.append(fs)
+                elif tag == "legend" and fieldset_stack:
+                    legend_active[0] = True
+                elif tag == "label":
+                    lbl = {"for": attr.get("for"), "text": [], "action": form_stack[-1] if form_stack else ""}
+                    label_stack.append(lbl)
+                    outer.labels.append(lbl)
+                elif tag == "button":
+                    btn = {"action": form_stack[-1] if form_stack else "", "text": []}
+                    button_stack.append(btn)
+                    outer.buttons.append(btn)
+                elif tag in ("input", "select"):
+                    kind = attr.get("type", "text") if tag == "input" else "select"
+                    if tag == "input" and kind == "hidden":
+                        return
+                    ctrl = {
+                        "tag": tag,
+                        "type": kind,
+                        "id": attr.get("id"),
+                        "name": attr.get("name"),
+                        "value": attr.get("value"),
+                        "action": form_stack[-1] if form_stack else "",
+                        "wrapped_label": bool(label_stack),
+                        "in_fieldset": bool(fieldset_stack),
+                    }
+                    outer.controls.append(ctrl)
+                    if fieldset_stack and kind == "checkbox":
+                        fieldset_stack[-1]["checkboxes"].append(ctrl)
+
+            def handle_endtag(self, tag):
+                if tag == "form" and form_stack:
+                    form_stack.pop()
+                elif tag == "fieldset" and fieldset_stack:
+                    fieldset_stack.pop()
+                elif tag == "legend":
+                    legend_active[0] = False
+                elif tag == "label" and label_stack:
+                    label_stack.pop()
+                elif tag == "button" and button_stack:
+                    button_stack.pop()
+
+            def handle_data(self, data):
+                if label_stack:
+                    label_stack[-1]["text"].append(data)
+                if button_stack:
+                    button_stack[-1]["text"].append(data)
+                if legend_active[0] and fieldset_stack:
+                    fieldset_stack[-1]["legend"].append(data)
+
+        _Parser().feed(markup)
+        for lbl in self.labels:
+            lbl["text"] = " ".join("".join(lbl["text"]).split())
+        for btn in self.buttons:
+            btn["text"] = " ".join("".join(btn["text"]).split())
+        for fs in self.fieldsets:
+            fs["legend"] = " ".join("".join(fs["legend"]).split())
+
+
+def test_form_controls_have_unique_ids_and_valid_labels(ui):
+    ui.b.login()
+    # Stato iniziale: provider non configurati (<details open>)
+    unconfigured_audit = _FormAuditParser(ui.b.page())
+    assert len(unconfigured_audit.ids) == len(set(unconfigured_audit.ids))
+    unconf_labels = {lbl["for"]: lbl["text"] for lbl in unconfigured_audit.labels}
+    for ctrl in unconfigured_audit.controls:
+        assert ctrl["id"], f"controllo senza id: {ctrl}"
+        assert ctrl["id"] in unconf_labels and unconf_labels[ctrl["id"]], f"label mancante per {ctrl}"
+
+    # Stato configurato: entrambi i provider configurati (<details> chiuso + /account/oauth-start)
+    # e due caselle gestite + una gestita da root
+    configure_google(ui)
+    ui.b.post("/provider/save", {"provider": "microsoft", "client_id": "MS-APP-ID"})
+    write_accounts(ui.root, {"accounts": {
+        "gmail1": {"type": "gmail", "address": "u@gmail.com", "refresh_token_name": "gmail1-refresh"},
+        "outlook1": {"type": "outlook", "address": "u@outlook.com", "refresh_token_name": "outlook1-refresh"},
+    }})
+    ui.raw["accounts"] = {"pec_root": {"type": "pec", "address": "u@pec.it", "host": "mail.postecert.it",
+                                       "port": 993, "drafts_folder": "Bozze", "secret_name": "pec-root"}}
+    ui.cfg.write_text(json.dumps(ui.raw))
+
+    audit = _FormAuditParser(ui.b.page())
+    assert len(audit.ids) == len(set(audit.ids))
+    control_ids = {ctrl["id"] for ctrl in audit.controls}
+    labels_by_for = {}
+    for lbl in audit.labels:
+        assert lbl["for"] and lbl["for"] in control_ids, f"for non valido: {lbl}"
+        assert lbl["text"], f"label vuota: {lbl}"
+        labels_by_for[lbl["for"]] = lbl["text"]
+
+    for ctrl in audit.controls:
+        assert ctrl["id"] in labels_by_for, f"controllo senza label for: {ctrl}"
+
+    expected_ids = {
+        "remove-gmail1-confirm", "remove-outlook1-confirm",
+        "oauth-google-name", "oauth-google-address",
+        "provider-google-client-id", "provider-google-client-secret", "provider-google-replace",
+        "oauth-microsoft-name", "oauth-microsoft-address",
+        "provider-microsoft-client-id", "provider-microsoft-replace",
+        "pec-name", "pec-address", "pec-host", "pec-drafts-folder", "pec-password",
+        *{f"tool-{t}" for t in ALL_TOOLS},
+    }
+    assert expected_ids <= control_ids
+    assert "Gmail (Google)" in labels_by_for["provider-google-replace"]
+    assert "Outlook / Hotmail (Microsoft)" in labels_by_for["provider-microsoft-replace"]
+    assert labels_by_for["provider-google-replace"] != labels_by_for["provider-microsoft-replace"]
+
+
+def test_account_remove_controls_show_escaped_account_names(ui, monkeypatch):
+    write_accounts(ui.root, {"accounts": {
+        "gmail1": {"type": "gmail", "address": "u@gmail.com", "refresh_token_name": "gmail1-refresh"},
+        "outlook1": {"type": "outlook", "address": "u@outlook.com", "refresh_token_name": "outlook1-refresh"},
+    }})
+    ui.raw["accounts"] = {"pec_root": {"type": "pec", "address": "u@pec.it", "host": "mail.postecert.it",
+                                       "port": 993, "drafts_folder": "Bozze", "secret_name": "pec-root"}}
+    ui.cfg.write_text(json.dumps(ui.raw))
+    ui.b.login()
+    audit = _FormAuditParser(ui.b.page())
+
+    remove_labels = {lbl["for"]: lbl["text"] for lbl in audit.labels if lbl["action"] == "/account/remove"}
+    assert remove_labels == {
+        "remove-gmail1-confirm": "Conferma per gmail1",
+        "remove-outlook1-confirm": "Conferma per outlook1",
+    }
+    remove_buttons = [btn["text"] for btn in audit.buttons if btn["action"] == "/account/remove"]
+    assert remove_buttons == ["Scollega gmail1", "Scollega outlook1"]
+
+    # Verifica escaping HTML su nomi con caratteri speciali
+    hostile = "a'\"<script>"
+    monkeypatch.setattr(config, "load_accounts_file", lambda _: {
+        hostile: {"type": "gmail", "address": "a@gmail.com", "refresh_token_name": "a-refresh"}
+    })
+    page = ui.b.page()
+    assert "<script>" not in page
+    assert "Conferma per a&#x27;&quot;&lt;script&gt;" in page
+    assert "Scollega a&#x27;&quot;&lt;script&gt;" in page
+
+
+def test_tools_form_groups_checkboxes_in_fieldset_with_legend(ui):
+    ui.b.login()
+    audit = _FormAuditParser(ui.b.page())
+    tools_fieldsets = [fs for fs in audit.fieldsets if fs["action"] == "/tools/save"]
+    assert len(tools_fieldsets) == 1
+    fs = tools_fieldsets[0]
+    assert fs["legend"] == "Strumenti attivi per i bot"
+    assert [c["value"] for c in fs["checkboxes"]] == list(ALL_TOOLS)
+
+def test_first_run_onboarding_banner_provider_hints_and_visible_client_id(ui):
+    ui.b.login()
+    text = ui.b.page()
+    # First-run progress banner shown when no accounts exist
+    assert "Primo avvio: collega la tua prima casella" in text
+    assert "1. Configura l'app del provider (una sola volta)" in text
+    assert "2. Accedi per collegare la casella" in text
+    # Inline provider setup checklists shown before form submission
+    assert "App desktop" in text and "In production" in text
+    assert "client pubblico" in text and "http&#58;//localhost/oauth/callback" in text
+    assert "Mail.ReadWrite" in text and "Mail.Send" in text
+    # client_id is visible plain text with spellcheck disabled; secrets remain masked
+    assert re.search(r"<input id='[^']*' type='text' name='client_id'[^>]*spellcheck='false'", text)
+    assert not re.search(r"<input id='[^']*' type='password' name='client_id'", text)
+    assert re.search(r"<input id='[^']*' type='password' name='client_secret'", text)
+    assert re.search(r"<input id='[^']*' type='password' name='password'", text)
+    # After configuring a provider, step 2 becomes active while still on first run
+    configure_google(ui)
+    step2 = ui.b.page()
+    assert "Primo avvio: collega la tua prima casella" in step2
+    assert "<div class='step'><span class='badge active'>2</span>" in step2
+    # After connecting an account, first-run banner is replaced by Caselle collegate
+    finish(ui, start(ui))
+    connected = ui.b.page()
+    assert "Caselle collegate" in connected
+    assert "Primo avvio: collega la tua prima casella" not in connected
+
+
+# ------------------------------------------------------------------ recovery, top-bar, reconnect, callbacks
+def _assert_styled_status(text: str, csrf: str | None = None) -> None:
+    assert "<!doctype html>" in text.lower()
+    assert "<title>" in text and "</title>" in text
+    assert "name='viewport'" in text
+    assert "href='/style.css'" in text
+    assert "<script" not in text.lower()
+    if csrf:
+        assert csrf not in text
+
+
+def test_reload_403_quit_and_500_render_styled_status_pages(ui):
+    ui.b.login()
+    status, headers, text = ui.b.req("GET", "/")
+    assert status == 403 and "Set-Cookie" not in headers
+    _assert_styled_status(text, ui.app.csrf)
+    assert "Aggiorna" in text and "Configura Mail Gateway" in text
+
+    # /quit returns styled status card without CSRF
+    status, _, quit_text = ui.b.post("/quit")
+    assert status == 200 and ui.app.done
+    _assert_styled_status(quit_text, ui.app.csrf)
+    assert "Chiuso" in quit_text
+
+
+def test_500_config_error_renders_styled_status_page(ui):
+    ui.b.login()
+    ui.cfg.write_text("{broken json")
+    status, _, text = ui.b.post("/refresh")
+    assert status == 500
+    _assert_styled_status(text, ui.app.csrf)
+    assert "Configurazione non leggibile" in text
+
+
+def test_top_bar_has_refresh_and_quit_above_accounts(ui):
+    ui.b.login()
+    text = ui.b.page()
+    header_pos = text.index("header-actions")
+    refresh_pos = text.index("action='/refresh'")
+    quit_pos = text.index("action='/quit'")
+    accounts_pos = text.index("Primo avvio: collega la tua prima casella")
+    assert header_pos < refresh_pos < accounts_pos
+    assert header_pos < quit_pos < accounts_pos
+    assert text.count("action='/refresh'") == 1
+    assert text.count("action='/quit'") == 1
+
+
+def test_oauth_start_validation_error_returns_400_styled_card_without_csrf(ui):
+    ui.b.login()
+    configure_google(ui)
+    status, headers, text = ui.b.post("/account/oauth-start", {"provider": "google", "name": "Bad Name"})
+    assert status == 400 and "Set-Cookie" not in headers
+    _assert_styled_status(text, ui.app.csrf)
+    assert "Nome non valido" in text
+    assert "<form" not in text and "Caselle collegate" not in text
+
+
+def test_oauth_callback_returns_400_on_failure_and_200_on_success(ui):
+    ui.b.login()
+    configure_google(ui)
+    # Failure case: provider error_description must not leak, HTTP 400, styled card, no CSRF
+    ui.tokens.reply = (400, {"error": "invalid_grant", "error_description": "LEAK-TEST"})
+    status, headers, text = finish(ui, start(ui))
+    assert status == 400 and "Set-Cookie" not in headers
+    _assert_styled_status(text, ui.app.csrf)
+    assert "status-card err" in text and "Aggiorna" in text and "LEAK-TEST" not in text
+
+    # Success case: HTTP 200, styled ok card, no CSRF
+    ui.tokens.reply = (200, {"refresh_token": REFRESH, "scope": G_SCOPE, "id_token": id_token("me@gmail.com")})
+    status, headers, text = finish(ui, start(ui))
+    assert status == 200 and "Set-Cookie" not in headers
+    _assert_styled_status(text, ui.app.csrf)
+    assert "status-card ok" in text and "Aggiorna" in text and "collegata" in text
+
+
+def test_inline_reconnect_for_missing_token_gmail_outlook_and_pec(ui):
+    ui.b.login()
+    configure_google(ui)
+    ui.b.post("/provider/save", {"provider": "microsoft", "client_id": "MS-APP-ID"})
+    write_accounts(ui.root, {"accounts": {
+        "g_lost": {"type": "gmail", "address": "me@gmail.com", "refresh_token_name": "g_lost-refresh"},
+        "o_lost": {"type": "outlook", "address": "me@hotmail.it", "refresh_token_name": "o_lost-refresh",
+                   "tenant": "consumers"},
+        "p_lost": {"type": "pec", "address": "me@pec.it", "host": "mail.postecert.it",
+                   "port": 993, "drafts_folder": "Bozze", "secret_name": "p_lost-pec"},
+    }})
+    text = ui.b.page()
+    assert text.count("token mancante") == 3
+    assert text.count("Ricollega") == 3
+    assert "name='name' value='g_lost'" in text and "name='address' value='me@gmail.com'" in text
+    assert "name='name' value='o_lost'" in text and "name='address' value='me@hotmail.it'" in text
+    assert "<details class='reconnect-pec'><summary>Ricollega</summary>" in text
+    assert "name='host' value='mail.postecert.it'" in text and "name='drafts_folder' value='Bozze'" in text
+
+    # Reconnect Gmail end-to-end
+    loc_g = start(ui, provider="google", name="g_lost", address="me@gmail.com")
+    assert finish(ui, loc_g)[0] == 200
+    assert (ui.root / "secrets" / "g_lost-refresh").read_text() == REFRESH
+
+    # Reconnect Outlook end-to-end
+    ui.tokens.reply = (200, MS_REPLY)
+    loc_o = start(ui, provider="microsoft", name="o_lost", address="me@hotmail.it", tenant="consumers")
+    assert finish(ui, loc_o)[0] == 200
+    assert (ui.root / "secrets" / "o_lost-refresh").read_text() == "MS-REFRESH"
+
+    # Reconnect PEC end-to-end
+    ui.app.pec_check = lambda *a: True
+    status, _, _ = ui.b.post("/account/pec", {
+        "name": "p_lost", "address": "me@pec.it", "host": "mail.postecert.it",
+        "drafts_folder": "Bozze", "password": "NUOVA-PASSWORD",
+    })
+    assert status == 200
+    assert (ui.root / "secrets" / "p_lost-pec").read_text() == "NUOVA-PASSWORD"
+
+    # Once reconnected, no token mancante or Ricollega controls remain
+    final_page = ui.b.page()
+    assert "token mancante" not in final_page and "Ricollega" not in final_page
+
+
+def test_pec_probe_distinguishes_auth_required_and_provider_unavailable(ui, monkeypatch):
+    from mailgw.errors import GatewayError
+    ui.b.login()
+
+    class FakeProvider:
+        def __init__(self, code):
+            self.code = code
+
+        def search(self, *a):
+            raise GatewayError(self.code, "PROVIDER-SECRET-DETAIL")
+
+    monkeypatch.setattr(config, "build_account", lambda *a, **k: FakeProvider("AUTH_REQUIRED"))
+    ui.b.post("/account/pec", PEC)
+    page_auth = ui.b.page()
+    assert "credenziali non valide" in page_auth and "PROVIDER-SECRET-DETAIL" not in page_auth
+    assert listing(ui.root) == []
+
+    monkeypatch.setattr(config, "build_account", lambda *a, **k: FakeProvider("PROVIDER_UNAVAILABLE"))
+    ui.b.post("/account/pec", PEC)
+    page_net = ui.b.page()
+    assert "server IMAP non raggiungibile" in page_net and "PROVIDER-SECRET-DETAIL" not in page_net
+    assert listing(ui.root) == []
+
+
+def test_appapi_callback_truthful_status_codes_and_stylesheet(env, token_server):
+    from mailgw import appapi
+
+    root, cfg, _ = env
+    put(root, "google-client-id", CLIENT_ID)
+    put(root, "google-client-secret", CLIENT_SECRET)
+    port = token_server.server_address[1]
+    hosts = frozenset({("127.0.0.1", port)})
+    setup = setup_ui.SetupApp(
+        str(cfg), root_check=lambda p: None, reload_service=lambda d: True,
+        google_kwargs=dict(url=f"http://127.0.0.1:{port}/g", hosts=hosts, loopback=True),
+    )
+
+    class DummyHistory:
+        def __init__(self):
+            self.entries = []
+
+        def add(self, *a):
+            self.entries.append(a)
+
+    class DummyGate:
+        def __init__(self):
+            self.history = DummyHistory()
+            self.dropped = []
+
+        def drop_account(self, name):
+            self.dropped.append(name)
+
+        def bump(self):
+            pass
+
+    api = appapi.AppApi(DummyGate(), accounts=setup)
+
+    def start_flow(name):
+        res = api._oauth_start({"provider": "google", "name": name, "address": "me@gmail.com"})
+        assert res["ok"] and "auth_url" in res
+        return res["auth_url"]
+
+    def get(cb_port, path, host=None):
+        conn = http.client.HTTPConnection("127.0.0.1", cb_port, timeout=5)
+        conn.request("GET", path, headers={"Host": host or f"127.0.0.1:{cb_port}"})
+        resp = conn.getresponse()
+        out = (resp.status, dict(resp.getheaders()), resp.read().decode())
+        conn.close()
+        return out
+
+    # Failed OAuth (missing verified email in id_token) -> HTTP 400 with failure copy & /style.css
+    token_server.reply = (200, {"refresh_token": REFRESH, "scope": G_SCOPE, "id_token": "x.e30.y"})
+    url_fail = start_flow("g_fail")
+    redirect_fail = urlsplit(parse_qs(urlsplit(url_fail).query)["redirect_uri"][0])
+    state_fail = parse_qs(urlsplit(url_fail).query)["state"][0]
+
+    # Stylesheet served on callback server
+    css_status, css_headers, css_body = get(redirect_fail.port, "/style.css")
+    assert css_status == 200 and "text/css" in css_headers["Content-Type"] and ".status-card" in css_body
+
+    status, headers, body = get(redirect_fail.port, f"/oauth/callback?state={state_fail}&code=x")
+    assert status == 400
+    assert headers["Content-Security-Policy"] == "default-src 'none'; style-src 'self'"
+    _assert_styled_status(body)
+    assert "Collegamento non riuscito: torna all&#x27;app per i dettagli." in body
+    assert "Fatto" not in body
+    assert not (root / "secrets" / "g_fail-refresh").exists()
+
+    # Successful OAuth -> HTTP 200 with success copy & /style.css
+    token_server.reply = (200, {"refresh_token": REFRESH, "scope": G_SCOPE, "id_token": id_token("me@gmail.com")})
+    url_ok = start_flow("g_ok")
+    redirect_ok = urlsplit(parse_qs(urlsplit(url_ok).query)["redirect_uri"][0])
+    state_ok = parse_qs(urlsplit(url_ok).query)["state"][0]
+    status, headers, body = get(redirect_ok.port, f"/oauth/callback?state={state_ok}&code=x")
+    assert status == 200
+    assert headers["Content-Security-Policy"] == "default-src 'none'; style-src 'self'"
+    _assert_styled_status(body)
+    assert "Casella collegata: torna all&#x27;app." in body
+    assert (root / "secrets" / "g_ok-refresh").read_text() == REFRESH
