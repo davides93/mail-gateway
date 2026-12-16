@@ -5,7 +5,6 @@ canonica da ricostruire in due linguaggi. Le caselle riusano la logica di `setup
 I segreti (client secret, password PEC) arrivano solo qui, non finiscono in log, argv o risposte.
 """
 import base64
-import html
 import json
 import logging
 import sys
@@ -17,6 +16,7 @@ from . import config, consent
 from .errors import ConfigError, GatewayError
 from .gate import APP_REQUESTER
 from .history import DECISION
+from .html_page import render_status_page
 from .providers.imap_pec import ALLOWED_DRAFTS, ALLOWED_ENDPOINTS
 from .setup_ui import FLOW_SECONDS, secret_exists
 
@@ -265,7 +265,8 @@ class _Callback(BaseHTTPRequestHandler):
     def do_GET(self):
         port = self.server.server_address[1]
         parts = urlsplit(self.path)
-        status, text = 404, "Non trovato."
+        status = 404
+        title, heading, text = "Pagina non trovata - Mail Gateway", "Pagina non trovata", "Non trovato."
         if self.headers.get("Host") in (f"127.0.0.1:{port}", f"localhost:{port}") \
                 and parts.path == "/oauth/callback":
             try:
@@ -273,10 +274,18 @@ class _Callback(BaseHTTPRequestHandler):
                 known = self.server.api.finish_callback(query)
             except (ValueError, consent.ConsentError, GatewayError):
                 known = False
-            status, text = (200, "Fatto: torna all'app per vedere l'esito.") if known else (
-                400, "Accesso scaduto o non riconosciuto: ricomincia dall'app.")
+            if known:
+                status = 200
+                title = "Accesso OAuth completato - Mail Gateway"
+                heading = "Accesso OAuth completato"
+                text = "Fatto: torna all'app per vedere l'esito."
+            else:
+                status = 400
+                title = "Accesso OAuth non valido - Mail Gateway"
+                heading = "Accesso OAuth non valido"
+                text = "Accesso scaduto o non riconosciuto: ricomincia dall'app."
             self.server.handled = self.server.handled or known
-        data = f"<!doctype html><meta charset='utf-8'><p>{html.escape(text)}</p>".encode()
+        data = render_status_page(title, heading, (text,), stylesheet=None).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Content-Length", str(len(data)))

@@ -30,6 +30,7 @@ from urllib.parse import parse_qs, urlsplit
 from . import config, consent, validate
 from .config import write_json_atomic, write_secret
 from .errors import ConfigError, GatewayError
+from .html_page import document_head, render_status_page
 from .providers.base import Criteria
 from .providers.imap_pec import ALLOWED_DRAFTS, ALLOWED_ENDPOINTS
 from .service import ALL_TOOLS
@@ -62,14 +63,15 @@ body{font:15px/1.45 -apple-system,system-ui,sans-serif;margin:0;background:#f5f5
 main{max-width:760px;margin:0 auto;padding:24px 16px 64px}
 h1{font-size:22px;margin:0 0 4px} h2{font-size:17px;margin:0 0 8px} p.sub{color:#6e6e73;margin:0 0 20px}
 section{background:#fff;border-radius:12px;padding:16px 18px;margin:0 0 16px;box-shadow:0 1px 2px #0001}
+section h1{margin:0 0 14px} section p{margin:0 0 12px;overflow-wrap:anywhere} section p:last-child{margin-bottom:0}
 label{display:block;font-size:13px;color:#6e6e73;margin:10px 0 3px}
 input[type=text],input[type=email],input[type=password],select{width:100%;box-sizing:border-box;padding:8px;font:inherit;
 border:1px solid #c7c7cc;border-radius:8px}
 button{font:inherit;padding:8px 14px;border:0;border-radius:8px;background:#0071e3;color:#fff;cursor:pointer;margin-top:12px}
 button.secondary{background:#e8e8ed;color:#1d1d1f} button.danger{background:#d70015}
 .ok{color:#1a7f37}.warn{color:#b25e00}.err{color:#d70015}
-.flash{padding:10px 14px;border-radius:8px;margin:0 0 16px;background:#e8f1ff}
-.flash.err{background:#ffe9ec} .row{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:12px;
+.flash{padding:10px 14px;border-radius:8px;margin:0 0 16px;background:#e8f1ff;color:#1d1d1f;overflow-wrap:anywhere}
+.flash.err{background:#ffe9ec;color:#9b000e} .row{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:12px;
 padding:8px 0;border-top:1px solid #eee} .row:first-of-type{border-top:0} small{color:#6e6e73}
 .row>div{flex:1 1 200px;min-width:0;overflow-wrap:anywhere} .row>form{flex-shrink:0;max-width:100%}
 .tools label{display:flex;gap:8px;align-items:center;color:inherit;font-size:15px;margin:6px 0}
@@ -368,9 +370,7 @@ class SetupApp:
         raw, secrets_dir, accounts_file, state_dir, providers = self.ctx()
         e = html.escape
         flashes, self.flash = self.flash, []
-        out = ["<!doctype html><html lang='it'><meta charset='utf-8'><title>Configura Mail Gateway</title>"
-               "<meta name='viewport' content='width=device-width,initial-scale=1'>"
-               "<link rel='stylesheet' href='/style.css'><main>"
+        out = [document_head("Configura Mail Gateway", stylesheet="/style.css"),
                "<h1>Configura Mail Gateway</h1><p class='sub'>Pagina locale, si chiude da sola dopo "
                "5 minuti di inattività.</p>"]
         for kind, text in flashes:
@@ -469,7 +469,7 @@ class SetupApp:
             "<p><small>Spegnere create_draft e save_attachment = sola lettura pura. Vale dalla "
             "richiesta successiva.</small></p></section>")
         out.append(form("/refresh", "", "Aggiorna", "secondary") + " "
-                   + form("/quit", "", "Chiudi", "secondary") + "</main></html>")
+                   + form("/quit", "", "Chiudi", "secondary") + "</main></body></html>")
         return "".join(out)
 
     def expired(self) -> bool:
@@ -521,11 +521,24 @@ class Handler(BaseHTTPRequestHandler):
         try:
             self.send_page(200, self.app.page())
         except (ConfigError, GatewayError, OSError, ValueError):
-            self.send_page(500, "<!doctype html><meta charset='utf-8'><p>Configurazione non leggibile "
-                           "(vedi /var/log/mailgw.log).</p>")
+            self.send_page(500, render_status_page(
+                "Errore di configurazione - Mail Gateway",
+                "Configurazione non leggibile",
+                ("Configurazione non leggibile (vedi /var/log/mailgw.log).",),
+                stylesheet="/style.css",
+            ))
 
     def deny(self, status=403, text="Accesso negato."):
-        self.send_page(status, f"<!doctype html><meta charset='utf-8'><p>{html.escape(text)}</p>")
+        heading = {
+            403: "Accesso negato",
+            404: "Pagina non trovata",
+        }.get(status, "Richiesta non valida")
+        self.send_page(status, render_status_page(
+            f"{heading} - Mail Gateway",
+            heading,
+            (text,),
+            stylesheet="/style.css",
+        ))
 
     # ---- controlli ----
     def host_ok(self) -> bool:
@@ -552,10 +565,13 @@ class Handler(BaseHTTPRequestHandler):
             app.last_activity = app.clock()
             before = len(app.flash)
             app.finish_oauth(query)
-            result = "".join(f"<p>{html.escape(text)}</p>" for _, text in app.flash[before:])
-            return self.send_page(200, "<!doctype html><meta charset='utf-8'>" + result +
-                                  "<p>Chiudi questa scheda, torna a quella precedente e premi "
-                                  "«Aggiorna».</p>")
+            return self.send_page(200, render_status_page(
+                "Accesso OAuth - Mail Gateway",
+                "Esito accesso OAuth",
+                ("Chiudi questa scheda, torna a quella precedente e premi «Aggiorna».",),
+                messages=app.flash[before:],
+                stylesheet="/style.css",
+            ))
         if (parts.path == "/" and not app.opened
                 and hmac.compare_digest(query.get("token", "").encode(), app.token.encode())):
             app.opened = True
@@ -591,7 +607,12 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if path == "/quit":
                 app.done = True
-                return self.send_page(200, "<!doctype html><meta charset='utf-8'><p>Chiuso. Puoi chiudere la scheda.</p>")
+                return self.send_page(200, render_status_page(
+                    "Configurazione chiusa - Mail Gateway",
+                    "Configurazione chiusa",
+                    ("Chiuso. Puoi chiudere la scheda.",),
+                    stylesheet=None,
+                ))
             if path == "/account/oauth-start":
                 target = app.start_oauth(form)
                 return self.redirect(target) if target else self.show_app()
