@@ -701,3 +701,79 @@ def test_windows_evicts_expired_and_caps_keys():
     now[0] += 10.0
     assert not win.full("k6")
     assert len(win._times) == 0
+
+
+def _app_channel_direct(w, op, args=None, key=None, salt=None, ts=None):
+    text = json.dumps(args or {})
+    salt = salt or secrets.token_hex(16)
+    ts = int(time.time()) if ts is None else ts
+    message = gatemod.channel_message(op, text.encode(), ts, salt)
+    return w.app.handle(op, {"args": text, "ts": ts, "salt": salt,
+                             "signature": (key or w.channel).sign(message)})
+
+
+def test_app_events_unchanged_heartbeat_skips_state_and_stays_81_bytes(make, monkeypatch):
+    w = make(wait=0.2)
+    w.app._event_seconds = 0.05
+
+    def framed_size(result):
+        payload = json.dumps({"v": 1, "id": "app", "ok": True, "result": result}).encode()
+        return 4 + len(payload)
+
+    # 0 pending drafts: idle timeout returns compact 81-byte unchanged frame without modes()/pending()
+    calls = {"modes": 0, "pending": 0}
+    orig_modes, orig_pending = w.gate.modes, w.gate.pending
+    monkeypatch.setattr(w.gate, "modes", lambda: (calls.__setitem__("modes", calls["modes"] + 1), orig_modes())[1])
+    monkeypatch.setattr(w.gate, "pending", lambda: (calls.__setitem__("pending", calls["pending"] + 1), orig_pending())[1])
+
+    status = _app_channel_direct(w, "app_status")
+    version = status["version"]
+    assert version == 0 and calls == {"modes": 1, "pending": 1}
+
+    calls["modes"] = calls["pending"] = 0
+    heartbeat = _app_channel_direct(w, "app_events", {"since": version})
+    assert heartbeat == {"version": version, "unchanged": True}
+    assert framed_size(heartbeat) == 82
+    assert calls == {"modes": 0, "pending": 0}
+
+    # Add up to MAX_PENDING_TOTAL (6) 20 KB pending drafts; idle heartbeat stays 82 bytes
+    big_body = "a" * 20_000
+    for i in range(gatemod.MAX_PENDING_TOTAL):
+        with pytest.raises(GatewayError) as exc:
+            w.gate.dispatch("create_draft", {**DRAFT, "subject": f"draft-{i}", "body_text": big_body},
+                            requester=f"bot-{i // 2}")
+        assert exc.value.code == "APPROVAL_PENDING"
+        # Wait until _prepare moves the job to pending and bumps version
+        deadline = time.monotonic() + 5
+        while len(orig_pending()) <= i and time.monotonic() < deadline:
+            time.sleep(0.02)
+
+    status = _app_channel_direct(w, "app_status")
+    assert len(status["pending"]) == gatemod.MAX_PENDING_TOTAL
+    assert framed_size(status) > 120_000
+    version = status["version"]
+
+    calls["modes"] = calls["pending"] = 0
+    heartbeat = _app_channel_direct(w, "app_events", {"since": version})
+    assert heartbeat == {"version": version, "unchanged": True}
+    assert framed_size(heartbeat) == 82
+    assert calls == {"modes": 0, "pending": 0}
+
+    # Version bump still returns full state immediately
+    w.app._event_seconds = 2.0
+    timer = threading.Timer(0.05, w.gate.bump)
+    timer.start()
+    started = time.monotonic()
+    bumped = _app_channel_direct(w, "app_events", {"since": version})
+    timer.join()
+    assert time.monotonic() - started < 1.5
+    assert "unchanged" not in bumped
+    assert bumped["version"] == version + 1
+    assert len(bumped["pending"]) == gatemod.MAX_PENDING_TOTAL
+    assert calls == {"modes": 1, "pending": 1}
+
+    # Channel ECDSA auth is still enforced
+    with pytest.raises(GatewayError) as exc:
+        _app_channel_direct(w, "app_events", {"since": bumped["version"]}, key=w.approval)
+    assert exc.value.code == "UNAUTHORIZED"
+

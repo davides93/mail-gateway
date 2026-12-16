@@ -10,7 +10,7 @@ private func clock(_ epoch: Int) -> String {
 private let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "sconosciuta"
 
 struct ContentView: View {
-    @StateObject private var model = Model()
+    @State private var model = Model()
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -32,7 +32,7 @@ struct ContentView: View {
 }
 
 private struct RequestsTab: View {
-    @ObservedObject var model: Model
+    @Bindable var model: Model
     @State private var armed: String?   // si può approvare solo ciò che è a video da almeno un secondo
 
     var body: some View {
@@ -129,7 +129,7 @@ private struct RequestView: View {
 }
 
 private struct ToolsTab: View {
-    @ObservedObject var model: Model
+    let model: Model
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -163,8 +163,8 @@ private func oauthProvider(for type: String?) -> String? {
 }
 
 private struct AccountsTab: View {
-    @ObservedObject var model: Model
-    @State private var removing: String?
+    let model: Model
+    @State private var removing: AccountRow?
     @State private var provider = "google"
     @State private var clientID = ""
     @State private var clientSecret = ""
@@ -180,27 +180,26 @@ private struct AccountsTab: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 10) {
-                ForEach(model.accounts, id: \.self) { account in
+                ForEach(model.accounts) { account in
                     HStack {
-                        verbatim(["name", "type", "address", "status"].map { visible(account[$0] ?? "—") }
-                            .joined(separator: " · ")).textSelection(.enabled)
+                        verbatim(account.summary).textSelection(.enabled)
                         Spacer()
-                        if account["managed"] == "yes" {
-                            if account["status"] == "needs_reauth",
-                               let provider = oauthProvider(for: account["type"]),
-                               let name = account["name"], !name.isEmpty,
-                               let address = account["address"], !address.isEmpty {
+                        if account.managed {
+                            if account.status == "needs_reauth",
+                               let provider = oauthProvider(for: account.type),
+                               let name = account.name, !name.isEmpty,
+                               let address = account.address, !address.isEmpty {
                                 Button("Ricollega (Touch ID)") {
                                     model.connect(provider, name: name, address: address)
                                 }.disabled(model.busy)
                             }
-                            Button("Scollega") { removing = account["name"] }.disabled(model.busy)
+                            Button("Scollega") { removing = account.name == nil ? nil : account }.disabled(model.busy)
                         }
                     }
                 }
                 if model.accounts.isEmpty { verbatim("Nessuna casella.") }
                 if let results = model.state?.accountResult, !results.isEmpty {
-                    verbatim("Ultimo esito: " + results.map { visible($0) }.joined(separator: " ")).font(.caption)
+                    verbatim("Ultimo esito: " + results.joined(separator: " ")).font(.caption)
                 }
                 GroupBox("Gmail / Outlook (solo conti Microsoft personali)") { oauth }
                 GroupBox("PEC") { pec }
@@ -209,9 +208,9 @@ private struct AccountsTab: View {
         }
         .onAppear { model.loadAccounts() }
         .onChange(of: model.state?.version) { model.loadAccounts() }
-        .confirmationDialog("Scollegare la casella \(visible(removing ?? ""))?", isPresented: Binding(
+        .confirmationDialog("Scollegare la casella \(removing?.displayName ?? "")?", isPresented: Binding(
             get: { removing != nil }, set: { if !$0 { removing = nil } })) {
-            Button("Scollega", role: .destructive) { if let removing { model.remove(removing) } }
+            Button("Scollega", role: .destructive) { if let name = removing?.name { model.remove(name) } }
         }
     }
 
@@ -273,26 +272,14 @@ private struct AccountsTab: View {
     }
 }
 
-private let outcomeNames = [
-    "ok": "eseguita", "APPROVAL_PENDING": "in attesa di approvazione", "APPROVAL_DENIED": "rifiutata",
-    "APPROVAL_EXPIRED": "scaduta senza risposta", "APPROVAL_UNUSED": "approvata ma mai eseguita",
-    "MODE_OFF": "impostato su Spento", "MODE_FREE": "impostato su Libero", "MODE_ASK": "impostato su Chiedi",
-    "PROVIDER_SAVED": "app del fornitore salvata", "ACCOUNT_SAVED": "casella collegata",
-    "ACCOUNT_REMOVED": "casella scollegata",
-]
-
 private struct HistoryTab: View {
-    @ObservedObject var model: Model
+    let model: Model
 
     var body: some View {
         VStack(alignment: .leading) {
             verbatim("Il richiedente è il nome dichiarato dal chiamante, non verificato.").font(.caption)
-            List(model.history, id: \.self) { row in
-                let outcome = row["outcome"] ?? ""
-                verbatim([row["when"] ?? "", visible(row["requester"] ?? ""),
-                          row["tool"] == "account" ? "Caselle" : toolName(row["tool"] ?? ""),
-                          visible(row["account"] ?? ""), outcomeNames[outcome] ?? visible(outcome)]
-                    .joined(separator: " · ")).textSelection(.enabled)
+            List(model.history) { row in
+                verbatim(row.summary).textSelection(.enabled)
             }
             HStack {
                 Button("Aggiorna") { model.loadHistory() }
@@ -305,7 +292,7 @@ private struct HistoryTab: View {
 }
 
 private struct KeyTab: View {
-    @ObservedObject var model: Model
+    let model: Model
     @State private var confirmDelete = false
 
     var body: some View {
