@@ -20,6 +20,7 @@ from collections import OrderedDict, deque
 from . import config
 from .errors import ConfigError, GatewayError
 from .history import DECISION, REQUEST, ROUTINE
+from .limits import Window
 from .service import ALL_TOOLS, SCHEMA, TOOL_OF_OP, check_keys
 from .verify import KeyError_, verify
 
@@ -46,6 +47,8 @@ OPEN_LIMIT = (10, 600)
 OPEN_LIMIT_TOTAL = (20, 600)
 CALL_LIMIT = (30, 60)        # per richiedente (MailService ne ammette 60 in tutto)
 CALL_LIMIT_TOTAL = (120, 60)  # in tutto: ruotare il nome non aggira il limite
+CHANNEL_AUTH_LIMIT = (120, 60)       # chiamate canale al minuto (burst legittimi dell'app)
+CHANNEL_AUTH_FAIL_LIMIT = (20, 60)   # verifiche canale fallite al minuto
 MAX_WINDOW_KEYS = 256        # tetto di chiavi attive in `_Windows`
 
 REQUESTER = re.compile(r"[a-z0-9_-]{1,32}")
@@ -141,6 +144,8 @@ class Gate:
         self._all_calls = _Windows(CALL_LIMIT_TOTAL, monotonic)
         self._opens = _Windows(OPEN_LIMIT, monotonic)
         self._all_opens = _Windows(OPEN_LIMIT_TOTAL, monotonic)
+        self._channel_auth = Window(*CHANNEL_AUTH_LIMIT, clock=monotonic)
+        self._channel_auth_fails = Window(*CHANNEL_AUTH_FAIL_LIMIT, clock=monotonic)
         self._jobs: dict = {}        # (richiedente, op, parametri) -> record
         self._waiters: dict = {}
         self._salts: dict = {}       # sale già usato -> scadenza
@@ -494,14 +499,27 @@ class Gate:
             raise GatewayError("APPROVAL_UNAVAILABLE") from None
 
     def auth_channel(self, op, args: bytes, ts, salt, signature: bytes) -> None:
+        if self._channel_auth_fails.full():
+            raise GatewayError("RATE_LIMITED")
+        self._channel_auth.take()
         if (type(ts) is not int or not isinstance(salt, str) or not _HEX32.fullmatch(salt)
-                or abs(self._clock() - ts) > CHANNEL_SKEW_SECONDS
-                or not verify(self._keys()[1], channel_message(op, args, ts, salt), signature)):
+                or abs(self._clock() - ts) > CHANNEL_SKEW_SECONDS):
+            self._channel_auth_fails.record()
             raise GatewayError("UNAUTHORIZED")
         with self.changed:
             now = self._clock()
             self._salts = {s: until for s, until in self._salts.items() if until > now}
             if salt in self._salts:
+                self._channel_auth_fails.record()
+                raise GatewayError("UNAUTHORIZED")
+        if not verify(self._keys()[1], channel_message(op, args, ts, salt), signature):
+            self._channel_auth_fails.record()
+            raise GatewayError("UNAUTHORIZED")
+        with self.changed:
+            now = self._clock()
+            self._salts = {s: until for s, until in self._salts.items() if until > now}
+            if salt in self._salts:
+                self._channel_auth_fails.record()
                 raise GatewayError("UNAUTHORIZED")
             self._salts[salt] = ts + 2 * CHANNEL_SKEW_SECONDS
 
