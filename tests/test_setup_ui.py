@@ -383,6 +383,15 @@ def test_security_headers_and_no_javascript(ui):
     assert "<script" not in text.lower() and "http://" not in text and "https://" not in text
 
 
+def test_stylesheet_supports_account_row_reflow(ui):
+    status, headers, css = ui.b.req("GET", "/style.css")
+    assert status == 200 and headers["Content-Type"].startswith("text/css")
+    row_rule = re.search(r"\.row\{[^}]*\}", css)
+    assert row_rule is not None and "flex-wrap:wrap" in row_rule.group(0)
+    assert ".row>div{flex:1 1 200px;min-width:0;overflow-wrap:anywhere}" in css
+    assert ".row>form{flex-shrink:0;max-width:100%}" in css
+
+
 def test_idle_timeout_and_quit(env, token_server):
     root, cfg, _ = env
     now = [0.0]
