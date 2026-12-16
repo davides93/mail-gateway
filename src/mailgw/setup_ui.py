@@ -40,6 +40,13 @@ MAX_FLOWS = 8
 MAX_BODY = 8192
 MAX_FIELD = 512
 PROVIDER_LABEL = {"google": "Gmail (Google)", "microsoft": "Outlook / Hotmail (Microsoft)"}
+PROVIDER_GUIDANCE = {
+    "google": ("Requisiti app Google: client OAuth «App desktop» con Gmail API e stato "
+               "«In production» (in Test i token scadono dopo 7 giorni)."),
+    "microsoft": ("Requisiti app Microsoft: solo conti personali, client pubblico, redirect "
+                  "http://localhost/oauth/callback, permessi Mail.ReadWrite e offline_access "
+                  "(senza Mail.Send)."),
+}
 TOOL_LABEL = {
     "list_accounts": "Elenco caselle",
     "search_messages": "Cerca messaggi",
@@ -414,6 +421,8 @@ class SetupApp:
             app = providers[key]
             configured = secret_exists(secrets_dir, app["client_id_name"])
             out.append(f"<section><h2>{e(label)}</h2>")
+            if key in PROVIDER_GUIDANCE:
+                out.append(f"<p><small>{e(PROVIDER_GUIDANCE[key])}</small></p>")
             if configured:
                 out.append("<p class='ok'>App configurata. Per aggiungere una casella basta il login.</p>")
                 tenant = ""
