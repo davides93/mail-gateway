@@ -68,7 +68,7 @@ private struct RequestsTab: View {
                 }
                 .task(id: item.nonce) {
                     armed = nil
-                    try? await Task.sleep(nanoseconds: 1_000_000_000)
+                    try? await Task.sleep(for: .seconds(1))
                     if !Task.isCancelled { armed = item.nonce }
                 }
             }
@@ -322,7 +322,7 @@ private struct KeyTab: View {
             }
             // Profilo gratuito: ogni 7 giorni. Lo script è di root e si apre in Terminale.
             Button("Rinnova la firma (chiude l'app)") {
-                let renew = URL(fileURLWithPath: "/Library/Application Support/mailgw-app/Rinnova.command")
+                let renew = URL(filePath: "/Library/Application Support/mailgw-app/Rinnova.command", directoryHint: .notDirectory)
                 if NSWorkspace.shared.open(renew) { NSApplication.shared.terminate(nil) }
             }
             Spacer()

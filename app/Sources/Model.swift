@@ -82,7 +82,7 @@ final class Model: ObservableObject {
                 version = nil
                 state = nil
                 status = "Servizio: \(error.localizedDescription)"
-                try? await Task.sleep(nanoseconds: 3_000_000_000)
+                try? await Task.sleep(for: .seconds(3))
             }
         }
     }
