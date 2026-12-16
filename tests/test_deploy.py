@@ -50,7 +50,7 @@ def _prepare_installer(box: Path, script: str, *, manifest_uid: int = 0):
             ('BASE="/Library/Application Support/mailgw"', f'BASE="{base}"'),
             ("RUN=/var/db/mailgw-run", f"RUN={box}/run"),
             ("PLIST=/Library/LaunchDaemons/it.mailgw.plist", f"PLIST={box}/it.mailgw.plist"),
-            ('APP="/Applications/Configura Mail Gateway.app"', f'APP="{box}/Configura.app"'),
+            ('APP="$BASE/Configura Mail Gateway.app"', f'APP="{box}/Configura.app"'),
             ("/var/root/mailgw-stage", f"{box}/stage"),
             ("LOG=/var/log/mailgw.log", f"LOG={box}/log"),
         )
@@ -65,7 +65,7 @@ def _prepare_installer(box: Path, script: str, *, manifest_uid: int = 0):
             ("export PATH=", f"export PATH={stubs}:"),
             ('BASE="/Library/Application Support/mailgw"', f'BASE="{base}"'),
             ("PLIST=/Library/LaunchDaemons/it.mailgw.plist", f"PLIST={box}/it.mailgw.plist"),
-            ('APP="/Applications/Configura Mail Gateway.app"', f'APP="{box}/Configura.app"'),
+            ('APP="$BASE/Configura Mail Gateway.app"', f'APP="{box}/Configura.app"'),
             ("/var/root/mailgw-stage", f"{box}/stage"),
             ("/var/log/mailgw.log", f"{box}/log"),
         )

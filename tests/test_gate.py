@@ -658,6 +658,7 @@ def test_finished_results_do_not_fill_the_open_limit(w):
         assert not w.proxy.tool("create_draft", **draft)[0]
 
 
+@pytest.mark.macos
 def test_rotating_requesters_hit_global_call_limit_and_bound_windows(w):
     rate_limited = 0
     for i in range(1500):
@@ -673,6 +674,7 @@ def test_rotating_requesters_hit_global_call_limit_and_bound_windows(w):
     assert channel(w, "app_status")["ok"]
 
 
+@pytest.mark.macos
 def test_single_requester_rate_limit_does_not_exhaust_global_call_limit(w):
     for _ in range(gatemod.CALL_LIMIT[0] + 10):
         call(w, "list_accounts", {"invalid": 1}, requester="bot-spam")
