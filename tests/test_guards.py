@@ -202,6 +202,7 @@ def test_pec_inner_message():
     assert forged.body_source == "message" and forged.sender == "busta@pec.example.test"
 
 
+@pytest.mark.macos
 def test_peer_uid_is_real():
     left, right = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
     with left, right:
@@ -232,6 +233,7 @@ def test_safe_name(name, expected):
     assert safe_name(name) == expected
 
 
+@pytest.mark.macos
 def test_attachment_store_limits(tmp_path):
     root = tmp_path / "task"
     root.mkdir(mode=0o700)

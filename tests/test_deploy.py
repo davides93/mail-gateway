@@ -137,6 +137,7 @@ def box():
         yield Path(d)
 
 
+@pytest.mark.macos
 @pytest.mark.skipif(os.geteuid() == 0, reason="simulazione senza privilegi")
 def test_upgrade_dry_run_reuses_google_app_and_is_repeatable(box):
     base, cfg, run = _fake_v2(box, healthy=True)
@@ -154,6 +155,7 @@ def test_upgrade_dry_run_reuses_google_app_and_is_repeatable(box):
     assert (box / "Configura.app").is_dir() and "FINTO" not in result.stdout + result.stderr
 
 
+@pytest.mark.macos
 @pytest.mark.skipif(os.geteuid() == 0, reason="simulazione senza privilegi")
 def test_upgrade_dry_run_restores_previous_install_if_service_fails(box):
     base, cfg, run = _fake_v2(box, healthy=False)
