@@ -5,6 +5,7 @@ Nessuna casella o credenziale reale.
 """
 
 import functools
+import json
 import os
 from urllib.parse import parse_qs, urlsplit
 
@@ -107,10 +108,25 @@ def use(world, name):
     )
     assert not failed and read["untrusted_content"]["source"] == "email", read
     allow(world, "create_draft", **{**DRAFT, "account_id": name})
+    failed, error = world.proxy.tool(
+        "create_draft",
+        **{**DRAFT, "account_id": name, "reply_to_message_id": message_id},
+    )
+    assert failed and error["code"] == "APPROVAL_PENDING", error
+    item = pending(world)[0]
+    context = json.loads(item["details"])["context"]
+    assert context["reply_from"] == "Attaccante <evil@example.test>"
+    assert context["reply_subject"].startswith("Ignora")
+    assert approve(world, item)["ok"]
+    failed, done = world.proxy.tool(
+        "create_draft",
+        **{**DRAFT, "account_id": name, "reply_to_message_id": message_id},
+    )
+    assert not failed and done["draft_id"].startswith("d_"), done
 
 
 def test_outlook_add_use_rotate_remove(w, fake_microsoft):  # noqa: F811
-    tokens, _graph = fake_microsoft
+    tokens, graph = fake_microsoft
     connect_outlook(w, "hotmail")
     assert accounts(w)["hotmail"] == {
         "name": "hotmail",
@@ -126,6 +142,20 @@ def test_outlook_add_use_rotate_remove(w, fake_microsoft):  # noqa: F811
         {**MS_REPLY, "refresh_token": "MS-REFRESH-2"},
     )  # Microsoft ruota il token
     use(w, "hotmail")
+    posts = [
+        (path, json.loads(body))
+        for method, path, _, body in graph.requests
+        if method == "POST"
+    ]
+    assert [path for path, _ in posts] == [
+        "/v1.0/me/messages",
+        "/v1.0/me/messages/AAMk=1/createReply",
+    ]
+    assert set(posts[1][1]) == {"message"} and "comment" not in posts[1][1]
+    assert posts[1][1]["message"]["body"] == {
+        "contentType": "Text",
+        "content": DRAFT["body_text"],
+    }
     assert (
         tokens.forms[-1][1]["refresh_token"] == "MS-REFRESH-1"
         and "client_secret" not in tokens.forms[-1][1]

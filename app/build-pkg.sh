@@ -45,7 +45,7 @@ pkgbuild --analyze --root "$ROOT" "$WORK/component.plist" >/dev/null
 OUT=$(mktemp -d /tmp/mailgw-out.XXXXXX)
 PKG="$OUT/MailGateway-$(printf '%.7s' "$TREE")-unsigned.pkg"
 COPYFILE_DISABLE=1 pkgbuild --root "$ROOT" --component-plist "$WORK/component.plist" \
-  --identifier "$BUNDLE_ID.pkg" --version 0.2.0 --install-location / --ownership recommended "$WORK/draft.pkg" >/dev/null
+  --identifier "$BUNDLE_ID.pkg" --version 0.3.0 --install-location / --ownership recommended "$WORK/draft.pkg" >/dev/null
 # pkgbuild chiede di riscrivere i permessi delle cartelle esistenti: lo spegniamo.
 pkgutil --expand "$WORK/draft.pkg" "$WORK/flat"
 sed -i '' 's/overwrite-permissions="true"/overwrite-permissions="false"/' "$WORK/flat/PackageInfo"
