@@ -18,7 +18,8 @@ MAX_SHOWN = 300     # campi del contesto mostrato dall'app
 SCHEMA = {
     "list_accounts": ((), ()),
     "search_messages": (("account_id",),
-                        ("folder", "text", "from", "subject", "after", "before", "limit", "cursor")),
+                        ("folder", "text", "from", "subject", "after", "before",
+                         "unread_only", "has_attachments", "limit", "cursor")),
     "read_message": (("account_id", "message_id"), ("offset", "max_chars")),
     "list_attachments": (("account_id", "message_id"), ()),
     "fetch_attachment": (("account_id", "message_id", "attachment_id"), ()),
@@ -181,6 +182,9 @@ class MailService:
         for name in ("after", "before"):
             if name in params:
                 setattr(criteria, name, validate.date(params[name], name))
+        for name in ("unread_only", "has_attachments"):
+            if name in params:
+                setattr(criteria, name, validate.boolean(params[name], name))
         limit = validate.integer(params.get("limit", 20), "limit", 1, 50)
         signature = repr(criteria)
         cursor = None
@@ -197,7 +201,7 @@ class MailService:
         return {"messages": [
             {"message_id": self._handles.issue("m", account, s.native_id),
              "received_at": s.received_at, "size_bytes": s.size_bytes,
-             "has_attachments": s.has_attachments,
+             "has_attachments": s.has_attachments, "is_unread": s.is_unread,
              "untrusted_content": untrusted_content(
                  subject=s.subject, **{"from": s.sender}, to=s.to, snippet=s.snippet)}
             for s in found],

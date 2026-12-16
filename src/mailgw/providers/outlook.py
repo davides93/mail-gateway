@@ -33,7 +33,24 @@ def build_search(criteria: Criteria) -> str:
         terms.append(f"received>={criteria.after.isoformat()}")
     if criteria.before:
         terms.append(f"received<{criteria.before.isoformat()}")
+    if criteria.unread_only:
+        terms.append("isRead:false")
+    if criteria.has_attachments:
+        terms.append("hasAttachments:true")
     return f'"{" AND ".join(terms)}"' if terms else ""
+
+
+def build_filter(criteria: Criteria) -> str:
+    clauses = []
+    if criteria.unread_only:
+        clauses.append("isRead eq false")
+    if criteria.has_attachments:
+        clauses.append("hasAttachments eq true")
+    if criteria.after:
+        clauses.append(f"receivedDateTime ge {criteria.after.isoformat()}T00:00:00Z")
+    if criteria.before:
+        clauses.append(f"receivedDateTime lt {criteria.before.isoformat()}T00:00:00Z")
+    return " and ".join(clauses)
 
 
 def _address(entry) -> str:
@@ -50,9 +67,11 @@ class OutlookProvider:
 
     def search(self, criteria: Criteria, limit: int, cursor: str | None):
         params = {"$top": limit, "$select":
-                  "id,subject,from,toRecipients,receivedDateTime,hasAttachments,bodyPreview"}
-        if search := build_search(criteria):
-            params["$search"] = search
+                  "id,subject,from,toRecipients,receivedDateTime,hasAttachments,isRead,bodyPreview"}
+        if criteria.text or criteria.sender or criteria.subject:
+            params["$search"] = build_search(criteria)
+        elif odata_filter := build_filter(criteria):
+            params["$filter"] = odata_filter
         if cursor:
             key, _, value = cursor.partition("=")
             params[key] = value
@@ -62,7 +81,8 @@ class OutlookProvider:
             item["id"], item.get("receivedDateTime"), None, item.get("hasAttachments"),
             one_line(item.get("subject") or ""), _address(item.get("from")),
             [_address(r) for r in (item.get("toRecipients") or [])[:50]],
-            one_line(item.get("bodyPreview") or "", 300))
+            one_line(item.get("bodyPreview") or "", 300),
+            is_unread=None if item.get("isRead") is None else not bool(item["isRead"]))
             for item in found.get("value", [])[:limit]]
         # Dal nextLink si prende solo il token di pagina, mai l'URL.
         query = parse_qs(urlsplit(found.get("@odata.nextLink", "")).query)
