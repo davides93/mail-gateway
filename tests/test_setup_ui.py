@@ -380,7 +380,23 @@ def test_security_headers_and_no_javascript(ui):
     csp = headers["Content-Security-Policy"]
     assert "default-src 'none'" in csp and "script" not in csp and "unsafe-inline" not in csp
     assert headers["X-Frame-Options"] == "DENY" and headers["Cache-Control"] == "no-store"
-    assert "<script" not in text.lower() and "http://" not in text and "https://" not in text
+    assert "<script" not in text.lower() and "https://" not in text
+    assert "http://" not in text.replace("http://localhost/oauth/callback", "")
+
+
+def test_oauth_guidance_rendered_for_google_and_microsoft(ui):
+    ui.b.login()
+    text = ui.b.page()
+    assert "<script" not in text.lower() and "style=" not in text.lower()
+    sections = dict(re.findall(r"<section><h2>([^<]+)</h2>(.*?)</section>", text, flags=re.S))
+    google = sections["Gmail (Google)"]
+    microsoft = sections["Outlook / Hotmail (Microsoft)"]
+    assert "<p><small>" in google
+    assert "App desktop" in google and "Gmail API" in google and "In production" in google
+    assert "<p><small>" in microsoft
+    assert "conti personali" in microsoft and "client pubblico" in microsoft
+    assert "http://localhost/oauth/callback" in microsoft
+    assert "Mail.ReadWrite" in microsoft and "offline_access" in microsoft and "senza Mail.Send" in microsoft
 
 
 def test_stylesheet_supports_account_row_reflow(ui):
