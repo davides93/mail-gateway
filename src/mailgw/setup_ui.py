@@ -15,6 +15,8 @@ azione è un POST che la richiede; controllo di Host e Origin, `state` + PKCE, C
 """
 import hmac
 import html
+import http.client
+import io
 import json
 import os
 import re
@@ -23,8 +25,10 @@ import signal
 import stat
 import subprocess
 import sys
+import threading
 import time
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
 from . import config, consent, validate
@@ -39,6 +43,10 @@ FLOW_SECONDS = 300
 MAX_FLOWS = 8
 MAX_BODY = 8192
 MAX_FIELD = 512
+MAX_HTTP_WORKERS = 8
+MAX_REQUEST_LINE = 8192
+MAX_HEADER_LINE = 8192
+MAX_HEADERS = 50
 PROVIDER_LABEL = {"google": "Gmail (Google)", "microsoft": "Outlook / Hotmail (Microsoft)"}
 PROVIDER_GUIDANCE = {
     "google": ("Requisiti app Google: client OAuth «App desktop» con Gmail API e stato "
@@ -476,11 +484,126 @@ class SetupApp:
         return self.done or self.clock() - self.last_activity > self.idle_seconds
 
 
-class Handler(BaseHTTPRequestHandler):
+class _DeadlineReader(io.RawIOBase):
+    """Wraps a socket with a strict monotonic deadline across all recv calls."""
+
+    def __init__(self, sock, deadline: float):
+        self._sock = sock
+        self._deadline = deadline
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, b):
+        remaining = self._deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("request deadline exceeded")
+        self._sock.settimeout(remaining)
+        return self._sock.recv_into(b)
+
+
+class _HeaderLimitFile:
+    """Bounds header line length and header count during HTTP header parsing."""
+
+    def __init__(self, rfile, max_line: int, max_headers: int):
+        self._rfile = rfile
+        self._max_line = max_line
+        self._max_headers = max_headers
+        self._count = 0
+
+    def readline(self, size=-1):
+        limit = self._max_line + 1 if size < 0 else min(size, self._max_line + 1)
+        line = self._rfile.readline(limit)
+        if len(line) > self._max_line:
+            raise http.client.LineTooLong("header line")
+        if line not in (b"\r\n", b"\n", b""):
+            self._count += 1
+            if self._count > self._max_headers:
+                raise http.client.HTTPException(f"got more than {self._max_headers} headers")
+        return line
+
+
+class _HardenedRequestHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.0"
+    max_request_line = MAX_REQUEST_LINE
+    max_header_line = MAX_HEADER_LINE
+    max_headers = MAX_HEADERS
+
+    def setup(self):
+        super().setup()
+        self.rfile.close()
+        deadline_seconds = self.timeout if self.timeout is not None else 10
+        self._deadline = time.monotonic() + deadline_seconds
+        self.rfile = io.BufferedReader(_DeadlineReader(self.connection, self._deadline))
+
+    def parse_request(self):
+        rfile = self.rfile
+        self.rfile = _HeaderLimitFile(rfile, self.max_header_line, self.max_headers)
+        try:
+            return super().parse_request()
+        finally:
+            self.rfile = rfile
+
+    def handle_one_request(self):
+        try:
+            self.raw_requestline = self.rfile.readline(self.max_request_line + 1)
+            if len(self.raw_requestline) > self.max_request_line:
+                self.requestline = ""
+                self.request_version = ""
+                self.command = ""
+                self.close_connection = True
+                self.send_error(HTTPStatus.REQUEST_URI_TOO_LONG)
+                return
+            if not self.raw_requestline:
+                self.close_connection = True
+                return
+            if not self.parse_request():
+                self.close_connection = True
+                return
+            mname = "do_" + self.command
+            if not hasattr(self, mname):
+                self.close_connection = True
+                self.send_error(HTTPStatus.NOT_IMPLEMENTED, "Unsupported method")
+                return
+            getattr(self, mname)()
+            self.wfile.flush()
+        except TimeoutError:
+            self.close_connection = True
+            return
+        finally:
+            self.close_connection = True
+
+
+class _BoundedThreadingHTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
+    block_on_close = False
+    max_workers = MAX_HTTP_WORKERS
+
+    def __init__(self, server_address, RequestHandlerClass, bind_and_activate=True):
+        self._workers = threading.BoundedSemaphore(self.max_workers)
+        super().__init__(server_address, RequestHandlerClass, bind_and_activate=bind_and_activate)
+
+    def process_request(self, request, client_address):
+        if not self._workers.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self._workers.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._workers.release()
+
+
+class Handler(_HardenedRequestHandler):
     server_version = "mailgw-setup"
     sys_version = ""
     timeout = 10
-    protocol_version = "HTTP/1.0"
 
     def log_message(self, *args):    # niente log delle richieste: l'URL del callback contiene il codice
         pass
@@ -516,13 +639,13 @@ class Handler(BaseHTTPRequestHandler):
     def redirect(self, location):
         self.send_page(303, "", location=location)
 
-    def show_app(self):
+    def _render_app_locked(self) -> tuple[int, str]:
         """La pagina contiene la chiave di sessione: solo in risposta a token o POST autorizzato."""
         try:
-            self.send_page(200, self.app.page())
+            return 200, self.app.page()
         except (ConfigError, GatewayError, OSError, ValueError):
-            self.send_page(500, "<!doctype html><meta charset='utf-8'><p>Configurazione non leggibile "
-                           "(vedi /var/log/mailgw.log).</p>")
+            return 500, ("<!doctype html><meta charset='utf-8'><p>Configurazione non leggibile "
+                         "(vedi /var/log/mailgw.log).</p>")
 
     def deny(self, status=403, text="Accesso negato."):
         self.send_page(status, f"<!doctype html><meta charset='utf-8'><p>{html.escape(text)}</p>")
@@ -547,20 +670,31 @@ class Handler(BaseHTTPRequestHandler):
         if parts.path == "/oauth/callback":
             # Raggiunto da un redirect del provider: protetto da state + PKCE. La risposta NON contiene
             # la chiave di sessione, quindi chi chiama questo indirizzo non ottiene la pagina.
-            if query.get("state") not in app.flows:
+            with self.server.app_lock:
+                if query.get("state") not in app.flows:
+                    known = False
+                    result = ""
+                else:
+                    known = True
+                    app.last_activity = app.clock()
+                    before = len(app.flash)
+                    app.finish_oauth(query)
+                    result = "".join(f"<p>{html.escape(text)}</p>" for _, text in app.flash[before:])
+            if not known:
                 return self.deny(400, "Accesso scaduto o non riconosciuto: ricomincia dalla pagina.")
-            app.last_activity = app.clock()
-            before = len(app.flash)
-            app.finish_oauth(query)
-            result = "".join(f"<p>{html.escape(text)}</p>" for _, text in app.flash[before:])
             return self.send_page(200, "<!doctype html><meta charset='utf-8'>" + result +
                                   "<p>Chiudi questa scheda, torna a quella precedente e premi "
                                   "«Aggiorna».</p>")
-        if (parts.path == "/" and not app.opened
-                and hmac.compare_digest(query.get("token", "").encode(), app.token.encode())):
-            app.opened = True
-            app.last_activity = app.clock()
-            return self.show_app()
+        if parts.path == "/":
+            rendered = None
+            with self.server.app_lock:
+                if (not app.opened
+                        and hmac.compare_digest(query.get("token", "").encode(), app.token.encode())):
+                    app.opened = True
+                    app.last_activity = app.clock()
+                    rendered = self._render_app_locked()
+            if rendered is not None:
+                return self.send_page(*rendered)
         return self.deny(text="Accesso negato. Per riaprire la pagina rilancia «Configura Mail Gateway».")
 
     # ---- POST ----
@@ -568,7 +702,9 @@ class Handler(BaseHTTPRequestHandler):
         app = self.app
         if not self.host_ok():
             return self.deny(421, "Host non valido.")
-        if not app.opened or not self.origin_ok():
+        with self.server.app_lock:
+            opened = app.opened
+        if not opened or not self.origin_ok():
             return self.deny()
         if (self.headers.get("Content-Type") or "").split(";")[0].strip() != "application/x-www-form-urlencoded":
             return self.deny(415, "Tipo non supportato.")
@@ -579,46 +715,85 @@ class Handler(BaseHTTPRequestHandler):
         if not 0 <= length <= MAX_BODY:
             return self.deny(413, "Richiesta troppo grande.")
         try:
-            body = self.rfile.read(length).decode("utf-8")
+            raw_body = self.rfile.read(length)
+            if len(raw_body) != length:
+                return self.deny(400, "Richiesta non valida.")
+            body = raw_body.decode("utf-8")
             lists = parse_qs(body, keep_blank_values=True, strict_parsing=bool(body), max_num_fields=40)
+        except TimeoutError:
+            raise
         except (ValueError, UnicodeDecodeError, OSError):
             return self.deny(400, "Richiesta non valida.")
-        if not hmac.compare_digest(lists.get("csrf", [""])[0].encode(), app.csrf.encode()):
-            return self.deny()
-        app.last_activity = app.clock()   # solo chi è autorizzato tiene viva la pagina
         form = {k: v[0] for k, v in lists.items() if k != "csrf"}
         path = urlsplit(self.path).path
-        try:
-            if path == "/quit":
-                app.done = True
-                return self.send_page(200, "<!doctype html><meta charset='utf-8'><p>Chiuso. Puoi chiudere la scheda.</p>")
-            if path == "/account/oauth-start":
-                target = app.start_oauth(form)
-                return self.redirect(target) if target else self.show_app()
-            actions = {"/provider/save": app.save_provider, "/account/pec": app.add_pec,
-                       "/account/remove": app.remove_account}
-            if path in actions:
-                actions[path](form)
-            elif path == "/tools/save":
-                app.save_tools(lists)
-            elif path != "/refresh":
-                return self.deny(404, "Non trovato.")
-        except (ConfigError, GatewayError, OSError, ValueError, KeyError):
-            app.say("Operazione non riuscita (configurazione non leggibile).", "err")
-        self.show_app()
+        response = None
+        redirect_target = None
+        deny_args = None
+        quit_requested = False
+        with self.server.app_lock:
+            if not app.opened or not hmac.compare_digest(lists.get("csrf", [""])[0].encode(), app.csrf.encode()):
+                deny_args = (403, "Accesso negato.")
+            else:
+                app.last_activity = app.clock()   # solo chi è autorizzato tiene viva la pagina
+                try:
+                    if path == "/quit":
+                        quit_requested = True
+                    elif path == "/account/oauth-start":
+                        target = app.start_oauth(form)
+                        if target:
+                            redirect_target = target
+                        else:
+                            response = self._render_app_locked()
+                    else:
+                        actions = {"/provider/save": app.save_provider, "/account/pec": app.add_pec,
+                                   "/account/remove": app.remove_account}
+                        if path in actions:
+                            actions[path](form)
+                            response = self._render_app_locked()
+                        elif path == "/tools/save":
+                            app.save_tools(lists)
+                            response = self._render_app_locked()
+                        elif path == "/refresh":
+                            response = self._render_app_locked()
+                        else:
+                            deny_args = (404, "Non trovato.")
+                except (ConfigError, GatewayError, OSError, ValueError, KeyError):
+                    app.say("Operazione non riuscita (configurazione non leggibile).", "err")
+                    response = self._render_app_locked()
+        if quit_requested:
+            try:
+                self.send_page(200, "<!doctype html><meta charset='utf-8'><p>Chiuso. Puoi chiudere la scheda.</p>")
+                self.wfile.flush()
+            finally:
+                with self.server.app_lock:
+                    app.done = True
+            return
+        if deny_args is not None:
+            return self.deny(*deny_args)
+        if redirect_target is not None:
+            return self.redirect(redirect_target)
+        self.send_page(*response)
 
 
-class SetupServer(HTTPServer):
+class SetupServer(_BoundedThreadingHTTPServer):
     allow_reuse_address = False
 
     def __init__(self, app: SetupApp):
+        self.app_lock = threading.Lock()
         super().__init__(("127.0.0.1", 0), Handler)
         self.app = app
         app.port = self.server_address[1]
         self.timeout = 0.25
 
+    def handle_error(self, request, client_address):  # mai stampare traceback con dati della richiesta
+        pass
+
+    def _expired(self) -> bool:
+        with self.app_lock:
+            return self.app.expired()
+
     def run(self) -> None:
-        while not self.app.expired():
+        while not self._expired():
             self.handle_request()
         self.server_close()
 

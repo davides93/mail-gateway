@@ -10,7 +10,6 @@ import json
 import logging
 import sys
 import threading
-from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.parse import parse_qs, urlsplit
 
 from . import config, consent
@@ -18,7 +17,12 @@ from .errors import ConfigError, GatewayError
 from .gate import APP_REQUESTER
 from .history import DECISION
 from .providers.imap_pec import ALLOWED_DRAFTS, ALLOWED_ENDPOINTS
-from .setup_ui import FLOW_SECONDS, secret_exists
+from .setup_ui import (
+    FLOW_SECONDS,
+    _BoundedThreadingHTTPServer,
+    _HardenedRequestHandler,
+    secret_exists,
+)
 
 EVENT_SECONDS = 25
 MAX_POLLERS = 2
@@ -238,23 +242,34 @@ class AppApi:
     def finish_callback(self, query: dict) -> bool:
         """False = richiesta sconosciuta (nessun effetto)."""
         app = self._setup()
-        if query.get("state") not in app.flows:
-            return False
-        flow = app.flows[query["state"]]
-        self.gate.drop_account(flow.name)
-        result = self._run(lambda a: a.finish_oauth(query))
+        with self._admin:
+            flow = app.flows.get(query.get("state"))
+            if flow is None:
+                return False
+            self.gate.drop_account(flow.name)
+            app.flash.clear()
+            try:
+                app.finish_oauth(query)
+            except (ConfigError, OSError, ValueError, KeyError) as exc:
+                log.error("operazione caselle fallita (%s)", type(exc).__name__)
+                app.say("Operazione non riuscita (configurazione non leggibile).", "err")
+            result = {"ok": not any(kind == "err" for kind, _ in app.flash),
+                      "messages": [text for _, text in app.flash]}
+            app.flash.clear()
+        self._last_result = result
+        self.gate.bump()
         self._record(flow.name, "ACCOUNT_SAVED", result)
         return True
 
 
-class _Server(HTTPServer):
+class _Server(_BoundedThreadingHTTPServer):
     handled = False
 
     def handle_error(self, request, client_address):  # il traceback potrebbe citare dati dell'accesso
         log.error("errore interno nel callback OAuth (%s)", type(sys.exc_info()[1]).__name__)
 
 
-class _Callback(BaseHTTPRequestHandler):
+class _Callback(_HardenedRequestHandler):
     server_version = "mailgw"
     sys_version = ""
     timeout = 5
@@ -266,6 +281,7 @@ class _Callback(BaseHTTPRequestHandler):
         port = self.server.server_address[1]
         parts = urlsplit(self.path)
         status, text = 404, "Non trovato."
+        known = False
         if self.headers.get("Host") in (f"127.0.0.1:{port}", f"localhost:{port}") \
                 and parts.path == "/oauth/callback":
             try:
@@ -275,15 +291,19 @@ class _Callback(BaseHTTPRequestHandler):
                 known = False
             status, text = (200, "Fatto: torna all'app per vedere l'esito.") if known else (
                 400, "Accesso scaduto o non riconosciuto: ricomincia dall'app.")
-            self.server.handled = self.server.handled or known
         data = f"<!doctype html><meta charset='utf-8'><p>{html.escape(text)}</p>".encode()
-        self.send_response(status)
-        self.send_header("Content-Type", "text/html; charset=utf-8")
-        self.send_header("Content-Length", str(len(data)))
-        self.send_header("Cache-Control", "no-store")
-        self.send_header("Content-Security-Policy", "default-src 'none'")
-        self.end_headers()
-        self.wfile.write(data)
+        try:
+            self.send_response(status)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Security-Policy", "default-src 'none'")
+            self.end_headers()
+            self.wfile.write(data)
+            self.wfile.flush()
+        finally:
+            if known:
+                self.server.handled = True
 
 
 def _exact(params: dict, keys) -> None:

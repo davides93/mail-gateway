@@ -4,8 +4,10 @@ import http.client
 import json
 import os
 import re
+import socket
 import stat
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlencode, urlsplit
 
@@ -853,3 +855,183 @@ def test_main_runs_serves_and_exits_on_quit(env, monkeypatch):
     q.close()
     thread.join(timeout=5)
     assert not thread.is_alive()
+
+
+# ------------------------------------------------------------------ concurrency & deadlines
+def _wait_closed_while_dripping(sock, interval=0.35, max_wait=5.0):
+    """Drip 1 byte every `interval` seconds until peer closes the connection."""
+    sock.settimeout(interval)
+    started = time.monotonic()
+    while time.monotonic() - started < max_wait:
+        try:
+            sock.sendall(b"a")
+        except OSError:
+            return time.monotonic() - started
+        try:
+            data = sock.recv(1024)
+            if data == b"":
+                return time.monotonic() - started
+        except TimeoutError:
+            pass
+        except OSError:
+            return time.monotonic() - started
+    return None
+
+
+def test_slowloris_connection_does_not_block_and_hits_total_deadline(env, monkeypatch):
+    assert setup_ui.Handler.timeout == 10
+    assert setup_ui.SetupServer.max_workers == 8
+    monkeypatch.setattr(setup_ui.Handler, "timeout", 1.8)
+    _, cfg, _ = env
+    app = setup_ui.SetupApp(str(cfg), root_check=lambda p: None, reload_service=lambda d: True)
+    server = setup_ui.SetupServer(app)
+    thread = threading.Thread(target=server.run)
+    thread.start()
+    sock = None
+    try:
+        sock = socket.create_connection(("127.0.0.1", app.port), timeout=5.0)
+        sock.sendall(b"GET /")
+        # While slow client drips bytes, legitimate concurrent requests must complete immediately.
+        t0 = time.monotonic()
+        conn = http.client.HTTPConnection("127.0.0.1", app.port, timeout=2.0)
+        conn.request("GET", "/style.css", headers={"Host": f"127.0.0.1:{app.port}"})
+        resp = conn.getresponse()
+        body = resp.read()
+        conn.close()
+        assert resp.status == 200 and b"body{" in body
+        assert time.monotonic() - t0 < 1.0
+
+        elapsed = _wait_closed_while_dripping(sock, interval=0.35, max_wait=5.0)
+        assert elapsed is not None, "slow connection was not closed at total deadline"
+        assert elapsed < 4.0
+    finally:
+        if sock is not None:
+            sock.close()
+        app.done = True
+        thread.join(timeout=5)
+        assert not thread.is_alive()
+
+
+def test_slow_post_body_hits_total_deadline_and_does_not_block(ui, monkeypatch):
+    monkeypatch.setattr(setup_ui.Handler, "timeout", 1.5)
+    ui.b.login()
+    sock = socket.create_connection(("127.0.0.1", ui.app.port), timeout=5.0)
+    try:
+        header = (
+            f"POST /refresh HTTP/1.1\r\n"
+            f"Host: 127.0.0.1:{ui.app.port}\r\n"
+            f"Origin: http://127.0.0.1:{ui.app.port}\r\n"
+            f"Content-Type: application/x-www-form-urlencoded\r\n"
+            f"Content-Length: 500\r\n\r\n"
+        ).encode()
+        sock.sendall(header)
+        status, _, _ = ui.b.req("GET", "/style.css")
+        assert status == 200
+        elapsed = _wait_closed_while_dripping(sock, interval=0.3, max_wait=4.5)
+        assert elapsed is not None and elapsed < 3.5
+    finally:
+        sock.close()
+
+
+def test_bounded_workers_rejects_excess_and_recovers(env, monkeypatch):
+    monkeypatch.setattr(setup_ui.Handler, "timeout", 2.0)
+    monkeypatch.setattr(setup_ui.SetupServer, "max_workers", 3)
+    _, cfg, _ = env
+    app = setup_ui.SetupApp(str(cfg), root_check=lambda p: None, reload_service=lambda d: True)
+    server = setup_ui.SetupServer(app)
+    thread = threading.Thread(target=server.run)
+    thread.start()
+    stalled = []
+    try:
+        for _ in range(3):
+            s = socket.create_connection(("127.0.0.1", app.port), timeout=2.0)
+            s.sendall(b"GET /")
+            stalled.append(s)
+        # Wait briefly for all 3 worker threads to acquire semaphore slots.
+        deadline = time.monotonic() + 2.0
+        while server._workers._value > 0 and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert server._workers._value == 0
+
+        t0 = time.monotonic()
+        conn = http.client.HTTPConnection("127.0.0.1", app.port, timeout=2.0)
+        with pytest.raises((http.client.HTTPException, OSError)):
+            conn.request("GET", "/style.css", headers={"Host": f"127.0.0.1:{app.port}"})
+            conn.getresponse()
+        conn.close()
+        assert time.monotonic() - t0 < 1.0
+
+        for s in stalled:
+            s.close()
+        stalled.clear()
+
+        # Once stalled clients close, semaphore slots must be released cleanly.
+        deadline = time.monotonic() + 2.0
+        while server._workers._value < 3 and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert server._workers._value == 3
+        conn = http.client.HTTPConnection("127.0.0.1", app.port, timeout=2.0)
+        conn.request("GET", "/style.css", headers={"Host": f"127.0.0.1:{app.port}"})
+        resp = conn.getresponse()
+        resp.read()
+        conn.close()
+        assert resp.status == 200
+    finally:
+        for s in stalled:
+            s.close()
+        app.done = True
+        thread.join(timeout=5)
+        assert not thread.is_alive()
+
+
+def test_request_line_and_header_bounds(ui):
+    # Oversized request line -> 414
+    sock = socket.create_connection(("127.0.0.1", ui.app.port), timeout=3.0)
+    try:
+        sock.sendall(b"GET /" + b"a" * (setup_ui.MAX_REQUEST_LINE + 64) + b" HTTP/1.0\r\n\r\n")
+        resp = sock.recv(4096)
+        assert b" 414 " in resp
+    finally:
+        sock.close()
+
+    # Too many headers -> 431
+    sock = socket.create_connection(("127.0.0.1", ui.app.port), timeout=3.0)
+    try:
+        headers = "".join(f"X-H-{i}: v\r\n" for i in range(setup_ui.MAX_HEADERS + 2))
+        req = f"GET /style.css HTTP/1.0\r\nHost: 127.0.0.1:{ui.app.port}\r\n{headers}\r\n".encode()
+        sock.sendall(req)
+        resp = sock.recv(4096)
+        assert b" 431 " in resp
+    finally:
+        sock.close()
+
+    # Oversized header line -> 431
+    sock = socket.create_connection(("127.0.0.1", ui.app.port), timeout=3.0)
+    try:
+        big = "X-Big: " + ("x" * (setup_ui.MAX_HEADER_LINE + 64)) + "\r\n"
+        req = f"GET /style.css HTTP/1.0\r\nHost: 127.0.0.1:{ui.app.port}\r\n{big}\r\n".encode()
+        sock.sendall(req)
+        resp = sock.recv(4096)
+        assert b" 431 " in resp
+    finally:
+        sock.close()
+
+
+def test_concurrent_one_time_token_login_only_succeeds_once(ui):
+    n = 6
+    barrier = threading.Barrier(n)
+    statuses = []
+    lock = threading.Lock()
+
+    def attempt():
+        barrier.wait()
+        status, _, _ = ui.b.req("GET", f"/?token={ui.app.token}")
+        with lock:
+            statuses.append(status)
+
+    threads = [threading.Thread(target=attempt) for _ in range(n)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=5)
+    assert sorted(statuses) == [200] + [403] * (n - 1)

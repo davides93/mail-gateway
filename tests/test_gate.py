@@ -701,3 +701,145 @@ def test_windows_evicts_expired_and_caps_keys():
     now[0] += 10.0
     assert not win.full("k6")
     assert len(win._times) == 0
+
+
+def _make_callback_api(tmp_path):
+    from mailgw import appapi, setup_ui
+
+    for d in ("secrets", "state", "etc"):
+        (tmp_path / d).mkdir(mode=0o700, exist_ok=True)
+        os.chmod(tmp_path / d, 0o700)
+    raw = {"socket_path": "/x/s", "allowed_uids": [os.getuid()],
+           "secrets_dir": str(tmp_path / "secrets"),
+           "accounts_file": str(tmp_path / "state" / "accounts.json"), "accounts": {},
+           "providers": {"google": {"client_id_name": "google-client-id",
+                                    "client_secret_name": "google-client-secret"}}}
+    cfg = tmp_path / "etc" / "config.json"
+    cfg.write_text(json.dumps(raw))
+    setup_app = setup_ui.SetupApp(str(cfg), root_check=lambda p: None, reload_service=lambda d: True)
+
+    class _DummyGate:
+        def drop_account(self, name):
+            pass
+
+        def bump(self):
+            pass
+
+    return appapi.AppApi(_DummyGate(), accounts=setup_app), setup_app
+
+
+def _drip_until_closed(sock, interval=0.35, max_wait=5.0):
+    sock.settimeout(interval)
+    started = time.monotonic()
+    while time.monotonic() - started < max_wait:
+        try:
+            sock.sendall(b"a")
+        except OSError:
+            return time.monotonic() - started
+        try:
+            if sock.recv(1024) == b"":
+                return time.monotonic() - started
+        except TimeoutError:
+            pass
+        except OSError:
+            return time.monotonic() - started
+    return None
+
+
+def test_appapi_callback_slowloris_does_not_block_and_hits_total_deadline(tmp_path, monkeypatch):
+    from mailgw import appapi, setup_ui
+
+    assert appapi._Callback.timeout == 5
+    assert appapi._Server.max_workers == 8
+    monkeypatch.setattr(appapi._Callback, "timeout", 1.8)
+    api, setup_app = _make_callback_api(tmp_path)
+    setup_app.flows["pending-state"] = setup_ui.Flow(
+        "google", "g1", "me@gmail.com", "consumers", "v", "http://127.0.0.1/oauth/callback",
+        setup_app.clock())
+    with api._admin:
+        port = api._listen()
+    sock = None
+    try:
+        sock = socket.create_connection(("127.0.0.1", port), timeout=5.0)
+        sock.sendall(b"GET /oauth/callback?")
+
+        # Concurrent legitimate callback probe must return 400 immediately, not time out.
+        t0 = time.monotonic()
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=2.0)
+        conn.request("GET", "/oauth/callback?state=unknown", headers={"Host": f"127.0.0.1:{port}"})
+        resp = conn.getresponse()
+        resp.read()
+        conn.close()
+        assert resp.status == 400
+        assert time.monotonic() - t0 < 1.0
+
+        elapsed = _drip_until_closed(sock, interval=0.35, max_wait=5.0)
+        assert elapsed is not None, "slow callback connection was not closed at total deadline"
+        assert elapsed < 4.0
+    finally:
+        if sock is not None:
+            sock.close()
+        with api._admin:
+            setup_app.flows.clear()
+            if api._listener is not None:
+                api._listener.handled = True
+        deadline = time.monotonic() + 3.0
+        while api._listener is not None and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert api._listener is None
+
+
+def test_appapi_callback_bounded_workers_and_clean_shutdown(tmp_path, monkeypatch):
+    from mailgw import appapi, setup_ui
+
+    monkeypatch.setattr(appapi._Callback, "timeout", 2.0)
+    monkeypatch.setattr(appapi._Server, "max_workers", 3)
+    api, setup_app = _make_callback_api(tmp_path)
+    setup_app.flows["pending-state"] = setup_ui.Flow(
+        "google", "g1", "me@gmail.com", "consumers", "v", "http://127.0.0.1/oauth/callback",
+        setup_app.clock())
+    with api._admin:
+        port = api._listen()
+        server = api._listener
+    stalled = []
+    try:
+        for _ in range(3):
+            s = socket.create_connection(("127.0.0.1", port), timeout=2.0)
+            s.sendall(b"GET /")
+            stalled.append(s)
+        deadline = time.monotonic() + 2.0
+        while server._workers._value > 0 and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert server._workers._value == 0
+
+        # Excess connection closes immediately instead of hanging.
+        t0 = time.monotonic()
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=2.0)
+        with pytest.raises((http.client.HTTPException, OSError)):
+            conn.request("GET", "/oauth/callback?state=unknown", headers={"Host": f"127.0.0.1:{port}"})
+            conn.getresponse()
+        conn.close()
+        assert time.monotonic() - t0 < 1.0
+
+        for s in stalled:
+            s.close()
+        stalled.clear()
+
+        deadline = time.monotonic() + 2.0
+        while server._workers._value < 3 and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert server._workers._value == 3
+
+        # Even with a stalled client still connected, _serve_callbacks must exit cleanly once flows clear.
+        stalled.append(socket.create_connection(("127.0.0.1", port), timeout=2.0))
+        stalled[-1].sendall(b"GET /")
+        with api._admin:
+            setup_app.flows.clear()
+            server.handled = True
+        t0 = time.monotonic()
+        while api._listener is not None and time.monotonic() - t0 < 2.0:
+            time.sleep(0.05)
+        assert api._listener is None and time.monotonic() - t0 < 1.5
+    finally:
+        for s in stalled:
+            s.close()
