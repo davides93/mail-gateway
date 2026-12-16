@@ -350,9 +350,9 @@ def test_concurrent_finish_callback_same_state_succeeds_at_most_once(env, token_
 
     def worker():
         barrier.wait(timeout=2)
-        known = api.finish_callback({"state": state, "code": "CODE-ONCE"})
+        outcome = api.finish_callback({"state": state, "code": "CODE-ONCE"})
         with lock:
-            outcomes.append(known)
+            outcomes.append(outcome)
 
     threads = [threading.Thread(target=worker) for _ in range(2)]
     for t in threads:
@@ -360,7 +360,7 @@ def test_concurrent_finish_callback_same_state_succeeds_at_most_once(env, token_
     for t in threads:
         t.join(timeout=5)
 
-    assert sorted(outcomes) == [False, True]
+    assert sorted(outcomes) == [(False, False), (True, True)]
     assert len(token_server.forms) == 1
     _wait_listener_closed(api)
 
