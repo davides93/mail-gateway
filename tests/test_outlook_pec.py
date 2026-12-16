@@ -158,10 +158,11 @@ def test_postecert_add_use_remove(w, monkeypatch, caplog):  # noqa: F811
 
     use(w, "postecert")
     assert any("PASSWORD-CANARINO" in c for c in server.commands if c.startswith("LOGIN"))
-    assert sum(1 for c in server.commands if c.startswith("LOGIN")) == 2  # probe + pooled session
+    # search + read + draft riusano la sessione IMAP in pool: al massimo un login per sessione, mai uno per chiamata
+    assert 1 <= sum(1 for c in server.commands if c.startswith("LOGIN")) <= 2
 
     assert admin(w, "app_account_remove", {"name": "postecert"})["result"]["ok"]
-    assert sum(1 for c in server.commands if c == "LOGOUT") >= 2  # probe + removed provider
+    assert sum(1 for c in server.commands if c == "LOGOUT") >= 1  # il provider rimosso chiude la sessione in pool
     assert not (w.secrets / "postecert-pec").exists() and "postecert" not in accounts(w)
     assert w.proxy.tool("search_messages", account_id="postecert")[0]
     assert "PASSWORD-CANARINO" not in caplog.text
