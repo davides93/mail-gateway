@@ -146,8 +146,8 @@ def test_setup_ui_deny_responses_use_styled_html_shell(ui):  # noqa: F811
     _assert_setup_csp(headers)
     _assert_semantic_document(
         body,
-        expected_title="Richiesta non valida - Mail Gateway",
-        expected_h1="Richiesta non valida",
+        expected_title="Accesso non riconosciuto - Mail Gateway",
+        expected_h1="Accesso non riconosciuto",
         styled=True,
     )
 
@@ -182,7 +182,7 @@ def test_setup_ui_show_app_config_error_uses_styled_html_shell(ui):  # noqa: F81
     _assert_semantic_document(
         body,
         expected_title="Errore di configurazione - Mail Gateway",
-        expected_h1="Configurazione non leggibile",
+        expected_h1="Errore di configurazione",
         styled=True,
     )
     assert "/var/log/mailgw.log" in body
@@ -198,32 +198,32 @@ def test_setup_ui_oauth_callback_uses_styled_html_shell(ui):  # noqa: F811
     status, headers, body = finish(ui, location)
     assert status == 200
     _assert_setup_csp(headers)
-    parser = _assert_semantic_document(
+    _assert_semantic_document(
         body,
-        expected_title="Accesso OAuth - Mail Gateway",
-        expected_h1="Esito accesso OAuth",
+        expected_title="Casella collegata - Mail Gateway",
+        expected_h1="Casella collegata",
         styled=True,
     )
-    assert parser.flashes == [{"class": "flash", "role": "status"}]
+    assert "status-card ok" in body
     assert "collegata" in body and "Aggiorna" in body
     assert ui.app.csrf not in body
 
     # Caso errore (consenso negato)
     location = start(ui, name="gmail2")
     status, headers, body = finish(ui, location, error="access_denied")
-    assert status == 200
+    assert status == 400
     _assert_setup_csp(headers)
-    parser = _assert_semantic_document(
+    _assert_semantic_document(
         body,
-        expected_title="Accesso OAuth - Mail Gateway",
-        expected_h1="Esito accesso OAuth",
+        expected_title="Collegamento non riuscito - Mail Gateway",
+        expected_h1="Collegamento non riuscito",
         styled=True,
     )
-    assert parser.flashes == [{"class": "flash err", "role": "alert"}]
+    assert "status-card err" in body
     assert "Consenso negato o incompleto." in body
 
 
-def test_setup_ui_quit_uses_unstyled_html_shell_without_stylesheet(ui):  # noqa: F811
+def test_setup_ui_quit_uses_styled_html_shell(ui):  # noqa: F811
     ui.b.login()
     status, headers, body = ui.b.post("/quit")
     assert status == 200 and ui.app.done
@@ -232,37 +232,46 @@ def test_setup_ui_quit_uses_unstyled_html_shell_without_stylesheet(ui):  # noqa:
         body,
         expected_title="Configurazione chiusa - Mail Gateway",
         expected_h1="Configurazione chiusa",
-        styled=False,
+        styled=True,
     )
-    assert "Chiuso. Puoi chiudere la scheda." in body
-    assert "/style.css" not in body
+    assert "Chiuso. Puoi chiudere questa scheda." in body
+    assert ui.app.csrf not in body
 
 
 @pytest.mark.parametrize(
-    "path,host_override,known,expected_status,expected_title,expected_h1,expected_text",
+    "path,host_override,outcome,expected_status,expected_title,expected_h1,expected_text",
     [
         (
             "/oauth/callback?state=ok&code=123",
             None,
-            True,
+            (True, True),
             200,
-            "Accesso OAuth completato - Mail Gateway",
-            "Accesso OAuth completato",
-            "Fatto: torna all&#x27;app per vedere l&#x27;esito.",
+            "Casella collegata - Mail Gateway",
+            "Casella collegata",
+            "Casella collegata: torna all&#x27;app.",
+        ),
+        (
+            "/oauth/callback?state=fail&code=123",
+            None,
+            (True, False),
+            400,
+            "Collegamento non riuscito - Mail Gateway",
+            "Collegamento non riuscito",
+            "Collegamento non riuscito: torna all&#x27;app per i dettagli.",
         ),
         (
             "/oauth/callback?state=bad&code=123",
             None,
-            False,
+            (False, False),
             400,
-            "Accesso OAuth non valido - Mail Gateway",
-            "Accesso OAuth non valido",
+            "Accesso non riconosciuto - Mail Gateway",
+            "Accesso non riconosciuto",
             "Accesso scaduto o non riconosciuto: ricomincia dall&#x27;app.",
         ),
         (
             "/altro",
             None,
-            False,
+            (False, False),
             404,
             "Pagina non trovata - Mail Gateway",
             "Pagina non trovata",
@@ -271,7 +280,7 @@ def test_setup_ui_quit_uses_unstyled_html_shell_without_stylesheet(ui):  # noqa:
         (
             "/oauth/callback?state=ok&code=123",
             "evil.test",
-            True,
+            (True, True),
             404,
             "Pagina non trovata - Mail Gateway",
             "Pagina non trovata",
@@ -279,12 +288,12 @@ def test_setup_ui_quit_uses_unstyled_html_shell_without_stylesheet(ui):  # noqa:
         ),
     ],
 )
-def test_appapi_callback_responses_use_unstyled_html_shell_and_strict_csp(
-    path, host_override, known, expected_status, expected_title, expected_h1, expected_text
+def test_appapi_callback_responses_use_shared_html_shell_and_strict_csp(
+    path, host_override, outcome, expected_status, expected_title, expected_h1, expected_text
 ):
     class _StubApi:
         def finish_callback(self, query):
-            return known
+            return outcome
 
     server = appapi._Server(("127.0.0.1", 0), appapi._Callback)
     server.api = _StubApi()
@@ -305,14 +314,13 @@ def test_appapi_callback_responses_use_unstyled_html_shell_and_strict_csp(
         server.server_close()
 
     assert status == expected_status
-    assert headers["Content-Security-Policy"] == "default-src 'none'"
+    assert headers["Content-Security-Policy"] == "default-src 'none'; style-src 'self'"
     assert headers["Cache-Control"] == "no-store"
     _assert_semantic_document(
         body,
         expected_title=expected_title,
         expected_h1=expected_h1,
-        styled=False,
+        styled=True,
     )
     assert expected_text in body
-    assert "/style.css" not in body
     assert "123" not in body

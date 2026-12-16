@@ -203,11 +203,15 @@ class MailService:
             for s in found],
             "next_cursor": self._handles.issue("c", account, signature, more) if more else None}
 
-    def _load(self, account, provider, message_id):
+    def _resolve_message(self, account, message_id) -> str:
         stored = self._handles.resolve("m", validate.opaque(message_id, "message_id"))
         if stored is None or stored[0] != account:
             raise GatewayError("NOT_FOUND")
-        fetched = provider.fetch(stored[1])
+        return stored[1]
+
+    def _load(self, account, provider, message_id):
+        native_id = self._resolve_message(account, message_id)
+        fetched = provider.fetch(native_id)
         if len(fetched.raw) > MAX_MESSAGE_BYTES:
             raise GatewayError("LIMIT_EXCEEDED")
         return fetched, mime.parse(fetched.raw, pec=provider.kind == "pec")
@@ -272,7 +276,9 @@ class MailService:
     def _create_draft(self, account, provider, params):
         draft = self._draft(provider, params)
         if "reply_to_message_id" in params:
-            fetched, original = self._load(account, provider, params["reply_to_message_id"])
+            reply_id = params["reply_to_message_id"]
+            draft.reply_to_native_id = self._resolve_message(account, reply_id)
+            fetched, original = self._load(account, provider, reply_id)
             draft.in_reply_to, draft.thread_id = original.message_id, fetched.thread_id
         self._drafts.take()
         provider.create_draft(draft)

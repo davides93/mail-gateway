@@ -3,17 +3,24 @@ import html
 from collections.abc import Iterable
 
 
-def document_head(title: str, *, stylesheet: str | None = None, lang: str = "it") -> str:
+def document_head(
+    title: str,
+    *,
+    stylesheet: str | None = None,
+    lang: str = "it",
+    main_class: str | None = None,
+) -> str:
     """Restituisce l'intestazione HTML5 fino all'apertura di `<main>`."""
     e = html.escape
-    link = f'<link rel="stylesheet" href="{e(stylesheet, quote=True)}">' if stylesheet else ""
+    link = f"<link rel='stylesheet' href='{e(stylesheet, quote=True)}'>" if stylesheet else ""
+    mcls = f" class='{e(main_class, quote=True)}'" if main_class else ""
     return (
-        f'<!doctype html><html lang="{e(lang, quote=True)}"><head>'
-        f'<meta charset="utf-8">'
-        f'<meta name="viewport" content="width=device-width,initial-scale=1">'
-        f'<title>{e(title)}</title>'
-        f'{link}'
-        f'</head><body><main>'
+        f"<!doctype html><html lang='{e(lang, quote=True)}'><head>"
+        f"<meta charset='utf-8'>"
+        f"<meta name='viewport' content='width=device-width,initial-scale=1'>"
+        f"<title>{e(title)}</title>"
+        f"{link}"
+        f"</head><body><main{mcls}>"
     )
 
 
@@ -26,23 +33,31 @@ def render_status_page(
     stylesheet: str | None = None,
     card: bool | None = None,
     lang: str = "it",
+    main_class: str | None = None,
+    card_class: str | None = None,
+    paragraph_class: str | None = None,
+    hint: str | None = None,
 ) -> str:
     """Costruisce una pagina di stato HTML5 completa con landmark `<main>` e `<h1>`."""
     e = html.escape
     use_card = (stylesheet is not None) if card is None else card
-    parts = [document_head(title, stylesheet=stylesheet, lang=lang)]
+    parts = [document_head(title, stylesheet=stylesheet, lang=lang, main_class=main_class)]
     if use_card:
-        parts.append("<section>")
+        scls = f" class='{e(card_class, quote=True)}'" if card_class else ""
+        parts.append(f"<section{scls}>")
     parts.append(f"<h1>{e(heading)}</h1>")
     for kind, text in messages:
         if stylesheet:
             cls = "flash err" if kind == "err" else "flash"
             role = "alert" if kind == "err" else "status"
-            parts.append(f'<div class="{cls}" role="{role}">{e(text)}</div>')
+            parts.append(f"<div class='{cls}' role='{role}'>{e(text)}</div>")
         else:
             parts.append(f"<p>{e(text)}</p>")
+    pcls = f" class='{e(paragraph_class, quote=True)}'" if paragraph_class else ""
     for text in paragraphs:
-        parts.append(f"<p>{e(text)}</p>")
+        parts.append(f"<p{pcls}>{e(text)}</p>")
+    if hint:
+        parts.append(f"<p class='hint'>{e(hint)}</p>")
     if use_card:
         parts.append("</section>")
     parts.append("</main></body></html>")
