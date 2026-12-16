@@ -80,7 +80,7 @@ case "${1:-}" in
     rm -rf "$BASE/app"
     cp -Rp "$BACKUP/app" "$BASE/app"
     cp -p "$BACKUP/config.json" "$BASE/etc/config.json"
-    rm -rf "/Applications/Configura Mail Gateway.app"
+    rm -rf "$BASE/Configura Mail Gateway.app"
     sudo -u _mailgw rm -f "$BASE/state/mailgw.pid"
     launchctl kickstart -k system/it.mailgw
     sleep 2
