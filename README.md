@@ -52,8 +52,9 @@ Permessi minimi da concedere al consenso (da ricontrollare sulla documentazione 
   riavvio e `_mailgw` non può ricreare la cartella.
 - `size_bytes` e `has_attachments` possono essere `null` nella ricerca (il provider non li dà,
   oppure messaggio PEC oltre 256 KiB, che non viene scaricato per l'anteprima).
-- Outlook: `reply_to_message_id` rifiutato (Graph non imposta In-Reply-To senza copiare
-  destinatari e testo).
+- Outlook: `reply_to_message_id` crea una bozza di risposta nel thread tramite singola chiamata
+  Graph `POST /v1.0/me/messages/{id}/createReply` con `message` (`Text`, senza `comment` né `PATCH`),
+  sostituendo corpo e destinatari senza citare il messaggio originale.
 - Allegati con estensione eseguibile salvati con suffisso `.bloccato`; tutti in quarantena macOS.
 - PEC: in ricerca mittente e oggetto sono quelli della busta; in lettura il contenuto interno
   è usato solo con `X-Trasporto: posta-certificata` e porta anche `envelope_from`.
@@ -73,5 +74,5 @@ App SwiftUI e pacchetto: `app/README.md` (compilati e provati con firma ad hoc, 
 - Consenso OAuth e rinnovo del token da provare dal vivo.
 - Il salvataggio del token di rinnovo ruotato da Microsoft è provato solo con server finti.
 - Nomi delle cartelle Bozze e Inviata della PEC, e ricerca `CHARSET UTF-8`, da confermare.
-- Sintassi di ricerca Gmail e Graph da provare dal vivo.
+- Sintassi di ricerca Gmail e Graph, e sostituzione di `message` in `createReply` su conto personale Microsoft (`consumers`), da provare dal vivo.
 - Il proxy dentro OpenMausBot; l'installazione privilegiata (vedi `deploy/`).
