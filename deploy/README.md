@@ -7,7 +7,7 @@ I segreti sono file in `/Library/Application Support/mailgw/secrets/` (di `_mail
 Mai `sudo` su un file dentro il progetto: si copia in un'area di root e si verifica lì.
 
     sudo install -d -o root -g wheel -m 0700 /var/root/mailgw-deploy
-    sudo install -o root -g wheel -m 0700 deploy/install.sh deploy/upgrade.sh deploy/uninstall.sh deploy/set-tools.sh /var/root/mailgw-deploy/
+    sudo install -o root -g wheel -m 0700 deploy/install.sh deploy/upgrade.sh deploy/manifest.sh deploy/uninstall.sh deploy/set-tools.sh /var/root/mailgw-deploy/
     sudo sh -c 'shasum -a 256 /var/root/mailgw-deploy/*.sh'   # devono coincidere con la review
 
 Il codice installato è coperto dal manifest: `bash deploy/manifest.sh | shasum -a 256`
