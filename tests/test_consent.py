@@ -27,7 +27,7 @@ class _Token(BaseHTTPRequestHandler):
         body = self.rfile.read(int(self.headers["Content-Length"]))
         self.server.forms.append({k: v[0] for k, v in parse_qs(body.decode()).items()})
         status, reply = self.server.reply
-        data = json.dumps(reply).encode()
+        data = reply if isinstance(reply, bytes) else json.dumps(reply).encode()
         self.send_response(status)
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
@@ -105,6 +105,9 @@ def test_user_denied_consent(token_server):
     ((200, {"refresh_token": "FINTO-r", "scope": OK_SCOPE + " https://www.googleapis.com/auth/gmail.send"}),
      "più ampi"),
     ((200, {"refresh_token": "a\nb", "scope": OK_SCOPE}), "token di rinnovo"),
+    ((200, {"refresh_token": "", "scope": OK_SCOPE}), "token di rinnovo"),
+    ((200, {"refresh_token": "a" * 8001, "scope": OK_SCOPE}), "token di rinnovo"),
+    ((200, b"[" * 2000 + b"]" * 2000), "rifiutato lo scambio"),
 ])
 def test_bad_token_replies_never_reach_the_clipboard(token_server, reply, message):
     token_server.reply = reply
