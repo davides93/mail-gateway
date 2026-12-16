@@ -54,14 +54,15 @@ class Provider(Protocol):
     address: str
     supports_reply: bool
 
-    def search(self, criteria: Criteria, limit: int, cursor: str | None
-               ) -> tuple[list[Summary], str | None]: ...
+    def search(
+        self, criteria: Criteria, limit: int, cursor: str | None
+    ) -> tuple[list[Summary], str | None]: ...
     def fetch(self, native_id: str) -> Fetched: ...
     def create_draft(self, draft: Draft) -> None: ...
 
 
 def iso(moment: datetime.datetime) -> str:
-    return moment.astimezone(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return moment.astimezone(datetime.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def build_rfc822(sender: str, draft: Draft) -> bytes:

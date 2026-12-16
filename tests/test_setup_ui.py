@@ -1,4 +1,5 @@
 """Setup UI e configurazione per provider. Endpoint finti su 127.0.0.1, nessun segreto reale."""
+
 import base64
 import http.client
 import json
@@ -13,15 +14,22 @@ import pytest
 
 from mailgw import config, consent, setup_ui
 from mailgw.errors import ConfigError
-from mailgw.providers import gmail
 from mailgw.service import ALL_TOOLS, MailService
 
-CLIENT_ID, CLIENT_SECRET, REFRESH = "FINTO-client-id", "FINTO-client-secret", "FINTO-refresh-token"
-G_SCOPE = " ".join(consent.GOOGLE_SCOPES + ("openid", "email"))
+CLIENT_ID, CLIENT_SECRET, REFRESH = (
+    "FINTO-client-id",
+    "FINTO-client-secret",
+    "FINTO-refresh-token",
+)
+G_SCOPE = " ".join((*consent.GOOGLE_SCOPES, "openid", "email"))
 
 
 def id_token(email, **extra):
-    body = base64.urlsafe_b64encode(json.dumps({"email": email, **extra}).encode()).decode().rstrip("=")
+    body = (
+        base64.urlsafe_b64encode(json.dumps({"email": email, **extra}).encode())
+        .decode()
+        .rstrip("=")
+    )
     return f"x.{body}.y"
 
 
@@ -35,7 +43,9 @@ class _Token(BaseHTTPRequestHandler):
 
     def do_POST(self):
         body = self.rfile.read(int(self.headers["Content-Length"]))
-        self.server.forms.append((self.path, {k: v[0] for k, v in parse_qs(body.decode()).items()}))
+        self.server.forms.append(
+            (self.path, {k: v[0] for k, v in parse_qs(body.decode()).items()})
+        )
         status, reply = self.server.reply
         data = json.dumps(reply).encode()
         self.send_response(status)
@@ -44,11 +54,18 @@ class _Token(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
 
-@pytest.fixture
+@pytest.fixture(name="token_server")
 def token_server():
     server = TokenServer(("127.0.0.1", 0), _Token)
     server.forms = []
-    server.reply = (200, {"refresh_token": REFRESH, "scope": G_SCOPE, "id_token": id_token("me@gmail.com")})
+    server.reply = (
+        200,
+        {
+            "refresh_token": REFRESH,
+            "scope": G_SCOPE,
+            "id_token": id_token("me@gmail.com"),
+        },
+    )
     threading.Thread(target=server.serve_forever, daemon=True).start()
     yield server
     server.shutdown()
@@ -61,11 +78,23 @@ def env(tmp_path):
         (tmp_path / d).mkdir(mode=0o700)
         os.chmod(tmp_path / d, 0o700)
     (tmp_path / "etc").mkdir()
-    raw = {"socket_path": "/x/s", "allowed_uids": [501], "secrets_dir": str(tmp_path / "secrets"),
-           "accounts_file": str(tmp_path / "state" / "accounts.json"), "accounts": {},
-           "providers": {"google": {"client_id_name": "google-client-id",
-                                    "client_secret_name": "google-client-secret"},
-                         "microsoft": {"client_id_name": "microsoft-client-id", "tenant": "consumers"}}}
+    raw = {
+        "socket_path": "/x/s",
+        "allowed_uids": [501],
+        "secrets_dir": str(tmp_path / "secrets"),
+        "accounts_file": str(tmp_path / "state" / "accounts.json"),
+        "accounts": {},
+        "providers": {
+            "google": {
+                "client_id_name": "google-client-id",
+                "client_secret_name": "google-client-secret",
+            },
+            "microsoft": {
+                "client_id_name": "microsoft-client-id",
+                "tenant": "consumers",
+            },
+        },
+    }
     cfg = tmp_path / "etc" / "config.json"
     cfg.write_text(json.dumps(raw))
     return tmp_path, cfg, raw
@@ -85,7 +114,9 @@ class Browser:
     def __init__(self, app, server):
         self.app, self.port, self.flashes = app, app.port, ""
 
-    def req(self, method, path, body=None, headers=None, host=None, origin="auto", csrf=True):
+    def req(
+        self, method, path, body=None, headers=None, host=None, origin="auto", csrf=True
+    ):
         h = {"Host": host or f"127.0.0.1:{self.port}"}
         if method == "POST":
             h["Content-Type"] = "application/x-www-form-urlencoded"
@@ -115,7 +146,9 @@ class Browser:
 
     def post(self, path, body=None, **kw):
         out = self.req("POST", path, body, **kw)
-        self.flashes += "".join(re.findall(r"<div class='flash[^']*'>.*?</div>", out[2]))
+        self.flashes += "".join(
+            re.findall(r"<div class='flash[^']*'>.*?</div>", out[2])
+        )
         return out
 
     def page(self):
@@ -132,10 +165,19 @@ def ui(env, token_server):
     port = token_server.server_address[1]
     hosts = frozenset({("127.0.0.1", port)})
     app = setup_ui.SetupApp(
-        str(cfg), root_check=lambda p: None, reload_service=lambda d: reloads.append(d) or True,
-        google_kwargs=dict(url=f"http://127.0.0.1:{port}/g", hosts=hosts, loopback=True),
-        microsoft_kwargs=dict(url=f"http://127.0.0.1:{port}/m", hosts=hosts, loopback=True),
-        revoke_kwargs=dict(url=f"http://127.0.0.1:{port}/revoke", hosts=hosts, loopback=True))
+        str(cfg),
+        root_check=lambda p: None,
+        reload_service=lambda d: reloads.append(d) or True,
+        google_kwargs=dict(
+            url=f"http://127.0.0.1:{port}/g", hosts=hosts, loopback=True
+        ),
+        microsoft_kwargs=dict(
+            url=f"http://127.0.0.1:{port}/m", hosts=hosts, loopback=True
+        ),
+        revoke_kwargs=dict(
+            url=f"http://127.0.0.1:{port}/revoke", hosts=hosts, loopback=True
+        ),
+    )
     server = setup_ui.SetupServer(app)
     thread = threading.Thread(target=server.run)
     thread.start()
@@ -144,7 +186,14 @@ def ui(env, token_server):
         pass
 
     u = UI()
-    u.app, u.root, u.cfg, u.raw, u.tokens, u.reloads = app, root, cfg, raw, token_server, reloads
+    u.app, u.root, u.cfg, u.raw, u.tokens, u.reloads = (
+        app,
+        root,
+        cfg,
+        raw,
+        token_server,
+        reloads,
+    )
     u.b = Browser(app, server)
     yield u
     app.done = True
@@ -152,8 +201,10 @@ def ui(env, token_server):
 
 
 def start(u, provider="google", name="gmail1", address="", **extra):
-    status, headers, _ = u.b.post("/account/oauth-start", {"provider": provider, "name": name,
-                                                           "address": address, **extra})
+    status, headers, _ = u.b.post(
+        "/account/oauth-start",
+        {"provider": provider, "name": name, "address": address, **extra},
+    )
     assert status == 303
     return headers["Location"]
 
@@ -161,7 +212,9 @@ def start(u, provider="google", name="gmail1", address="", **extra):
 def finish(u, location, **override):
     q = {k: v[0] for k, v in parse_qs(urlsplit(location).query).items()}
     q.update({"code": "FINTO-code", **override})
-    return u.b.req("GET", "/oauth/callback?" + urlencode(q), host=f"localhost:{u.app.port}")
+    return u.b.req(
+        "GET", "/oauth/callback?" + urlencode(q), host=f"localhost:{u.app.port}"
+    )
 
 
 def accounts(u):
@@ -175,8 +228,21 @@ def build(raw, extra=None, settings=None):
 
 def test_accounts_share_provider_app_and_only_need_refresh(env):
     root, _, raw = env
-    cfg = build(raw, {"a": {"type": "gmail", "address": "a@gmail.com", "refresh_token_name": "a-refresh"},
-                      "b": {"type": "gmail", "address": "b@gmail.com", "refresh_token_name": "b-refresh"}})
+    cfg = build(
+        raw,
+        {
+            "a": {
+                "type": "gmail",
+                "address": "a@gmail.com",
+                "refresh_token_name": "a-refresh",
+            },
+            "b": {
+                "type": "gmail",
+                "address": "b@gmail.com",
+                "refresh_token_name": "b-refresh",
+            },
+        },
+    )
     assert set(cfg.accounts) == {"a", "b"}
     tokens = cfg.accounts["a"]._http._token.__self__
     assert tokens._client_id.__closure__ is not None
@@ -189,11 +255,29 @@ def test_accounts_share_provider_app_and_only_need_refresh(env):
 
 def test_outlook_provider_tenant_default_and_override(env):
     _, _, raw = env
-    cfg = build(raw, {"o": {"type": "outlook", "address": "o@hotmail.it", "refresh_token_name": "o-refresh"},
-                      "w": {"type": "outlook", "address": "w@corp.it", "refresh_token_name": "w-refresh",
-                            "tenant": "organizations"}})
-    assert cfg.accounts["o"]._http._token.__self__._path == "/consumers/oauth2/v2.0/token"
-    assert cfg.accounts["w"]._http._token.__self__._path == "/organizations/oauth2/v2.0/token"
+    cfg = build(
+        raw,
+        {
+            "o": {
+                "type": "outlook",
+                "address": "o@hotmail.it",
+                "refresh_token_name": "o-refresh",
+            },
+            "w": {
+                "type": "outlook",
+                "address": "w@corp.it",
+                "refresh_token_name": "w-refresh",
+                "tenant": "organizations",
+            },
+        },
+    )
+    assert (
+        cfg.accounts["o"]._http._token.__self__._path == "/consumers/oauth2/v2.0/token"
+    )
+    assert (
+        cfg.accounts["w"]._http._token.__self__._path
+        == "/organizations/oauth2/v2.0/token"
+    )
     assert cfg.accounts["o"]._http._token.__self__._client_secret is None
 
 
@@ -201,14 +285,34 @@ def test_missing_provider_is_a_config_error(env):
     _, _, raw = env
     raw = {**raw, "providers": {}}
     with pytest.raises(ConfigError):
-        build(raw, {"a": {"type": "gmail", "address": "a@gmail.com", "refresh_token_name": "a-refresh"}})
+        build(
+            raw,
+            {
+                "a": {
+                    "type": "gmail",
+                    "address": "a@gmail.com",
+                    "refresh_token_name": "a-refresh",
+                }
+            },
+        )
 
 
 def test_legacy_per_account_form_still_works(env):
     _, _, raw = env
-    cfg = build({**raw, "accounts": {"old": {
-        "type": "gmail", "address": "o@gmail.com", "client_id_name": "old-id",
-        "client_secret_name": "old-secret", "refresh_token_name": "old-refresh"}}})
+    cfg = build(
+        {
+            **raw,
+            "accounts": {
+                "old": {
+                    "type": "gmail",
+                    "address": "o@gmail.com",
+                    "client_id_name": "old-id",
+                    "client_secret_name": "old-secret",
+                    "refresh_token_name": "old-refresh",
+                }
+            },
+        }
+    )
     assert "old" in cfg.accounts
 
 
@@ -222,17 +326,43 @@ def write_accounts(root, data, mode=0o600):
 GOOD = {"type": "gmail", "address": "a@gmail.com", "refresh_token_name": "a-refresh"}
 
 
-@pytest.mark.parametrize("item", [
-    {**GOOD, "client_id_name": "gmail1-refresh"},          # le app non si scelgono dal file di stato
-    {**GOOD, "token_url": "https://evil.test/token"},
-    {**GOOD, "extra": 1}, {"type": "gmail", "address": "a@gmail.com"},
-    {"type": "pec", "address": "a@pec.it", "host": "evil.test", "port": 993,
-     "drafts_folder": "Bozze", "secret_name": "p-pec"},
-    {"type": "pec", "address": "a@pec.it", "host": "mail.postecert.it", "port": 143,
-     "drafts_folder": "Bozze", "secret_name": "p-pec"},
-    {"type": "pec", "address": "a@pec.it", "host": "mail.postecert.it", "port": 993,
-     "drafts_folder": "Altro", "secret_name": "p-pec"},
-    {"type": "sms", "address": "a@b.it"}])
+@pytest.mark.parametrize(
+    "item",
+    [
+        {
+            **GOOD,
+            "client_id_name": "gmail1-refresh",
+        },  # le app non si scelgono dal file di stato
+        {**GOOD, "token_url": "https://evil.test/token"},
+        {**GOOD, "extra": 1},
+        {"type": "gmail", "address": "a@gmail.com"},
+        {
+            "type": "pec",
+            "address": "a@pec.it",
+            "host": "evil.test",
+            "port": 993,
+            "drafts_folder": "Bozze",
+            "secret_name": "p-pec",
+        },
+        {
+            "type": "pec",
+            "address": "a@pec.it",
+            "host": "mail.postecert.it",
+            "port": 143,
+            "drafts_folder": "Bozze",
+            "secret_name": "p-pec",
+        },
+        {
+            "type": "pec",
+            "address": "a@pec.it",
+            "host": "mail.postecert.it",
+            "port": 993,
+            "drafts_folder": "Altro",
+            "secret_name": "p-pec",
+        },
+        {"type": "sms", "address": "a@b.it"},
+    ],
+)
 def test_accounts_file_rejects_unknown_fields_and_hostile_values(env, item):
     root, _, _ = env
     path = write_accounts(root, {"accounts": {"a": item}})
@@ -266,20 +396,29 @@ def test_accounts_file_permissions_and_links(env):
     with pytest.raises(ConfigError):
         config.load_accounts_file(path)
     os.unlink(path)
-    assert config.load_accounts_file(path) == {}        # assente = nessuna casella
+    assert config.load_accounts_file(path) == {}  # assente = nessuna casella
 
 
 def test_duplicate_name_between_root_and_state_is_refused(env):
     _, _, raw = env
-    raw = {**raw, "accounts": {"a": {"type": "gmail", "address": "x@gmail.com",
-                                     "client_id_name": "i", "client_secret_name": "s",
-                                     "refresh_token_name": "r"}}}
+    raw = {
+        **raw,
+        "accounts": {
+            "a": {
+                "type": "gmail",
+                "address": "x@gmail.com",
+                "client_id_name": "i",
+                "client_secret_name": "s",
+                "refresh_token_name": "r",
+            }
+        },
+    }
     with pytest.raises(ConfigError):
         build(raw, {"a": GOOD})
 
 
 def test_load_merges_state_and_checks_secrets_dir(env, monkeypatch):
-    root, cfg, raw = env
+    root, cfg, _raw = env
     write_accounts(root, {"accounts": {"a": GOOD}})
     monkeypatch.setattr(config, "require_root_owned", lambda p: None)
     assert set(config.load(str(cfg)).accounts) == {"a"}
@@ -291,8 +430,13 @@ def test_load_merges_state_and_checks_secrets_dir(env, monkeypatch):
 def test_tools_ceiling_from_root_and_choice_from_ui(env):
     root, _, raw = env
     ceiling = frozenset({"list_accounts", "search_messages", "read_message"})
-    cfg = build({**raw, "enabled_tools": sorted(ceiling)}, settings={"enabled_tools": ["list_accounts", "create_draft"]})
-    assert cfg.enabled_tools == {"list_accounts"}                 # create_draft: oltre il tetto di root
+    cfg = build(
+        {**raw, "enabled_tools": sorted(ceiling)},
+        settings={"enabled_tools": ["list_accounts", "create_draft"]},
+    )
+    assert cfg.enabled_tools == {
+        "list_accounts"
+    }  # create_draft: oltre il tetto di root
     assert cfg.tools_ceiling == ceiling
     assert build(raw).enabled_tools == frozenset(ALL_TOOLS)
     assert build(raw, settings={"enabled_tools": []}).enabled_tools == frozenset()
@@ -307,19 +451,27 @@ def test_tools_ceiling_from_root_and_choice_from_ui(env):
 
 def test_sighup_reload_all_swaps_accounts_and_keeps_old_on_failure(env):
     from mailgw.__main__ import reload_all
+
     _, _, raw = env
     service = MailService({}, enabled_tools=["read_message"])
     new = build(raw, {"a": GOOD}, settings={"enabled_tools": ["list_accounts"]})
     assert reload_all(service, lambda: new) is True
     assert service.has_account("a")
-    assert service.dispatch("get_capabilities", {}) == {"enabled_tools": ["list_accounts"]}
+    assert service.dispatch("get_capabilities", {}) == {
+        "enabled_tools": ["list_accounts"]
+    }
 
     def broken():
         raise ConfigError("no")
+
     assert reload_all(service, broken) is False
     assert service.has_account("a")
-    assert service.dispatch("get_capabilities", {}) == {"enabled_tools": ["list_accounts"]}
-    assert reload_all(service, lambda: build(raw)) is True and not service.has_account("a")
+    assert service.dispatch("get_capabilities", {}) == {
+        "enabled_tools": ["list_accounts"]
+    }
+    assert reload_all(service, lambda: build(raw)) is True and not service.has_account(
+        "a"
+    )
 
 
 # ------------------------------------------------------------------ Setup UI: accesso
@@ -328,10 +480,10 @@ def test_one_time_token_and_no_ambient_credential(ui):
     assert b.req("GET", "/")[0] == 403
     assert b.req("GET", "/?token=sbagliato")[0] == 403
     assert b.req("GET", "/?token=%C3%A8")[0] == 403
-    assert b.post("/refresh")[0] == 403                          # prima dell'apertura: niente
+    assert b.post("/refresh")[0] == 403  # prima dell'apertura: niente
     b.login()
-    assert b.req("GET", f"/?token={app.token}")[0] == 403        # monouso
-    status, _, text = b.req("GET", "/")                          # un GET non restituisce mai la chiave
+    assert b.req("GET", f"/?token={app.token}")[0] == 403  # monouso
+    status, _, text = b.req("GET", "/")  # un GET non restituisce mai la chiave
     assert status == 403 and app.csrf not in text
     assert b.req("GET", "/", headers={"Cookie": f"sid={app.csrf}"})[0] == 403
 
@@ -348,7 +500,12 @@ def test_unauthenticated_requests_neither_keep_alive_nor_shut_down_nor_warn(ui):
 
 def test_host_header_is_checked_against_dns_rebinding(ui):
     ui.b.login()
-    for host in ("evil.test", f"evil.test:{ui.app.port}", "127.0.0.1", f"127.0.0.1:{ui.app.port + 1}"):
+    for host in (
+        "evil.test",
+        f"evil.test:{ui.app.port}",
+        "127.0.0.1",
+        f"127.0.0.1:{ui.app.port + 1}",
+    ):
         assert ui.b.req("GET", "/", host=host)[0] == 421
         assert ui.b.req("GET", f"/?token={ui.app.token}", host=host)[0] == 421
     assert ui.b.post("/refresh", host=f"localhost:{ui.app.port}")[0] == 200
@@ -363,9 +520,16 @@ def test_post_needs_session_origin_csrf_and_form_content_type(ui):
     assert ui.b.post("/tools/save", {}, csrf=False)[0] == 403
     assert ui.b.post("/tools/save", {}, csrf="sbagliato")[0] == 403
     conn = http.client.HTTPConnection("127.0.0.1", ui.app.port, timeout=5)
-    conn.request("POST", "/tools/save", body="{}", headers={
-        "Host": f"127.0.0.1:{ui.app.port}", "Content-Type": "application/json",
-        "Origin": f"http://127.0.0.1:{ui.app.port}"})
+    conn.request(
+        "POST",
+        "/tools/save",
+        body="{}",
+        headers={
+            "Host": f"127.0.0.1:{ui.app.port}",
+            "Content-Type": "application/json",
+            "Origin": f"http://127.0.0.1:{ui.app.port}",
+        },
+    )
     assert conn.getresponse().status == 415
     conn.close()
     assert ui.b.post("/tools/save", {"pad": "x" * 9000})[0] == 413
@@ -378,13 +542,23 @@ def test_security_headers_and_no_javascript(ui):
     ui.b.login()
     _, headers, text = ui.b.post("/refresh")
     csp = headers["Content-Security-Policy"]
-    assert "default-src 'none'" in csp and "script" not in csp and "unsafe-inline" not in csp
-    assert headers["X-Frame-Options"] == "DENY" and headers["Cache-Control"] == "no-store"
-    assert "<script" not in text.lower() and "http://" not in text and "https://" not in text
+    assert (
+        "default-src 'none'" in csp
+        and "script" not in csp
+        and "unsafe-inline" not in csp
+    )
+    assert (
+        headers["X-Frame-Options"] == "DENY" and headers["Cache-Control"] == "no-store"
+    )
+    assert (
+        "<script" not in text.lower()
+        and "http://" not in text
+        and "https://" not in text
+    )
 
 
 def test_idle_timeout_and_quit(env, token_server):
-    root, cfg, _ = env
+    _root, cfg, _ = env
     now = [0.0]
     app = setup_ui.SetupApp(str(cfg), root_check=lambda p: None, clock=lambda: now[0])
     assert not app.expired()
@@ -403,8 +577,10 @@ def test_quit_button_stops_server(ui):
 
 # ------------------------------------------------------------------ Setup UI: provider e OAuth
 def configure_google(u):
-    return u.b.post("/provider/save", {"provider": "google", "client_id": CLIENT_ID,
-                                       "client_secret": CLIENT_SECRET})
+    return u.b.post(
+        "/provider/save",
+        {"provider": "google", "client_id": CLIENT_ID, "client_secret": CLIENT_SECRET},
+    )
 
 
 def test_provider_app_saved_0400_never_shown_and_replace_needs_confirmation(ui):
@@ -414,18 +590,36 @@ def test_provider_app_saved_0400_never_shown_and_replace_needs_confirmation(ui):
     for name in listing(ui.root):
         assert stat.S_IMODE(os.stat(ui.root / "secrets" / name).st_mode) == 0o400
     text = ui.b.page()
-    assert "App configurata" in text and CLIENT_ID not in text and CLIENT_SECRET not in text
-    configure_google(ui)       # senza «sostituisci»
+    assert (
+        "App configurata" in text
+        and CLIENT_ID not in text
+        and CLIENT_SECRET not in text
+    )
+    configure_google(ui)  # senza «sostituisci»
     assert "già configurata" in ui.b.page()
-    ui.b.post("/provider/save", {"provider": "google", "client_id": "NUOVO", "client_secret": "S",
-                                 "replace": "yes"})
+    ui.b.post(
+        "/provider/save",
+        {
+            "provider": "google",
+            "client_id": "NUOVO",
+            "client_secret": "S",
+            "replace": "yes",
+        },
+    )
     assert (ui.root / "secrets" / "google-client-id").read_text() == "NUOVO"
     assert not [n for n in listing(ui.root) if n.startswith(".tmp")]
 
 
-@pytest.mark.parametrize("bad", [{"client_id": "", "client_secret": "x"}, {"client_id": "a b", "client_secret": "x"},
-                                 {"client_id": "a", "client_secret": ""}, {"client_id": "a\n", "client_secret": "x"},
-                                 {"client_id": "a" * 600, "client_secret": "x"}])
+@pytest.mark.parametrize(
+    "bad",
+    [
+        {"client_id": "", "client_secret": "x"},
+        {"client_id": "a b", "client_secret": "x"},
+        {"client_id": "a", "client_secret": ""},
+        {"client_id": "a\n", "client_secret": "x"},
+        {"client_id": "a" * 600, "client_secret": "x"},
+    ],
+)
 def test_provider_values_validated(ui, bad):
     ui.b.login()
     ui.b.post("/provider/save", {"provider": "google", **bad})
@@ -445,37 +639,63 @@ def test_google_flow_end_to_end(ui):
     assert q["redirect_uri"] == f"http://127.0.0.1:{ui.app.port}/oauth/callback"
     status, headers, text = finish(ui, location)
     assert status == 200 and "Aggiorna" in text and "collegata" in text
-    assert ui.app.csrf not in text and "Set-Cookie" not in headers   # la callback non autentica
-    assert accounts(ui) == {"gmail1": {"type": "gmail", "address": "me@gmail.com",
-                                       "refresh_token_name": "gmail1-refresh"}}
+    assert (
+        ui.app.csrf not in text and "Set-Cookie" not in headers
+    )  # la callback non autentica
+    assert accounts(ui) == {
+        "gmail1": {
+            "type": "gmail",
+            "address": "me@gmail.com",
+            "refresh_token_name": "gmail1-refresh",
+        }
+    }
     secret = ui.root / "secrets" / "gmail1-refresh"
-    assert secret.read_text() == REFRESH and stat.S_IMODE(secret.stat().st_mode) == 0o400
+    assert (
+        secret.read_text() == REFRESH and stat.S_IMODE(secret.stat().st_mode) == 0o400
+    )
     assert stat.S_IMODE((ui.root / "state" / "accounts.json").stat().st_mode) == 0o600
-    path, form = ui.tokens.forms[0]
+    _path, form = ui.tokens.forms[0]
     assert form["client_id"] == CLIENT_ID and form["client_secret"] == CLIENT_SECRET
     assert form["code"] == "FINTO-code" and form["code_verifier"]
     assert hashed(form["code_verifier"]) == q["code_challenge"]
     text = ui.b.page()
     assert "gmail1" in text and "collegata" in text
-    assert REFRESH not in text and CLIENT_SECRET not in text and "FINTO-code" not in text
+    assert (
+        REFRESH not in text and CLIENT_SECRET not in text and "FINTO-code" not in text
+    )
     assert ui.reloads == [str(ui.root / "state")]
     config.load_accounts_file(str(ui.root / "state" / "accounts.json"))
 
 
 def hashed(verifier):
     import hashlib
-    return base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b"=").decode()
+
+    return (
+        base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest())
+        .rstrip(b"=")
+        .decode()
+    )
 
 
 def test_second_gmail_reuses_the_same_app_without_asking_again(ui):
     ui.b.login()
     configure_google(ui)
     finish(ui, start(ui, name="gmail1"))
-    ui.tokens.reply = (200, {"refresh_token": "ALTRO", "scope": G_SCOPE, "id_token": id_token("two@gmail.com")})
+    ui.tokens.reply = (
+        200,
+        {
+            "refresh_token": "ALTRO",
+            "scope": G_SCOPE,
+            "id_token": id_token("two@gmail.com"),
+        },
+    )
     finish(ui, start(ui, name="gmail2"))
     assert set(accounts(ui)) == {"gmail1", "gmail2"}
     assert (ui.root / "secrets" / "gmail2-refresh").read_text() == "ALTRO"
-    assert [n for n in listing(ui.root) if "client" in n] == ["google-client-id", "google-client-secret"]
+    assert [n for n in listing(ui.root) if "client" in n] == [
+        "google-client-id",
+        "google-client-secret",
+    ]
     assert all(form["client_id"] == CLIENT_ID for _, form in ui.tokens.forms)
 
 
@@ -483,18 +703,36 @@ def test_login_with_other_address_is_refused_and_nothing_saved(ui):
     ui.b.login()
     configure_google(ui)
     finish(ui, start(ui, address="someone@gmail.com"))
-    assert not (ui.root / "state" / "accounts.json").exists() and "gmail1-refresh" not in listing(ui.root)
+    assert not (
+        ui.root / "state" / "accounts.json"
+    ).exists() and "gmail1-refresh" not in listing(ui.root)
     text = ui.b.page()
-    assert "me@gmail.com" in text and "someone@gmail.com" in text and "nulla salvato" in text
+    assert (
+        "me@gmail.com" in text
+        and "someone@gmail.com" in text
+        and "nulla salvato" in text
+    )
 
 
-@pytest.mark.parametrize("scope", [G_SCOPE + " https://mail.google.com/",
-                                   "https://www.googleapis.com/auth/gmail.readonly openid",
-                                   G_SCOPE + " https://www.googleapis.com/auth/drive"])
+@pytest.mark.parametrize(
+    "scope",
+    [
+        G_SCOPE + " https://mail.google.com/",
+        "https://www.googleapis.com/auth/gmail.readonly openid",
+        G_SCOPE + " https://www.googleapis.com/auth/drive",
+    ],
+)
 def test_google_wrong_or_wider_scopes_refused(ui, scope):
     ui.b.login()
     configure_google(ui)
-    ui.tokens.reply = (200, {"refresh_token": REFRESH, "scope": scope, "id_token": id_token("me@gmail.com")})
+    ui.tokens.reply = (
+        200,
+        {
+            "refresh_token": REFRESH,
+            "scope": scope,
+            "id_token": id_token("me@gmail.com"),
+        },
+    )
     finish(ui, start(ui))
     assert listing(ui.root) == ["google-client-id", "google-client-secret"]
     assert "permessi" in ui.b.page()
@@ -506,12 +744,12 @@ def test_state_must_match_is_single_use_and_expires(ui):
     location = start(ui)
     finish(ui, location, state="indovinato")
     assert not (ui.root / "state" / "accounts.json").exists() and ui.tokens.forms == []
-    finish(ui, location, error="access_denied")           # consumato dall'errore
+    finish(ui, location, error="access_denied")  # consumato dall'errore
     finish(ui, location)
     assert ui.tokens.forms == []
     location = start(ui)
     finish(ui, location)
-    finish(ui, location)                                   # secondo uso: nessun nuovo scambio
+    finish(ui, location)  # secondo uso: nessun nuovo scambio
     assert len(ui.tokens.forms) == 1
     state = parse_qs(urlsplit(start(ui, name="late")).query)["state"][0]
     ui.app.flows[state].created -= setup_ui.FLOW_SECONDS + 1
@@ -534,8 +772,15 @@ def test_account_name_validated(ui, name):
 
 
 def test_name_clash_with_root_managed_account_refused(ui):
-    ui.raw["accounts"] = {"old": {"type": "gmail", "address": "o@gmail.com", "client_id_name": "i",
-                                  "client_secret_name": "s", "refresh_token_name": "r"}}
+    ui.raw["accounts"] = {
+        "old": {
+            "type": "gmail",
+            "address": "o@gmail.com",
+            "client_id_name": "i",
+            "client_secret_name": "s",
+            "refresh_token_name": "r",
+        }
+    }
     ui.cfg.write_text(json.dumps(ui.raw))
     ui.b.login()
     configure_google(ui)
@@ -544,8 +789,11 @@ def test_name_clash_with_root_managed_account_refused(ui):
     assert "gestita da root" in ui.b.page()
 
 
-MS_REPLY = {"refresh_token": "MS-REFRESH", "id_token": id_token("me@hotmail.it"),
-            "scope": "https://graph.microsoft.com/Mail.ReadWrite openid profile email"}
+MS_REPLY = {
+    "refresh_token": "MS-REFRESH",
+    "id_token": id_token("me@hotmail.it"),
+    "scope": "https://graph.microsoft.com/Mail.ReadWrite openid profile email",
+}
 
 
 def test_microsoft_flow_and_scope_rules(ui):
@@ -556,31 +804,57 @@ def test_microsoft_flow_and_scope_rules(ui):
     location = start(ui, provider="microsoft", name="outlook1", tenant="consumers")
     parts = urlsplit(location)
     q = {k: v[0] for k, v in parse_qs(parts.query).items()}
-    assert parts.netloc == "login.microsoftonline.com" and parts.path == "/consumers/oauth2/v2.0/authorize"
+    assert (
+        parts.netloc == "login.microsoftonline.com"
+        and parts.path == "/consumers/oauth2/v2.0/authorize"
+    )
     assert "Mail.Send" not in q["scope"] and "Mail.ReadWrite" in q["scope"]
     assert q["redirect_uri"] == f"http://localhost:{ui.app.port}/oauth/callback"
     finish(ui, location)
-    assert accounts(ui)["outlook1"] == {"type": "outlook", "address": "me@hotmail.it",
-                                        "refresh_token_name": "outlook1-refresh", "tenant": "consumers"}
+    assert accounts(ui)["outlook1"] == {
+        "type": "outlook",
+        "address": "me@hotmail.it",
+        "refresh_token_name": "outlook1-refresh",
+        "tenant": "consumers",
+    }
     assert "client_secret" not in ui.tokens.forms[0][1]
-    for bad_scope in ("Mail.ReadWrite Mail.Send openid", "https://graph.microsoft.com/Mail.Send.Shared Mail.ReadWrite",
-                      "openid email", "Mail.ReadWrite Files.Read.All"):
+    for bad_scope in (
+        "Mail.ReadWrite Mail.Send openid",
+        "https://graph.microsoft.com/Mail.Send.Shared Mail.ReadWrite",
+        "openid email",
+        "Mail.ReadWrite Files.Read.All",
+    ):
         ui.tokens.reply = (200, {**MS_REPLY, "scope": bad_scope})
         finish(ui, start(ui, provider="microsoft", name="outlook2"))
-        assert "outlook2" not in accounts(ui) and "outlook2-refresh" not in listing(ui.root)
-    for tenant in ("x/y", "organizations", "common", "9188040d-6c67-4c5b-b112-36a304b66dad"):
-        ui.b.post("/account/oauth-start", {"provider": "microsoft", "name": "o3", "tenant": tenant})
+        assert "outlook2" not in accounts(ui) and "outlook2-refresh" not in listing(
+            ui.root
+        )
+    for tenant in (
+        "x/y",
+        "organizations",
+        "common",
+        "9188040d-6c67-4c5b-b112-36a304b66dad",
+    ):
+        ui.b.post(
+            "/account/oauth-start",
+            {"provider": "microsoft", "name": "o3", "tenant": tenant},
+        )
         assert len(ui.app.flows) == 0, tenant
 
 
 def test_provider_error_leaves_no_files_and_no_provider_text(ui):
     ui.b.login()
     configure_google(ui)
-    ui.tokens.reply = (400, {"error": "invalid_grant", "error_description": "SEGRETO-DEL-PROVIDER"})
+    ui.tokens.reply = (
+        400,
+        {"error": "invalid_grant", "error_description": "SEGRETO-DEL-PROVIDER"},
+    )
     finish(ui, start(ui))
     text = ui.b.page()
-    assert "SEGRETO-DEL-PROVIDER" not in text and "gmail1-refresh" not in listing(ui.root)
-    ui.tokens.reply = (200, {"scope": G_SCOPE})            # nessun refresh_token
+    assert "SEGRETO-DEL-PROVIDER" not in text and "gmail1-refresh" not in listing(
+        ui.root
+    )
+    ui.tokens.reply = (200, {"scope": G_SCOPE})  # nessun refresh_token
     finish(ui, start(ui))
     assert "gmail1-refresh" not in listing(ui.root)
 
@@ -590,24 +864,43 @@ def test_failure_while_saving_rolls_back_to_previous_state(ui, monkeypatch):
     configure_google(ui)
     finish(ui, start(ui))
     before = (ui.root / "state" / "accounts.json").read_text()
-    ui.tokens.reply = (200, {"refresh_token": "NUOVO", "scope": G_SCOPE, "id_token": id_token("me@gmail.com")})
+    ui.tokens.reply = (
+        200,
+        {
+            "refresh_token": "NUOVO",
+            "scope": G_SCOPE,
+            "id_token": id_token("me@gmail.com"),
+        },
+    )
     real = setup_ui.write_json_atomic
 
     def boom(path, data):
-        if path.endswith("accounts.json") and "gmail1" in data["accounts"] and not boom.fired:
+        if (
+            path.endswith("accounts.json")
+            and "gmail1" in data["accounts"]
+            and not boom.fired
+        ):
             boom.fired = True
             raise OSError("disco pieno")
         return real(path, data)
+
     boom.fired = False
     monkeypatch.setattr(setup_ui, "write_json_atomic", boom)
     finish(ui, start(ui))
     assert (ui.root / "state" / "accounts.json").read_text() == before
-    assert (ui.root / "secrets" / "gmail1-refresh").read_text() == REFRESH      # token vecchio ripristinato
+    assert (
+        ui.root / "secrets" / "gmail1-refresh"
+    ).read_text() == REFRESH  # token vecchio ripristinato
 
 
 # ------------------------------------------------------------------ PEC
-PEC = {"name": "pec1", "address": "me@pec.it", "host": "mail.postecert.it", "drafts_folder": "Bozze",
-       "password": "FINTA-PASSWORD"}
+PEC = {
+    "name": "pec1",
+    "address": "me@pec.it",
+    "host": "mail.postecert.it",
+    "drafts_folder": "Bozze",
+    "password": "FINTA-PASSWORD",
+}
 
 
 def test_pec_added_after_check_and_password_stored_0400(ui):
@@ -617,11 +910,18 @@ def test_pec_added_after_check_and_password_stored_0400(ui):
     def check(item, secrets_dir, probe):
         seen["pw"] = open(os.path.join(secrets_dir, probe)).read()
         return True
+
     ui.app.pec_check = check
     ui.b.post("/account/pec", PEC)
     assert seen["pw"] == "FINTA-PASSWORD"
-    assert accounts(ui)["pec1"] == {"type": "pec", "address": "me@pec.it", "host": "mail.postecert.it",
-                                    "port": 993, "drafts_folder": "Bozze", "secret_name": "pec1-pec"}
+    assert accounts(ui)["pec1"] == {
+        "type": "pec",
+        "address": "me@pec.it",
+        "host": "mail.postecert.it",
+        "port": 993,
+        "drafts_folder": "Bozze",
+        "secret_name": "pec1-pec",
+    }
     assert listing(ui.root) == ["pec1-pec"]
     assert stat.S_IMODE(os.stat(ui.root / "secrets" / "pec1-pec").st_mode) == 0o400
     assert "FINTA-PASSWORD" not in ui.b.page()
@@ -635,8 +935,16 @@ def test_pec_wrong_login_saves_nothing_and_removes_probe(ui):
     assert "non riuscito" in ui.b.page()
 
 
-@pytest.mark.parametrize("bad", [{"host": "evil.test"}, {"drafts_folder": "../x"}, {"address": "no"},
-                                 {"password": ""}, {"name": "Bad Name"}])
+@pytest.mark.parametrize(
+    "bad",
+    [
+        {"host": "evil.test"},
+        {"drafts_folder": "../x"},
+        {"address": "no"},
+        {"password": ""},
+        {"name": "Bad Name"},
+    ],
+)
 def test_pec_input_validated(ui, bad):
     ui.b.login()
     ui.app.pec_check = lambda *a: pytest.fail("non deve provare il login")
@@ -649,7 +957,7 @@ def test_disconnect_revokes_google_and_deletes_token(ui):
     ui.b.login()
     configure_google(ui)
     finish(ui, start(ui))
-    ui.b.post("/account/remove", {"name": "gmail1"})                     # senza conferma
+    ui.b.post("/account/remove", {"name": "gmail1"})  # senza conferma
     assert "gmail1" in accounts(ui)
     ui.b.post("/account/remove", {"name": "gmail1", "confirm": "yes"})
     assert accounts(ui) == {} and "gmail1-refresh" not in listing(ui.root)
@@ -659,8 +967,15 @@ def test_disconnect_revokes_google_and_deletes_token(ui):
 
 
 def test_disconnect_never_touches_root_managed_or_unknown_accounts(ui):
-    ui.raw["accounts"] = {"old": {"type": "gmail", "address": "o@gmail.com", "client_id_name": "i",
-                                  "client_secret_name": "s", "refresh_token_name": "r"}}
+    ui.raw["accounts"] = {
+        "old": {
+            "type": "gmail",
+            "address": "o@gmail.com",
+            "client_id_name": "i",
+            "client_secret_name": "s",
+            "refresh_token_name": "r",
+        }
+    }
     ui.cfg.write_text(json.dumps(ui.raw))
     put(ui.root, "r", "x")
     ui.b.login()
@@ -670,25 +985,57 @@ def test_disconnect_never_touches_root_managed_or_unknown_accounts(ui):
 
 
 def test_tools_choice_saved_inside_root_ceiling_and_reloaded(ui):
-    ui.raw["enabled_tools"] = ["list_accounts", "search_messages", "read_message", "create_draft"]
+    ui.raw["enabled_tools"] = [
+        "list_accounts",
+        "search_messages",
+        "read_message",
+        "create_draft",
+    ]
     ui.cfg.write_text(json.dumps(ui.raw))
     ui.b.login()
     text = ui.b.page()
     assert "bloccato da root" in text and text.count("disabled") == 2
-    ui.b.post("/tools/save", {"tool": ["read_message", "create_draft", "fetch_attachment", "save_attachment", "zzz"]})
+    ui.b.post(
+        "/tools/save",
+        {
+            "tool": [
+                "read_message",
+                "create_draft",
+                "fetch_attachment",
+                "save_attachment",
+                "zzz",
+            ]
+        },
+    )
     saved = json.loads((ui.root / "state" / "settings.json").read_text())
-    assert saved == {"enabled_tools": ["read_message", "create_draft"]}     # save_attachment: oltre il tetto
+    assert saved == {
+        "enabled_tools": ["read_message", "create_draft"]
+    }  # save_attachment: oltre il tetto
     assert stat.S_IMODE(os.stat(ui.root / "state" / "settings.json").st_mode) == 0o600
-    cfg = config.build(ui.raw, {}, config.load_settings(str(ui.root / "state" / "accounts.json")))
+    cfg = config.build(
+        ui.raw, {}, config.load_settings(str(ui.root / "state" / "accounts.json"))
+    )
     assert cfg.enabled_tools == {"read_message", "create_draft"}
     assert ui.reloads
     ui.b.post("/tools/save", {})
-    assert json.loads((ui.root / "state" / "settings.json").read_text()) == {"enabled_tools": []}
+    assert json.loads((ui.root / "state" / "settings.json").read_text()) == {
+        "enabled_tools": []
+    }
 
 
 def test_page_escapes_hostile_values(ui):
-    write_accounts(ui.root, {"accounts": {"a": {"type": "gmail", "address": "a@gmail.com",
-                                                "refresh_token_name": "a-refresh"}}})
+    write_accounts(
+        ui.root,
+        {
+            "accounts": {
+                "a": {
+                    "type": "gmail",
+                    "address": "a@gmail.com",
+                    "refresh_token_name": "a-refresh",
+                }
+            }
+        },
+    )
     ui.b.login()
     ui.raw["accounts"] = {}
     text = ui.b.page()
@@ -704,7 +1051,14 @@ def test_nothing_secret_reaches_log_stderr_or_env(ui, capsys, caplog):
     finish(ui, start(ui))
     out = capsys.readouterr()
     blob = out.out + out.err + caplog.text
-    for secret in (CLIENT_ID, CLIENT_SECRET, REFRESH, "FINTA-PASSWORD", "FINTO-code", ui.app.csrf):
+    for secret in (
+        CLIENT_ID,
+        CLIENT_SECRET,
+        REFRESH,
+        "FINTA-PASSWORD",
+        "FINTO-code",
+        ui.app.csrf,
+    ):
         assert secret not in blob
     assert dict(os.environ) == before_env
 
@@ -718,9 +1072,12 @@ def test_signal_service_verifies_pid_before_signalling(env, monkeypatch, tmp_pat
 
     class R:
         stdout = "/Library/Application Support/mailgw/python/bin/python3 -I -B /x/launch.py --config c"
+
     monkeypatch.setattr(setup_ui.subprocess, "run", lambda *a, **k: R)
     pidfile.write_text("4242")
-    assert setup_ui.signal_service(str(root / "state")) is True and killed == [(4242, setup_ui.signal.SIGHUP)]
+    assert setup_ui.signal_service(str(root / "state")) is True and killed == [
+        (4242, setup_ui.signal.SIGHUP)
+    ]
     R.stdout = "/bin/zsh -c evil"
     assert setup_ui.signal_service(str(root / "state")) is False and len(killed) == 1
     for bad in ("1", "0", str(os.getpid()), "abc", "-5", ""):
@@ -731,7 +1088,7 @@ def test_signal_service_verifies_pid_before_signalling(env, monkeypatch, tmp_pat
 
 
 def test_main_refuses_root_and_missing_state(env, monkeypatch, tmp_path, capsys):
-    root, cfg, raw = env
+    _root, cfg, raw = env
     monkeypatch.setattr(config, "require_root_owned", lambda p: None)
     monkeypatch.setattr(os, "geteuid", lambda: 0)
     assert setup_ui.main(["--config", str(cfg)]) == 2
@@ -745,7 +1102,7 @@ def test_main_refuses_root_and_missing_state(env, monkeypatch, tmp_path, capsys)
 
 
 def test_main_runs_serves_and_exits_on_quit(env, monkeypatch):
-    root, cfg, raw = env
+    _root, cfg, _raw = env
     monkeypatch.setattr(config, "require_root_owned", lambda p: None)
     urls = []
     monkeypatch.setattr(setup_ui, "announce", urls.append)
@@ -766,9 +1123,16 @@ def test_main_runs_serves_and_exits_on_quit(env, monkeypatch):
     assert "Configura Mail Gateway" in body and token not in body
     m = re.search(r"name='csrf' value='([^']+)'", body)
     q = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
-    q.request("POST", "/quit", body=urlencode({"csrf": m.group(1)}), headers={
-        "Host": f"127.0.0.1:{port}", "Origin": f"http://127.0.0.1:{port}",
-        "Content-Type": "application/x-www-form-urlencoded"})
+    q.request(
+        "POST",
+        "/quit",
+        body=urlencode({"csrf": m.group(1)}),
+        headers={
+            "Host": f"127.0.0.1:{port}",
+            "Origin": f"http://127.0.0.1:{port}",
+            "Content-Type": "application/x-www-form-urlencoded",
+        },
+    )
     q.getresponse().read()
     q.close()
     thread.join(timeout=5)

@@ -1,4 +1,5 @@
 """Validazione degli input del chiamante (non fidati, proxy compreso)."""
+
 import datetime
 import re
 import unicodedata
@@ -38,7 +39,10 @@ def single_line(value, name: str, limit: int) -> str:
     """Rifiuta (non ripulisce) CR, LF, NUL e ogni altro separatore o controllo."""
     if len(_string(value, name)) > limit:
         raise _bad(f"{name} troppo lungo")
-    if any(unicodedata.category(c)[0] == "C" or unicodedata.category(c) in ("Zl", "Zp") for c in value):
+    if any(
+        unicodedata.category(c)[0] == "C" or unicodedata.category(c) in ("Zl", "Zp")
+        for c in value
+    ):
         raise _bad(f"{name} contiene a capo o caratteri di controllo")
     return value
 
@@ -78,10 +82,14 @@ def draft_body(value) -> str:
     value = _string(value, "body_text").replace("\r\n", "\n")
     if len(value) > 20_000:
         raise _bad("body_text troppo lungo")
-    if "\u2028" in value or "\u2029" in value:  # a capo che l'occhio non distingue dalle righe vere
+    if (
+        "\u2028" in value or "\u2029" in value
+    ):  # a capo che l'occhio non distingue dalle righe vere
         raise _bad("body_text contiene separatori di riga Unicode")
     # Ammessi solo i due "joiner" usati da emoji e alcune lingue.
-    if any(c not in "\n\t\u200c\u200d" and unicodedata.category(c) in ("Cc", "Cs", "Cf")
-           for c in value):
+    if any(
+        c not in "\n\t\u200c\u200d" and unicodedata.category(c) in ("Cc", "Cs", "Cf")
+        for c in value
+    ):
         raise _bad("body_text contiene caratteri di controllo o invisibili")
     return value

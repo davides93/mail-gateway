@@ -1,4 +1,5 @@
 """UID del processo all'altro capo di un socket Unix (macOS, LOCAL_PEERCRED)."""
+
 import socket
 import struct
 import sys

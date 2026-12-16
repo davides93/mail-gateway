@@ -1,0 +1,16 @@
+repos:
+  - repo: https://github.com/astral-sh/ruff-pre-commit
+    rev: v0.17.7
+    hooks:
+      - id: ruff-check
+        files: ^(src|tests|tools)/|^deploy/launch\.py$
+      - id: ruff-format
+        args: [--check]
+        files: ^(src|tests|tools)/|^deploy/launch\.py$
+  - repo: https://github.com/pre-commit/mirrors-mypy
+    rev: v2.4.1
+    hooks:
+      - id: mypy
+        files: ^src/
+        pass_filenames: false
+        args: [--python-version=3.12, src]

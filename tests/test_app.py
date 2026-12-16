@@ -1,5 +1,6 @@
 """App SwiftUI: il suo codice (firme, schermata, client) contro il servizio di prova, e la
 costruzione di app e pacchetto. Nulla viene installato; nessuna chiave nel portachiavi, nessun Touch ID."""
+
 import json
 import os
 import plistlib
@@ -9,36 +10,75 @@ from pathlib import Path
 
 import pytest
 
-from test_gate import DRAFT, call, channel, keys, make, w  # noqa: F401
 from test_flow import attachment_args
-from test_setup_ui import token_server  # noqa: F401
+from test_gate import DRAFT, call
+from test_gate import keys as _keys_fixture
+from test_gate import make as _make_fixture
+from test_gate import w as _w_fixture
+from test_setup_ui import token_server as _token_server_fixture
+
+__all__ = ["_keys_fixture", "_make_fixture", "_token_server_fixture", "_w_fixture"]
 
 APP = Path(__file__).resolve().parent.parent / "app"
-PARAMS = {"BUNDLE_ID": "example.mailgw.app", "ACCESS_GROUP": "example.mailgw.approver",
-          "TEAM_ID": "AAAAAAAAAA", "SIGN_ID": "-"}
+PARAMS = {
+    "BUNDLE_ID": "example.mailgw.app",
+    "ACCESS_GROUP": "example.mailgw.approver",
+    "TEAM_ID": "AAAAAAAAAA",
+    "SIGN_ID": "-",
+}
 
 pytestmark = pytest.mark.skipif(
-    not shutil.which("xcrun") or subprocess.run(["xcrun", "-f", "swiftc"], capture_output=True).returncode,
-    reason="serve swiftc")
+    not shutil.which("xcrun")
+    or subprocess.run(
+        ["xcrun", "-f", "swiftc"], capture_output=True, check=False
+    ).returncode,
+    reason="serve swiftc",
+)
 
 
 @pytest.fixture(scope="module")
 def apptool(tmp_path_factory):
     folder = tmp_path_factory.mktemp("apptool")
     binary = folder / "apptool"
-    sources = [APP / "Sources" / f"{name}.swift" for name in ("Messages", "Request", "Client", "Service")]
-    subprocess.run(["xcrun", "swiftc", "-parse-as-library", "-module-cache-path", str(folder / "modules"),
-                    *map(str, sources), str(APP / "tests" / "apptool.swift"), "-o", str(binary)], check=True)
+    sources = [
+        APP / "Sources" / f"{name}.swift"
+        for name in ("Messages", "Request", "Client", "Service")
+    ]
+    subprocess.run(
+        [
+            "xcrun",
+            "swiftc",
+            "-parse-as-library",
+            "-module-cache-path",
+            str(folder / "modules"),
+            *map(str, sources),
+            str(APP / "tests" / "apptool.swift"),
+            "-o",
+            str(binary),
+        ],
+        check=True,
+    )
     return str(binary)
 
 
 @pytest.fixture
 def tool(apptool, w):
     def run(*command, uid=None):
-        out = subprocess.run([apptool, w.server.path, str(os.getuid() if uid is None else uid),
-                              w.approval.private, w.channel.private, *command],
-                             check=True, capture_output=True, timeout=60)
+        out = subprocess.run(
+            [
+                apptool,
+                w.server.path,
+                str(os.getuid() if uid is None else uid),
+                w.approval.private,
+                w.channel.private,
+                *command,
+            ],
+            check=True,
+            capture_output=True,
+            timeout=60,
+        )
         return json.loads(out.stdout)
+
     return run
 
 
@@ -47,18 +87,22 @@ def values(screen):
 
 
 # accenti composti e scomposti, emoji con joiner, barre e virgolette
-EXOTIC = "\u00e9 e\u0301 \U0001F469\u200d\U0001F467 \\ \" /  fine"
+EXOTIC = '\u00e9 e\u0301 \U0001f469\u200d\U0001f467 \\ " /  fine'
 
 
 def test_app_shows_and_signs_exactly_what_the_service_asks(w, tool):
-    draft = {**DRAFT, "subject": EXOTIC.replace("\u200d", ""), "body_text": EXOTIC + "\r\n\triga"}
+    draft = {
+        **DRAFT,
+        "subject": EXOTIC.replace("\u200d", ""),
+        "body_text": EXOTIC + "\r\n\triga",
+    }
     reply = call(w, "create_draft", draft, requester="bot-a")
     assert reply["error"]["code"] == "APPROVAL_PENDING", reply
     [item] = tool("state")["pending"]
     screen = item["screen"]
     assert screen["requester"] == "bot-a" and item["problem"] == ""
     assert values(screen)["A (1)"] == draft["to"]
-    assert "\u200d" not in screen["body"] and "‹U+200D›" in screen["body"]
+    assert "\u200d" not in screen["body"] and "\u2039U+200D\u203a" in screen["body"]
     assert "bot-a" in screen["touchID"] and "nome non verificato" in screen["touchID"]
     # il servizio verifica la firma di Swift sugli stessi byte, anche con testo ostile
     assert tool("approve", item["nonce"]) == {}
@@ -79,48 +123,92 @@ def test_app_deny_modes_accounts_and_wrong_peer(w, tool):
     listing = tool("channel", "app_accounts")
     assert {"accounts", "providers", "pec"} <= set(listing)
     assert tool("channel", "app_history")["entries"]
-    saved = tool("admin", "app_provider_save",
-                 json.dumps({"provider": "google", "client_id": "x.apps.googleusercontent.com",
-                             "client_secret": "valore-finto"}))
+    saved = tool(
+        "admin",
+        "app_provider_save",
+        json.dumps(
+            {
+                "provider": "google",
+                "client_id": "x.apps.googleusercontent.com",
+                "client_secret": "valore-finto",
+            }
+        ),
+    )
     assert saved["messages"]
     assert "non è il servizio" in tool("state", uid=os.getuid() + 1)["error"]
 
 
 def test_app_reports_expired_approvals(make, apptool):
-    w = make(ttl=4)
-    call(w, "create_draft", DRAFT, requester="bot-a")
-    run = lambda *c: json.loads(subprocess.run(
-        [apptool, w.server.path, str(os.getuid()), w.approval.private, w.channel.private, *c],
-        check=True, capture_output=True, timeout=60).stdout)
+    world = make(ttl=4)
+    call(world, "create_draft", DRAFT, requester="bot-a")
+
+    def run(*c):
+        return json.loads(
+            subprocess.run(
+                [
+                    apptool,
+                    world.server.path,
+                    str(os.getuid()),
+                    world.approval.private,
+                    world.channel.private,
+                    *c,
+                ],
+                check=True,
+                capture_output=True,
+                timeout=60,
+            ).stdout
+        )
+
     [item] = run("state")["pending"]
     run("approve", item["nonce"])
     subprocess.run(["sleep", "4.5"], check=True)
     assert run("state")["expired"] == [[item["nonce"], "approvata"]]
 
 
-@pytest.mark.parametrize("url,ok", [
-    ("https://accounts.google.com/o/oauth2/v2/auth?x=1", True),
-    ("https://login.microsoftonline.com/consumers/oauth2/v2.0/authorize", True),
-    ("http://accounts.google.com/", False), ("https://accounts.google.com.evil.test/", False),
-    ("https://a@accounts.google.com/", False), ("file:///etc/passwd", False),
-])
+@pytest.mark.parametrize(
+    "url,ok",
+    [
+        ("https://accounts.google.com/o/oauth2/v2/auth?x=1", True),
+        ("https://login.microsoftonline.com/consumers/oauth2/v2.0/authorize", True),
+        ("http://accounts.google.com/", False),
+        ("https://accounts.google.com.evil.test/", False),
+        ("https://a@accounts.google.com/", False),
+        ("file:///etc/passwd", False),
+    ],
+)
 def test_app_opens_only_the_two_login_pages(apptool, url, ok):
     out = subprocess.run([apptool, "login-url", url], check=True, capture_output=True)
     assert json.loads(out.stdout) == {"ok": ok}
 
 
 def environment(**extra):
-    return {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "HOME": os.environ["HOME"],
-            "TMPDIR": os.environ.get("TMPDIR", "/tmp"), **PARAMS, **extra}
+    return {
+        "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
+        "HOME": os.environ["HOME"],
+        "TMPDIR": os.environ.get("TMPDIR", "/tmp"),
+        **PARAMS,
+        **extra,
+    }
 
 
 def tree_of(source: Path, scratch: Path) -> str:
-    env = environment(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL="/dev/null", GIT_ATTR_NOSYSTEM="1")
-    subprocess.run(["git", "init", "-q", "--template=", str(scratch)], check=True, env=env)
-    git = ["git", "-c", "core.autocrlf=false", f"--git-dir={scratch}/.git", f"--work-tree={source}"]
+    env = environment(
+        GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL="/dev/null", GIT_ATTR_NOSYSTEM="1"
+    )
+    subprocess.run(
+        ["git", "init", "-q", "--template=", str(scratch)], check=True, env=env
+    )
+    git = [
+        "git",
+        "-c",
+        "core.autocrlf=false",
+        f"--git-dir={scratch}/.git",
+        f"--work-tree={source}",
+    ]
     subprocess.run([*git, "add", "-A", "-f"], check=True, env=env)
-    return subprocess.run([*git, "write-tree"], check=True, env=env, capture_output=True,
-                          text=True).stdout.strip()
+    return subprocess.run(
+        [*git, "write-tree"], check=True, env=env, capture_output=True, text=True
+    ).stdout.strip()
 
 
 def test_pkg_builds_only_from_the_expected_source(tmp_path):
@@ -129,8 +217,14 @@ def test_pkg_builds_only_from_the_expected_source(tmp_path):
     tree = tree_of(source, tmp_path / "scratch")
 
     def build():
-        return subprocess.run([str(source / "app" / "build-pkg.sh")], capture_output=True, text=True,
-                              env=environment(TREE=tree), timeout=600)
+        return subprocess.run(
+            [str(source / "app" / "build-pkg.sh")],
+            capture_output=True,
+            text=True,
+            env=environment(TREE=tree),
+            timeout=600,
+            check=False,
+        )
 
     (source / "extra").write_text("x")
     assert "DIVERSA" in build().stderr
@@ -144,33 +238,71 @@ def test_pkg_builds_only_from_the_expected_source(tmp_path):
 
     done = build()
     assert done.returncode == 0, done.stdout + done.stderr
-    pkg = Path(next(line for line in done.stdout.splitlines() if line.startswith("pkg:")).split()[1])
+    pkg = Path(
+        next(
+            line for line in done.stdout.splitlines() if line.startswith("pkg:")
+        ).split()[1]
+    )
     try:
-        files = subprocess.run(["pkgutil", "--payload-files", str(pkg)], check=True, capture_output=True,
-                               text=True).stdout.splitlines()
+        files = subprocess.run(
+            ["pkgutil", "--payload-files", str(pkg)],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.splitlines()
         inside = "./Library/Application Support/mailgw-app/MailGateway.app"
         assert f"{inside}/Contents/MacOS/MailGateway" in files
-        assert not [f for f in files if f.startswith("./Applications") or "apptool" in f]
+        assert not [
+            f for f in files if f.startswith("./Applications") or "apptool" in f
+        ]
         expanded = tmp_path / "expanded"
-        subprocess.run(["pkgutil", "--expand-full", str(pkg), str(expanded)], check=True)
+        subprocess.run(
+            ["pkgutil", "--expand-full", str(pkg), str(expanded)], check=True
+        )
         info = (expanded / "PackageInfo").read_text()
-        assert 'overwrite-permissions="false"' in info and "<relocate" not in info.replace("<relocate/>", "")
+        assert (
+            'overwrite-permissions="false"' in info
+            and "<relocate" not in info.replace("<relocate/>", "")
+        )
         assert not (expanded / "Scripts").exists()
         app = expanded / "Payload" / inside
-        flags = subprocess.run(["codesign", "-d", "--verbose=2", str(app)], capture_output=True, text=True).stderr
+        flags = subprocess.run(
+            ["codesign", "-d", "--verbose=2", str(app)],
+            capture_output=True,
+            text=True,
+            check=False,
+        ).stderr
         assert "runtime" in flags
-        rights = subprocess.run(["codesign", "-d", "--entitlements", "-", "--xml", str(app)],
-                                capture_output=True).stdout
+        rights = subprocess.run(
+            ["codesign", "-d", "--entitlements", "-", "--xml", str(app)],
+            capture_output=True,
+            check=False,
+        ).stdout
         assert b"get-task-allow" not in rights
         plist = plistlib.loads((app / "Contents" / "Info.plist").read_bytes())
-        assert plist["CFBundleIdentifier"] == PARAMS["BUNDLE_ID"] and "MailGWAccessGroup" not in plist
+        assert (
+            plist["CFBundleIdentifier"] == PARAMS["BUNDLE_ID"]
+            and "MailGWAccessGroup" not in plist
+        )
     finally:
         shutil.rmtree(pkg.parent)
 
 
-@pytest.mark.parametrize("name,value", [("TEAM_ID", "abc"), ("BUNDLE_ID", "a/../b"), ("BUNDLE_ID", "a\nb"),
-                                        ("SIGN_ID", "Apple Development"), ("ACCESS_GROUP", "-x")])
+@pytest.mark.parametrize(
+    "name,value",
+    [
+        ("TEAM_ID", "abc"),
+        ("BUNDLE_ID", "a/../b"),
+        ("BUNDLE_ID", "a\nb"),
+        ("SIGN_ID", "Apple Development"),
+        ("ACCESS_GROUP", "-x"),
+    ],
+)
 def test_build_rejects_unsafe_parameters(tmp_path, name, value):
-    done = subprocess.run([str(APP / "build-app.sh"), str(tmp_path / "x.app")], capture_output=True,
-                          env=environment(**{name: value}))
+    done = subprocess.run(
+        [str(APP / "build-app.sh"), str(tmp_path / "x.app")],
+        capture_output=True,
+        env=environment(**{name: value}),
+        check=False,
+    )
     assert done.returncode != 0 and not (tmp_path / "x.app").exists()

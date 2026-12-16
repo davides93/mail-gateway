@@ -1,4 +1,5 @@
 """Server su socket Unix. Una richiesta per connessione (CONTRACT.md §2)."""
+
 import json
 import logging
 import os
@@ -16,12 +17,21 @@ log = logging.getLogger("mailgw")
 
 REQUEST_DEADLINE = 10.0
 MAX_CONCURRENT = 4
-MAX_CONCURRENT_GATE = 32   # col gate le chiamate restano aperte in attesa (i limiti veri sono lì)
+MAX_CONCURRENT_GATE = (
+    32  # col gate le chiamate restano aperte in attesa (i limiti veri sono lì)
+)
 
 
 class UnixServer:
-    def __init__(self, path: str, service: MailService, allowed_uids, gid: int | None = None,
-                 peer_uid_of=peer_uid, app_api=None):
+    def __init__(
+        self,
+        path: str,
+        service: MailService,
+        allowed_uids,
+        gid: int | None = None,
+        peer_uid_of=peer_uid,
+        app_api=None,
+    ):
         """Con `app_api` ogni richiesta passa dal gate; senza, va diritta al servizio (solo test)."""
         if not allowed_uids:
             raise ConfigError("allowed_uids vuoto")
@@ -31,15 +41,19 @@ class UnixServer:
         self._allowed = frozenset(allowed_uids)
         self._gid = gid
         self._peer_uid_of = peer_uid_of
-        self._slots = threading.BoundedSemaphore(MAX_CONCURRENT_GATE if app_api else MAX_CONCURRENT)
+        self._slots = threading.BoundedSemaphore(
+            MAX_CONCURRENT_GATE if app_api else MAX_CONCURRENT
+        )
         self._stop = threading.Event()
         self._sock: socket.socket | None = None
 
     def bind(self) -> None:
         parent = os.stat(os.path.dirname(self.path))
         if parent.st_uid != os.geteuid() or parent.st_mode & 0o022:
-            raise ConfigError("la cartella del socket deve essere del servizio "
-                              "e non scrivibile da altri")
+            raise ConfigError(
+                "la cartella del socket deve essere del servizio "
+                "e non scrivibile da altri"
+            )
         try:
             existing = os.lstat(self.path)
         except FileNotFoundError:
@@ -106,7 +120,9 @@ class UnixServer:
         operation, account, request_id = "?", "-", None
         try:
             request = self._read_request(conn)
-            request_id = request.get("id") if isinstance(request.get("id"), str) else None
+            request_id = (
+                request.get("id") if isinstance(request.get("id"), str) else None
+            )
             request_id = request_id[:64] if request_id else None
             if request.get("v") != 1:
                 raise GatewayError("UNSUPPORTED_VERSION")
@@ -116,7 +132,9 @@ class UnixServer:
             if isinstance(op, str) and (op in SCHEMA or op in APP_OPS):
                 operation = op
             # Nel log entrano solo nomi di account configurati.
-            if isinstance(params, dict) and self._service.has_account(params.get("account_id")):
+            if isinstance(params, dict) and self._service.has_account(
+                params.get("account_id")
+            ):
                 account = params["account_id"]
             if self._app is None:
                 result = self._service.dispatch(op, params)
@@ -128,19 +146,41 @@ class UnixServer:
             outcome = "ok"
         except GatewayError as exc:
             response, outcome = {"ok": False, "error": exc.as_dict()}, exc.code
-        except Exception as exc:
+        except (
+            OSError,
+            ValueError,
+            KeyError,
+            TypeError,
+            LookupError,
+            RuntimeError,
+        ) as exc:
             # Solo il tipo: il testo dell'eccezione può contenere posta o credenziali.
             log.error("errore interno op=%s tipo=%s", operation, type(exc).__name__)
-            response, outcome = {"ok": False, "error": GatewayError("INTERNAL").as_dict()}, "INTERNAL"
+            response, outcome = (
+                {"ok": False, "error": GatewayError("INTERNAL").as_dict()},
+                "INTERNAL",
+            )
         payload = json.dumps({"v": 1, "id": request_id, **response}).encode()
         if len(payload) > frames.MAX_RESPONSE_BYTES:
             outcome = "LIMIT_EXCEEDED"
-            payload = json.dumps({"v": 1, "id": request_id, "ok": False,
-                                  "error": GatewayError(outcome).as_dict()}).encode()
+            payload = json.dumps(
+                {
+                    "v": 1,
+                    "id": request_id,
+                    "ok": False,
+                    "error": GatewayError(outcome).as_dict(),
+                }
+            ).encode()
         conn.settimeout(60)
         frames.send(conn, payload)
-        log.info("uid=%s op=%s account=%s esito=%s byte=%d",
-                 uid, operation, account, outcome, len(payload))
+        log.info(
+            "uid=%s op=%s account=%s esito=%s byte=%d",
+            uid,
+            operation,
+            account,
+            outcome,
+            len(payload),
+        )
 
     @staticmethod
     def _read_request(conn: socket.socket) -> dict:

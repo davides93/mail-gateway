@@ -4,12 +4,14 @@ L'app firma sempre gli ESATTI byte di `args` (una stringa JSON che ha scritto le
 canonica da ricostruire in due linguaggi. Le caselle riusano la logica di `setup_ui.SetupApp`.
 I segreti (client secret, password PEC) arrivano solo qui, non finiscono in log, argv o risposte.
 """
+
 import base64
 import html
 import json
 import logging
 import sys
 import threading
+from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.parse import parse_qs, urlsplit
 
@@ -28,8 +30,11 @@ log = logging.getLogger("mailgw")
 
 # op -> chiavi ammesse in args: (obbligatorie, facoltative)
 CHANNEL_OPS = {
-    "app_status": ((), ()), "app_events": (("since",), ()), "app_deny": (("nonce",), ()),
-    "app_history": ((), ("limit", "before_id")), "app_accounts": ((), ()),
+    "app_status": ((), ()),
+    "app_events": (("since",), ()),
+    "app_deny": (("nonce",), ()),
+    "app_history": ((), ("limit", "before_id")),
+    "app_accounts": ((), ()),
     "app_challenge": ((), ()),
 }
 ADMIN_OPS = {
@@ -52,6 +57,7 @@ class AppApi:
         self._admin = threading.Lock()
         self._listener = None
         self._last_result = None  # esito dell'ultima operazione sulle caselle
+        self.reload: Callable[..., bool] = _noop_reload
         if accounts is not None:
             accounts.require_identity = True
 
@@ -63,8 +69,12 @@ class AppApi:
             self.gate.approve(params["nonce"], _signature(params["signature"]))
             return {}
         admin = op in ADMIN_OPS
-        _exact(params, ("args", "challenge", "signature") if admin else
-               ("args", "ts", "salt", "signature"))
+        _exact(
+            params,
+            ("args", "challenge", "signature")
+            if admin
+            else ("args", "ts", "salt", "signature"),
+        )
         signature = _signature(params["signature"])
         text = params["args"]
         try:
@@ -84,17 +94,26 @@ class AppApi:
         except (ValueError, RecursionError):
             raise GatewayError("INVALID_ARGUMENT", "args non è JSON") from None
         required, optional = (ADMIN_OPS if admin else CHANNEL_OPS)[op]
-        if (not isinstance(args, dict) or set(args) - set(required) - set(optional)
-                or set(required) - set(args)):
+        if (
+            not isinstance(args, dict)
+            or set(args) - set(required) - set(optional)
+            or set(required) - set(args)
+        ):
             raise GatewayError("INVALID_ARGUMENT", "args: campi non validi")
         return getattr(self, "_" + op[4:])(args)
 
     # ---- canale ------------------------------------------------------------------------------
 
     def _state(self, version) -> dict:
-        return {"version": version, "pending": self.gate.pending(), "modes": self.gate.modes(),
-                "approved": self.gate.approved(), "expired": self.gate.expired(),
-                "locked": self.gate.locked(), "last_account_result": self._last_result}
+        return {
+            "version": version,
+            "pending": self.gate.pending(),
+            "modes": self.gate.modes(),
+            "approved": self.gate.approved(),
+            "expired": self.gate.expired(),
+            "locked": self.gate.locked(),
+            "last_account_result": self._last_result,
+        }
 
     def _status(self, args):
         return self._state(self.gate.wait_version(-1, 0))
@@ -114,8 +133,10 @@ class AppApi:
 
     def _history(self, args):
         before = args.get("before_id")
-        rows = self.gate.history.page(_integer(args.get("limit", 50)),
-                                      None if before is None else _integer(before))
+        rows = self.gate.history.page(
+            _integer(args.get("limit", 50)),
+            None if before is None else _integer(before),
+        )
         if rows is None:
             raise GatewayError("INTERNAL", "cronologia non leggibile")
         return {"entries": rows}
@@ -134,15 +155,33 @@ class AppApi:
         app = self._setup()
         raw, secrets_dir, accounts_file, _, providers = app.ctx()
         managed = config.load_accounts_file(accounts_file)
-        status = {a["account_id"]: a["status"] for a in self.gate.service.list_accounts()["accounts"]}
+        status = {
+            a["account_id"]: a["status"]
+            for a in self.gate.service.list_accounts()["accounts"]
+        }
         return {
-            "accounts": [{"name": n, "type": i.get("type"), "address": i.get("address"),
-                          "managed": n in managed, "status": status.get(n, "unavailable")}
-                         for n, i in sorted({**raw.get("accounts", {}), **managed}.items())],
-            "providers": [{"provider": key, "configured": secret_exists(secrets_dir, p["client_id_name"]),
-                           "needs_secret": "client_secret_name" in p} for key, p in providers.items()],
-            "pec": {"hosts": sorted(h for h, _ in ALLOWED_ENDPOINTS),
-                    "drafts_folders": sorted(ALLOWED_DRAFTS)},
+            "accounts": [
+                {
+                    "name": n,
+                    "type": i.get("type"),
+                    "address": i.get("address"),
+                    "managed": n in managed,
+                    "status": status.get(n, "unavailable"),
+                }
+                for n, i in sorted({**raw.get("accounts", {}), **managed}.items())
+            ],
+            "providers": [
+                {
+                    "provider": key,
+                    "configured": secret_exists(secrets_dir, p["client_id_name"]),
+                    "needs_secret": "client_secret_name" in p,
+                }
+                for key, p in providers.items()
+            ],
+            "pec": {
+                "hosts": sorted(h for h, _ in ALLOWED_ENDPOINTS),
+                "drafts_folders": sorted(ALLOWED_DRAFTS),
+            },
         }
 
     def _run(self, action) -> dict:
@@ -154,10 +193,14 @@ class AppApi:
                 value = action(app)
             except (ConfigError, OSError, ValueError, KeyError) as exc:
                 log.error("operazione caselle fallita (%s)", type(exc).__name__)
-                app.say("Operazione non riuscita (configurazione non leggibile).", "err")
+                app.say(
+                    "Operazione non riuscita (configurazione non leggibile).", "err"
+                )
                 value = None
-            result = {"ok": not any(kind == "err" for kind, _ in app.flash),
-                      "messages": [text for _, text in app.flash]}
+            result = {
+                "ok": not any(kind == "err" for kind, _ in app.flash),
+                "messages": [text for _, text in app.flash],
+            }
             app.flash.clear()
         self._last_result = result
         self.gate.bump()
@@ -172,7 +215,9 @@ class AppApi:
         try:
             return self._account_list()
         except (ConfigError, OSError, ValueError, KeyError):
-            raise GatewayError("INTERNAL", "configurazione delle caselle non leggibile") from None
+            raise GatewayError(
+                "INTERNAL", "configurazione delle caselle non leggibile"
+            ) from None
 
     def _set_mode(self, args):
         self.gate.set_mode(args["tool"], args["mode"])
@@ -192,7 +237,10 @@ class AppApi:
         return result
 
     def _account_remove(self, args):
-        form = {**_strings(args), "confirm": "yes"}  # la conferma è la firma dell'approvatore
+        form = {
+            **_strings(args),
+            "confirm": "yes",
+        }  # la conferma è la firma dell'approvatore
         self.gate.drop_account(form["name"])
         result = self._run(lambda app: app.remove_account(form))
         self._record(form["name"], "ACCOUNT_REMOVED", result)
@@ -219,7 +267,9 @@ class AppApi:
             server = _Server(("127.0.0.1", 0), _Callback)
             server.api, server.timeout = self, 0.25
             self._listener = server
-            threading.Thread(target=self._serve_callbacks, args=(server,), daemon=True).start()
+            threading.Thread(
+                target=self._serve_callbacks, args=(server,), daemon=True
+            ).start()
         return self._listener.server_address[1]
 
     def _serve_callbacks(self, server) -> None:
@@ -229,7 +279,9 @@ class AppApi:
             server.handle_request()
             with self._admin:
                 now = app.clock()
-                app.flows = {s: f for s, f in app.flows.items() if now - f.created < FLOW_SECONDS}
+                app.flows = {
+                    s: f for s, f in app.flows.items() if now - f.created < FLOW_SECONDS
+                }
                 if not app.flows and (now - started > 1 or server.handled):
                     self._listener = None
                     break
@@ -248,10 +300,15 @@ class AppApi:
 
 
 class _Server(HTTPServer):
+    api: AppApi
     handled = False
 
-    def handle_error(self, request, client_address):  # il traceback potrebbe citare dati dell'accesso
-        log.error("errore interno nel callback OAuth (%s)", type(sys.exc_info()[1]).__name__)
+    def handle_error(
+        self, request, client_address
+    ):  # il traceback potrebbe citare dati dell'accesso
+        log.error(
+            "errore interno nel callback OAuth (%s)", type(sys.exc_info()[1]).__name__
+        )
 
 
 class _Callback(BaseHTTPRequestHandler):
@@ -266,17 +323,26 @@ class _Callback(BaseHTTPRequestHandler):
         port = self.server.server_address[1]
         parts = urlsplit(self.path)
         status, text = 404, "Non trovato."
-        if self.headers.get("Host") in (f"127.0.0.1:{port}", f"localhost:{port}") \
-                and parts.path == "/oauth/callback":
+        if (
+            self.headers.get("Host") in (f"127.0.0.1:{port}", f"localhost:{port}")
+            and parts.path == "/oauth/callback"
+        ):
             try:
-                query = {k: v[0] for k, v in parse_qs(parts.query, max_num_fields=20).items()}
+                query = {
+                    k: v[0] for k, v in parse_qs(parts.query, max_num_fields=20).items()
+                }
                 known = self.server.api.finish_callback(query)
             except (ValueError, consent.ConsentError, GatewayError):
                 known = False
-            status, text = (200, "Fatto: torna all'app per vedere l'esito.") if known else (
-                400, "Accesso scaduto o non riconosciuto: ricomincia dall'app.")
+            status, text = (
+                (200, "Fatto: torna all'app per vedere l'esito.")
+                if known
+                else (400, "Accesso scaduto o non riconosciuto: ricomincia dall'app.")
+            )
             self.server.handled = self.server.handled or known
-        data = f"<!doctype html><meta charset='utf-8'><p>{html.escape(text)}</p>".encode()
+        data = (
+            f"<!doctype html><meta charset='utf-8'><p>{html.escape(text)}</p>".encode()
+        )
         self.send_response(status)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Content-Length", str(len(data)))
@@ -284,6 +350,10 @@ class _Callback(BaseHTTPRequestHandler):
         self.send_header("Content-Security-Policy", "default-src 'none'")
         self.end_headers()
         self.wfile.write(data)
+
+
+def _noop_reload(*_args) -> bool:
+    return False
 
 
 def _exact(params: dict, keys) -> None:

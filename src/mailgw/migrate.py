@@ -2,11 +2,15 @@
 
 Non tocca account né segreti: aggiunge solo i campi nuovi se mancano. Usato da deploy/upgrade.sh.
 """
+
 import json
 import sys
 
 DEFAULT_PROVIDERS = {
-    "google": {"client_id_name": "google-client-id", "client_secret_name": "google-client-secret"},
+    "google": {
+        "client_id_name": "google-client-id",
+        "client_secret_name": "google-client-secret",
+    },
     "microsoft": {"client_id_name": "microsoft-client-id", "tenant": "consumers"},
 }
 # Credenziali OAuth già presenti (v2 con gmail1) riusate come app di Google.

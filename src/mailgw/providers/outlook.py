@@ -1,4 +1,5 @@
 """Microsoft Graph. Nessuna rotta per send, move, delete o PATCH."""
+
 from urllib.parse import parse_qs, quote, urlsplit
 
 from ..sanitize import one_line
@@ -42,45 +43,67 @@ def _address(entry) -> str:
 
 class OutlookProvider:
     kind = "outlook"
-    supports_reply = False  # Graph non permette In-Reply-To senza copiare testo e destinatari
+    supports_reply = (
+        False  # Graph non permette In-Reply-To senza copiare testo e destinatari
+    )
 
     def __init__(self, address: str, transport: HttpTransport):
         self.address = address
         self._http = transport
 
     def search(self, criteria: Criteria, limit: int, cursor: str | None):
-        params = {"$top": limit, "$select":
-                  "id,subject,from,toRecipients,receivedDateTime,hasAttachments,bodyPreview"}
+        params = {
+            "$top": limit,
+            "$select": "id,subject,from,toRecipients,receivedDateTime,hasAttachments,bodyPreview",
+        }
         if search := build_search(criteria):
             params["$search"] = search
         if cursor:
             key, _, value = cursor.partition("=")
             params[key] = value
         found = self._http.json(
-            "GET", f"/v1.0/me/mailFolders/{_FOLDERS[criteria.folder]}/messages", params=params)
-        results = [Summary(
-            item["id"], item.get("receivedDateTime"), None, item.get("hasAttachments"),
-            one_line(item.get("subject") or ""), _address(item.get("from")),
-            [_address(r) for r in (item.get("toRecipients") or [])[:50]],
-            one_line(item.get("bodyPreview") or "", 300))
-            for item in found.get("value", [])[:limit]]
+            "GET",
+            f"/v1.0/me/mailFolders/{_FOLDERS[criteria.folder]}/messages",
+            params=params,
+        )
+        results = [
+            Summary(
+                item["id"],
+                item.get("receivedDateTime"),
+                None,
+                item.get("hasAttachments"),
+                one_line(item.get("subject") or ""),
+                _address(item.get("from")),
+                [_address(r) for r in (item.get("toRecipients") or [])[:50]],
+                one_line(item.get("bodyPreview") or "", 300),
+            )
+            for item in found.get("value", [])[:limit]
+        ]
         # Dal nextLink si prende solo il token di pagina, mai l'URL.
         query = parse_qs(urlsplit(found.get("@odata.nextLink", "")).query)
-        more = next((f"{k}={query[k][0]}" for k in ("$skiptoken", "$skip") if k in query), None)
+        more = next(
+            (f"{k}={query[k][0]}" for k in ("$skiptoken", "$skip") if k in query), None
+        )
         return results, more
 
     def fetch(self, native_id: str) -> Fetched:
         path = f"/v1.0/me/messages/{quote(native_id, safe='=')}"
         meta = self._http.json("GET", path, params={"$select": "receivedDateTime"})
-        return Fetched(self._http.request("GET", path + "/$value"), meta.get("receivedDateTime"))
+        return Fetched(
+            self._http.request("GET", path + "/$value"), meta.get("receivedDateTime")
+        )
 
     def create_draft(self, draft: Draft) -> None:
         def recipients(values):
             return [{"emailAddress": {"address": a}} for a in values]
 
-        self._http.request("POST", "/v1.0/me/messages", payload={
-            "subject": draft.subject,
-            "body": {"contentType": "Text", "content": draft.body},
-            "toRecipients": recipients(draft.to),
-            "ccRecipients": recipients(draft.cc),
-        })
+        self._http.request(
+            "POST",
+            "/v1.0/me/messages",
+            payload={
+                "subject": draft.subject,
+                "body": {"contentType": "Text", "content": draft.body},
+                "toRecipients": recipients(draft.to),
+                "ccRecipients": recipients(draft.cc),
+            },
+        )

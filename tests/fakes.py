@@ -1,4 +1,5 @@
 """Server finti su 127.0.0.1. Registrano tutto ciò che ricevono."""
+
 import base64
 import json
 import re
@@ -19,15 +20,21 @@ def hostile_email(canary: str) -> bytes:
         f'<html><head><title>x</title></head><body><p>Ciao</p><img src="{canary}/pixel">'
         f'<script>fetch("{canary}/js")</script><a href="{canary}/click">clicca</a>'
         f'<iframe src="{canary}/frame">dentro</iframe><p>Fine‮</p></body></html>',
-        subtype="html")
-    msg.add_attachment(b"#!/bin/sh\necho pwned\n", maintype="application",
-                       subtype="octet-stream", filename="../../evil.sh")
+        subtype="html",
+    )
+    msg.add_attachment(
+        b"#!/bin/sh\necho pwned\n",
+        maintype="application",
+        subtype="octet-stream",
+        filename="../../evil.sh",
+    )
     return msg.as_bytes()
 
 
 def _serve(server):
-    threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05},
-                     daemon=True).start()
+    threading.Thread(
+        target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True
+    ).start()
     return server
 
 
@@ -59,11 +66,21 @@ class _ImapHandler(socketserver.StreamRequestHandler):
             elif command.startswith("UID FETCH"):
                 raw = self.server.raw
                 if "RFC822.SIZE" in command:
-                    self.send(f'* 1 FETCH (UID 5 RFC822.SIZE {len(raw)} '
-                              'INTERNALDATE " 7-Dec-2026 10:00:00 +0100")')
+                    self.send(
+                        f"* 1 FETCH (UID 5 RFC822.SIZE {len(raw)} "
+                        'INTERNALDATE " 7-Dec-2026 10:00:00 +0100")'
+                    )
                 else:
-                    data = raw if "BODY.PEEK[]" in command else raw.split(b"\n\n")[0] + b"\n\n"
-                    self.wfile.write(b"* 1 FETCH (UID 5 BODY[] {%d}\r\n" % len(data) + data + b")\r\n")
+                    data = (
+                        raw
+                        if "BODY.PEEK[]" in command
+                        else raw.split(b"\n\n")[0] + b"\n\n"
+                    )
+                    self.wfile.write(
+                        b"* 1 FETCH (UID 5 BODY[] {%d}\r\n" % len(data)
+                        + data
+                        + b")\r\n"
+                    )
             elif verb == "LOGOUT":
                 self.send("* BYE")
                 self.send(f"{tag} OK")
@@ -104,16 +121,32 @@ class _HttpHandler(BaseHTTPRequestHandler):
         if path == "/gmail/v1/users/me/messages":
             data = {"messages": [{"id": "abc123"}]}
         elif path == "/gmail/v1/users/me/messages/abc123" and "format=raw" in self.path:
-            data = {"raw": base64.urlsafe_b64encode(raw).decode().rstrip("="),
-                    "internalDate": "1796634000000", "threadId": "t1"}
+            data = {
+                "raw": base64.urlsafe_b64encode(raw).decode().rstrip("="),
+                "internalDate": "1796634000000",
+                "threadId": "t1",
+            }
         elif path == "/gmail/v1/users/me/messages/abc123":
-            data = {"payload": {"headers": [{"name": "Subject", "value": "Oggetto"},
-                                            {"name": "From", "value": "a@example.test"}]}}
+            data = {
+                "payload": {
+                    "headers": [
+                        {"name": "Subject", "value": "Oggetto"},
+                        {"name": "From", "value": "a@example.test"},
+                    ]
+                }
+            }
         elif path == "/v1.0/me/messages/AAMk=1":
             data = {"receivedDateTime": "2026-12-07T09:00:00Z"}
         elif path == "/v1.0/me/mailFolders/inbox/messages":
-            data = {"value": [{"id": "AAMk=1", "subject": "Oggetto",
-                               "from": {"emailAddress": {"address": "a@example.test"}}}]}
+            data = {
+                "value": [
+                    {
+                        "id": "AAMk=1",
+                        "subject": "Oggetto",
+                        "from": {"emailAddress": {"address": "a@example.test"}},
+                    }
+                ]
+            }
         elif path == "/v1.0/me/messages/AAMk=1/$value":
             return self._reply(200, raw, "message/rfc822")
         else:

@@ -1,4 +1,5 @@
 """Unico punto del sistema che scrive un file: radice fissata all'avvio del proxy."""
+
 import contextlib
 import ctypes
 import errno
@@ -14,8 +15,10 @@ SUBDIR = "mail-attachments"
 MAX_NAME_BYTES = 120
 BLOCKED_SUFFIX = ".bloccato"
 # Estensioni che un doppio clic può eseguire, installare o usare per aprire indirizzi.
-ACTIVE = frozenset("""app applescript command dmg fileloc inetloc jar mobileconfig mpkg pkg
-    prefpane scpt sh terminal tool url webloc workflow""".split())
+ACTIVE = frozenset(
+    """app applescript command dmg fileloc inetloc jar mobileconfig mpkg pkg
+    prefpane scpt sh terminal tool url webloc workflow""".split()
+)
 QUARANTINE = b"com.apple.quarantine"
 
 
@@ -29,12 +32,17 @@ def _quarantine(fd: int) -> None:
 
 def safe_name(name: str) -> str:
     name = unicodedata.normalize("NFC", name).replace("\\", "/").rsplit("/", 1)[-1]
-    name = "".join(c if c.isalnum() or c in "._- " else "_"
-                   for c in name if unicodedata.category(c)[0] != "C")
+    name = "".join(
+        c if c.isalnum() or c in "._- " else "_"
+        for c in name
+        if unicodedata.category(c)[0] != "C"
+    )
     name = name.lstrip(". ").rstrip(". ")
     stem, ext = os.path.splitext(name)
     ext = ext if len(ext.encode()) <= 20 else ""
-    while len((stem + ext).encode()) > MAX_NAME_BYTES - 9 - len(BLOCKED_SUFFIX):  # "xxxxxxxx-"
+    while len((stem + ext).encode()) > MAX_NAME_BYTES - 9 - len(
+        BLOCKED_SUFFIX
+    ):  # "xxxxxxxx-"
         stem = stem[:-1]
     name = stem + ext if stem else "allegato" + ext
     return name + BLOCKED_SUFFIX if ext[1:].lower() in ACTIVE else name
@@ -43,7 +51,11 @@ def safe_name(name: str) -> str:
 def _open_dir(path: str, dir_fd: int | None = None) -> int:
     fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
     info = os.fstat(fd)
-    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o022:
+    if (
+        not stat.S_ISDIR(info.st_mode)
+        or info.st_uid != os.geteuid()
+        or info.st_mode & 0o022
+    ):
         os.close(fd)
         raise OSError("cartella non sicura")
     return fd
@@ -81,12 +93,16 @@ class AttachmentStore:
                 fd = os.open(filename, flags, 0o600, dir_fd=dir_fd)
             except OSError as exc:
                 if exc.errno in (errno.EEXIST, errno.ELOOP):
-                    raise GatewayError("FILE_EXISTS") from None  # mai sovrascrivere né seguire
+                    raise GatewayError(
+                        "FILE_EXISTS"
+                    ) from None  # mai sovrascrivere né seguire
                 raise GatewayError("INTERNAL") from None
             try:
                 with os.fdopen(fd, "wb") as handle:
                     os.fchmod(handle.fileno(), 0o600)
-                    _quarantine(handle.fileno())  # prima dei byte: se fallisce, niente file
+                    _quarantine(
+                        handle.fileno()
+                    )  # prima dei byte: se fallisce, niente file
                     handle.write(data)
             except OSError:
                 os.unlink(filename, dir_fd=dir_fd)  # solo il file appena creato

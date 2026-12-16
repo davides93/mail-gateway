@@ -2,11 +2,12 @@
 
 Usa http.client: non segue redirect e ignora le variabili d'ambiente dei proxy.
 """
+
 import http.client
 import json
 import re
 import ssl
-from typing import Callable
+from collections.abc import Callable
 from urllib.parse import urlencode, urlsplit
 
 from ..errors import ConfigError, GatewayError
@@ -32,8 +33,9 @@ def check_endpoint(url: str, allowed_hosts: frozenset, allow_loopback_http: bool
 
 def open_connection(scheme: str, host: str, port: int, timeout: float = 30):
     if scheme == "https":
-        return http.client.HTTPSConnection(host, port, timeout=timeout,
-                                           context=ssl.create_default_context())
+        return http.client.HTTPSConnection(
+            host, port, timeout=timeout, context=ssl.create_default_context()
+        )
     return http.client.HTTPConnection(host, port, timeout=timeout)
 
 
@@ -43,9 +45,15 @@ def _lost(method: str) -> str:
 
 
 class HttpTransport:
-    def __init__(self, base_url: str, allowed_hosts: frozenset, routes: tuple,
-                 token: Callable[[], str], allow_loopback_http: bool = False,
-                 refresh: Callable[[str], str] | None = None):
+    def __init__(
+        self,
+        base_url: str,
+        allowed_hosts: frozenset,
+        routes: tuple,
+        token: Callable[[], str],
+        allow_loopback_http: bool = False,
+        refresh: Callable[[str], str] | None = None,
+    ):
         url, port = check_endpoint(base_url, allowed_hosts, allow_loopback_http)
         if url.path not in ("", "/") or url.query:
             raise ConfigError("base_url deve contenere solo schema, host e porta")
@@ -53,8 +61,13 @@ class HttpTransport:
         self._routes = tuple((method, re.compile(path)) for method, path in routes)
         self._token, self._refresh = token, refresh
 
-    def request(self, method: str, path: str, params: dict | None = None,
-                payload: dict | None = None) -> bytes:
+    def request(
+        self,
+        method: str,
+        path: str,
+        params: dict | None = None,
+        payload: dict | None = None,
+    ) -> bytes:
         if not any(m == method and p.fullmatch(path) for m, p in self._routes):
             raise GatewayError("INTERNAL", "chiamata API non consentita")
         target = path + ("?" + urlencode(params, doseq=True) if params else "")
@@ -67,7 +80,9 @@ class HttpTransport:
         status, data = self._send(method, target, body, headers, token)
         # Un 401 è un rifiuto certo (nulla è stato creato): un solo nuovo tentativo.
         if status == 401 and self._refresh:
-            status, data = self._send(method, target, body, headers, self._refresh(token))
+            status, data = self._send(
+                method, target, body, headers, self._refresh(token)
+            )
         if not 200 <= status < 300:
             if status >= 500:
                 raise GatewayError(_lost(method))

@@ -1,4 +1,5 @@
 """Frame: lunghezza 4 byte big-endian + JSON UTF-8 (CONTRACT.md §2)."""
+
 import socket
 import struct
 import time

@@ -20,20 +20,23 @@ from mailgw.service import MailService
 from mailgw_proxy.attachments import AttachmentStore, safe_name
 
 
-@pytest.mark.parametrize("action", [
-    lambda c: c.select("INBOX"),
-    lambda c: c.store("1", "+FLAGS", "\\Deleted"),
-    lambda c: c.expunge(),
-    lambda c: c.copy("1", "Trash"),
-    lambda c: c.delete("Bozze"),
-    lambda c: c.rename("INBOX", "x"),
-    lambda c: c.create("x"),
-    lambda c: c.append("INBOX", None, None, b"x"),
-    lambda c: c.uid("STORE", "5", "+FLAGS", "\\Seen"),
-    lambda c: c.uid("MOVE", "5", "Trash"),
-    lambda c: c.uid("FETCH", "5", "(BODY[])"),
-    lambda c: c.uid("FETCH", "5", "(RFC822)"),
-])
+@pytest.mark.parametrize(
+    "action",
+    [
+        lambda c: c.select("INBOX"),
+        lambda c: c.store("1", "+FLAGS", "\\Deleted"),
+        lambda c: c.expunge(),
+        lambda c: c.copy("1", "Trash"),
+        lambda c: c.delete("Bozze"),
+        lambda c: c.rename("INBOX", "x"),
+        lambda c: c.create("x"),
+        lambda c: c.append("INBOX", None, None, b"x"),
+        lambda c: c.uid("STORE", "5", "+FLAGS", "\\Seen"),
+        lambda c: c.uid("MOVE", "5", "Trash"),
+        lambda c: c.uid("FETCH", "5", "(BODY[])"),
+        lambda c: c.uid("FETCH", "5", "(RFC822)"),
+    ],
+)
 def test_imap_guard_blocks_before_sending(action):
     fake = fake_imap(b"")
     try:
@@ -52,26 +55,36 @@ def test_imap_guard_blocks_before_sending(action):
         fake.server_close()
 
 
-@pytest.mark.parametrize("module,method,path", [
-    (gmail, "POST", "/gmail/v1/users/me/messages/send"),
-    (gmail, "POST", "/gmail/v1/users/me/drafts/send"),
-    (gmail, "POST", "/gmail/v1/users/me/messages/1/trash"),
-    (gmail, "POST", "/gmail/v1/users/me/messages/1/modify"),
-    (gmail, "DELETE", "/gmail/v1/users/me/messages/1"),
-    (outlook, "POST", "/v1.0/me/sendMail"),
-    (outlook, "POST", "/v1.0/me/messages/1/send"),
-    (outlook, "POST", "/v1.0/me/messages/1/move"),
-    (outlook, "PATCH", "/v1.0/me/messages/1"),
-    (outlook, "DELETE", "/v1.0/me/messages/1"),
-])
+@pytest.mark.parametrize(
+    "module,method,path",
+    [
+        (gmail, "POST", "/gmail/v1/users/me/messages/send"),
+        (gmail, "POST", "/gmail/v1/users/me/drafts/send"),
+        (gmail, "POST", "/gmail/v1/users/me/messages/1/trash"),
+        (gmail, "POST", "/gmail/v1/users/me/messages/1/modify"),
+        (gmail, "DELETE", "/gmail/v1/users/me/messages/1"),
+        (outlook, "POST", "/v1.0/me/sendMail"),
+        (outlook, "POST", "/v1.0/me/messages/1/send"),
+        (outlook, "POST", "/v1.0/me/messages/1/move"),
+        (outlook, "PATCH", "/v1.0/me/messages/1"),
+        (outlook, "DELETE", "/v1.0/me/messages/1"),
+    ],
+)
 def test_http_guard_blocks_before_sending(module, method, path):
     fake = fake_http()
     try:
-        provider = http_provider(module, module.__dict__.get("GmailProvider")
-                                 or module.__dict__.get("OutlookProvider"), fake)
+        provider = http_provider(
+            module,
+            module.__dict__.get("GmailProvider")
+            or module.__dict__.get("OutlookProvider"),
+            fake,
+        )
         with pytest.raises(GatewayError) as caught:
             provider._http.request(method, path)
-        assert caught.value.message == "chiamata API non consentita" and fake.requests == []
+        assert (
+            caught.value.message == "chiamata API non consentita"
+            and fake.requests == []
+        )
     finally:
         fake.shutdown()
         fake.server_close()
@@ -81,8 +94,13 @@ def test_redirects_are_not_followed():
     fake = fake_http()
     port = fake.server_address[1]
     try:
-        transport = HttpTransport(f"http://127.0.0.1:{port}", frozenset({("127.0.0.1", port)}),
-                                  (("GET", "/redirect-me"),), lambda: "t", allow_loopback_http=True)
+        transport = HttpTransport(
+            f"http://127.0.0.1:{port}",
+            frozenset({("127.0.0.1", port)}),
+            (("GET", "/redirect-me"),),
+            lambda: "t",
+            allow_loopback_http=True,
+        )
         with pytest.raises(GatewayError):
             transport.request("GET", "/redirect-me")
         assert len(fake.requests) == 1
@@ -91,25 +109,44 @@ def test_redirects_are_not_followed():
         fake.server_close()
 
 
-@pytest.mark.parametrize("url,loopback", [
-    ("https://evil.example", False),
-    ("http://gmail.googleapis.com", True),
-    ("https://gmail.googleapis.com:8443", False),
-    ("https://user@gmail.googleapis.com", False),
-])
+@pytest.mark.parametrize(
+    "url,loopback",
+    [
+        ("https://evil.example", False),
+        ("http://gmail.googleapis.com", True),
+        ("https://gmail.googleapis.com:8443", False),
+        ("https://user@gmail.googleapis.com", False),
+    ],
+)
 def test_http_host_allowlist(url, loopback):
     with pytest.raises(ConfigError):
-        HttpTransport(url, gmail.ALLOWED_HOSTS, gmail.ROUTES, lambda: "t",
-                      allow_loopback_http=loopback)
+        HttpTransport(
+            url,
+            gmail.ALLOWED_HOSTS,
+            gmail.ROUTES,
+            lambda: "t",
+            allow_loopback_http=loopback,
+        )
 
 
 def test_production_config():
-    account = {"type": "pec", "address": "io@pec.example.test", "host": "mail.postecert.it",
-               "port": 993, "drafts_folder": "Bozze", "secret_name": "pec1"}
+    account = {
+        "type": "pec",
+        "address": "io@pec.example.test",
+        "host": "mail.postecert.it",
+        "port": 993,
+        "drafts_folder": "Bozze",
+        "secret_name": "pec1",
+    }
     base = {"socket_path": "/x/s", "allowed_uids": [501], "secrets_dir": "/x/s"}
     assert "pec1" in config.build({**base, "accounts": {"pec1": account}}).accounts
-    for change in ({"host": "evil.example"}, {"port": 143}, {"drafts_folder": "INBOX"},
-                   {"sent_folder": "Trash"}, {"type": "gmail"}):
+    for change in (
+        {"host": "evil.example"},
+        {"port": 143},
+        {"drafts_folder": "INBOX"},
+        {"sent_folder": "Trash"},
+        {"type": "gmail"},
+    ):
         with pytest.raises(ConfigError):
             config.build({**base, "accounts": {"pec1": {**account, **change}}})
     with pytest.raises(ConfigError):
@@ -141,7 +178,9 @@ def test_bad_parameters_never_reach_the_provider():
                 service.dispatch("search_messages", params)
             assert caught.value.code == code, params
         with pytest.raises(GatewayError) as caught:
-            service.dispatch("read_message", {"account_id": "pec", "message_id": "inbox_77_5"})
+            service.dispatch(
+                "read_message", {"account_id": "pec", "message_id": "inbox_77_5"}
+            )
         assert caught.value.code == "NOT_FOUND"
         assert fake.commands == []
     finally:
@@ -156,10 +195,17 @@ def test_rate_limits_and_ids_bound_to_account():
         service = MailService({"a": provider, "b": provider})
         found = service.dispatch("search_messages", {"account_id": "a"})
         with pytest.raises(GatewayError) as caught:
-            service.dispatch("read_message",
-                             {"account_id": "b", "message_id": found["messages"][0]["message_id"]})
+            service.dispatch(
+                "read_message",
+                {"account_id": "b", "message_id": found["messages"][0]["message_id"]},
+            )
         assert caught.value.code == "NOT_FOUND"
-        draft = {"account_id": "a", "to": ["x@example.test"], "subject": "s", "body_text": "t"}
+        draft = {
+            "account_id": "a",
+            "to": ["x@example.test"],
+            "subject": "s",
+            "body_text": "t",
+        }
         for _ in range(10):
             service.dispatch("create_draft", draft)
         with pytest.raises(GatewayError) as caught:
@@ -185,7 +231,9 @@ def test_pec_inner_message():
     inner = EmailMessage()
     inner["Subject"] = "Comunicazione vera"
     inner.set_content("testo interno")
-    inner.add_attachment(b"%PDF", maintype="application", subtype="pdf", filename="atto.pdf")
+    inner.add_attachment(
+        b"%PDF", maintype="application", subtype="pdf", filename="atto.pdf"
+    )
     outer = EmailMessage()
     outer["Subject"] = "POSTA CERTIFICATA: Comunicazione vera"
     outer["From"] = "busta@pec.example.test"
@@ -219,15 +267,18 @@ def test_bind_refuses_unsafe_locations(short_dir):
         UnixServer(str(short_dir / "s"), MailService({}), [os.getuid()]).bind()
 
 
-@pytest.mark.parametrize("name,expected", [
-    ("../../etc/passwd", "passwd"),
-    ("..\\..\\win.ini", "win.ini"),
-    (".zshrc", "zshrc"),
-    ("..", "allegato"),
-    ("", "allegato"),
-    ("fat\x00tura‮fdp.exe", "fatturafdp.exe"),
-    ("Città (1).pdf", "Città _1_.pdf"),
-])
+@pytest.mark.parametrize(
+    "name,expected",
+    [
+        ("../../etc/passwd", "passwd"),
+        ("..\\..\\win.ini", "win.ini"),
+        (".zshrc", "zshrc"),
+        ("..", "allegato"),
+        ("", "allegato"),
+        ("fat\x00tura‮fdp.exe", "fatturafdp.exe"),
+        ("Città (1).pdf", "Città _1_.pdf"),
+    ],
+)
 def test_safe_name(name, expected):
     assert safe_name(name) == expected
 
@@ -248,6 +299,8 @@ def test_attachment_store_limits(tmp_path):
 
 
 def test_malformed_mail_does_not_crash():
-    parsed = mime.parse(b"Subject: =?bogus?q?x\r\nFrom: <<<\r\nContent-Type: text/html; "
-                        b"charset=inesistente\r\n\r\n<head><p>x<body><script>no</p>")
+    parsed = mime.parse(
+        b"Subject: =?bogus?q?x\r\nFrom: <<<\r\nContent-Type: text/html; "
+        b"charset=inesistente\r\n\r\n<head><p>x<body><script>no</p>"
+    )
     assert "no" not in parsed.body

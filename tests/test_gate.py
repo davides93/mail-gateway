@@ -2,6 +2,7 @@
 
 Chiavi P-256 software al posto del Secure Enclave. Nessun segreto o casella reale.
 """
+
 import base64
 import http.client
 import json
@@ -9,7 +10,6 @@ import logging
 import os
 import secrets
 import socket
-import sqlite3
 import subprocess
 import threading
 import time
@@ -19,10 +19,10 @@ import pytest
 
 from conftest import FAKE_SECRET, Proxy, http_provider, imap_provider
 from fakes import fake_http, fake_imap, hostile_email
-from mailgw import config, frames, gate as gatemod
+from mailgw import config, frames
+from mailgw import gate as gatemod
 from mailgw import history as history_mod
 from mailgw.__main__ import HISTORY_NAME, build_app
-from mailgw.errors import GatewayError
 from mailgw.history import History
 from mailgw.providers import gmail, outlook
 from mailgw.server import UnixServer
@@ -35,39 +35,60 @@ from test_setup_ui import CLIENT_ID, CLIENT_SECRET, REFRESH, put, token_server  
 class SoftKey:
     def __init__(self, folder, name):
         self.private = str(folder / f"{name}.key")
-        run = lambda *a: subprocess.run(["/usr/bin/openssl", *a], check=True, capture_output=True).stdout
+
+        def run(*a):
+            return subprocess.run(
+                ["/usr/bin/openssl", *a], check=True, capture_output=True
+            ).stdout
+
         run("ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", self.private)
         self.pem = run("ec", "-in", self.private, "-pubout")
 
     def sign(self, message: bytes) -> str:
-        out = subprocess.run(["/usr/bin/openssl", "dgst", "-sha256", "-sign", self.private],
-                             input=message, check=True, capture_output=True).stdout
+        out = subprocess.run(
+            ["/usr/bin/openssl", "dgst", "-sha256", "-sign", self.private],
+            input=message,
+            check=True,
+            capture_output=True,
+        ).stdout
         return base64.b64encode(out).decode()
 
 
-@pytest.fixture(scope="module")
+@pytest.fixture(scope="module", name="keys")
 def keys(tmp_path_factory):
     folder = tmp_path_factory.mktemp("keys")
     return SoftKey(folder, "approval"), SoftKey(folder, "channel")
 
 
-@pytest.fixture
+@pytest.fixture(name="make")
 def make(short_dir, keys, token_server):  # noqa: F811
     """Costruisce il servizio come fa `main`: build_app + UnixServer(app_api=...)."""
     opened = []
 
-    def factory(*, registered=True, ceiling=None, settings=None, modes=None, **gate_kwargs):
+    def factory(
+        *, registered=True, ceiling=None, settings=None, modes=None, **gate_kwargs
+    ):
         approval, channel = keys
         root = short_dir / str(len(opened))
         for name in ("", "secrets", "state", "etc", "task"):
             (root / name).mkdir(mode=0o700)
-        raw = {"socket_path": str(root / "s"), "allowed_uids": [os.getuid()],
-               "secrets_dir": str(root / "secrets"),
-               "accounts_file": str(root / "state" / "accounts.json"), "accounts": {},
-               "providers": {"google": {"client_id_name": "google-client-id",
-                                        "client_secret_name": "google-client-secret"},
-                             "microsoft": {"client_id_name": "microsoft-client-id",
-                                           "tenant": "consumers"}}}
+        raw = {
+            "socket_path": str(root / "s"),
+            "allowed_uids": [os.getuid()],
+            "secrets_dir": str(root / "secrets"),
+            "accounts_file": str(root / "state" / "accounts.json"),
+            "accounts": {},
+            "providers": {
+                "google": {
+                    "client_id_name": "google-client-id",
+                    "client_secret_name": "google-client-secret",
+                },
+                "microsoft": {
+                    "client_id_name": "microsoft-client-id",
+                    "tenant": "consumers",
+                },
+            },
+        }
         if ceiling is not None:
             raw["enabled_tools"] = ceiling
         cfg_path = root / "etc" / "config.json"
@@ -80,17 +101,23 @@ def make(short_dir, keys, token_server):  # noqa: F811
 
         mail = hostile_email("http://127.0.0.1:9")
         imap, gm, out = fake_imap(mail), fake_http(mail), fake_http(mail)
-        providers = {"pec": imap_provider(imap),
-                     "gmail": http_provider(gmail, gmail.GmailProvider, gm),
-                     "outlook": http_provider(outlook, outlook.OutlookProvider, out)}
+        providers = {
+            "pec": imap_provider(imap),
+            "gmail": http_provider(gmail, gmail.GmailProvider, gm),
+            "outlook": http_provider(outlook, outlook.OutlookProvider, out),
+        }
 
         def load():  # le caselle finte più quelle collegate dall'app
             def reload_cfg():
                 accounts_file = raw["accounts_file"]
-                cfg = config.build(raw, config.load_accounts_file(accounts_file),
-                                   config.load_settings(accounts_file))
+                cfg = config.build(
+                    raw,
+                    config.load_accounts_file(accounts_file),
+                    config.load_settings(accounts_file),
+                )
                 cfg.accounts = {**providers, **cfg.accounts}
                 return cfg
+
             return reload_cfg()
 
         cfg = load()
@@ -102,27 +129,52 @@ def make(short_dir, keys, token_server):  # noqa: F811
             return approval.pem, channel.pem
 
         port = token_server.server_address[1]
-        google = dict(url=f"http://127.0.0.1:{port}/g", hosts=frozenset({("127.0.0.1", port)}),
-                      loopback=True)
-        app = build_app(str(cfg_path), cfg, service, load=load, load_keys=load_keys,
-                        setup_kwargs={"root_check": lambda p: None,
-                                      "google_kwargs": google,
-                                      "pec_check": lambda *a: True},
-                        **{"wait": 0.5, **gate_kwargs})
+        google = dict(
+            url=f"http://127.0.0.1:{port}/g",
+            hosts=frozenset({("127.0.0.1", port)}),
+            loopback=True,
+        )
+        app = build_app(
+            str(cfg_path),
+            cfg,
+            service,
+            load=load,
+            load_keys=load_keys,
+            setup_kwargs={
+                "root_check": lambda p: None,
+                "google_kwargs": google,
+                "pec_check": lambda *a: True,
+            },
+            **{"wait": 0.5, **gate_kwargs},
+        )
         server = UnixServer(raw["socket_path"], service, [os.getuid()], app_api=app)
         server.bind()
         thread = threading.Thread(target=server.serve_forever)
         thread.start()
-        proxy = Proxy(server.path, root / "task",
-                      launcher=("tests/testproxy.py", "--requester", "bot-a"))
+        proxy = Proxy(
+            server.path,
+            root / "task",
+            launcher=("tests/testproxy.py", "--requester", "bot-a"),
+        )
 
         class World:
             pass
 
         w = World()
-        w.root, w.server, w.proxy, w.app, w.gate, w.service = root, server, proxy, app, app.gate, service
+        w.root, w.server, w.proxy, w.app, w.gate, w.service = (
+            root,
+            server,
+            proxy,
+            app,
+            app.gate,
+            service,
+        )
         w.imap, w.gmail, w.outlook, w.task = imap, gm, out, root / "task"
-        w.attachments, w.approval, w.channel = w.task / "mail-attachments", approval, channel
+        w.attachments, w.approval, w.channel = (
+            w.task / "mail-attachments",
+            approval,
+            channel,
+        )
         w.state, w.secrets, w.providers = root / "state", root / "secrets", providers
         opened.append((w, thread, (imap, gm, out)))
         return w
@@ -137,7 +189,7 @@ def make(short_dir, keys, token_server):  # noqa: F811
             fake.server_close()
 
 
-@pytest.fixture
+@pytest.fixture(name="w")
 def w(make):
     return make()
 
@@ -150,16 +202,33 @@ def channel(w, op, args=None, key=None, salt=None, ts=None):
     text = json.dumps(args or {})
     salt, ts = salt or secrets.token_hex(16), int(time.time()) if ts is None else ts
     message = gatemod.channel_message(op, text.encode(), ts, salt)
-    return call(w, op, {"args": text, "ts": ts, "salt": salt,
-                        "signature": (key or w.channel).sign(message)})
+    return call(
+        w,
+        op,
+        {
+            "args": text,
+            "ts": ts,
+            "salt": salt,
+            "signature": (key or w.channel).sign(message),
+        },
+    )
 
 
 def admin(w, op, args, key=None, challenge=None, sent=None):
     text = json.dumps(args)
     challenge = challenge or channel(w, "app_challenge")["result"]["challenge"]
-    signature = (key or w.approval).sign(gatemod.admin_message(op, text.encode(), challenge))
-    return call(w, op, {"args": text if sent is None else json.dumps(sent),
-                        "challenge": challenge, "signature": signature})
+    signature = (key or w.approval).sign(
+        gatemod.admin_message(op, text.encode(), challenge)
+    )
+    return call(
+        w,
+        op,
+        {
+            "args": text if sent is None else json.dumps(sent),
+            "challenge": challenge,
+            "signature": signature,
+        },
+    )
 
 
 def pending(w):
@@ -167,9 +236,18 @@ def pending(w):
 
 
 def approve(w, item, key=None):
-    message = gatemod.approval_message(item["requester"], item["op"], item["details"].encode(),
-                                       item["nonce"], item["expires"])
-    return call(w, "app_approve", {"nonce": item["nonce"], "signature": (key or w.approval).sign(message)})
+    message = gatemod.approval_message(
+        item["requester"],
+        item["op"],
+        item["details"].encode(),
+        item["nonce"],
+        item["expires"],
+    )
+    return call(
+        w,
+        "app_approve",
+        {"nonce": item["nonce"], "signature": (key or w.approval).sign(message)},
+    )
 
 
 def history(w, **args):
@@ -177,8 +255,11 @@ def history(w, **args):
 
 
 def writes(w):
-    return [c for c in w.imap.commands if c.split()[0].upper() == "APPEND"
-            or " APPEND " in c.upper()]
+    return [
+        c
+        for c in w.imap.commands
+        if c.split()[0].upper() == "APPEND" or " APPEND " in c.upper()
+    ]
 
 
 def test_defaults_reads_free_writes_ask(w):
@@ -201,14 +282,21 @@ def test_draft_waits_runs_once_for_identical_request(w):
     assert approve(w, item)["error"]["code"] == "ALREADY_DECIDED"
     assert writes(w) == []  # si esegue quando il bot ripete
     # richiesta diversa, o stesso contenuto da un altro richiedente: nuova approvazione
-    for extra, params in (({"requester": "bot-a"}, {**DRAFT, "subject": "altro"}),
-                          ({"requester": "bot-b"}, DRAFT)):
-        assert call(w, "create_draft", params, **extra)["error"]["code"] == "APPROVAL_PENDING"
+    for extra, params in (
+        ({"requester": "bot-a"}, {**DRAFT, "subject": "altro"}),
+        ({"requester": "bot-b"}, DRAFT),
+    ):
+        assert (
+            call(w, "create_draft", params, **extra)["error"]["code"]
+            == "APPROVAL_PENDING"
+        )
     assert writes(w) == []
     failed, done = w.proxy.tool("create_draft", **DRAFT)
     assert not failed, done
     assert len(writes(w)) == 1
-    failed, again = w.proxy.tool("create_draft", **DRAFT)  # stesso esito, niente seconda bozza
+    failed, again = w.proxy.tool(
+        "create_draft", **DRAFT
+    )  # stesso esito, niente seconda bozza
     assert not failed and again == done and len(writes(w)) == 1
 
 
@@ -258,7 +346,11 @@ def test_content_changed_delivers_nothing(w, monkeypatch):
     [item] = pending(w)
     approve(w, item)
     original = w.service.dispatch
-    monkeypatch.setattr(w.service, "dispatch", lambda op, p, **kw: {**original(op, p, **kw), "sha256": "0" * 64})
+    monkeypatch.setattr(
+        w.service,
+        "dispatch",
+        lambda op, p, **kw: {**original(op, p, **kw), "sha256": "0" * 64},
+    )
     failed, error = w.proxy.tool("save_attachment", **args)
     assert failed and error["code"] == "CONTENT_CHANGED"
 
@@ -273,10 +365,15 @@ def test_same_name_other_mailbox_delivers_nothing(w, monkeypatch):
 
 
 def test_invalid_request_is_not_shown_to_the_user(w):
-    for bad in ({**DRAFT, "to": ["non-un-indirizzo"]}, {**DRAFT, "body_text": "a b"},
-                {**DRAFT, "account_id": "ignoto"}):
+    for bad in (
+        {**DRAFT, "to": ["non-un-indirizzo"]},
+        {**DRAFT, "body_text": "a\u2028b"},
+        {**DRAFT, "account_id": "ignoto"},
+    ):
         response = call(w, "create_draft", bad, requester="bot-x")
-        assert response["error"]["code"] in ("INVALID_ARGUMENT", "UNKNOWN_ACCOUNT"), response
+        assert response["error"]["code"] in ("INVALID_ARGUMENT", "UNKNOWN_ACCOUNT"), (
+            response
+        )
     assert pending(w) == []
 
 
@@ -297,7 +394,11 @@ def test_slow_provider_never_exceeds_wait_and_runs_once(make, monkeypatch):
     for _ in range(2):
         started = time.monotonic()
         failed, error = w.proxy.tool("create_draft", **DRAFT)
-        assert failed and error["code"] == "APPROVAL_PENDING" and time.monotonic() - started < 3
+        assert (
+            failed
+            and error["code"] == "APPROVAL_PENDING"
+            and time.monotonic() - started < 3
+        )
     # nemmeno passando a Libero la bozza in corso viene rifatta
     assert admin(w, "app_set_mode", {"tool": "create_draft", "mode": "free"})["ok"]
     release.set()
@@ -309,17 +410,30 @@ def test_slow_provider_never_exceeds_wait_and_runs_once(make, monkeypatch):
 
 def test_set_mode_requires_approver_and_fresh_challenge(w):
     off = {"tool": "read_message", "mode": "off"}
-    assert admin(w, "app_set_mode", off, key=w.channel)["error"]["code"] == "BAD_SIGNATURE"
-    assert admin(w, "app_set_mode", off, challenge="0" * 32)["error"]["code"] == "UNAUTHORIZED"
+    assert (
+        admin(w, "app_set_mode", off, key=w.channel)["error"]["code"] == "BAD_SIGNATURE"
+    )
+    assert (
+        admin(w, "app_set_mode", off, challenge="0" * 32)["error"]["code"]
+        == "UNAUTHORIZED"
+    )
     tampered = admin(w, "app_set_mode", off, sent={**off, "mode": "free"})
     assert tampered["error"]["code"] == "BAD_SIGNATURE"
     challenge = channel(w, "app_challenge")["result"]["challenge"]
     assert admin(w, "app_set_mode", off, challenge=challenge)["ok"]
-    assert admin(w, "app_set_mode", off, challenge=challenge)["error"]["code"] == "UNAUTHORIZED"
-    assert call(w, "app_set_mode", {"tool": "read_message", "mode": "free"})["error"]["code"] \
+    assert (
+        admin(w, "app_set_mode", off, challenge=challenge)["error"]["code"]
+        == "UNAUTHORIZED"
+    )
+    assert (
+        call(w, "app_set_mode", {"tool": "read_message", "mode": "free"})["error"][
+            "code"
+        ]
         == "INVALID_ARGUMENT"
-    assert [t["name"] for t in w.proxy.rpc("tools/list")["result"]["tools"]] \
-        == [t for t in SIX if t != "read_message"]
+    )
+    assert [t["name"] for t in w.proxy.rpc("tools/list")["result"]["tools"]] == [
+        t for t in SIX if t != "read_message"
+    ]
     response = call(w, "read_message", {"account_id": "pec", "message_id": "x"})
     assert response["error"]["code"] == "TOOL_DISABLED"
     assert os.stat(w.state / "modes.json").st_mode & 0o777 == 0o600
@@ -328,8 +442,14 @@ def test_set_mode_requires_approver_and_fresh_challenge(w):
     assert w.gate.modes()["read_message"] == "ask"
     response = call(w, "search_messages", {"account_id": "pec"})
     assert response["ok"]
-    response = call(w, "read_message", {"account_id": "pec",
-                                        "message_id": response["result"]["messages"][0]["message_id"]})
+    response = call(
+        w,
+        "read_message",
+        {
+            "account_id": "pec",
+            "message_id": response["result"]["messages"][0]["message_id"],
+        },
+    )
     assert response["error"]["code"] == "APPROVAL_PENDING"
     assert "message_subject" in json.loads(pending(w)[0]["details"])["context"]
 
@@ -344,19 +464,28 @@ def test_turning_a_tool_off_cancels_its_pending_requests(w):
 
 def test_root_ceiling_locks_tool(make):
     w = make(ceiling=["list_accounts"])
-    assert admin(w, "app_set_mode", {"tool": "create_draft", "mode": "ask"})["error"]["code"] \
+    assert (
+        admin(w, "app_set_mode", {"tool": "create_draft", "mode": "ask"})["error"][
+            "code"
+        ]
         == "TOOL_LOCKED"
+    )
     assert w.gate.modes()["create_draft"] == "off"
     assert "create_draft" in channel(w, "app_status")["result"]["locked"]
 
 
 def test_migration_keeps_disabled_tools_off(make):
     w = make(settings={"enabled_tools": ["list_accounts", "create_draft"]})
-    assert w.gate.modes() == {**dict.fromkeys(ALL_TOOLS, "off"),
-                              "list_accounts": "free", "create_draft": "ask"}
+    assert w.gate.modes() == {
+        **dict.fromkeys(ALL_TOOLS, "off"),
+        "list_accounts": "free",
+        "create_draft": "ask",
+    }
 
 
-@pytest.mark.parametrize("damage", ["garbage", "shape", "unknown", "world", "link", "dir"])
+@pytest.mark.parametrize(
+    "damage", ["garbage", "shape", "unknown", "world", "link", "dir"]
+)
 def test_unreadable_modes_close_everything(w, damage):
     path = w.state / "modes.json"
     good = json.dumps({"modes": dict.fromkeys(ALL_TOOLS, "free")})
@@ -367,8 +496,14 @@ def test_unreadable_modes_close_everything(w, damage):
         os.chmod(w.root / "other.json", 0o600)
         path.symlink_to(w.root / "other.json")
     else:
-        path.write_text({"garbage": "{", "shape": "[]", "world": good,
-                         "unknown": '{"modes": {"list_accounts": "libero"}}'}[damage])
+        path.write_text(
+            {
+                "garbage": "{",
+                "shape": "[]",
+                "world": good,
+                "unknown": '{"modes": {"list_accounts": "libero"}}',
+            }[damage]
+        )
         os.chmod(path, 0o666 if damage == "world" else 0o600)
     assert set(w.gate.modes().values()) == {"off"}
     for op in ("list_accounts", "create_draft"):
@@ -387,16 +522,27 @@ def test_without_registered_keys_ask_and_app_are_closed(make):
 
 
 def test_app_channel_auth_and_events(w):
-    for op in ("app_status", "app_events", "app_history", "app_accounts", "app_challenge"):
+    for op in (
+        "app_status",
+        "app_events",
+        "app_history",
+        "app_accounts",
+        "app_challenge",
+    ):
         args = {"since": 0} if op == "app_events" else {}
         assert channel(w, op, args, key=w.approval)["error"]["code"] == "UNAUTHORIZED"
         assert call(w, op, {})["error"]["code"] == "INVALID_ARGUMENT"
     salt = "a" * 32
     assert channel(w, "app_status", salt=salt)["ok"]
     assert channel(w, "app_status", salt=salt)["error"]["code"] == "UNAUTHORIZED"
-    assert channel(w, "app_status", ts=int(time.time()) - 120)["error"]["code"] == "UNAUTHORIZED"
+    assert (
+        channel(w, "app_status", ts=int(time.time()) - 120)["error"]["code"]
+        == "UNAUTHORIZED"
+    )
     version = channel(w, "app_status")["result"]["version"]
-    timer = threading.Timer(0.3, lambda: call(w, "create_draft", DRAFT, requester="bot-b"))
+    timer = threading.Timer(
+        0.3, lambda: call(w, "create_draft", DRAFT, requester="bot-b")
+    )
     timer.start()
     started = time.monotonic()
     state = channel(w, "app_events", {"since": version})["result"]
@@ -406,7 +552,10 @@ def test_app_channel_auth_and_events(w):
 
 def test_requester_is_validated(w):
     for bad in ("A B", "x" * 33, 7, "a\nb"):
-        assert call(w, "list_accounts", {}, requester=bad)["error"]["code"] == "INVALID_ARGUMENT"
+        assert (
+            call(w, "list_accounts", {}, requester=bad)["error"]["code"]
+            == "INVALID_ARGUMENT"
+        )
     assert call(w, "list_accounts", {})["ok"]
     assert history(w)[0]["requester"] == "sconosciuto"
 
@@ -415,11 +564,16 @@ def test_pending_limits(w):
     codes = []
     for requester, n in (("a", 3), ("b", 2), ("c", 2), ("d", 1)):
         for i in range(n):
-            response = call(w, "create_draft", {**DRAFT, "subject": f"{requester}{i}"},
-                            requester=requester)
+            response = call(
+                w,
+                "create_draft",
+                {**DRAFT, "subject": f"{requester}{i}"},
+                requester=requester,
+            )
             codes.append(response["error"]["code"])
-    assert codes == ["APPROVAL_PENDING"] * 2 + ["RATE_LIMITED"] + ["APPROVAL_PENDING"] * 4 \
-        + ["RATE_LIMITED"]
+    assert codes == ["APPROVAL_PENDING"] * 2 + ["RATE_LIMITED"] + [
+        "APPROVAL_PENDING"
+    ] * 4 + ["RATE_LIMITED"]
     assert len(pending(w)) == 6
 
 
@@ -438,8 +592,12 @@ def test_expired_approval_is_not_used(make):
 
 def test_history_has_no_content(w, caplog):
     caplog.set_level(logging.DEBUG, "mailgw")
-    secret = {**DRAFT, "subject": "OGGETTO-CANARINO", "body_text": "TESTO-CANARINO",
-              "to": ["canarino@example.test"]}
+    secret = {
+        **DRAFT,
+        "subject": "OGGETTO-CANARINO",
+        "body_text": "TESTO-CANARINO",
+        "to": ["canarino@example.test"],
+    }
     w.proxy.tool("create_draft", **secret)
     [item] = pending(w)
     approve(w, item)
@@ -453,8 +611,14 @@ def test_history_has_no_content(w, caplog):
     assert ("pec", "create_draft", "bot-a", "ok") in done
     assert ("pec", "create_draft", "bot-a", "APPROVAL_PENDING") in done
     stored = (w.state / HISTORY_NAME).read_bytes() + caplog.text.encode()
-    for text in ("CANARINO", "canarino", filename, args["attachment_id"], args["message_id"],
-                 FAKE_SECRET):
+    for text in (
+        "CANARINO",
+        "canarino",
+        filename,
+        args["attachment_id"],
+        args["message_id"],
+        FAKE_SECRET,
+    ):
         assert text.encode() not in stored
     assert os.stat(w.state / HISTORY_NAME).st_mode & 0o777 == 0o600
     page = history(w, limit=1, before_id=entries[0]["id"])
@@ -478,32 +642,53 @@ def test_history_keeps_90_days(short_dir):
 
 # ---- caselle ------------------------------------------------------------------------------
 
-PEC = {"name": "pec2", "address": "due@pec.example.test", "host": "imaps.pec.aruba.it",
-       "drafts_folder": "INBOX.Drafts", "password": "PASSWORD-CANARINO"}
+PEC = {
+    "name": "pec2",
+    "address": "due@pec.example.test",
+    "host": "imaps.pec.aruba.it",
+    "drafts_folder": "INBOX.Drafts",
+    "password": "PASSWORD-CANARINO",
+}
 
 
 def pec_form():
     from mailgw.providers.imap_pec import ALLOWED_DRAFTS, ALLOWED_ENDPOINTS
-    return {**PEC, "host": sorted(ALLOWED_ENDPOINTS)[0][0], "drafts_folder": sorted(ALLOWED_DRAFTS)[0]}
+
+    return {
+        **PEC,
+        "host": sorted(ALLOWED_ENDPOINTS)[0][0],
+        "drafts_folder": sorted(ALLOWED_DRAFTS)[0],
+    }
 
 
 def test_connect_and_remove_pec(w, caplog):
     caplog.set_level(logging.DEBUG, "mailgw")
-    assert admin(w, "app_pec_add", pec_form(), key=w.channel)["error"]["code"] == "BAD_SIGNATURE"
+    assert (
+        admin(w, "app_pec_add", pec_form(), key=w.channel)["error"]["code"]
+        == "BAD_SIGNATURE"
+    )
     assert not (w.secrets / "pec2-pec").exists()
     response = admin(w, "app_pec_add", pec_form())
     assert response["ok"] and response["result"]["ok"], response
     assert os.stat(w.secrets / "pec2-pec").st_mode & 0o777 == 0o400
     listed = channel(w, "app_accounts")["result"]
-    assert {"name": "pec2", "type": "pec", "address": PEC["address"], "managed": True,
-            "status": "ready"} in listed["accounts"]
+    assert {
+        "name": "pec2",
+        "type": "pec",
+        "address": PEC["address"],
+        "managed": True,
+        "status": "ready",
+    } in listed["accounts"]
     assert w.service.has_account("pec2")
     removed = admin(w, "app_account_remove", {"name": "pec2"})
     assert removed["result"]["ok"], removed
     assert not (w.secrets / "pec2-pec").exists() and not w.service.has_account("pec2")
     status = channel(w, "app_status")["result"]["last_account_result"]
-    for text in (json.dumps([response, removed, listed, status]), caplog.text,
-                 (w.state / "accounts.json").read_text()):
+    for text in (
+        json.dumps([response, removed, listed, status]),
+        caplog.text,
+        (w.state / "accounts.json").read_text(),
+    ):
         assert PEC["password"] not in text
 
 
@@ -511,7 +696,9 @@ def callback(url_text, query, host=None):
     redirect = parse_qs(urlsplit(url_text).query)["redirect_uri"][0]
     parts = urlsplit(redirect)
     connection = http.client.HTTPConnection("127.0.0.1", parts.port, timeout=5)
-    connection.request("GET", f"{parts.path}?{query}", headers={"Host": host} if host else {})
+    connection.request(
+        "GET", f"{parts.path}?{query}", headers={"Host": host} if host else {}
+    )
     response = connection.getresponse()
     body = response.read().decode()
     connection.close()
@@ -520,8 +707,11 @@ def callback(url_text, query, host=None):
 
 def test_connect_gmail_with_loopback_callback(w, token_server, caplog):  # noqa: F811
     caplog.set_level(logging.DEBUG, "mailgw")
-    saved = admin(w, "app_provider_save", {"provider": "google", "client_id": CLIENT_ID,
-                                           "client_secret": CLIENT_SECRET})
+    saved = admin(
+        w,
+        "app_provider_save",
+        {"provider": "google", "client_id": CLIENT_ID, "client_secret": CLIENT_SECRET},
+    )
     assert saved["result"]["ok"], saved
     form = {"provider": "google", "name": "g2", "address": "me@gmail.com"}
     started = admin(w, "app_oauth_start", form)
@@ -533,7 +723,9 @@ def test_connect_gmail_with_loopback_callback(w, token_server, caplog):  # noqa:
     assert status == 200 and REFRESH not in page
     result = channel(w, "app_status")["result"]["last_account_result"]
     assert result["ok"], result
-    assert (w.secrets / "g2-refresh").read_text() == REFRESH and w.service.has_account("g2")
+    assert (w.secrets / "g2-refresh").read_text() == REFRESH and w.service.has_account(
+        "g2"
+    )
     for text in (json.dumps([saved, started, result]), caplog.text):
         for secret in (CLIENT_SECRET, REFRESH, "CODICE-CANARINO"):
             assert secret not in text
@@ -546,8 +738,11 @@ def test_oauth_without_confirmed_identity_saves_nothing(w, token_server):  # noq
     token_server.reply = (200, {**token_server.reply[1], "id_token": "x.e30.y"})
     put(w.root, "google-client-id", CLIENT_ID)
     put(w.root, "google-client-secret", CLIENT_SECRET)
-    url = admin(w, "app_oauth_start", {"provider": "google", "name": "g3",
-                                       "address": "me@gmail.com"})["result"]["auth_url"]
+    url = admin(
+        w,
+        "app_oauth_start",
+        {"provider": "google", "name": "g3", "address": "me@gmail.com"},
+    )["result"]["auth_url"]
     state = parse_qs(urlsplit(url).query)["state"][0]
     callback(url, f"state={state}&code=x")
     assert not channel(w, "app_status")["result"]["last_account_result"]["ok"]
@@ -555,6 +750,7 @@ def test_oauth_without_confirmed_identity_saves_nothing(w, token_server):  # noq
 
 
 # ---- 2b ------------------------------------------------------------------------------------------
+
 
 def test_changing_requester_cannot_flush_decisions_from_history(w, monkeypatch):
     for kind in (history_mod.ROUTINE, history_mod.REQUEST):
@@ -581,17 +777,24 @@ def test_changing_requester_cannot_flush_decisions_from_history(w, monkeypatch):
 
 
 def test_requester_app_is_reserved(w):
-    assert call(w, "list_accounts", {}, requester="app")["error"]["code"] == "INVALID_ARGUMENT"
+    assert (
+        call(w, "list_accounts", {}, requester="app")["error"]["code"]
+        == "INVALID_ARGUMENT"
+    )
 
 
 def test_approved_request_survives_saturated_limits(w):
     w.proxy.tool("create_draft", **DRAFT)
     [item] = pending(w)
     assert approve(w, item)["ok"]
-    assert [a["nonce"] for a in channel(w, "app_status")["result"]["approved"]] == [item["nonce"]]
+    assert [a["nonce"] for a in channel(w, "app_status")["result"]["approved"]] == [
+        item["nonce"]
+    ]
     # un altro processo riempie i due limiti al minuto, anche usando il nome di chi ha chiesto
-    codes = {call(w, "list_accounts", {}, requester=name).get("error", {}).get("code")
-             for name in ["bot-a"] * 40 + [f"x{i}" for i in range(70)]}
+    codes = {
+        call(w, "list_accounts", {}, requester=name).get("error", {}).get("code")
+        for name in ["bot-a"] * 40 + [f"x{i}" for i in range(70)]
+    }
     assert "RATE_LIMITED" in codes
     failed, done = w.proxy.tool("create_draft", **DRAFT)
     assert not failed, done
@@ -601,8 +804,9 @@ def test_approved_request_survives_saturated_limits(w):
 @pytest.mark.parametrize("approve_after_hangup", [True, False])
 def test_disconnected_bot_gets_the_outcome_already_produced(make, approve_after_hangup):
     w = make(wait=20)
-    request = json.dumps({"v": 1, "id": "1", "op": "create_draft", "params": DRAFT,
-                          "requester": "bot-a"}).encode()
+    request = json.dumps(
+        {"v": 1, "id": "1", "op": "create_draft", "params": DRAFT, "requester": "bot-a"}
+    ).encode()
     connection = socket.socket(socket.AF_UNIX)
     connection.connect(w.server.path)
     frames.send(connection, request)

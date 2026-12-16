@@ -1,4 +1,5 @@
 """Gmail API. Lo scope `compose` permetterebbe l'invio: lo impedisce l'elenco ROUTES."""
+
 import base64
 import datetime
 from urllib.parse import quote
@@ -42,7 +43,7 @@ def build_query(criteria: Criteria) -> str:
 def _when(milliseconds) -> str | None:
     if not milliseconds:
         return None
-    return iso(datetime.datetime.fromtimestamp(int(milliseconds) / 1000, datetime.timezone.utc))
+    return iso(datetime.datetime.fromtimestamp(int(milliseconds) / 1000, datetime.UTC))
 
 
 class GmailProvider:
@@ -63,27 +64,48 @@ class GmailProvider:
         results = []
         for item in found.get("messages", [])[:limit]:
             meta = self._http.json(
-                "GET", f"{_ROOT}/messages/{quote(item['id'], safe='')}",
-                params={"format": "metadata",
-                        "metadataHeaders": ["From", "To", "Subject", "Date"]})
-            headers = {h["name"].lower(): h["value"]
-                       for h in meta.get("payload", {}).get("headers", [])}
-            results.append(Summary(
-                item["id"], _when(meta.get("internalDate")), meta.get("sizeEstimate"), None,
-                decode_words(headers.get("subject", "")),
-                one_line(decode_words(headers.get("from", "")), 320),
-                addresses(headers.get("to", "")), one_line(meta.get("snippet", ""), 300)))
+                "GET",
+                f"{_ROOT}/messages/{quote(item['id'], safe='')}",
+                params={
+                    "format": "metadata",
+                    "metadataHeaders": ["From", "To", "Subject", "Date"],
+                },
+            )
+            headers = {
+                h["name"].lower(): h["value"]
+                for h in meta.get("payload", {}).get("headers", [])
+            }
+            results.append(
+                Summary(
+                    item["id"],
+                    _when(meta.get("internalDate")),
+                    meta.get("sizeEstimate"),
+                    None,
+                    decode_words(headers.get("subject", "")),
+                    one_line(decode_words(headers.get("from", "")), 320),
+                    addresses(headers.get("to", "")),
+                    one_line(meta.get("snippet", ""), 300),
+                )
+            )
         return results, found.get("nextPageToken")
 
     def fetch(self, native_id: str) -> Fetched:
-        data = self._http.json("GET", f"{_ROOT}/messages/{quote(native_id, safe='')}",
-                               params={"format": "raw"})
+        data = self._http.json(
+            "GET",
+            f"{_ROOT}/messages/{quote(native_id, safe='')}",
+            params={"format": "raw"},
+        )
         raw = data["raw"]
-        return Fetched(base64.urlsafe_b64decode(raw + "=" * (-len(raw) % 4)),
-                       _when(data.get("internalDate")), data.get("threadId"))
+        return Fetched(
+            base64.urlsafe_b64decode(raw + "=" * (-len(raw) % 4)),
+            _when(data.get("internalDate")),
+            data.get("threadId"),
+        )
 
     def create_draft(self, draft: Draft) -> None:
-        message = {"raw": base64.urlsafe_b64encode(build_rfc822(self.address, draft)).decode()}
+        message = {
+            "raw": base64.urlsafe_b64encode(build_rfc822(self.address, draft)).decode()
+        }
         if draft.thread_id:
             message["threadId"] = draft.thread_id
         self._http.request("POST", _ROOT + "/drafts", payload={"message": message})

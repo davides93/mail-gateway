@@ -2,21 +2,34 @@
 
 Il vincolo è imposto in `_command`, il punto da cui imaplib invia ogni comando.
 """
+
 import contextlib
 import datetime
 import imaplib
 import re
 import ssl
-from typing import Callable
+from collections.abc import Callable
 
 from .. import mime
 from ..errors import ConfigError, GatewayError
 from ..sanitize import one_line
-from .base import (MAX_MESSAGE_BYTES, Criteria, Draft, Fetched, Summary, build_rfc822, iso)
+from .base import (
+    MAX_MESSAGE_BYTES,
+    Criteria,
+    Draft,
+    Fetched,
+    Summary,
+    build_rfc822,
+    iso,
+)
 
-ALLOWED_ENDPOINTS = frozenset({("mail.postecert.it", 993), ("mail.postecertifica.it", 993)})
+ALLOWED_ENDPOINTS = frozenset(
+    {("mail.postecert.it", 993), ("mail.postecertifica.it", 993)}
+)
 ALLOWED_DRAFTS = frozenset({"Drafts", "Bozze", "INBOX.Drafts", "INBOX.Bozze"})
-ALLOWED_SENT = frozenset({"Sent", "Inviata", "Posta inviata", "INBOX.Sent", "INBOX.Inviata"})
+ALLOWED_SENT = frozenset(
+    {"Sent", "Inviata", "Posta inviata", "INBOX.Sent", "INBOX.Inviata"}
+)
 
 FETCH_META = "(RFC822.SIZE INTERNALDATE)"
 FETCH_HEADERS = "(BODY.PEEK[HEADER])"
@@ -25,7 +38,8 @@ SNIPPET_MAX_BYTES = 256 * 1024
 _MONTHS = "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split()
 _DATE = r"\d{2}-[A-Z][a-z]{2}-\d{4}"
 _SEARCH = re.compile(
-    rf"ALL|SINCE {_DATE}(?: BEFORE {_DATE})?|BEFORE {_DATE}|CHARSET UTF-8 (?:TEXT|FROM|SUBJECT)")
+    rf"ALL|SINCE {_DATE}(?: BEFORE {_DATE})?|BEFORE {_DATE}|CHARSET UTF-8 (?:TEXT|FROM|SUBJECT)"
+)
 
 
 def _plain(arg) -> str:
@@ -51,8 +65,11 @@ class _CommandGuard:
             if plain[0] == "SEARCH":
                 allowed = bool(_SEARCH.fullmatch(" ".join(plain[1:])))
             elif plain[0] == "FETCH":
-                allowed = (len(plain) == 3 and plain[1].isdigit()
-                           and plain[2] in (FETCH_META, FETCH_HEADERS, FETCH_FULL))
+                allowed = (
+                    len(plain) == 3
+                    and plain[1].isdigit()
+                    and plain[2] in (FETCH_META, FETCH_HEADERS, FETCH_FULL)
+                )
         if not allowed:
             raise GatewayError("INTERNAL", "comando IMAP non consentito")
         return super()._command(name, *args)
@@ -67,7 +84,9 @@ class GuardedIMAP4SSL(_CommandGuard, imaplib.IMAP4_SSL):
 
 
 def tls_connect(host: str, port: int) -> imaplib.IMAP4:
-    return GuardedIMAP4SSL(host, port, ssl_context=ssl.create_default_context(), timeout=30)
+    return GuardedIMAP4SSL(
+        host, port, ssl_context=ssl.create_default_context(), timeout=30
+    )
 
 
 def _quoted(folder: str) -> str:
@@ -82,10 +101,17 @@ class ImapPecProvider:
     kind = "pec"
     supports_reply = True
 
-    def __init__(self, address: str, host: str, port: int, drafts_folder: str,
-                 password: Callable[[], str], sent_folder: str = "Sent",
-                 allowed_endpoints=ALLOWED_ENDPOINTS,
-                 connect: Callable[[str, int], imaplib.IMAP4] = tls_connect):
+    def __init__(
+        self,
+        address: str,
+        host: str,
+        port: int,
+        drafts_folder: str,
+        password: Callable[[], str],
+        sent_folder: str = "Sent",
+        allowed_endpoints=ALLOWED_ENDPOINTS,
+        connect: Callable[[str, int], imaplib.IMAP4] = tls_connect,
+    ):
         if (host, port) not in allowed_endpoints:
             raise ConfigError("host IMAP non in allowlist")
         if drafts_folder not in ALLOWED_DRAFTS or sent_folder not in ALLOWED_SENT:
@@ -123,7 +149,9 @@ class ImapPecProvider:
                 conn.logout()  # mai CLOSE: eseguirebbe EXPUNGE
 
     def _examine(self, conn, folder: str) -> str:
-        status, _ = conn.select(_quoted(self._folders[folder]), readonly=True)  # EXAMINE
+        status, _ = conn.select(
+            _quoted(self._folders[folder]), readonly=True
+        )  # EXAMINE
         if status != "OK":
             raise GatewayError("PROVIDER_UNAVAILABLE")
         _, validity = conn.response("UIDVALIDITY")
@@ -143,14 +171,20 @@ class ImapPecProvider:
         raise GatewayError("NOT_FOUND")
 
     def _meta(self, conn, uid: str) -> tuple[int | None, str | None]:
-        line = b" ".join(p[0] if isinstance(p, tuple) else p for p in self._fetch(conn, uid, FETCH_META))
+        line = b" ".join(
+            p[0] if isinstance(p, tuple) else p
+            for p in self._fetch(conn, uid, FETCH_META)
+        )
         size = re.search(rb"RFC822\.SIZE (\d+)", line)
         date = re.search(rb'INTERNALDATE "([^"]{1,40})"', line)
         received = None
         if date:
             with contextlib.suppress(ValueError):
-                received = iso(datetime.datetime.strptime(
-                    date[1].decode("ascii").strip(), "%d-%b-%Y %H:%M:%S %z"))
+                received = iso(
+                    datetime.datetime.strptime(
+                        date[1].decode("ascii").strip(), "%d-%b-%Y %H:%M:%S %z"
+                    )
+                )
         return (int(size[1]) if size else None), received
 
     def _uids(self, conn, criteria: Criteria) -> list[int]:
@@ -169,8 +203,11 @@ class ImapPecProvider:
             dates += ["BEFORE", _imap_date(criteria.before)]
         found = run(*(dates or ["ALL"]))
         # imaplib ammette un letterale per comando: una ricerca per filtro, poi intersezione.
-        for key, value in (("TEXT", criteria.text), ("FROM", criteria.sender),
-                           ("SUBJECT", criteria.subject)):
+        for key, value in (
+            ("TEXT", criteria.text),
+            ("FROM", criteria.sender),
+            ("SUBJECT", criteria.subject),
+        ):
             if value:
                 found &= run("CHARSET", "UTF-8", key, literal=value)
         return sorted(found, reverse=True)
@@ -190,11 +227,21 @@ class ImapPecProvider:
                 size, received = self._meta(conn, uid)
                 small = size is not None and size <= SNIPPET_MAX_BYTES
                 # In elenco mittente e oggetto sono sempre quelli della busta ricevuta.
-                parsed = mime.parse(self._literal(conn, uid, FETCH_FULL if small else FETCH_HEADERS))
-                results.append(Summary(
-                    f"{criteria.folder}:{validity}:{uid}", received, size,
-                    bool(parsed.attachments) if small else None, parsed.subject, parsed.sender,
-                    parsed.to, one_line(parsed.body, 300) if small else ""))
+                parsed = mime.parse(
+                    self._literal(conn, uid, FETCH_FULL if small else FETCH_HEADERS)
+                )
+                results.append(
+                    Summary(
+                        f"{criteria.folder}:{validity}:{uid}",
+                        received,
+                        size,
+                        bool(parsed.attachments) if small else None,
+                        parsed.subject,
+                        parsed.sender,
+                        parsed.to,
+                        one_line(parsed.body, 300) if small else "",
+                    )
+                )
             more = f"{validity}:{page[-1]}" if len(uids) > limit else None
             return results, more
 
@@ -215,7 +262,9 @@ class ImapPecProvider:
         message = build_rfc822(self.address, draft)
         with self._session() as conn:
             try:
-                status, _ = conn.append(_quoted(self._folders["drafts"]), "(\\Draft)", None, message)
+                status, _ = conn.append(
+                    _quoted(self._folders["drafts"]), "(\\Draft)", None, message
+                )
             except (OSError, imaplib.IMAP4.abort):
                 raise GatewayError("DRAFT_STATE_UNKNOWN") from None  # mai ritentare
             if status != "OK":

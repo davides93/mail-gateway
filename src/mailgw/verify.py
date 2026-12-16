@@ -1,4 +1,5 @@
 """Verifica di firme ECDSA P-256/SHA-256 con /usr/bin/openssl (nessuna crittografia nostra)."""
+
 from __future__ import annotations
 
 import base64
@@ -24,13 +25,21 @@ def der_to_pem(der: bytes) -> bytes:
     if len(der) != P256_DER_LEN or not der.startswith(P256_PREFIX):
         raise KeyError_("non è una chiave pubblica P-256")
     b64 = base64.b64encode(der).decode("ascii")
-    lines = [b64[i:i + 64] for i in range(0, len(b64), 64)]
-    return ("-----BEGIN PUBLIC KEY-----\n" + "\n".join(lines) + "\n-----END PUBLIC KEY-----\n").encode()
+    lines = [b64[i : i + 64] for i in range(0, len(b64), 64)]
+    return (
+        "-----BEGIN PUBLIC KEY-----\n"
+        + "\n".join(lines)
+        + "\n-----END PUBLIC KEY-----\n"
+    ).encode()
 
 
 def pem_to_der(pem: bytes) -> bytes:
     lines = pem.decode("ascii", "replace").strip().splitlines()
-    if len(lines) < 3 or lines[0] != "-----BEGIN PUBLIC KEY-----" or lines[-1] != "-----END PUBLIC KEY-----":
+    if (
+        len(lines) < 3
+        or lines[0] != "-----BEGIN PUBLIC KEY-----"
+        or lines[-1] != "-----END PUBLIC KEY-----"
+    ):
         raise KeyError_("PEM non valido")
     try:
         der = base64.b64decode("".join(lines[1:-1]), validate=True)
@@ -66,8 +75,13 @@ def acl_allows(path: str) -> bool:
     finally:
         libc.acl_free(acl)
     # formato: tipo:uuid:nome:id:allow|deny[,flag]:permessi
-    return any(not line.startswith("!#") and line.split(":")[4:5] != []
-               and line.split(":")[4].split(",")[0] != "deny" for line in lines if line)
+    return any(
+        not line.startswith("!#")
+        and line.split(":")[4:5] != []
+        and line.split(":")[4].split(",")[0] != "deny"
+        for line in lines
+        if line
+    )
 
 
 def check_trusted(path: str, owner_uid: int) -> None:
@@ -81,7 +95,11 @@ def check_trusted(path: str, owner_uid: int) -> None:
     current = path
     while True:
         info = os.lstat(current)
-        sticky_dir = stat.S_ISDIR(info.st_mode) and info.st_mode & stat.S_ISVTX and current != path
+        sticky_dir = (
+            stat.S_ISDIR(info.st_mode)
+            and info.st_mode & stat.S_ISVTX
+            and current != path
+        )
         if info.st_uid not in (0, owner_uid):
             raise KeyError_("cartella di un altro utente nel percorso")
         if info.st_mode & 0o022 and not sticky_dir:
@@ -101,7 +119,9 @@ def load_keys(path: str, owner_uid: int = 0) -> tuple[bytes, bytes]:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
         with os.fdopen(fd, "rb") as handle:
             data = json.loads(handle.read(2048))
-        approval, channel = (base64.b64decode(data[k], validate=True) for k in ("approval", "channel"))
+        approval, channel = (
+            base64.b64decode(data[k], validate=True) for k in ("approval", "channel")
+        )
     except (OSError, ValueError, KeyError, TypeError):
         raise KeyError_("chiavi non registrate o file non valido") from None
     if approval == channel:
@@ -121,7 +141,13 @@ def verify(pem: bytes, message: bytes, signature: bytes) -> bool:
                     handle.write(data)
             done = subprocess.run(
                 [OPENSSL, "dgst", "-sha256", "-verify", key, "-signature", sig],
-                input=message, capture_output=True, timeout=5, env={}, cwd=work)
+                input=message,
+                capture_output=True,
+                timeout=5,
+                env={},
+                cwd=work,
+                check=False,
+            )
         return done.returncode == 0 and done.stdout.strip() == b"Verified OK"
     except (OSError, subprocess.SubprocessError):
         return False
