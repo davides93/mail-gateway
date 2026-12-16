@@ -48,6 +48,7 @@ def test_skipping_still_works():
     assert html_to_text("<svg><template>no</svg><p>si</p>") == "si"
 
 
+@pytest.mark.macos
 def test_attachments_are_quarantined_and_active_types_blocked(tmp_path):
     tmp_path.chmod(0o700)
     relative = AttachmentStore(str(tmp_path), 100).save("a.WEBLOC", b"x")

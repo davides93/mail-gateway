@@ -13,7 +13,7 @@ from .history import History
 from .server import UnixServer
 from .service import MailService
 from .setup_ui import SetupApp
-from .verify import load_keys
+from .verify import KeyCache
 
 HISTORY_NAME = "history.sqlite3"
 
@@ -25,8 +25,11 @@ def build_app(
     load = load or (lambda: config.load(config_path))
     state_dir = os.path.dirname(cfg.accounts_file) if cfg.accounts_file else None
     current = {"cfg": cfg}
+    key_cache = KeyCache(lambda: current["cfg"].keys_file)
 
     def reload(_state_dir=None):
+        key_cache.invalidate()
+
         def fresh():
             current["cfg"] = load()
             return current["cfg"]
@@ -36,7 +39,7 @@ def build_app(
     history = History(os.path.join(state_dir, HISTORY_NAME) if state_dir else None)
     gate = Gate(
         service,
-        gate_kwargs.pop("load_keys", lambda: load_keys(cfg.keys_file)),
+        gate_kwargs.pop("load_keys", key_cache),
         history,
         state_dir=state_dir,
         ceiling=lambda: current["cfg"].tools_ceiling,
@@ -78,11 +81,7 @@ def write_pidfile(accounts_file) -> None:
         return
     path = os.path.join(os.path.dirname(accounts_file), config.PID_NAME)
     try:
-        tmp = f"{path}.{os.getpid()}"
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-        with os.fdopen(fd, "w") as handle:
-            handle.write(str(os.getpid()))
-        os.replace(tmp, path)
+        config.write_atomic(path, str(os.getpid()).encode("ascii"), mode=0o600)
     except OSError as exc:
         logging.getLogger("mailgw").warning(
             "pid file non scritto (%s)", type(exc).__name__

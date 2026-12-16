@@ -550,11 +550,40 @@ def test_security_headers_and_no_javascript(ui):
     assert (
         headers["X-Frame-Options"] == "DENY" and headers["Cache-Control"] == "no-store"
     )
-    assert (
-        "<script" not in text.lower()
-        and "http://" not in text
-        and "https://" not in text
+    assert "<script" not in text.lower() and "https://" not in text
+    assert "http://" not in text.replace("http://localhost/oauth/callback", "")
+
+
+def test_oauth_guidance_rendered_for_google_and_microsoft(ui):
+    ui.b.login()
+    text = ui.b.page()
+    assert "<script" not in text.lower() and "style=" not in text.lower()
+    sections = dict(
+        re.findall(r"<section><h2>([^<]+)</h2>(.*?)</section>", text, flags=re.S)
     )
+    google = sections["Gmail (Google)"]
+    microsoft = sections["Outlook / Hotmail (Microsoft)"]
+    assert "<p><small>" in google
+    assert (
+        "App desktop" in google and "Gmail API" in google and "In production" in google
+    )
+    assert "<p><small>" in microsoft
+    assert "conti personali" in microsoft and "client pubblico" in microsoft
+    assert "http://localhost/oauth/callback" in microsoft
+    assert (
+        "Mail.ReadWrite" in microsoft
+        and "offline_access" in microsoft
+        and "senza Mail.Send" in microsoft
+    )
+
+
+def test_stylesheet_supports_account_row_reflow(ui):
+    status, headers, css = ui.b.req("GET", "/style.css")
+    assert status == 200 and headers["Content-Type"].startswith("text/css")
+    row_rule = re.search(r"\.row\{[^}]*\}", css)
+    assert row_rule is not None and "flex-wrap:wrap" in row_rule.group(0)
+    assert ".row>div{flex:1 1 200px;min-width:0;overflow-wrap:anywhere}" in css
+    assert ".row>form{flex-shrink:0;max-width:100%}" in css
 
 
 def test_idle_timeout_and_quit(env, token_server):
@@ -1040,6 +1069,65 @@ def test_page_escapes_hostile_values(ui):
     ui.raw["accounts"] = {}
     text = ui.b.page()
     assert "<script" not in text
+
+
+def test_forms_expose_autocomplete_tokens_and_keep_provider_secrets_off(ui):
+    from html.parser import HTMLParser
+
+    class FormParser(HTMLParser):
+        def __init__(self):
+            super().__init__()
+            self.forms = []
+            self._current = None
+
+        def handle_starttag(self, tag, attrs):
+            attr_map = dict(attrs)
+            if tag == "form":
+                self._current = {"attrs": attr_map, "inputs": []}
+                self.forms.append(self._current)
+            elif tag == "input" and self._current is not None:
+                self._current["inputs"].append(attr_map)
+
+        def handle_endtag(self, tag):
+            if tag == "form":
+                self._current = None
+
+    ui.b.login()
+    configure_google(ui)
+    ui.b.post("/provider/save", {"provider": "microsoft", "client_id": "MS-APP-ID"})
+    parser = FormParser()
+    parser.feed(ui.b.page())
+
+    oauth_forms = [
+        f for f in parser.forms if f["attrs"].get("action") == "/account/oauth-start"
+    ]
+    assert len(oauth_forms) == 2
+    for form in oauth_forms:
+        assert form["attrs"].get("autocomplete") != "off"
+        address = next(i for i in form["inputs"] if i.get("name") == "address")
+        assert address.get("type") == "email"
+        assert address.get("autocomplete") == "email"
+        assert "required" not in address
+
+    pec_forms = [f for f in parser.forms if f["attrs"].get("action") == "/account/pec"]
+    assert len(pec_forms) == 1
+    pec = pec_forms[0]
+    assert pec["attrs"].get("autocomplete") != "off"
+    pec_address = next(i for i in pec["inputs"] if i.get("name") == "address")
+    assert pec_address.get("type") == "email"
+    assert pec_address.get("autocomplete") == "email"
+    pec_password = next(i for i in pec["inputs"] if i.get("name") == "password")
+    assert pec_password.get("type") == "password"
+    assert pec_password.get("autocomplete") == "current-password"
+
+    provider_forms = [
+        f for f in parser.forms if f["attrs"].get("action") == "/provider/save"
+    ]
+    assert len(provider_forms) == 2
+    for form in provider_forms:
+        assert form["attrs"].get("autocomplete") == "off"
+
+    assert "input[type=email]" in setup_ui.CSS
 
 
 def test_nothing_secret_reaches_log_stderr_or_env(ui, capsys, caplog):

@@ -149,10 +149,18 @@ class MailService:
         """Sostituisce account e strumenti con riferimenti nuovi (nessun lock: una richiesta in volo
         finisce con quelli vecchi). Lo stato delle caselle sparite si scorda."""
         enabled = parse_enabled_tools(enabled_tools)
+        old_accounts = self._accounts
         self._status = {n: v for n, v in self._status.items() if n in accounts}
         self._max_attachment = max_attachment_bytes
         self._accounts = accounts
         self._enabled = enabled
+        kept = {id(p) for p in accounts.values()}
+        seen: set[int] = set()
+        for provider in old_accounts.values():
+            pid = id(provider)
+            if pid not in kept and pid not in seen and hasattr(provider, "close"):
+                seen.add(pid)
+                provider.close()
 
     def has_account(self, account) -> bool:
         return isinstance(account, str) and account in self._accounts

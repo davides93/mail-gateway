@@ -27,13 +27,16 @@ PARAMS = {
     "SIGN_ID": "-",
 }
 
-pytestmark = pytest.mark.skipif(
-    not shutil.which("xcrun")
-    or subprocess.run(
-        ["xcrun", "-f", "swiftc"], capture_output=True, check=False
-    ).returncode,
-    reason="serve swiftc",
-)
+pytestmark = [
+    pytest.mark.macos,
+    pytest.mark.skipif(
+        not shutil.which("xcrun")
+        or subprocess.run(
+            ["xcrun", "-f", "swiftc"], capture_output=True, check=False
+        ).returncode,
+        reason="serve swiftc",
+    ),
+]
 
 
 @pytest.fixture(scope="module")

@@ -14,6 +14,9 @@ package = false
 testpaths = ["tests"]
 pythonpath = ["src", "tests"]
 addopts = "-p no:cacheprovider"
+markers = [
+    "macos: tests requiring macOS (LOCAL_PEERCRED, xattr quarantine, osacompile, or xcrun/swiftc)",
+]
 
 [tool.ruff]
 target-version = "py312"

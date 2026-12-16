@@ -1,12 +1,50 @@
 name: ci
+
 on:
   pull_request:
+    branches: [main]
   push:
-    branches: ["main"]
+    branches: [main]
+
 permissions:
   contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
-  checks:
+  changes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      macos: ${{ steps.filter.outputs.macos }}
+    steps:
+      - name: Checkout
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Detect macOS-relevant path changes
+        id: filter
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          if [ "$EVENT_NAME" != "pull_request" ]; then
+            echo "macos=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          changed=$(git -c core.quotePath=false diff --name-only HEAD^1 HEAD)
+          echo "Changed files:"
+          echo "$changed"
+          if printf '%s\n' "$changed" | grep -Eq '^(src/|app/|tests/|deploy/|pyproject\.toml$|uv\.lock$|\.github/workflows/ci\.yml$)'; then
+            echo "macos=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "macos=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  test-linux:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -16,10 +54,56 @@ jobs:
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
         with:
           version: "0.13.5"
-          enable-cache: false
+          enable-cache: true
+          cache-dependency-glob: "uv.lock"
       - name: Ruff lint
         run: uv run --locked --python 3.12 ruff check src tests tools deploy/launch.py
       - name: Ruff format
         run: uv run --locked --python 3.12 ruff format --check src tests tools deploy/launch.py
       - name: Mypy
         run: uv run --locked --python 3.12 mypy --python-version 3.12 src
+      - name: Test (Linux cross-platform)
+        run: uv run --locked --python 3.12 pytest -q -m "not macos"
+
+  test-macos:
+    needs: [changes]
+    if: github.event_name == 'push' || needs.changes.outputs.macos == 'true'
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
+        with:
+          version: "0.13.5"
+          enable-cache: true
+          cache-dependency-glob: "uv.lock"
+      - name: Test (macOS full suite)
+        run: uv run --locked --python 3.12 pytest -q
+
+  ci-gate:
+    needs: [changes, test-linux, test-macos]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check required job results
+        env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          LINUX_RESULT: ${{ needs.test-linux.result }}
+          MACOS_RESULT: ${{ needs.test-macos.result }}
+        run: |
+          echo "changes=$CHANGES_RESULT test-linux=$LINUX_RESULT test-macos=$MACOS_RESULT"
+          if [ "$CHANGES_RESULT" != "success" ]; then
+            echo "changes job did not succeed: $CHANGES_RESULT"
+            exit 1
+          fi
+          if [ "$LINUX_RESULT" != "success" ]; then
+            echo "test-linux job did not succeed: $LINUX_RESULT"
+            exit 1
+          fi
+          if [ "$MACOS_RESULT" != "success" ] && [ "$MACOS_RESULT" != "skipped" ]; then
+            echo "test-macos job did not succeed or skip cleanly: $MACOS_RESULT"
+            exit 1
+          fi

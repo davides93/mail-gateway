@@ -23,12 +23,196 @@ def test_scripts_pass_bash_syntax_check():
         subprocess.run(["/bin/bash", "-n", str(script)], check=True)
 
 
+def _prepare_installer(box: Path, script: str, *, manifest_uid: int = 0):
+    """Prepara install.sh o upgrade.sh in una cartella temporanea con comandi di sistema simulati."""
+    stubs = box / "bin"
+    stubs.mkdir(parents=True, exist_ok=True)
+    stat_body = (
+        'case "$2" in '
+        f'%u) case "$3" in *manifest.sh) echo {manifest_uid};; *) echo 0;; esac;; '
+        '*) case "$3" in *secrets) echo "_mailgw 700";; *) echo "root 644";; esac;; '
+        "esac"
+    )
+    scripts = {
+        "id": 'case "${1:-}" in -un) echo client;; *) echo 0;; esac',
+        "stat": stat_body,
+        "dscl": "exit 1",
+    }
+    for name, body in scripts.items():
+        (stubs / name).write_text(f"#!/bin/bash\n{body}\n")
+        (stubs / name).chmod(0o755)
+    text = (DEPLOY / script).read_text()
+    base = box / "base"
+    if script == "install.sh":
+        py_tar = box / "python.tar.gz"
+        py_tar.write_bytes(b"fake-python")
+        replacements = (
+            ("export PATH=", f"export PATH={stubs}:"),
+            ('BASE="/Library/Application Support/mailgw"', f'BASE="{base}"'),
+            ("RUN=/var/db/mailgw-run", f"RUN={box}/run"),
+            (
+                "PLIST=/Library/LaunchDaemons/it.mailgw.plist",
+                f"PLIST={box}/it.mailgw.plist",
+            ),
+            ('APP="$BASE/Configura Mail Gateway.app"', f'APP="{box}/Configura.app"'),
+            ("/var/root/mailgw-stage", f"{box}/stage"),
+            ("LOG=/var/log/mailgw.log", f"LOG={box}/log"),
+        )
+    else:
+        for d in ("app", "etc", "secrets", "python/bin"):
+            (base / d).mkdir(parents=True, exist_ok=True)
+        (base / "etc/config.json").write_text("{}")
+        (base / "python/bin/python3").symlink_to(sys.executable)
+        # Plist diverso da quello nel progetto: lo script si ferma subito dopo la verifica del manifest.
+        (box / "it.mailgw.plist").write_text("differente\n")
+        replacements = (
+            ("export PATH=", f"export PATH={stubs}:"),
+            ('BASE="/Library/Application Support/mailgw"', f'BASE="{base}"'),
+            (
+                "PLIST=/Library/LaunchDaemons/it.mailgw.plist",
+                f"PLIST={box}/it.mailgw.plist",
+            ),
+            ('APP="$BASE/Configura Mail Gateway.app"', f'APP="{box}/Configura.app"'),
+            ("/var/root/mailgw-stage", f"{box}/stage"),
+            ("/var/log/mailgw.log", f"{box}/log"),
+        )
+    for old, new in replacements:
+        assert old in text, old
+        text = text.replace(old, new)
+    target = box / script
+    target.write_text(text)
+    target.chmod(0o755)
+
+    def run(src: Path, digest: str):
+        if script == "install.sh":
+            args = [
+                "/bin/bash",
+                str(target),
+                "--esegui",
+                str(src),
+                digest,
+                str(box / "python.tar.gz"),
+                "0" * 64,
+                "501",
+            ]
+        else:
+            args = ["/bin/bash", str(target), "--esegui", str(src), digest]
+        return subprocess.run(
+            args, capture_output=True, text=True, timeout=30, check=False
+        )
+
+    return run
+
+
+def _copy_project(dst: Path) -> Path:
+    shutil.copytree(ROOT / "src/mailgw", dst / "src/mailgw")
+    shutil.copytree(DEPLOY, dst / "deploy")
+    return dst
+
+
+def test_manifest_digest_parity_and_no_duplicate_pipeline():
+    default_out = subprocess.run(
+        ["/bin/bash", str(DEPLOY / "manifest.sh")], capture_output=True, check=True
+    ).stdout
+    explicit_out = subprocess.run(
+        ["/bin/bash", str(DEPLOY / "manifest.sh"), str(ROOT)],
+        capture_output=True,
+        check=True,
+    ).stdout
+    assert default_out == explicit_out
+    listed = {line.split("  ", 1)[1] for line in default_out.decode().splitlines()}
+    assert {"deploy/setup-ui.sh", "deploy/setup-app.applescript"} <= listed
+    for script in ("install.sh", "upgrade.sh"):
+        text = (DEPLOY / script).read_text()
+        assert "printf '%s\\n' deploy/" not in text
+        assert "while read -r f; do shasum -a 256" not in text
+
+
+def test_manifest_rejects_whitespace_filenames(tmp_path):
+    proj = _copy_project(tmp_path / "proj")
+    (proj / "src/mailgw/nome con spazio.py").write_text("x = 1\n")
+    res = subprocess.run(
+        ["/bin/bash", str(DEPLOY / "manifest.sh"), str(proj)],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert res.returncode != 0
+    assert "nome di file non ammesso" in res.stderr
+
+
 @pytest.mark.parametrize("script", ["install.sh", "upgrade.sh"])
-def test_installers_hash_exactly_what_the_manifest_lists(script):
-    listed = re.compile(r"printf '%s\\n' (deploy/[^\n]*?)(?:\n|  )")
-    expected = listed.search((DEPLOY / "manifest.sh").read_text()).group(1).split()
-    assert {"deploy/setup-ui.sh", "deploy/setup-app.applescript"} <= set(expected)
-    assert listed.search((DEPLOY / script).read_text()).group(1).split() == expected
+def test_installers_invoke_sibling_manifest_and_verify_digest(box, script):
+    src = _copy_project(box / "src")
+    poison_marker = box / "poisoned"
+    (src / "deploy/manifest.sh").write_text(
+        f"#!/bin/bash\ntouch '{poison_marker}'\nexit 99\n"
+    )
+    (src / "deploy/manifest.sh").chmod(0o755)
+
+    shutil.copy2(DEPLOY / "manifest.sh", box / "manifest.sh")
+    (box / "manifest.sh").chmod(0o755)
+    run = _prepare_installer(box, script)
+
+    manifest = subprocess.run(
+        ["/bin/bash", str(DEPLOY / "manifest.sh"), str(src)],
+        capture_output=True,
+        check=True,
+    ).stdout
+    digest = hashlib.sha256(manifest).hexdigest()
+
+    # Digest corretto: supera il controllo del manifest senza mai eseguire src/deploy/manifest.sh.
+    ok = run(src, digest)
+    assert "il codice non coincide con quello revisionato" not in ok.stderr
+    assert "manifest.sh" not in ok.stderr
+    assert not poison_marker.exists()
+
+    # Digest errato: rifiutato.
+    bad = run(src, "0" * 64)
+    assert bad.returncode != 0
+    assert "il codice non coincide con quello revisionato" in bad.stderr
+    assert not poison_marker.exists()
+
+    # Verifica esplicita che lo script invochi il fratello $HERE/manifest.sh passandogli $STAGE.
+    spy_arg = box / "spy_arg"
+    (box / "manifest.sh").write_text(
+        f"#!/bin/bash\nprintf '%s' \"$1\" > '{spy_arg}'\necho spy\n"
+    )
+    (box / "manifest.sh").chmod(0o755)
+    spy_digest = hashlib.sha256(b"spy\n").hexdigest()
+    spy_res = run(src, spy_digest)
+    assert "il codice non coincide con quello revisionato" not in spy_res.stderr
+    assert spy_arg.read_text().startswith(f"{box}/stage.")
+    assert not poison_marker.exists()
+
+
+@pytest.mark.parametrize("script", ["install.sh", "upgrade.sh"])
+@pytest.mark.parametrize("mode", ["missing", "symlink", "non_root"])
+def test_installers_reject_unverified_sibling_manifest(box, script, mode):
+    manifest_uid = 501 if mode == "non_root" else 0
+    run = _prepare_installer(box, script, manifest_uid=manifest_uid)
+    if mode == "symlink":
+        (box / "manifest.sh").symlink_to(DEPLOY / "manifest.sh")
+    elif mode == "non_root":
+        shutil.copy2(DEPLOY / "manifest.sh", box / "manifest.sh")
+        (box / "manifest.sh").chmod(0o755)
+    res = run(ROOT, "0" * 64)
+    assert res.returncode != 0
+    assert "manifest.sh" in res.stderr
+
+
+@pytest.mark.parametrize("script", ["install.sh", "upgrade.sh"])
+def test_installers_reject_whitespace_filenames_via_sibling_manifest(box, script):
+    src = _copy_project(box / "src")
+    (src / "src/mailgw/nome con spazio.py").write_text("x = 1\n")
+    shutil.copy2(DEPLOY / "manifest.sh", box / "manifest.sh")
+    (box / "manifest.sh").chmod(0o755)
+    run = _prepare_installer(box, script)
+    res = run(src, "0" * 64)
+    assert res.returncode != 0
+    assert "nome di file non ammesso" in res.stderr
+    assert "il codice non coincide con quello revisionato" not in res.stderr
 
 
 @pytest.mark.skipif(os.geteuid() == 0, reason="il percorso di prova rifiuta root")
@@ -161,10 +345,7 @@ def _fake_v2(box: Path, healthy: bool):
             "PLIST=/Library/LaunchDaemons/it.mailgw.plist",
             f"PLIST={box}/it.mailgw.plist",
         ),
-        (
-            'APP="/Applications/Configura Mail Gateway.app"',
-            f'APP="{box}/Configura.app"',
-        ),
+        ('APP="$BASE/Configura Mail Gateway.app"', f'APP="{box}/Configura.app"'),
         ("/var/root/mailgw-stage", f"{box}/stage"),
         ("/var/log/mailgw.log", f"{box}/log"),
         (
@@ -175,6 +356,8 @@ def _fake_v2(box: Path, healthy: bool):
         assert old in text, old
         text = text.replace(old, new)
     (box / "upgrade.sh").write_text(text)
+    shutil.copy2(DEPLOY / "manifest.sh", box / "manifest.sh")
+    (box / "manifest.sh").chmod(0o755)
     manifest = subprocess.run(
         ["/bin/bash", str(DEPLOY / "manifest.sh")], capture_output=True, check=True
     ).stdout
@@ -200,6 +383,7 @@ def box():
         yield Path(d)
 
 
+@pytest.mark.macos
 @pytest.mark.skipif(os.geteuid() == 0, reason="simulazione senza privilegi")
 def test_upgrade_dry_run_reuses_google_app_and_is_repeatable(box):
     base, _cfg, run = _fake_v2(box, healthy=True)
@@ -225,6 +409,7 @@ def test_upgrade_dry_run_reuses_google_app_and_is_repeatable(box):
     ).is_dir() and "FINTO" not in result.stdout + result.stderr
 
 
+@pytest.mark.macos
 @pytest.mark.skipif(os.geteuid() == 0, reason="simulazione senza privilegi")
 def test_upgrade_dry_run_restores_previous_install_if_service_fails(box):
     base, cfg, run = _fake_v2(box, healthy=False)
@@ -263,3 +448,17 @@ def test_register_key_wrapper_finds_the_installed_module(tmp_path):
     )
     for installer in ("install.sh", "upgrade.sh"):
         assert "/register-key.sh" in (DEPLOY / installer).read_text()
+
+
+@pytest.mark.parametrize("script", ["install.sh", "upgrade.sh"])
+def test_installers_place_setup_app_inside_root_owned_base(script):
+    text = (DEPLOY / script).read_text()
+    assert 'APP="$BASE/Configura Mail Gateway.app"' in text
+    assert not re.search(r'^\s*APP="/Applications/', text, re.MULTILINE)
+    assert not re.search(
+        r"(?:osacompile|cp|mv|install)\b[^\n]*/Applications/[^\n]*\.app", text
+    )
+    assert 'osacompile -o "$STAGE/setup.app"' in text
+    assert 'chown -R root:wheel "$STAGE/setup.app"' in text
+    assert 'chmod -R go-w "$STAGE/setup.app"' in text
+    assert 'mv "$STAGE/setup.app" "$APP"' in text
