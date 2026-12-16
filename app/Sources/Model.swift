@@ -21,10 +21,21 @@ func toolName(_ id: String) -> String {
 
 private func quoted(_ text: String) -> String { "'" + text.replacingOccurrences(of: "'", with: "'\\''") + "'" }
 
+enum AppTab: Hashable {
+    case requests, tools, accounts, history, key
+}
+
+enum ConnectionProblem: Equatable {
+    case unregisteredKey
+    case serviceUnavailable
+}
+
 @MainActor
 @Observable
 final class Model {
     var status = "Avvio…"
+    var activeTab: AppTab = .requests
+    var connectionProblem: ConnectionProblem?
     var state: ServiceState?
     var selected: String?
     var message = ""            // esito dell'ultima azione
@@ -89,7 +100,20 @@ final class Model {
             case .failure(let error):
                 version = nil
                 if state != nil { state = nil }
-                let nextStatus = "Servizio: \(error.localizedDescription)"
+                let nextProblem: ConnectionProblem?
+                let nextStatus: String
+                switch (error as? ServiceError)?.errorCode {
+                case "APPROVAL_UNAVAILABLE":
+                    nextProblem = .unregisteredKey
+                    nextStatus = "Chiave dell'app non ancora registrata nel servizio."
+                case "SERVICE_UNAVAILABLE":
+                    nextProblem = .serviceUnavailable
+                    nextStatus = "Servizio _mailgw non raggiungibile."
+                default:
+                    nextProblem = nil
+                    nextStatus = "Servizio: \(error.localizedDescription)"
+                }
+                if connectionProblem != nextProblem { connectionProblem = nextProblem }
                 if status != nextStatus { status = nextStatus }
                 try? await Task.sleep(nanoseconds: 3_000_000_000)
             }
@@ -97,6 +121,7 @@ final class Model {
     }
 
     private func apply(_ fresh: ServiceState) {
+        if connectionProblem != nil { connectionProblem = nil }
         let previousNonces = Set(state?.pending.map(\.nonce) ?? [])
         let arrived = fresh.pending.contains { !previousNonces.contains($0.nonce) }
         state = fresh
@@ -214,6 +239,13 @@ final class Model {
                 message = "Cronologia non leggibile: \(error.localizedDescription)"
             }
         }
+    }
+
+    func copyRegisterCommand() {
+        guard !registerCommand.isEmpty else { return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(registerCommand, forType: .string)
+        message = "Comando copiato negli appunti. Incollalo in Terminale per registrare la chiave."
     }
 
     func testKey() {

@@ -6,8 +6,15 @@ struct Server: Sendable {
     let uid: uid_t
 }
 
-struct ServiceError: LocalizedError {
+struct ServiceError: LocalizedError, Sendable {
     let code: String
+    let errorCode: String?
+
+    init(code: String, errorCode: String? = nil) {
+        self.code = code
+        self.errorCode = errorCode
+    }
+
     var errorDescription: String? { code }
 }
 
@@ -35,7 +42,9 @@ func call(_ server: Server, _ request: [String: Any], seconds: Int = 15) throws 
     let connected = withUnsafePointer(to: &address) {
         $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) }
     }
-    guard connected == 0 else { throw ServiceError(code: "servizio non raggiungibile") }
+    guard connected == 0 else {
+        throw ServiceError(code: "servizio non raggiungibile", errorCode: "SERVICE_UNAVAILABLE")
+    }
 
     var uid = uid_t.max, gid = gid_t.max
     guard getpeereid(fd, &uid, &gid) == 0, uid == server.uid else {
@@ -66,7 +75,8 @@ func call(_ server: Server, _ request: [String: Any], seconds: Int = 15) throws 
     guard reply["ok"] as? Bool == true else {
         let error = reply["error"] as? [String: Any]
         let code = error?["code"] as? String ?? "?"
-        throw ServiceError(code: (error?["message"] as? String).map { "\(code): \(visible($0))" } ?? code)
+        let description = (error?["message"] as? String).map { "\(code): \(visible($0))" } ?? code
+        throw ServiceError(code: description, errorCode: code)
     }
     return reply["result"] as? [String: Any] ?? [:]
 }
