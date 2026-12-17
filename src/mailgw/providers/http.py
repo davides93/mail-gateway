@@ -2,10 +2,14 @@
 
 Usa http.client: non segue redirect e ignora le variabili d'ambiente dei proxy.
 """
+import collections
+import contextlib
 import http.client
 import json
 import re
 import ssl
+import threading
+import time
 from typing import Callable
 from urllib.parse import urlencode, urlsplit
 
@@ -13,6 +17,18 @@ from ..errors import ConfigError, GatewayError
 
 MAX_RESPONSE_BYTES = 40 * 1024 * 1024
 _STATUS = {401: "AUTH_REQUIRED", 404: "NOT_FOUND", 429: "RATE_LIMITED"}
+
+_SSL_CONTEXT_LOCK = threading.Lock()
+_SSL_CONTEXT: ssl.SSLContext | None = None
+
+
+def _default_ssl_context() -> ssl.SSLContext:
+    global _SSL_CONTEXT
+    if _SSL_CONTEXT is None:
+        with _SSL_CONTEXT_LOCK:
+            if _SSL_CONTEXT is None:
+                _SSL_CONTEXT = ssl.create_default_context()
+    return _SSL_CONTEXT
 
 
 def check_endpoint(url: str, allowed_hosts: frozenset, allow_loopback_http: bool):
@@ -30,10 +46,13 @@ def check_endpoint(url: str, allowed_hosts: frozenset, allow_loopback_http: bool
     return parts, port
 
 
-def open_connection(scheme: str, host: str, port: int, timeout: float = 30):
+def open_connection(scheme: str, host: str, port: int, timeout: float = 30,
+                    context: ssl.SSLContext | None = None):
     if scheme == "https":
-        return http.client.HTTPSConnection(host, port, timeout=timeout,
-                                           context=ssl.create_default_context())
+        return http.client.HTTPSConnection(
+            host, port, timeout=timeout,
+            context=_default_ssl_context() if context is None else context,
+        )
     return http.client.HTTPConnection(host, port, timeout=timeout)
 
 
@@ -45,13 +64,71 @@ def _lost(method: str) -> str:
 class HttpTransport:
     def __init__(self, base_url: str, allowed_hosts: frozenset, routes: tuple,
                  token: Callable[[], str], allow_loopback_http: bool = False,
-                 refresh: Callable[[str], str] | None = None):
+                 refresh: Callable[[str], str] | None = None,
+                 max_connections: int = 4, idle_ttl: float = 30.0,
+                 timeout: float = 30.0,
+                 clock: Callable[[], float] = time.monotonic):
         url, port = check_endpoint(base_url, allowed_hosts, allow_loopback_http)
         if url.path not in ("", "/") or url.query:
             raise ConfigError("base_url deve contenere solo schema, host e porta")
         self._scheme, self._host, self._port = url.scheme, url.hostname, port
         self._routes = tuple((method, re.compile(path)) for method, path in routes)
         self._token, self._refresh = token, refresh
+        self._max_connections = max_connections
+        self._idle_ttl = idle_ttl
+        self._timeout = timeout
+        self._clock = clock
+        self._pool: collections.deque[tuple[http.client.HTTPConnection, float]] = collections.deque()
+        self._pool_lock = threading.Lock()
+        self._closed = False
+
+    @staticmethod
+    def _close_conn(conn: http.client.HTTPConnection) -> None:
+        with contextlib.suppress(Exception):
+            conn.close()
+
+    def _acquire(self) -> tuple[http.client.HTTPConnection, bool]:
+        expired: list[http.client.HTTPConnection] = []
+        conn: http.client.HTTPConnection | None = None
+        now = self._clock()
+        with self._pool_lock:
+            while self._pool and now - self._pool[0][1] >= self._idle_ttl:
+                expired.append(self._pool.popleft()[0])
+            while self._pool:
+                candidate, last_used = self._pool.pop()
+                if now - last_used >= self._idle_ttl or candidate.sock is None:
+                    expired.append(candidate)
+                else:
+                    conn = candidate
+                    break
+        for old in expired:
+            self._close_conn(old)
+        if conn is not None:
+            return conn, True
+        return open_connection(self._scheme, self._host, self._port, timeout=self._timeout), False
+
+    def _release(self, conn: http.client.HTTPConnection) -> None:
+        discard: list[http.client.HTTPConnection] = []
+        now = self._clock()
+        with self._pool_lock:
+            if self._closed or self._max_connections <= 0:
+                discard.append(conn)
+            else:
+                while self._pool and now - self._pool[0][1] >= self._idle_ttl:
+                    discard.append(self._pool.popleft()[0])
+                if len(self._pool) >= self._max_connections:
+                    discard.append(self._pool.popleft()[0])
+                self._pool.append((conn, now))
+        for old in discard:
+            self._close_conn(old)
+
+    def close(self) -> None:
+        with self._pool_lock:
+            self._closed = True
+            idle = list(self._pool)
+            self._pool.clear()
+        for conn, _ in idle:
+            self._close_conn(conn)
 
     def request(self, method: str, path: str, params: dict | None = None,
                 payload: dict | None = None) -> bytes:
@@ -77,16 +154,42 @@ class HttpTransport:
         return data
 
     def _send(self, method, target, body, headers, token) -> tuple[int, bytes]:
-        conn = open_connection(self._scheme, self._host, self._port)
-        headers = {**headers, "Authorization": f"Bearer {token}"}
-        try:
-            conn.request(method, target, body=body, headers=headers)
-            response = conn.getresponse()
-            return response.status, response.read(MAX_RESPONSE_BYTES + 1)
-        except (OSError, http.client.HTTPException):
-            raise GatewayError(_lost(method)) from None
-        finally:
-            conn.close()
+        req_headers = {**headers, "Authorization": f"Bearer {token}"}
+        if method == "GET":
+            conn, reused = self._acquire()
+        else:
+            conn, reused = open_connection(
+                self._scheme, self._host, self._port, timeout=self._timeout
+            ), False
+        while True:
+            reusable = False
+            retry = False
+            try:
+                conn.request(method, target, body=body, headers=req_headers)
+                response = conn.getresponse()
+                data = response.read(MAX_RESPONSE_BYTES + 1)
+                reusable = (
+                    conn.sock is not None
+                    and not response.will_close
+                    and response.isclosed()
+                    and len(data) <= MAX_RESPONSE_BYTES
+                )
+                return response.status, data
+            except (OSError, http.client.HTTPException):
+                if reused and method == "GET":
+                    retry = True
+                else:
+                    raise GatewayError(_lost(method)) from None
+            finally:
+                if reusable:
+                    self._release(conn)
+                else:
+                    self._close_conn(conn)
+            if retry:
+                conn = open_connection(
+                    self._scheme, self._host, self._port, timeout=self._timeout
+                )
+                reused = False
 
     def json(self, method: str, path: str, **kwargs) -> dict:
         return json.loads(self.request(method, path, **kwargs))
