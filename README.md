@@ -66,8 +66,9 @@ Permessi minimi da concedere al consenso (da ricontrollare sulla documentazione 
 - `size_bytes` e `has_attachments` possono essere `null` nella ricerca (il provider non li dà,
   oppure messaggio PEC oltre 256 KiB, che non viene scaricato per l'anteprima).
 - Outlook: `reply_to_message_id` crea una bozza di risposta nel thread tramite singola chiamata
-  Graph `POST /v1.0/me/messages/{id}/createReply` con `message` (`Text`, senza `comment` né `PATCH`),
-  sostituendo corpo e destinatari senza citare il messaggio originale.
+  Graph `POST /v1.0/me/messages/{id}/createReply` (o `/createReplyAll` con `reply_all: true`)
+  senza `PATCH`, usando `message.body` (`Text`) quando `quote_original: false` oppure `comment`
+  senza `message.body` quando `quote_original: true` per mantenere la citazione del messaggio originale.
 - Allegati con estensione eseguibile salvati con suffisso `.bloccato`; tutti in quarantena macOS.
 - PEC: in ricerca mittente e oggetto sono quelli della busta; in lettura il contenuto interno
   è usato solo con `X-Trasporto: posta-certificata` e porta anche `envelope_from`.
