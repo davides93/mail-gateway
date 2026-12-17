@@ -232,7 +232,8 @@ class MailService:
                 "next_offset": end if more else None, "body_source": msg.body_source,
                 "untrusted_content": untrusted_content(
                     subject=msg.subject, **{"from": msg.sender}, to=msg.to, cc=msg.cc,
-                    date_header=msg.date, body_text=msg.body[offset:end], **envelope)}
+                    reply_to=msg.reply_to, date_header=msg.date,
+                    body_text=msg.body[offset:end], links=msg.links, **envelope)}
 
     def _list_attachments(self, account, provider, params):
         _, msg = self._load(account, provider, params["message_id"])
