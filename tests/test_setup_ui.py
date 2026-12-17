@@ -408,6 +408,77 @@ def test_stylesheet_supports_account_row_reflow(ui):
     assert ".row>form{flex-shrink:0;max-width:100%}" in css
 
 
+def _contrast_ratio(hex_a: str, hex_b: str) -> float:
+    def lum(h: str) -> float:
+        h = h.lstrip("#")
+        if len(h) == 3:
+            h = "".join(c * 2 for c in h)
+        r, g, b = (int(h[i:i + 2], 16) / 255.0 for i in (0, 2, 4))
+        lin = [c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4 for c in (r, g, b)]
+        return 0.2126 * lin[0] + 0.7152 * lin[1] + 0.0722 * lin[2]
+
+    la, lb = lum(hex_a), lum(hex_b)
+    return (max(la, lb) + 0.05) / (min(la, lb) + 0.05)
+
+
+def test_stylesheet_wcag_contrast(ui):
+    status, headers, css = ui.b.req("GET", "/style.css")
+    assert status == 200 and headers["Content-Type"].startswith("text/css")
+
+    def rule_body(selector: str) -> str:
+        match = re.search(r"(?:^|\n|\}\s*)" + re.escape(selector) + r"\{([^}]*)\}", css)
+        assert match is not None, f"missing CSS rule for {selector}"
+        return match.group(1)
+
+    def prop_hex(body: str, prop: str) -> str:
+        match = re.search(r"(?:^|;)\s*" + re.escape(prop) + r":[^;]*(#[0-9a-fA-F]{3,6})", body)
+        assert match is not None, f"missing hex color for {prop} in {body!r}"
+        return match.group(1)
+
+    # Primary button and PEC reconnect summary: >= 4.5:1 (WCAG 2.2 SC 1.4.3)
+    btn_body = rule_body("button")
+    btn_bg, btn_fg = prop_hex(btn_body, "background"), prop_hex(btn_body, "color")
+    assert _contrast_ratio(btn_fg, btn_bg) >= 4.5
+
+    pec_body = rule_body(".reconnect-pec summary")
+    pec_bg, pec_fg = prop_hex(pec_body, "background"), prop_hex(pec_body, "color")
+    assert _contrast_ratio(pec_fg, pec_bg) >= 4.5
+
+    # Hover states: >= 4.5:1 (Technique G18) and ordered before secondary/open overrides
+    hover_sel = "button:hover,.reconnect-pec summary:hover"
+    hover_bg = prop_hex(rule_body(hover_sel), "background")
+    assert _contrast_ratio("#fff", hover_bg) >= 4.5
+    assert css.index(hover_sel) < css.index("button.secondary{")
+    assert css.index(hover_sel) < css.index(".reconnect-pec[open] summary{")
+
+    # Danger button and hover state: >= 4.5:1
+    danger_body = rule_body("button.danger")
+    danger_bg, danger_fg = prop_hex(danger_body, "background"), prop_hex(danger_body, "color")
+    assert _contrast_ratio(danger_fg, danger_bg) >= 4.5
+    danger_hover_bg = prop_hex(rule_body("button.danger:hover"), "background")
+    assert _contrast_ratio(danger_fg, danger_hover_bg) >= 4.5
+
+    # Success status text (.ok) on white card background: >= 4.5:1
+    ok_fg = prop_hex(rule_body(".ok"), "color")
+    assert _contrast_ratio(ok_fg, "#fff") >= 4.5
+
+    # Status card top borders match darkened ok/danger accents
+    assert prop_hex(rule_body(".status-card.ok"), "border-top") == ok_fg
+    assert prop_hex(rule_body(".status-card.err"), "border-top") == danger_bg
+
+    # Form control borders on white (#fff) and open PEC panel (#f5f5f7): >= 3.0:1 (SC 1.4.11)
+    input_sel = "input[type=text],input[type=email],input[type=password],select"
+    input_border = prop_hex(rule_body(input_sel), "border")
+    assert _contrast_ratio(input_border, "#fff") >= 3.0
+    assert _contrast_ratio(input_border, "#f5f5f7") >= 3.0
+
+    # Keyboard focus-visible outline (Technique G195): >= 3.0:1 on #fff and #f5f5f7
+    focus_sel = "button:focus-visible,input:focus-visible,select:focus-visible,summary:focus-visible"
+    focus_outline = prop_hex(rule_body(focus_sel), "outline")
+    assert _contrast_ratio(focus_outline, "#fff") >= 3.0
+    assert _contrast_ratio(focus_outline, "#f5f5f7") >= 3.0
+
+
 def test_idle_timeout_and_quit(env, token_server):
     root, cfg, _ = env
     now = [0.0]

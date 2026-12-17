@@ -69,10 +69,13 @@ p.sub{color:#6e6e73;font-size:13px;margin:0}
 section{background:#fff;border-radius:12px;padding:18px 20px;margin:0 0 16px;box-shadow:0 1px 3px #0001;border:1px solid #0000000a}
 label{display:block;font-size:13px;color:#6e6e73;margin:10px 0 3px}
 input[type=text],input[type=email],input[type=password],select{width:100%;padding:8px 10px;font:inherit;
-border:1px solid #d2d2d7;border-radius:8px;background:#fff;color:#1d1d1f}
-button{font:inherit;font-size:13px;font-weight:500;padding:7px 14px;border:0;border-radius:8px;background:#007aff;color:#fff;cursor:pointer;margin-top:12px}
-button.secondary{background:#e5e5ea;color:#1d1d1f} button.danger{background:#ff3b30;color:#fff}
-.ok{color:#248a3d;font-weight:500}.warn{color:#b25000;font-weight:500}.err{color:#a80015;font-weight:500}
+border:1px solid #6e6e73;border-radius:8px;background:#fff;color:#1d1d1f}
+button{font:inherit;font-size:13px;font-weight:500;padding:7px 14px;border:0;border-radius:8px;background:#006ee6;color:#fff;cursor:pointer;margin-top:12px}
+button:hover,.reconnect-pec summary:hover{background:#005bb5}
+button.secondary{background:#e5e5ea;color:#1d1d1f} button.danger{background:#d70015;color:#fff}
+button.danger:hover{background:#b80015}
+button:focus-visible,input:focus-visible,select:focus-visible,summary:focus-visible{outline:2px solid #006ee6;outline-offset:2px}
+.ok{color:#1d7533;font-weight:500}.warn{color:#b25000;font-weight:500}.err{color:#a80015;font-weight:500}
 .flash{padding:12px 16px;border-radius:10px;margin:0 0 12px;background:#eef5ff;border:1px solid #cde0ff;color:#004085;font-size:13.5px;font-weight:500}
 .flash.err{background:#fff0f1;border-color:#ffd2d5;color:#a80015}
 .row{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;
@@ -83,7 +86,7 @@ padding:12px 0;border-top:1px solid #e5e5ea} .row:first-of-type{border-top:0} sm
 .row-actions button{margin-top:0}
 .inline-check{display:inline-flex;align-items:center;gap:5px;margin:0;font-size:13px;color:#6e6e73;cursor:pointer}
 .reconnect-pec{display:inline-block}
-.reconnect-pec summary{list-style:none;display:inline-block;padding:7px 14px;border-radius:8px;background:#007aff;color:#fff;font-size:13px;font-weight:500;cursor:pointer}
+.reconnect-pec summary{list-style:none;display:inline-block;padding:7px 14px;border-radius:8px;background:#006ee6;color:#fff;font-size:13px;font-weight:500;cursor:pointer}
 .reconnect-pec summary::-webkit-details-marker{display:none}
 .reconnect-pec[open]{width:100%;margin-top:8px;padding:10px 12px;background:#f5f5f7;border:1px solid #e5e5ea;border-radius:8px}
 .reconnect-pec[open] summary{margin-bottom:8px;background:#e5e5ea;color:#1d1d1f}
@@ -92,8 +95,8 @@ padding:12px 0;border-top:1px solid #e5e5ea} .row:first-of-type{border-top:0} sm
 .tools label{display:flex;gap:8px;align-items:center;color:inherit;font-size:14px;margin:6px 0}
 .status-main{max-width:560px;margin:48px auto;padding:0 16px}
 .status-card{background:#fff;border-radius:12px;padding:24px;box-shadow:0 1px 3px #0001;border:1px solid #e5e5ea}
-.status-card.ok{border-top:4px solid #248a3d}
-.status-card.err{border-top:4px solid #ff3b30}
+.status-card.ok{border-top:4px solid #1d7533}
+.status-card.err{border-top:4px solid #d70015}
 .status-card h1{font-size:20px;margin:0 0 10px}
 .status-card p{margin:0 0 10px}
 .status-card .hint{color:#6e6e73;font-size:13px;margin:14px 0 0}
