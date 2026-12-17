@@ -2,8 +2,15 @@
 import base64
 import hashlib
 import secrets
+import time
 
 from . import mime, validate
+from .cache import (
+    DEFAULT_CACHE_MAX_BYTES,
+    DEFAULT_CACHE_TTL_SECONDS,
+    MessageCache,
+    MessageMeta,
+)
 from .errors import GatewayError
 from .handles import Handles
 from .limits import Window
@@ -57,13 +64,20 @@ def check_keys(schema: tuple, params) -> None:
 class MailService:
     def __init__(self, accounts: dict, max_attachment_bytes: int = DEFAULT_MAX_ATTACHMENT_BYTES,
                  requests: Window | None = None, drafts: Window | None = None,
-                 enabled_tools=None):
+                 enabled_tools=None, cache_max_bytes: int = DEFAULT_CACHE_MAX_BYTES,
+                 cache_ttl_seconds: float = DEFAULT_CACHE_TTL_SECONDS,
+                 clock=time.monotonic):
         self._accounts = accounts
         self._enabled = parse_enabled_tools(enabled_tools)
         self._max_attachment = max_attachment_bytes
         self._requests = requests or Window(60, 60)
         self._drafts = drafts or Window(10, 3600)
         self._handles = Handles()
+        self._cache = MessageCache(
+            max_bytes=cache_max_bytes,
+            ttl_seconds=cache_ttl_seconds,
+            clock=clock,
+        )
         self._status: dict[str, str] = {}
 
     def set_enabled_tools(self, value) -> None:
@@ -124,6 +138,9 @@ class MailService:
         self._max_attachment = max_attachment_bytes
         self._accounts = accounts
         self._enabled = enabled
+        changed = {name for name, old in old_accounts.items() if accounts.get(name) is not old}
+        if changed:
+            self._cache.invalidate_accounts(changed)
         kept = {id(p) for p in accounts.values()}
         seen: set[int] = set()
         for provider in old_accounts.values():
@@ -211,10 +228,16 @@ class MailService:
 
     def _load(self, account, provider, message_id):
         native_id = self._resolve_message(account, message_id)
-        fetched = provider.fetch(native_id)
-        if len(fetched.raw) > MAX_MESSAGE_BYTES:
-            raise GatewayError("LIMIT_EXCEEDED")
-        return fetched, mime.parse(fetched.raw, pec=provider.kind == "pec")
+
+        def fetch_and_parse():
+            fetched = provider.fetch(native_id)
+            if len(fetched.raw) > MAX_MESSAGE_BYTES:
+                raise GatewayError("LIMIT_EXCEEDED")
+            meta = MessageMeta(received_at=fetched.received_at, thread_id=fetched.thread_id)
+            parsed = mime.parse(fetched.raw, pec=provider.kind == "pec")
+            return meta, parsed
+
+        return self._cache.get_or_load((account, native_id), fetch_and_parse)
 
     @staticmethod
     def _page_of(params):
