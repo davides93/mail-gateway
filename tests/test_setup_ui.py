@@ -1278,3 +1278,116 @@ def test_appapi_callback_truthful_status_codes_and_stylesheet(env, token_server)
     assert "Casella collegata: torna all&#x27;app." in body
     assert (root / "secrets" / "g_ok-refresh").read_text() == REFRESH
 
+
+# ------------------------------------------------------------------ durata sessione (WCAG 2.2.1)
+def test_session_timeout_selector_updates_limit_subtitle_and_expiry(ui):
+    ui.b.login()
+    initial = ui.b.page()
+    assert "dopo 5 minuti di inattività." in initial
+    assert "<label for='idle-seconds'>Durata sessione</label>" in initial
+    assert "<select id='idle-seconds' name='idle_seconds'>" in initial
+    assert "<option value='300' selected>5 minuti (predefinito)</option>" in initial
+    assert "Puoi estendere il limite fino a 60 minuti prima di compilare i moduli." in initial
+    assert setup_ui.FLOW_SECONDS == 300
+
+    # La card è subito sotto l'intestazione e sopra gli eventuali banner flash / caselle
+    header_end = initial.index("</header>")
+    timeout_pos = initial.index("class='session-timeout'")
+    accounts_pos = initial.index("Primo avvio: collega la tua prima casella")
+    assert header_end < timeout_pos < accounts_pos
+
+    for seconds in setup_ui.ALLOWED_IDLE_SECONDS:
+        minutes = seconds // 60
+        status, headers, body = ui.b.post("/session/timeout", {"idle_seconds": str(seconds)})
+        assert status == 200 and "Set-Cookie" not in headers
+        assert ui.app.idle_seconds == seconds
+        assert f"dopo {minutes} minuti di inattività." in body
+        assert f"Durata sessione impostata a {minutes} minuti." in body
+        assert f"<option value='{seconds}' selected>" in body
+        assert body.index("class='session-timeout'") < body.index("class='flash ")
+
+
+@pytest.mark.parametrize("bad", ["", "0", "-300", "60", "600", "7200", "abc", " 900 ", "+900", "300.0"])
+def test_session_timeout_rejects_invalid_values_and_keeps_current_limit(ui, bad):
+    ui.b.login()
+    status, _, _ = ui.b.post("/session/timeout", {"idle_seconds": "900"})
+    assert status == 200 and ui.app.idle_seconds == 900
+
+    status, _, body = ui.b.post("/session/timeout", {"idle_seconds": bad})
+    assert status == 200
+    assert ui.app.idle_seconds == 900
+    assert "Durata sessione non valida." in body
+    assert "class='flash err'" in body
+    assert "dopo 15 minuti di inattività." in body
+
+
+def test_session_timeout_requires_csrf_origin_and_host(ui):
+    # Prima del login il POST è rifiutato
+    assert ui.b.post("/session/timeout", {"idle_seconds": "1800"})[0] == 403
+    assert ui.app.idle_seconds == setup_ui.IDLE_SECONDS
+
+    ui.b.login()
+    assert ui.b.post("/session/timeout", {"idle_seconds": "1800"}, csrf=False)[0] == 403
+    assert ui.b.post("/session/timeout", {"idle_seconds": "1800"}, csrf="sbagliato")[0] == 403
+    assert ui.b.post("/session/timeout", {"idle_seconds": "1800"}, origin="http://evil.test")[0] == 403
+    assert ui.b.post("/session/timeout", {"idle_seconds": "1800"}, origin=None)[0] == 403
+    assert ui.b.post("/session/timeout", {"idle_seconds": "1800"}, host="evil.test")[0] == 421
+    assert ui.app.idle_seconds == setup_ui.IDLE_SECONDS
+
+
+def test_session_timeout_extends_app_expiry_window(env):
+    _, cfg, _ = env
+    now = [0.0]
+    app = setup_ui.SetupApp(str(cfg), root_check=lambda p: None, clock=lambda: now[0])
+    app.set_idle_seconds({"idle_seconds": "1800"})
+    assert app.idle_seconds == 1800
+    now[0] = 301.0
+    assert not app.expired()
+    now[0] = 1800.0
+    assert not app.expired()
+    now[0] = 1801.0
+    assert app.expired()
+
+
+def test_main_idle_seconds_cli_flag_valid_and_invalid(env, monkeypatch):
+    _, cfg, _ = env
+    monkeypatch.setattr(config, "require_root_owned", lambda p: None)
+
+    # Valore non ammesso rifiutato da argparse con exit code 2
+    for bad in ("0", "120", "7200", "abc"):
+        with pytest.raises(SystemExit) as excinfo:
+            setup_ui.main(["--config", str(cfg), "--idle-seconds", bad])
+        assert excinfo.value.code == 2
+
+    # Valore valido applicato a SetupApp e mostrato nel sottotitolo
+    urls = []
+    monkeypatch.setattr(setup_ui, "announce", urls.append)
+    thread = threading.Thread(
+        target=setup_ui.main,
+        args=(["--config", str(cfg), "--idle-seconds", "1800"],),
+    )
+    thread.start()
+    for _ in range(50):
+        if urls:
+            break
+        threading.Event().wait(0.1)
+    line = urls[0]
+    port = int(urlsplit(line).port)
+    token = parse_qs(urlsplit(line).query)["token"][0]
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+    conn.request("GET", f"/?token={token}", headers={"Host": f"127.0.0.1:{port}"})
+    body = conn.getresponse().read().decode()
+    conn.close()
+    assert "dopo 30 minuti di inattività." in body
+    assert "<option value='1800' selected>30 minuti</option>" in body
+    m = re.search(r"name='csrf' value='([^']+)'", body)
+    q = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+    q.request("POST", "/quit", body=urlencode({"csrf": m.group(1)}), headers={
+        "Host": f"127.0.0.1:{port}", "Origin": f"http://127.0.0.1:{port}",
+        "Content-Type": "application/x-www-form-urlencoded"})
+    q.getresponse().read()
+    q.close()
+    thread.join(timeout=5)
+    assert not thread.is_alive()
+
+
