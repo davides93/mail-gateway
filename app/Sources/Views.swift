@@ -28,6 +28,7 @@ struct ContentView: View {
         .padding(16)
         .frame(minWidth: 760, minHeight: 760)
         .task { await model.start() }
+        .announceOnChange(of: model.message) { $0 }
     }
 }
 
@@ -166,29 +167,17 @@ private struct ToolsTab: View {
             verbatim("Ogni cambio richiede il Touch ID.").font(.caption)
             ForEach(toolNames, id: \.0) { tool, label in
                 let locked = model.state?.locked.contains(tool) ?? false
-                HStack {
-                    verbatim(label).frame(width: 180, alignment: .leading)
-                    // Il selettore mostra ciò che dice il servizio, mai ciò che si è appena cliccato.
-                    Picker("", selection: Binding(
+                ToolModeRow(
+                    label: label,
+                    modes: modeNames,
+                    selection: Binding(
                         get: { model.state?.modes[tool] ?? "off" },
-                        set: { if $0 != model.state?.modes[tool] { model.setMode(tool, $0) } })) {
-                        ForEach(modeNames, id: \.0) { verbatim($0.1).tag($0.0) }
-                    }
-                    .pickerStyle(.segmented).labelsHidden().frame(width: 260)
-                    .disabled(model.state == nil || model.busy || locked)
-                    if locked { verbatim("bloccato dalla configurazione di sistema").font(.caption) }
-                }
+                        set: { if $0 != model.state?.modes[tool] { model.setMode(tool, $0) } }),
+                    disabled: model.state == nil || model.busy || locked,
+                    locked: locked)
             }
             Spacer()
         }.padding(8)
-    }
-}
-
-private func oauthProvider(for type: String?) -> String? {
-    switch type {
-    case "gmail": return "google"
-    case "outlook": return "microsoft"
-    default: return nil
     }
 }
 
@@ -211,26 +200,18 @@ private struct AccountsTab: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 10) {
                 ForEach(model.accounts, id: \.self) { account in
-                    HStack {
-                        verbatim(["name", "type", "address", "status"].map { visible(account[$0] ?? "—") }
-                            .joined(separator: " · ")).textSelection(.enabled)
-                        Spacer()
-                        if account["managed"] == "yes" {
-                            if account["status"] == "needs_reauth",
-                               let provider = oauthProvider(for: account["type"]),
-                               let name = account["name"], !name.isEmpty,
-                               let address = account["address"], !address.isEmpty {
-                                Button("Ricollega (Touch ID)") {
-                                    model.connect(provider, name: name, address: address)
-                                }.disabled(model.busy)
-                            }
-                            Button("Scollega") { removing = account["name"] }.disabled(model.busy)
-                        }
-                    }
+                    AccountRow(
+                        account: account,
+                        busy: model.busy,
+                        onReconnect: { provider, name, address in
+                            model.connect(provider, name: name, address: address)
+                        },
+                        onDisconnect: { removing = $0 })
                 }
                 if model.accounts.isEmpty { verbatim("Nessuna casella.") }
-                if let results = model.state?.accountResult, !results.isEmpty {
-                    verbatim("Ultimo esito: " + results.map { visible($0) }.joined(separator: " ")).font(.caption)
+                let accountResultText = accountResultAnnouncement(model.state?.accountResult)
+                if !accountResultText.isEmpty {
+                    verbatim(accountResultText).font(.caption)
                 }
                 GroupBox("Gmail / Outlook (solo conti Microsoft personali)") { oauth }
                 GroupBox("PEC") { pec }
@@ -239,6 +220,9 @@ private struct AccountsTab: View {
         }
         .onAppear { model.loadAccounts() }
         .onChange(of: model.state?.version) { model.loadAccounts() }
+        .announceOnChange(of: model.state?.accountResult ?? [], sanitized: true) {
+            accountResultAnnouncement($0)
+        }
         .confirmationDialog("Scollegare la casella \(visible(removing ?? ""))?", isPresented: Binding(
             get: { removing != nil }, set: { if !$0 { removing = nil } })) {
             Button("Scollega", role: .destructive) { if let removing { model.remove(removing) } }

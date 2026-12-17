@@ -29,7 +29,8 @@ pytestmark = [
 def apptool(tmp_path_factory):
     folder = tmp_path_factory.mktemp("apptool")
     binary = folder / "apptool"
-    sources = [APP / "Sources" / f"{name}.swift" for name in ("Messages", "Request", "Client", "Service")]
+    sources = [APP / "Sources" / f"{name}.swift"
+               for name in ("Messages", "Request", "Client", "Service", "Accessibility")]
     subprocess.run(["xcrun", "swiftc", "-parse-as-library", "-module-cache-path", str(folder / "modules"),
                     *map(str, sources), str(APP / "tests" / "apptool.swift"), "-o", str(binary)], check=True)
     return str(binary)
@@ -111,6 +112,70 @@ def test_app_reports_expired_approvals(make, apptool):
 def test_app_opens_only_the_two_login_pages(apptool, url, ok):
     out = subprocess.run([apptool, "login-url", url], check=True, capture_output=True)
     assert json.loads(out.stdout) == {"ok": ok}
+
+
+@pytest.mark.parametrize("label,expected", [
+    ("Salva allegato", "Salva allegato"),
+    ("  Crea bozza  ", "Crea bozza"),
+    ("", "Strumento"),
+    ("   ", "Strumento"),
+    ("Salva\u202eallegato\n", "Salva‹U+202E›allegato‹U+A›"),
+    ("\u0000", "‹U+0›"),
+])
+def test_tool_picker_accessibility_label(apptool, label, expected):
+    out = subprocess.run(
+        [apptool, "a11y-tool-label", json.dumps({"label": label})],
+        check=True, capture_output=True)
+    assert json.loads(out.stdout) == {"label": expected}
+
+
+@pytest.mark.parametrize("name,address,expected", [
+    ("gmail1", "user@gmail.com", "Scollega gmail1"),
+    ("", "user@gmail.com", "Scollega user@gmail.com"),
+    (None, "user@gmail.com", "Scollega user@gmail.com"),
+    ("   ", "user@gmail.com", "Scollega user@gmail.com"),
+    ("", "", "Scollega"),
+    (None, None, "Scollega"),
+    ("pec\u202e1\n", "user@pec.it", "Scollega pec‹U+202E›1‹U+A›"),
+    ("", "a\u200db@pec.it", "Scollega a‹U+200D›b@pec.it"),
+    ("\u0000", "fallback@pec.it", "Scollega ‹U+0›"),
+])
+def test_disconnect_button_accessibility_label(apptool, name, address, expected):
+    out = subprocess.run(
+        [apptool, "a11y-disconnect-label", json.dumps({"name": name, "address": address})],
+        check=True, capture_output=True)
+    assert json.loads(out.stdout) == {"label": expected}
+
+
+@pytest.mark.parametrize("results,expected", [
+    (["Casella collegata."], "Ultimo esito: Casella collegata."),
+    (["Casella collegata.", "Pronta all'uso."], "Ultimo esito: Casella collegata. Pronta all'uso."),
+    ([], ""),
+    (None, ""),
+    (["", "   "], ""),
+    (["Esito\u202eok\n", "\u0000"], "Ultimo esito: Esito‹U+202E›ok‹U+A› ‹U+0›"),
+])
+def test_account_result_announcement(apptool, results, expected):
+    out = subprocess.run(
+        [apptool, "a11y-account-result", json.dumps({"results": results})],
+        check=True, capture_output=True)
+    assert json.loads(out.stdout) == {"announcement": expected}
+
+
+def test_voiceover_announcer_sanitizes_skips_empty_and_deduplicates(apptool):
+    items = ["", "   ", "Rifiutata.", "Rifiutata.", "", "Rifiutata.", "Errore\n\u202e"]
+    out = subprocess.run(
+        [apptool, "a11y-announce", json.dumps({"items": items, "sanitized": False})],
+        check=True, capture_output=True)
+    assert json.loads(out.stdout) == {
+        "announced": ["Rifiutata.", "Rifiutata.", "Errore‹U+A›‹U+202E›"]
+    }
+
+    presanitized = ["Ultimo esito: OK‹U+A›", "Ultimo esito: OK‹U+A›"]
+    out = subprocess.run(
+        [apptool, "a11y-announce", json.dumps({"items": presanitized, "sanitized": True})],
+        check=True, capture_output=True)
+    assert json.loads(out.stdout) == {"announced": ["Ultimo esito: OK‹U+A›"]}
 
 
 def environment(**extra):
