@@ -1278,3 +1278,134 @@ def test_appapi_callback_truthful_status_codes_and_stylesheet(env, token_server)
     assert "Casella collegata: torna all&#x27;app." in body
     assert (root / "secrets" / "g_ok-refresh").read_text() == REFRESH
 
+
+# ------------------------------------------------------------------ form preservation, confirmations, CSS
+def test_pec_error_preserves_non_secret_fields_escapes_and_clears_on_refresh(ui):
+    ui.b.login()
+    ui.app.pec_check = lambda *a: False
+    status, _, body = ui.b.post("/account/pec", PEC)
+    assert status == 200
+    assert "id='pec-name' type='text' name='name' value='pec1'" in body
+    assert "id='pec-address' type='email' name='address' value='me@pec.it'" in body
+    assert "<option selected>mail.postecert.it</option>" in body
+    assert "<option selected>Bozze</option>" in body
+    assert "FINTA-PASSWORD" not in body
+    assert re.search(r"<input id='pec-password' type='password' name='password'[^>]*value=", body) is None
+
+    # /refresh clears transient form state
+    _, _, refreshed = ui.b.post("/refresh")
+    assert "id='pec-name' type='text' name='name' value=" not in refreshed
+    assert "id='pec-address' type='email' name='address' value=" not in refreshed
+    assert "<option selected>" not in refreshed
+
+    # Hostile inputs are escaped and disallowed select values fall back safely
+    status, _, bad_body = ui.b.post("/account/pec", {
+        "name": "a'\"<b>",
+        "address": "x'\"<script>@pec.it",
+        "host": "evil.test",
+        "drafts_folder": "../x",
+        "password": "SECRET-PEC-PASSWORD",
+    })
+    assert status == 200
+    assert "id='pec-name' type='text' name='name' value='a&#x27;&quot;&lt;b&gt;'" in bad_body
+    assert "id='pec-address' type='email' name='address' value='x&#x27;&quot;&lt;script&gt;@pec.it'" in bad_body
+    assert "<script>" not in bad_body
+    assert "SECRET-PEC-PASSWORD" not in bad_body
+    assert "<option selected>" not in bad_body
+    assert "evil.test" not in bad_body and "../x" not in bad_body
+
+
+def test_inline_pec_reconnect_error_does_not_populate_new_pec_form(ui):
+    ui.b.login()
+    write_accounts(ui.root, {"accounts": {
+        "p_lost": {"type": "pec", "address": "me@pec.it", "host": "mail.postecert.it",
+                   "port": 993, "drafts_folder": "Bozze", "secret_name": "p_lost-pec"},
+    }})
+    ui.app.pec_check = lambda *a: False
+    status, _, body = ui.b.post("/account/pec", {
+        "name": "p_lost", "address": "me@pec.it", "host": "mail.postecert.it",
+        "drafts_folder": "Bozze", "password": "WRONG-RECONNECT-PASSWORD",
+    })
+    assert status == 200
+    assert "non riuscito" in body
+    assert "WRONG-RECONNECT-PASSWORD" not in body
+    assert "id='pec-name' type='text' name='name' value=" not in body
+    assert "id='pec-address' type='email' name='address' value=" not in body
+    assert "<option selected>" not in body
+
+
+def test_provider_error_preserves_client_id_reopens_details_omits_secret_and_clears_on_refresh(ui):
+    ui.b.login()
+    configure_google(ui)
+    ui.b.post("/provider/save", {"provider": "microsoft", "client_id": "MS-APP-ID"})
+
+    # Configured provider submitted without replace="yes" keeps client_id, omits secret, reopens only its <details>
+    status, _, body = ui.b.post("/provider/save", {
+        "provider": "google", "client_id": "NEW-GOOGLE-ID", "client_secret": "SUPER-SECRET-VALUE",
+    })
+    assert status == 200
+    sections = dict(re.findall(r"<section><h2>([^<]+)</h2>(.*?)</section>", body, flags=re.S))
+    google = sections["Gmail (Google)"]
+    microsoft = sections["Outlook / Hotmail (Microsoft)"]
+    assert "<details open>" in google
+    assert "id='provider-google-client-id' type='text' name='client_id' value='NEW-GOOGLE-ID'" in google
+    assert "SUPER-SECRET-VALUE" not in body
+    assert "<details open>" not in microsoft
+
+    # /refresh clears preserved client_id and closes <details>
+    _, _, refreshed = ui.b.post("/refresh")
+    ref_sections = dict(re.findall(r"<section><h2>([^<]+)</h2>(.*?)</section>", refreshed, flags=re.S))
+    assert "<details open>" not in ref_sections["Gmail (Google)"]
+    assert "NEW-GOOGLE-ID" not in refreshed
+
+    # Special characters in invalid client_id are escaped and secret is never echoed
+    status, _, bad_body = ui.b.post("/provider/save", {
+        "provider": "google", "client_id": "bad'\"<script>", "client_secret": "ANOTHER-SECRET",
+    })
+    assert status == 200
+    assert "id='provider-google-client-id' type='text' name='client_id' value='bad&#x27;&quot;&lt;script&gt;'" in bad_body
+    assert "<script>" not in bad_body
+    assert "ANOTHER-SECRET" not in bad_body
+    bad_sections = dict(re.findall(r"<section><h2>([^<]+)</h2>(.*?)</section>", bad_body, flags=re.S))
+    assert "<details open>" in bad_sections["Gmail (Google)"]
+
+
+def test_confirmation_checkboxes_require_client_and_server_checks_and_tools_label_wraps(ui):
+    ui.raw["enabled_tools"] = ["list_accounts", "search_messages", "read_message", "list_attachments"]
+    ui.cfg.write_text(json.dumps(ui.raw))
+    ui.b.login()
+    configure_google(ui)
+    write_accounts(ui.root, {"accounts": {
+        "gmail1": {"type": "gmail", "address": "me@gmail.com", "refresh_token_name": "gmail1-refresh"},
+    }})
+    put(ui.root, "gmail1-refresh", REFRESH)
+
+    text = ui.b.page()
+    assert re.search(
+        r"<input id='provider-google-replace' type='checkbox' name='replace' value='yes'[^>]*\brequired\b",
+        text,
+    )
+    assert re.search(
+        r"<input id='remove-gmail1-confirm' type='checkbox' name='confirm' value='yes'[^>]*\brequired\b",
+        text,
+    )
+
+    # Server-side checks still reject unchecked POSTs
+    _, _, rep_body = ui.b.post("/provider/save", {
+        "provider": "google", "client_id": "OTHER", "client_secret": "OTHER-S",
+    })
+    assert "già configurata" in rep_body
+    assert (ui.root / "secrets" / "google-client-id").read_text() == CLIENT_ID
+
+    _, _, rem_body = ui.b.post("/account/remove", {"name": "gmail1"})
+    assert "Spunta la conferma" in rem_body
+    assert "gmail1" in accounts(ui)
+
+    # /style.css has a single .tools label rule with flex-wrap:wrap
+    status, headers, css = ui.b.req("GET", "/style.css")
+    assert status == 200 and headers["Content-Type"].startswith("text/css")
+    tool_rules = re.findall(r"\.tools label\{[^}]*\}", css)
+    assert len(tool_rules) == 1
+    assert "flex-wrap:wrap" in tool_rules[0]
+
+
