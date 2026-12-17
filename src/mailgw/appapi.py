@@ -290,7 +290,7 @@ class _Callback(BaseHTTPRequestHandler):
             if self.server.handled:
                 self.server.css_served = True
             return self._send(200, CSS, "text/css; charset=utf-8")
-        status, title, kind, text = 404, "Non trovato", "err", "Non trovato."
+        status, title, kind, text = 404, "Pagina non trovata", "err", "Non trovato."
         if host_ok and parts.path == "/oauth/callback":
             try:
                 query = {k: v[0] for k, v in parse_qs(parts.query, max_num_fields=20).items()}

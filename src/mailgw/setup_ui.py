@@ -30,6 +30,7 @@ from urllib.parse import parse_qs, urlsplit
 from . import config, consent, validate
 from .config import write_json_atomic, write_secret
 from .errors import ConfigError, GatewayError
+from .html_page import document_head, render_status_page
 from .providers.base import Criteria
 from .providers.imap_pec import ALLOWED_DRAFTS, ALLOWED_ENDPOINTS
 from .service import ALL_TOOLS
@@ -72,8 +73,8 @@ input[type=text],input[type=email],input[type=password],select{width:100%;paddin
 border:1px solid #d2d2d7;border-radius:8px;background:#fff;color:#1d1d1f}
 button{font:inherit;font-size:13px;font-weight:500;padding:7px 14px;border:0;border-radius:8px;background:#007aff;color:#fff;cursor:pointer;margin-top:12px}
 button.secondary{background:#e5e5ea;color:#1d1d1f} button.danger{background:#ff3b30;color:#fff}
-.ok{color:#248a3d;font-weight:500}.warn{color:#b25000;font-weight:500}.err{color:#a80015;font-weight:500}
-.flash{padding:12px 16px;border-radius:10px;margin:0 0 12px;background:#eef5ff;border:1px solid #cde0ff;color:#004085;font-size:13.5px;font-weight:500}
+.ok{color:#1a7f37;font-weight:500}.warn{color:#b25000;font-weight:500}.err{color:#a80015;font-weight:500}
+.flash{padding:12px 16px;border-radius:10px;margin:0 0 12px;background:#eef5ff;border:1px solid #cde0ff;color:#004085;font-size:13.5px;font-weight:500;overflow-wrap:anywhere}
 .flash.err{background:#fff0f1;border-color:#ffd2d5;color:#a80015}
 .row{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;
 padding:12px 0;border-top:1px solid #e5e5ea} .row:first-of-type{border-top:0} small{color:#6e6e73}
@@ -95,7 +96,8 @@ padding:12px 0;border-top:1px solid #e5e5ea} .row:first-of-type{border-top:0} sm
 .status-card.ok{border-top:4px solid #248a3d}
 .status-card.err{border-top:4px solid #ff3b30}
 .status-card h1{font-size:20px;margin:0 0 10px}
-.status-card p{margin:0 0 10px}
+.status-card p{margin:0 0 10px;overflow-wrap:anywhere}
+.status-card p:last-child{margin-bottom:0}
 .status-card .hint{color:#6e6e73;font-size:13px;margin:14px 0 0}
 .remove-form{display:flex;flex-direction:column;align-items:flex-end;gap:6px;margin-left:auto;max-width:100%}
 .remove-form label{margin:0} .remove-form button{margin-top:0}
@@ -118,16 +120,19 @@ code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12.5px}
 
 def _status_page(title: str, messages, *, kind: str = "err", hint: str | None = None) -> str:
     """Pagina di stato autonoma (errori, /quit, callback OAuth): senza CSRF né moduli."""
-    e = html.escape
     items = [messages] if isinstance(messages, str) else list(messages)
     cls = "ok" if kind == "ok" else "err"
-    paragraphs = "".join(f"<p class='{cls}'>{e(text)}</p>" for text in items)
-    hint_html = f"<p class='hint'>{e(hint)}</p>" if hint else ""
-    return (f"<!doctype html><html lang='it'><meta charset='utf-8'><title>{e(title)}</title>"
-            "<meta name='viewport' content='width=device-width,initial-scale=1'>"
-            "<link rel='stylesheet' href='/style.css'>"
-            f"<main class='status-main'><section class='status-card {cls}'>"
-            f"<h1>{e(title)}</h1>{paragraphs}{hint_html}</section></main></html>")
+    return render_status_page(
+        f"{title} - Mail Gateway",
+        title,
+        items,
+        stylesheet="/style.css",
+        card=True,
+        main_class="status-main",
+        card_class=f"status-card {cls}",
+        paragraph_class=cls,
+        hint=hint,
+    )
 
 
 def secret_exists(directory: str, name: str) -> bool:
@@ -476,10 +481,8 @@ class SetupApp:
             title = f"<h2>{e(legend)}</h2>" if heading else e(legend)
             return f"<fieldset><legend>{title}</legend>{boxes}</fieldset>"
 
-        out = ["<!doctype html><html lang='it'><meta charset='utf-8'><title>Configura Mail Gateway</title>"
-               "<meta name='viewport' content='width=device-width,initial-scale=1'>"
-               "<link rel='stylesheet' href='/style.css'><main>"
-               "<header class='header-row'><div class='header-text'>"
+        out = [document_head("Configura Mail Gateway", stylesheet="/style.css")
+               + "<header class='header-row'><div class='header-text'>"
                "<h1>Configura Mail Gateway</h1><p class='sub'>Pagina locale, si chiude da sola dopo "
                "5 minuti di inattività.</p></div><div class='header-actions'>"
                + form("/refresh", "", "Aggiorna", "secondary")
@@ -641,7 +644,7 @@ class SetupApp:
             "/tools/save", checkbox_fieldset("Strumenti attivi per i bot", "".join(boxes), heading=True),
             "Salva strumenti") +
             "<p><small>Spegnere create_draft e save_attachment = sola lettura pura. Vale dalla "
-            "richiesta successiva.</small></p></section></main></html>")
+            "richiesta successiva.</small></p></section></main></body></html>")
         return "".join(out)
 
     def expired(self) -> bool:
@@ -700,7 +703,11 @@ class Handler(BaseHTTPRequestHandler):
             ))
 
     def deny(self, status=403, text="Accesso negato.", title=None, hint=None):
-        self.send_page(status, _status_page(title or "Accesso negato", text, kind="err", hint=hint))
+        heading = title or {
+            403: "Accesso negato",
+            404: "Pagina non trovata",
+        }.get(status, "Richiesta non valida")
+        self.send_page(status, _status_page(heading, text, kind="err", hint=hint))
 
     # ---- controlli ----
     def host_ok(self) -> bool:
