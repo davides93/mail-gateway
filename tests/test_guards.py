@@ -628,3 +628,129 @@ def test_service_reload_and_pec_check_close_providers(tmp_path, monkeypatch):
     finally:
         fake.shutdown()
         fake.server_close()
+
+
+def test_read_message_inline_attachments_parity_handoff_and_isolation():
+    import base64
+    from mailgw.service import MAX_LISTED_ATTACHMENTS
+
+    raw = hostile_email("http://127.0.0.1:9")
+    fake = fake_imap(raw)
+    try:
+        provider = imap_provider(fake)
+        service = MailService({"pec": provider})
+        message_id = service.dispatch("search_messages", {"account_id": "pec"})["messages"][0]["message_id"]
+
+        msg = service.dispatch("read_message", {"account_id": "pec", "message_id": message_id})
+        assert msg["attachments_truncated"] is False
+        assert len(msg["attachments"]) == 1
+        att = msg["attachments"][0]
+        assert not {"filename", "mime_type"} & set(att)
+        assert att["attachment_id"].startswith("a_")
+        assert att["size_bytes"] == len(b"#!/bin/sh\necho pwned\n")
+        assert att["downloadable"] is True
+        assert att["untrusted_content"]["source"] == "email"
+        assert att["untrusted_content"]["filename"] == "../../evil.sh"
+        assert att["untrusted_content"]["mime_type"] == "application/octet-stream"
+
+        # Direct fetch_attachment handoff without calling list_attachments
+        fetched = service.dispatch("fetch_attachment", {
+            "account_id": "pec", "message_id": message_id, "attachment_id": att["attachment_id"],
+        })
+        assert base64.b64decode(fetched["data_base64"]) == b"#!/bin/sh\necho pwned\n"
+
+        # Exact parity with list_attachments
+        listed = service.dispatch("list_attachments", {"account_id": "pec", "message_id": message_id})
+        assert listed == {"truncated": False, "attachments": msg["attachments"]}
+
+        # Body pagination keeps truncated independent from attachments_truncated
+        page = service.dispatch("read_message", {
+            "account_id": "pec", "message_id": message_id, "max_chars": 3,
+        })
+        assert page["truncated"] is True
+        assert page["attachments_truncated"] is False
+        assert page["attachments"] == msg["attachments"]
+
+        # Oversized attachment marks downloadable: False while smaller ones remain True
+        sized_mail = EmailMessage()
+        sized_mail["Subject"] = "Allegati"
+        sized_mail.set_content("corpo")
+        sized_mail.add_attachment(b"ok", maintype="text", subtype="plain", filename="piccolo.txt")
+        sized_mail.add_attachment(b"0123456789", maintype="application", subtype="octet-stream", filename="grande.bin")
+        fake.raw = sized_mail.as_bytes()
+        small_limit_service = MailService({"pec": provider}, max_attachment_bytes=5)
+        mid2 = small_limit_service.dispatch("search_messages", {"account_id": "pec"})["messages"][0]["message_id"]
+        sized_msg = small_limit_service.dispatch("read_message", {"account_id": "pec", "message_id": mid2})
+        assert sized_msg["attachments_truncated"] is False
+        assert [a["downloadable"] for a in sized_msg["attachments"]] == [True, False]
+        assert [a["size_bytes"] for a in sized_msg["attachments"]] == [2, 10]
+        with pytest.raises(GatewayError) as caught:
+            small_limit_service.dispatch("fetch_attachment", {
+                "account_id": "pec", "message_id": mid2,
+                "attachment_id": sized_msg["attachments"][1]["attachment_id"],
+            })
+        assert caught.value.code == "LIMIT_EXCEEDED"
+
+        # More than MAX_LISTED_ATTACHMENTS sets attachments_truncated independently of body truncated
+        many_mail = EmailMessage()
+        many_mail["Subject"] = "Tanti"
+        many_mail.set_content("breve")
+        for i in range(MAX_LISTED_ATTACHMENTS + 2):
+            many_mail.add_attachment(b"x", maintype="application", subtype="octet-stream", filename=f"f{i}.bin")
+        fake.raw = many_mail.as_bytes()
+        many_msg = service.dispatch("read_message", {"account_id": "pec", "message_id": message_id})
+        assert many_msg["truncated"] is False
+        assert many_msg["attachments_truncated"] is True
+        assert len(many_msg["attachments"]) == MAX_LISTED_ATTACHMENTS
+        many_listed = service.dispatch("list_attachments", {"account_id": "pec", "message_id": message_id})
+        assert many_listed == {"truncated": True, "attachments": many_msg["attachments"]}
+
+        # Empty-attachment message returns empty list and attachments_truncated: False
+        empty_mail = EmailMessage()
+        empty_mail["Subject"] = "Solo testo"
+        empty_mail.set_content("nessun allegato")
+        fake.raw = empty_mail.as_bytes()
+        empty_msg = service.dispatch("read_message", {"account_id": "pec", "message_id": message_id})
+        assert empty_msg["attachments"] == []
+        assert empty_msg["attachments_truncated"] is False
+    finally:
+        provider.close()
+        fake.shutdown()
+        fake.server_close()
+
+
+def test_read_message_unreadable_mime_and_pec_inner_attachments(monkeypatch):
+    inner = EmailMessage()
+    inner["Subject"] = "Comunicazione"
+    inner.set_content("testo interno")
+    inner.add_attachment(b"%PDF", maintype="application", subtype="pdf", filename="atto.pdf")
+    outer = EmailMessage()
+    outer["Subject"] = "POSTA CERTIFICATA: Comunicazione"
+    outer["From"] = "busta@pec.example.test"
+    outer["X-Trasporto"] = "posta-certificata"
+    outer.set_content("busta")
+    outer.add_attachment(inner, filename="postacert.eml")
+
+    fake = fake_imap(outer.as_bytes())
+    try:
+        provider = imap_provider(fake)
+        service = MailService({"pec": provider})
+        message_id = service.dispatch("search_messages", {"account_id": "pec"})["messages"][0]["message_id"]
+
+        pec_msg = service.dispatch("read_message", {"account_id": "pec", "message_id": message_id})
+        assert pec_msg["body_source"] == "pec_inner"
+        assert pec_msg["attachments_truncated"] is False
+        assert [a["untrusted_content"]["filename"] for a in pec_msg["attachments"]] == [
+            "postacert.eml", "atto.pdf"
+        ]
+
+        # Unreadable MIME falls back to _unreadable -> empty attachments, attachments_truncated: False
+        monkeypatch.setattr(mime, "_walk", lambda _m: (_ for _ in ()).throw(RecursionError("deep")))
+        unreadable_msg = service.dispatch("read_message", {"account_id": "pec", "message_id": message_id})
+        assert unreadable_msg["untrusted_content"]["body_text"] == mime.UNREADABLE
+        assert unreadable_msg["attachments"] == []
+        assert unreadable_msg["attachments_truncated"] is False
+    finally:
+        provider.close()
+        fake.shutdown()
+        fake.server_close()
