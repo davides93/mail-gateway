@@ -53,7 +53,6 @@ class Provider(Protocol):
 
     kind: str
     address: str
-    supports_reply: bool
 
     def search(self, criteria: Criteria, limit: int, cursor: str | None
                ) -> tuple[list[Summary], str | None]: ...

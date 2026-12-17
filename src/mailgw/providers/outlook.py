@@ -43,7 +43,6 @@ def _address(entry) -> str:
 
 class OutlookProvider:
     kind = "outlook"
-    supports_reply = True
 
     def __init__(self, address: str, transport: HttpTransport):
         self.address = address

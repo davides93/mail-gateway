@@ -108,7 +108,7 @@ class MailService:
                            mime_type=found["mime_type"][:MAX_SHOWN],
                            size_bytes=found["size_bytes"], sha256=found["sha256"])
         else:
-            self._draft(provider, params)
+            self._draft(params)
             if "reply_to_message_id" in params:
                 _, original = self._load(account, provider, params["reply_to_message_id"])
                 context.update(reply_from=one_line(original.sender)[:MAX_SHOWN],
@@ -261,20 +261,16 @@ class MailService:
                 "data_base64": base64.b64encode(attachment.data).decode("ascii")}
 
     @staticmethod
-    def _draft(provider, params) -> Draft:
-        draft = Draft(
+    def _draft(params) -> Draft:
+        return Draft(
             to=validate.recipients(params["to"], "to", 1),
             cc=validate.recipients(params.get("cc", []), "cc", 0),
             subject=validate.draft_subject(params["subject"]),
             body=validate.draft_body(params["body_text"]),
         )
-        if "reply_to_message_id" in params and not provider.supports_reply:
-            raise GatewayError("INVALID_ARGUMENT",
-                               "reply_to_message_id non supportato per questo account")
-        return draft
 
     def _create_draft(self, account, provider, params):
-        draft = self._draft(provider, params)
+        draft = self._draft(params)
         if "reply_to_message_id" in params:
             reply_id = params["reply_to_message_id"]
             draft.reply_to_native_id = self._resolve_message(account, reply_id)

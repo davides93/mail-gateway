@@ -96,7 +96,6 @@ def _imap_date(day: datetime.date) -> str:
 
 class ImapPecProvider:
     kind = "pec"
-    supports_reply = True
 
     def __init__(self, address: str, host: str, port: int, drafts_folder: str,
                  password: Callable[[], str], sent_folder: str = "Sent",

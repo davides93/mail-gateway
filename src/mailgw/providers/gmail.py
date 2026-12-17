@@ -47,7 +47,6 @@ def _when(milliseconds) -> str | None:
 
 class GmailProvider:
     kind = "gmail"
-    supports_reply = True
 
     def __init__(self, address: str, transport: HttpTransport):
         self.address = address
