@@ -11,8 +11,8 @@ from conftest import Proxy
 from mailgw import frames
 
 ACCOUNTS = ["pec", "gmail", "outlook"]
-SIX = ["list_accounts", "search_messages", "read_message", "list_attachments",
-       "save_attachment", "create_draft"]
+SIX = ["list_accounts", "search_messages", "read_message", "read_messages",
+       "list_attachments", "save_attachment", "create_draft"]
 DRAFT = {"account_id": "pec", "to": ["a@example.test"], "subject": "s", "body_text": "t"}
 
 
@@ -60,6 +60,7 @@ def test_handshake_and_only_six_tools(world):
         "list_accounts": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
         "search_messages": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True},
         "read_message": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True},
+        "read_messages": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True},
         "list_attachments": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True},
         "save_attachment": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": True},
         "create_draft": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": True},
@@ -73,8 +74,8 @@ def test_handshake_and_only_six_tools(world):
             assert isinstance(desc, str) and desc.strip(), (name, prop_name)
             seen_properties[prop_name] = desc
 
-    assert len(seen_properties) == 17
-    assert len(set(seen_properties.values())) == 17
+    assert len(seen_properties) == 19
+    assert len(set(seen_properties.values())) == 19
     assert "YYYY-MM-DD" in seen_properties["after"] and "YYYY-MM-DD" in seen_properties["before"]
     assert "=?" in seen_properties["subject"]
     assert "Outlook" in seen_properties["reply_to_message_id"]

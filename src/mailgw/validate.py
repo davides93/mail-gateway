@@ -34,6 +34,15 @@ def opaque(value, name: str) -> str:
     return value
 
 
+def message_ids(value, max_items: int = 10) -> list[str]:
+    if not isinstance(value, list) or not 1 <= len(value) <= max_items:
+        raise _bad(f"message_ids: servono da 1 a {max_items} ID")
+    ids = [opaque(item, "message_ids") for item in value]
+    if len(set(ids)) != len(ids):
+        raise _bad("message_ids non può contenere duplicati")
+    return ids
+
+
 def single_line(value, name: str, limit: int) -> str:
     """Rifiuta (non ripulisce) CR, LF, NUL e ogni altro separatore o controllo."""
     if len(_string(value, name)) > limit:

@@ -301,6 +301,52 @@ class ImapPecProvider:
                 raise GatewayError("LIMIT_EXCEEDED")
             return Fetched(raw, received)
 
+    def fetch_many(self, native_ids: list[str], deadline: float | None = None,
+                   clock: Callable[[], float] | None = None) -> dict[str, Fetched | GatewayError]:
+        now = clock or self._clock
+        by_folder: dict[str, list[tuple[str, str, str]]] = {}
+        for native_id in native_ids:
+            folder, validity, uid = native_id.split(":")
+            by_folder.setdefault(folder, []).append((native_id, validity, uid))
+
+        results: dict[str, Fetched | GatewayError] = {}
+        for folder, items in by_folder.items():
+            if deadline is not None and now() >= deadline:
+                for native_id, _, _ in items:
+                    results[native_id] = GatewayError("PROVIDER_UNAVAILABLE")
+                continue
+            try:
+                with self._session() as conn:
+                    current_validity = self._examine(conn, folder)
+                    for native_id, validity, uid in items:
+                        if deadline is not None and now() >= deadline:
+                            results[native_id] = GatewayError("PROVIDER_UNAVAILABLE")
+                            continue
+                        if current_validity != validity:
+                            results[native_id] = GatewayError("NOT_FOUND")
+                            continue
+                        try:
+                            size, received = self._meta(conn, uid)
+                            if size is not None and size > MAX_MESSAGE_BYTES:
+                                results[native_id] = GatewayError("LIMIT_EXCEEDED")
+                                continue
+                            raw = self._literal(conn, uid, FETCH_FULL)
+                            if len(raw) > MAX_MESSAGE_BYTES:
+                                results[native_id] = GatewayError("LIMIT_EXCEEDED")
+                                continue
+                            results[native_id] = Fetched(raw, received)
+                        except GatewayError as exc:
+                            if exc.code in ("NOT_FOUND", "LIMIT_EXCEEDED"):
+                                results[native_id] = exc
+                            else:
+                                raise
+            except GatewayError as exc:
+                if exc.code == "AUTH_REQUIRED":
+                    raise
+                for native_id, _, _ in items:
+                    results.setdefault(native_id, GatewayError("PROVIDER_UNAVAILABLE"))
+        return results
+
     def create_draft(self, draft: Draft) -> None:
         message = build_rfc822(self.address, draft)
         with self._session() as conn:
