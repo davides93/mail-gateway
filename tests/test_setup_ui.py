@@ -115,7 +115,7 @@ class Browser:
 
     def post(self, path, body=None, **kw):
         out = self.req("POST", path, body, **kw)
-        self.flashes += "".join(re.findall(r"<div class='flash[^']*'>.*?</div>", out[2]))
+        self.flashes += "".join(re.findall(r"<div class='flash[^']*'[^>]*>.*?</div>", out[2]))
         return out
 
     def page(self):
@@ -1277,4 +1277,242 @@ def test_appapi_callback_truthful_status_codes_and_stylesheet(env, token_server)
     _assert_styled_status(body)
     assert "Casella collegata: torna all&#x27;app." in body
     assert (root / "secrets" / "g_ok-refresh").read_text() == REFRESH
+
+
+# ------------------------------------------------------------------ form helpers, ARIA live, inline errors
+def _parse_elements(markup: str):
+    """Estrae tag input, select, small, p, div e a con i loro attributi e testo."""
+    from html.parser import HTMLParser
+
+    elements = []
+    stack = []
+
+    class _P(HTMLParser):
+        def handle_starttag(self, tag, attrs):
+            node = {"tag": tag, "attrs": dict(attrs), "text": []}
+            elements.append(node)
+            if tag not in ("input", "meta", "link", "br"):
+                stack.append(node)
+
+        def handle_endtag(self, tag):
+            for i in range(len(stack) - 1, -1, -1):
+                if stack[i]["tag"] == tag:
+                    del stack[i:]
+                    break
+
+        def handle_data(self, data):
+            for node in stack:
+                node["text"].append(data)
+
+    _P().feed(markup)
+    for el in elements:
+        el["text"] = " ".join("".join(el["text"]).split())
+    return elements
+
+
+def test_flash_banners_and_oauth_callback_have_aria_live_regions(ui):
+    ui.b.login()
+    # Success flash banner -> role="status" aria-live="polite"
+    status, _, body = configure_google(ui)
+    assert status == 200
+    els = _parse_elements(body)
+    flashes = [el for el in els if el["tag"] == "div" and "flash" in el["attrs"].get("class", "").split()]
+    assert len(flashes) == 1
+    assert flashes[0]["attrs"].get("role") == "status"
+    assert flashes[0]["attrs"].get("aria-live") == "polite"
+
+    # Error flash banner -> role="alert" aria-live="assertive"
+    status, _, err_body = ui.b.post("/provider/save", {"provider": "unknown"})
+    assert status == 200
+    err_els = _parse_elements(err_body)
+    err_flashes = [el for el in err_els if el["tag"] == "div" and "err" in el["attrs"].get("class", "").split()
+                   and "flash" in el["attrs"].get("class", "").split()]
+    assert len(err_flashes) == 1
+    assert err_flashes[0]["attrs"].get("role") == "alert"
+    assert err_flashes[0]["attrs"].get("aria-live") == "assertive"
+
+    # /oauth/callback failure -> role="alert" aria-live="assertive"
+    ui.tokens.reply = (400, {"error": "invalid_grant"})
+    cb_status, _, cb_err = finish(ui, start(ui))
+    assert cb_status == 400
+    cb_err_live = [el for el in _parse_elements(cb_err) if el["attrs"].get("role") == "alert"]
+    assert cb_err_live and cb_err_live[0]["attrs"].get("aria-live") == "assertive"
+
+    # /oauth/callback success -> role="status" aria-live="polite"
+    ui.tokens.reply = (200, {"refresh_token": REFRESH, "scope": G_SCOPE, "id_token": id_token("me@gmail.com")})
+    cb_status, _, cb_ok = finish(ui, start(ui))
+    assert cb_status == 200
+    cb_ok_live = [el for el in _parse_elements(cb_ok) if el["attrs"].get("role") == "status"]
+    assert cb_ok_live and cb_ok_live[0]["attrs"].get("aria-live") == "polite"
+
+
+def test_constrained_inputs_render_upfront_hints_titles_and_aria_describedby(ui):
+    ui.b.login()
+    configure_google(ui)
+    ui.b.post("/provider/save", {"provider": "microsoft", "client_id": "MS-APP-ID"})
+    body = ui.b.page()
+    els = _parse_elements(body)
+    by_id = {el["attrs"]["id"]: el for el in els if "id" in el["attrs"]}
+
+    for fid in ("oauth-google-name", "oauth-microsoft-name", "pec-name"):
+        ctrl = by_id[fid]
+        hint_id = f"{fid}-hint"
+        assert ctrl["attrs"].get("aria-describedby") == hint_id
+        assert ctrl["attrs"].get("title")
+        assert hint_id in by_id and by_id[hint_id]["tag"] == "small"
+        assert "hint" in by_id[hint_id]["attrs"].get("class", "").split()
+        hint_text = by_id[hint_id]["text"]
+        assert "a-z" in hint_text and "0-9" in hint_text and "20" in hint_text
+
+    for fid in ("provider-google-client-id", "provider-google-client-secret", "provider-microsoft-client-id"):
+        ctrl = by_id[fid]
+        hint_id = f"{fid}-hint"
+        assert ctrl["attrs"].get("aria-describedby") == hint_id
+        assert ctrl["attrs"].get("title")
+        assert hint_id in by_id and by_id[hint_id]["tag"] == "small"
+        hint_text = by_id[hint_id]["text"]
+        assert "ASCII" in hint_text and "512" in hint_text
+
+    pec_pw = by_id["pec-password"]
+    assert pec_pw["attrs"].get("aria-describedby") == "pec-password-hint"
+    assert pec_pw["attrs"].get("title")
+    assert "512" in by_id["pec-password-hint"]["text"]
+
+
+def test_save_provider_validation_errors_keep_details_open_and_never_echo_secrets(ui):
+    ui.b.login()
+    # Unconfigured provider: both client_id and client_secret invalid
+    bad_id = "BAD ID WITH SPACES"
+    bad_secret = "BAD SECRET\nLINE"
+    status, _, body = ui.b.post("/provider/save", {
+        "provider": "google", "client_id": bad_id, "client_secret": bad_secret,
+    })
+    assert status == 200
+    assert bad_id not in body and bad_secret not in body and "BAD SECRET" not in body
+    els = _parse_elements(body)
+    by_id = {el["attrs"]["id"]: el for el in els if "id" in el["attrs"]}
+    for fid in ("provider-google-client-id", "provider-google-client-secret"):
+        ctrl = by_id[fid]
+        assert ctrl["attrs"].get("aria-invalid") == "true"
+        assert ctrl["attrs"].get("aria-describedby") == f"{fid}-hint {fid}-err"
+        assert "value" not in ctrl["attrs"]
+        assert f"{fid}-err" in by_id and by_id[f"{fid}-err"]["tag"] == "p"
+        assert by_id[f"{fid}-err"]["attrs"].get("class") == "field-err"
+    hrefs = {el["attrs"].get("href") for el in els if el["tag"] == "a"}
+    assert {"#provider-google-client-id", "#provider-google-client-secret"} <= hrefs
+
+    # Configured provider: missing replace checkbox + invalid client_id keeps <details open>
+    configure_google(ui)
+    status, _, body2 = ui.b.post("/provider/save", {
+        "provider": "google", "client_id": "invalid space", "client_secret": "SECRET-MUST-NOT-ECHO",
+    })
+    assert status == 200
+    assert "invalid space" not in body2 and "SECRET-MUST-NOT-ECHO" not in body2
+    sections = dict(re.findall(r"<section><h2>([^<]+)</h2>(.*?)</section>", body2, flags=re.S))
+    assert "<details open><summary>Sostituisci app</summary>" in sections["Gmail (Google)"]
+    els2 = _parse_elements(body2)
+    by_id2 = {el["attrs"]["id"]: el for el in els2 if "id" in el["attrs"]}
+    assert by_id2["provider-google-client-id"]["attrs"].get("aria-invalid") == "true"
+    assert by_id2["provider-google-replace"]["attrs"].get("aria-invalid") == "true"
+    assert by_id2["provider-google-replace"]["attrs"].get("aria-describedby") == "provider-google-replace-err"
+    hrefs2 = {el["attrs"].get("href") for el in els2 if el["tag"] == "a"}
+    assert {"#provider-google-client-id", "#provider-google-replace"} <= hrefs2
+
+
+def test_start_oauth_validation_errors_preserve_non_secret_values_and_bind_aria(ui):
+    ui.b.login()
+    configure_google(ui)
+    status, _, card = ui.b.post("/account/oauth-start", {
+        "provider": "google", "name": "Bad Name!", "address": "not-an-email",
+    })
+    assert status == 400
+    assert "role='alert'" in card and "aria-live='assertive'" in card
+
+    # Refreshing main page renders inline field errors, preserved non-secret values, and jump links
+    body = ui.b.page()
+    els = _parse_elements(body)
+    by_id = {el["attrs"]["id"]: el for el in els if "id" in el["attrs"]}
+
+    name_ctrl = by_id["oauth-google-name"]
+    assert name_ctrl["attrs"].get("value") == "Bad Name!"
+    assert name_ctrl["attrs"].get("aria-invalid") == "true"
+    assert name_ctrl["attrs"].get("aria-describedby") == "oauth-google-name-hint oauth-google-name-err"
+    assert by_id["oauth-google-name-err"]["attrs"].get("class") == "field-err"
+
+    addr_ctrl = by_id["oauth-google-address"]
+    assert addr_ctrl["attrs"].get("value") == "not-an-email"
+    assert addr_ctrl["attrs"].get("aria-invalid") == "true"
+    assert addr_ctrl["attrs"].get("aria-describedby") == "oauth-google-address-err"
+    assert by_id["oauth-google-address-err"]["attrs"].get("class") == "field-err"
+
+    hrefs = {el["attrs"].get("href") for el in els if el["tag"] == "a"}
+    assert {"#oauth-google-name", "#oauth-google-address"} <= hrefs
+
+    # Subsequent render clears transient form state
+    clean = ui.b.page()
+    assert "aria-invalid" not in clean and "Bad Name!" not in clean
+
+
+def test_add_pec_validation_errors_collect_all_fields_preserve_safe_values_and_hide_password(ui):
+    ui.b.login()
+    ui.app.pec_check = lambda *a: pytest.fail("non deve provare il login")
+    status, _, body = ui.b.post("/account/pec", {
+        "name": "PEC Bad!",
+        "address": "invalid-pec",
+        "host": "mail.postecertifica.it",
+        "drafts_folder": "../evil",
+        "password": "TOP-SECRET\nPW",
+    })
+    assert status == 200
+    assert "TOP-SECRET" not in body
+    els = _parse_elements(body)
+    by_id = {el["attrs"]["id"]: el for el in els if "id" in el["attrs"]}
+
+    assert by_id["pec-name"]["attrs"].get("value") == "PEC Bad!"
+    assert by_id["pec-name"]["attrs"].get("aria-invalid") == "true"
+    assert by_id["pec-name"]["attrs"].get("aria-describedby") == "pec-name-hint pec-name-err"
+
+    assert by_id["pec-address"]["attrs"].get("value") == "invalid-pec"
+    assert by_id["pec-address"]["attrs"].get("aria-invalid") == "true"
+    assert by_id["pec-address"]["attrs"].get("aria-describedby") == "pec-address-err"
+
+    # Valid host is preserved via selected option and NOT marked invalid
+    assert "aria-invalid" not in by_id["pec-host"]["attrs"]
+    assert "<option selected>mail.postecertifica.it</option>" in body
+
+    assert by_id["pec-drafts-folder"]["attrs"].get("aria-invalid") == "true"
+    assert by_id["pec-drafts-folder"]["attrs"].get("aria-describedby") == "pec-drafts-folder-err"
+
+    assert by_id["pec-password"]["attrs"].get("aria-invalid") == "true"
+    assert by_id["pec-password"]["attrs"].get("aria-describedby") == "pec-password-hint pec-password-err"
+    assert "value" not in by_id["pec-password"]["attrs"]
+
+    hrefs = {el["attrs"].get("href") for el in els if el["tag"] == "a"}
+    assert {"#pec-name", "#pec-address", "#pec-drafts-folder", "#pec-password"} <= hrefs
+
+
+def test_remove_account_missing_confirm_binds_aria_error_and_jump_link(ui):
+    ui.b.login()
+    configure_google(ui)
+    finish(ui, start(ui))
+    status, _, body = ui.b.post("/account/remove", {"name": "gmail1"})
+    assert status == 200
+    els = _parse_elements(body)
+    by_id = {el["attrs"]["id"]: el for el in els if "id" in el["attrs"]}
+    chk = by_id["remove-gmail1-confirm"]
+    assert chk["attrs"].get("aria-invalid") == "true"
+    assert chk["attrs"].get("aria-describedby") == "remove-gmail1-confirm-err"
+    assert by_id["remove-gmail1-confirm-err"]["attrs"].get("class") == "field-err"
+    hrefs = {el["attrs"].get("href") for el in els if el["tag"] == "a"}
+    assert "#remove-gmail1-confirm" in hrefs
+
+
+def test_stylesheet_defines_hint_field_err_aria_invalid_and_flash_link_rules(ui):
+    status, _, css = ui.b.req("GET", "/style.css")
+    assert status == 200
+    assert "small.hint{" in css
+    assert ".field-err{" in css
+    assert '[aria-invalid="true"]' in css
+    assert ".flash.err a{" in css
+
 

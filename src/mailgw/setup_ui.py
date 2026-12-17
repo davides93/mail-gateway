@@ -24,6 +24,7 @@ import stat
 import subprocess
 import sys
 import time
+from dataclasses import dataclass, field as dataclass_field
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.parse import parse_qs, urlsplit
 
@@ -56,6 +57,15 @@ TOOL_LABEL = {
     "create_draft": "Crea bozza (non invia mai)",
 }
 _SECRET_VALUE = re.compile(r"[\x21-\x7e]{1,%d}" % MAX_FIELD)
+_SAFE_FORM_FIELDS = frozenset({"name", "address", "host", "drafts_folder"})
+_SECRET_FIELDS = frozenset({"client_id", "client_secret", "password"})
+
+_NAME_HINT = "Lettere minuscole a-z, numeri 0-9, _ o -, massimo 20 caratteri."
+_NAME_TITLE = "Usa solo lettere minuscole a-z, numeri 0-9, _ o - (max 20 caratteri)."
+_SECRET_HINT = "Caratteri ASCII stampabili senza spazi, massimo 512 caratteri."
+_SECRET_TITLE = "Solo caratteri ASCII stampabili senza spazi (max 512 caratteri)."
+_PASSWORD_HINT = "Caratteri stampabili, massimo 512 caratteri."
+_PASSWORD_TITLE = "Caratteri stampabili (max 512 caratteri)."
 
 CSS = """
 *{box-sizing:border-box}
@@ -75,6 +85,11 @@ button.secondary{background:#e5e5ea;color:#1d1d1f} button.danger{background:#ff3
 .ok{color:#248a3d;font-weight:500}.warn{color:#b25000;font-weight:500}.err{color:#a80015;font-weight:500}
 .flash{padding:12px 16px;border-radius:10px;margin:0 0 12px;background:#eef5ff;border:1px solid #cde0ff;color:#004085;font-size:13.5px;font-weight:500}
 .flash.err{background:#fff0f1;border-color:#ffd2d5;color:#a80015}
+.flash.err a{color:#8c0012;text-decoration:underline;font-weight:600}
+.flash.err a:hover{color:#5e000c}
+small.hint{display:block;color:#59595e;font-size:12px;margin:4px 0 0}
+.field-err{color:#a80015;font-size:12.5px;font-weight:500;margin:4px 0 0}
+input[aria-invalid="true"],select[aria-invalid="true"]{border-color:#c81e1e;box-shadow:0 0 0 1px #c81e1e}
 .row{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;
 padding:12px 0;border-top:1px solid #e5e5ea} .row:first-of-type{border-top:0} small{color:#6e6e73}
 .row>div{flex:1 1 200px;min-width:0;overflow-wrap:anywhere} .row>form{flex-shrink:0;max-width:100%}
@@ -108,12 +123,96 @@ fieldset{border:0;margin:0;padding:0} legend{padding:0;margin:0 0 8px} legend h2
 .badge{display:inline-flex;align-items:center;justify-content:center;width:24px;height:24px;border-radius:999px;
 font-size:12px;font-weight:600;flex-shrink:0;background:#e5e5ea;color:#48484a}
 .badge.active{background:#006ee6;color:#fff}
-.hint{background:#f0f7ff;border-left:4px solid #006ee6;border-radius:8px;padding:10px 14px;margin:10px 0 12px;
+div.hint{background:#f0f7ff;border-left:4px solid #006ee6;border-radius:8px;padding:10px 14px;margin:10px 0 12px;
 color:#1e3a5f;font-size:13px}
-.hint ul{margin:0;padding-left:18px}.hint li{margin:3px 0}
+div.hint ul{margin:0;padding-left:18px}div.hint li{margin:3px 0}
 details summary{cursor:pointer;font-size:13.5px;font-weight:500;color:#1d1d1f;margin:8px 0 6px}
 code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12.5px}
 """
+
+
+@dataclass
+class FormState:
+    errors: dict[str, str] = dataclass_field(default_factory=dict)
+    values: dict[str, str] = dataclass_field(default_factory=dict)
+
+
+def render_flash(kind: str, text: str, links: list[tuple[str, str]] | None = None) -> str:
+    """Rende un banner di stato/avviso con semantica ARIA live region."""
+    e = html.escape
+    if kind == "err":
+        cls, role, live = "flash err", "alert", "assertive"
+    else:
+        cls, role, live = "flash", "status", "polite"
+    if links:
+        items = " · ".join(f"<a href='#{e(fid)}'>{e(msg)}</a>" for fid, msg in links)
+        content = f"Controlla i campi evidenziati: {items}"
+    else:
+        content = e(text)
+    return f"<div class='{cls}' role='{role}' aria-live='{live}'>{content}</div>"
+
+
+def _field_aria_and_notes(field_id: str, hint: str | None, error: str | None) -> tuple[str, str]:
+    e = html.escape
+    fid = e(field_id)
+    described_by = []
+    if hint:
+        described_by.append(f"{field_id}-hint")
+    if error:
+        described_by.append(f"{field_id}-err")
+    aria = ""
+    if error:
+        aria += " aria-invalid='true'"
+    if described_by:
+        aria += f" aria-describedby='{e(' '.join(described_by))}'"
+    notes = ""
+    if hint:
+        notes += f"<small id='{fid}-hint' class='hint'>{e(hint)}</small>"
+    if error:
+        notes += f"<p id='{fid}-err' class='field-err'>{e(error)}</p>"
+    return aria, notes
+
+
+def render_field(field_id: str, label_text: str, name: str, *, kind: str = "text",
+                 value: str | None = None, hint: str | None = None,
+                 error: str | None = None, attrs: str = "") -> str:
+    """Rende un input con label esplicita, hint preventivo, errore inline e binding ARIA."""
+    e = html.escape
+    fid = e(field_id)
+    val_attr = ""
+    if kind != "password" and name not in _SECRET_FIELDS and value:
+        val_attr = f" value='{e(value)}'"
+    aria, notes = _field_aria_and_notes(field_id, hint, error)
+    return (f"<label for='{fid}'>{e(label_text)}</label>"
+            f"<input id='{fid}' type='{e(kind)}' name='{e(name)}'{val_attr}{aria}{attrs}>"
+            f"{notes}")
+
+
+def render_select_field(field_id: str, label_text: str, name: str, options: list[str], *,
+                        selected: str | None = None, hint: str | None = None,
+                        error: str | None = None) -> str:
+    """Rende una select con label esplicita, selezione preservata ed errore inline."""
+    e = html.escape
+    fid = e(field_id)
+    aria, notes = _field_aria_and_notes(field_id, hint, error)
+    opts = "".join(
+        f"<option{' selected' if opt == selected else ''}>{e(opt)}</option>"
+        for opt in options
+    )
+    return f"<label for='{fid}'>{e(label_text)}</label><select id='{fid}' name='{e(name)}'{aria}>{opts}</select>{notes}"
+
+
+def render_checkbox_field(field_id: str, label_text: str, name: str, *, value: str = "yes",
+                          cls: str = "check", hint: str | None = None,
+                          error: str | None = None, attrs: str = "", suffix: str = "") -> str:
+    """Rende una checkbox con label esplicita e binding ARIA per eventuali errori."""
+    e = html.escape
+    fid = e(field_id)
+    cls_attr = f" class='{e(cls)}'" if cls else ""
+    aria, notes = _field_aria_and_notes(field_id, hint, error)
+    return (f"<label{cls_attr} for='{fid}'><input id='{fid}' type='checkbox' "
+            f"name='{e(name)}' value='{e(value)}'{aria}{attrs}> {e(label_text)}{suffix}</label>"
+            f"{notes}")
 
 
 def _status_page(title: str, messages, *, kind: str = "err", hint: str | None = None) -> str:
@@ -121,13 +220,15 @@ def _status_page(title: str, messages, *, kind: str = "err", hint: str | None = 
     e = html.escape
     items = [messages] if isinstance(messages, str) else list(messages)
     cls = "ok" if kind == "ok" else "err"
+    role, live = ("status", "polite") if kind == "ok" else ("alert", "assertive")
     paragraphs = "".join(f"<p class='{cls}'>{e(text)}</p>" for text in items)
     hint_html = f"<p class='hint'>{e(hint)}</p>" if hint else ""
     return (f"<!doctype html><html lang='it'><meta charset='utf-8'><title>{e(title)}</title>"
             "<meta name='viewport' content='width=device-width,initial-scale=1'>"
             "<link rel='stylesheet' href='/style.css'>"
             f"<main class='status-main'><section class='status-card {cls}'>"
-            f"<h1>{e(title)}</h1>{paragraphs}{hint_html}</section></main></html>")
+            f"<h1>{e(title)}</h1><div role='{role}' aria-live='{live}'>{paragraphs}</div>"
+            f"{hint_html}</section></main></html>")
 
 
 def secret_exists(directory: str, name: str) -> bool:
@@ -185,6 +286,8 @@ class SetupApp:
         self.csrf = secrets.token_urlsafe(32)  # chiave di sessione: mai in URL o cookie
         self.flows: dict[str, Flow] = {}
         self.flash: list[tuple[str, str]] = []
+        self._flash_links: dict[int, list[tuple[str, str]]] = {}
+        self.form_states: dict[str, FormState] = {}
         self.last_activity = clock()
         self.done = False
         self.port = 0
@@ -211,8 +314,21 @@ class SetupApp:
         return ("Servizio aggiornato." if self.reload_service(state_dir)
                 else "Salvato, ma il servizio non ha risposto: riavvialo (launchctl kickstart -k system/it.mailgw).")
 
-    def say(self, text: str, kind: str = "ok") -> None:
+    def say(self, text: str, kind: str = "ok", *, links: list[tuple[str, str]] | None = None) -> None:
+        if not self.flash:
+            self._flash_links = {}
+        idx = len(self.flash)
         self.flash.append((kind, text))
+        if links:
+            self._flash_links[idx] = list(links)
+
+    def _fail_form(self, form_id: str, field_errors: dict[str, str],
+                   field_ids: dict[str, str], values: dict[str, str] | None = None) -> None:
+        safe_values = {k: v for k, v in (values or {}).items() if k in _SAFE_FORM_FIELDS}
+        self.form_states[form_id] = FormState(errors=dict(field_errors), values=safe_values)
+        links = [(field_ids[name], msg) for name, msg in field_errors.items() if name in field_ids]
+        summary = " ".join(field_errors.values())
+        self.say(summary, "err", links=links)
 
     # ---- azioni ----
     def save_provider(self, form):
@@ -220,18 +336,26 @@ class SetupApp:
         key = form.get("provider")
         if key not in providers:
             return self.say("Provider non abilitato in config.json.", "err")
-        client_id = form.get("client_id", "")
-        if not _SECRET_VALUE.fullmatch(client_id):
-            return self.say("ID client non valido.", "err")
         app = providers[key]
         needs_secret = "client_secret_name" in app
-        client_secret = form.get("client_secret", "")
-        if needs_secret and not _SECRET_VALUE.fullmatch(client_secret):
-            return self.say("Client secret non valido.", "err")
         configured = secret_exists(secrets_dir, app["client_id_name"])
+        client_id = form.get("client_id", "")
+        client_secret = form.get("client_secret", "")
+        errors: dict[str, str] = {}
+        if not _SECRET_VALUE.fullmatch(client_id):
+            errors["client_id"] = "ID client non valido: usa solo caratteri ASCII stampabili senza spazi (max 512)."
+        if needs_secret and not _SECRET_VALUE.fullmatch(client_secret):
+            errors["client_secret"] = "Client secret non valido: usa solo caratteri ASCII stampabili senza spazi (max 512)."
         if configured and form.get("replace") != "yes":
-            return self.say("App già configurata: spunta «sostituisci» (i token già emessi con la "
-                            "vecchia app smettono di funzionare).", "err")
+            errors["replace"] = ("App già configurata: spunta «sostituisci» (i token già emessi con la "
+                                 "vecchia app smettono di funzionare).")
+        if errors:
+            field_ids = {
+                "client_id": f"provider-{key}-client-id",
+                "client_secret": f"provider-{key}-client-secret",
+                "replace": f"provider-{key}-replace",
+            }
+            return self._fail_form(f"provider:{key}", errors, field_ids)
         write_secret(secrets_dir, app["client_id_name"], client_id)
         if needs_secret:
             write_secret(secrets_dir, app["client_secret_name"], client_secret)
@@ -243,15 +367,24 @@ class SetupApp:
         key, name = form.get("provider"), form.get("name", "")
         if key not in providers:
             return self.say("Provider non abilitato in config.json.", "err")
-        if not consent.NAME.fullmatch(name):
-            return self.say("Nome non valido (a-z 0-9 _ -, max 20).", "err")
-        address = form.get("address", "").strip().lower()
-        if address and not validate.ADDRESS.fullmatch(address):
-            return self.say("Indirizzo non valido.", "err")
+        raw_address = form.get("address", "").strip()
+        address = raw_address.lower()
         existing = config.load_accounts_file(accounts_file)
         kind = "gmail" if key == "google" else "outlook"
-        if name in raw.get("accounts", {}) or (name in existing and existing[name]["type"] != kind):
-            return self.say("Nome già usato da un'altra casella.", "err")
+        errors: dict[str, str] = {}
+        if not consent.NAME.fullmatch(name):
+            errors["name"] = "Nome non valido (a-z 0-9 _ -, max 20)."
+        elif name in raw.get("accounts", {}) or (name in existing and existing[name]["type"] != kind):
+            errors["name"] = "Nome già usato da un'altra casella."
+        if address and not validate.ADDRESS.fullmatch(address):
+            errors["address"] = "Indirizzo non valido."
+        if errors:
+            field_ids = {
+                "name": f"oauth-{key}-name",
+                "address": f"oauth-{key}-address",
+            }
+            return self._fail_form(f"oauth:{key}", errors, field_ids,
+                                   values={"name": name, "address": raw_address})
         app = providers[key]
         try:
             client_id = config.file_secret(secrets_dir, app["client_id_name"])()
@@ -356,17 +489,31 @@ class SetupApp:
         name, address = form.get("name", ""), form.get("address", "").strip()
         host, drafts = form.get("host", ""), form.get("drafts_folder", "")
         password = form.get("password", "")
-        if not consent.NAME.fullmatch(name) or name in raw.get("accounts", {}):
-            return self.say("Nome non valido o già usato (a-z 0-9 _ -, max 20).", "err")
-        if not validate.ADDRESS.fullmatch(address):
-            return self.say("Indirizzo PEC non valido.", "err")
-        if (host, 993) not in ALLOWED_ENDPOINTS or drafts not in ALLOWED_DRAFTS:
-            return self.say("Server o cartella bozze non ammessi.", "err")
-        if not password or len(password) > MAX_FIELD or not password.isprintable():
-            return self.say("Password non valida.", "err")
         existing = config.load_accounts_file(accounts_file)
-        if name in existing and existing[name]["type"] != "pec":
-            return self.say("Nome già usato da un'altra casella.", "err")
+        errors: dict[str, str] = {}
+        if not consent.NAME.fullmatch(name):
+            errors["name"] = "Nome non valido (a-z 0-9 _ -, max 20)."
+        elif name in raw.get("accounts", {}) or (name in existing and existing[name]["type"] != "pec"):
+            errors["name"] = "Nome già usato da un'altra casella."
+        if not validate.ADDRESS.fullmatch(address):
+            errors["address"] = "Indirizzo PEC non valido."
+        if (host, 993) not in ALLOWED_ENDPOINTS:
+            errors["host"] = "Server PEC non ammesso."
+        if drafts not in ALLOWED_DRAFTS:
+            errors["drafts_folder"] = "Cartella bozze non ammessa."
+        if not password or len(password) > MAX_FIELD or not password.isprintable():
+            errors["password"] = "Password non valida (caratteri stampabili, max 512)."
+        if errors:
+            field_ids = {
+                "name": "pec-name",
+                "address": "pec-address",
+                "host": "pec-host",
+                "drafts_folder": "pec-drafts-folder",
+                "password": "pec-password",
+            }
+            return self._fail_form("pec", errors, field_ids, values={
+                "name": name, "address": address, "host": host, "drafts_folder": drafts,
+            })
         item = {"type": "pec", "address": address, "host": host, "port": 993,
                 "drafts_folder": drafts, "secret_name": f"{name}-pec"}
         # La password si prova (sola lettura) PRIMA di collegare la casella.
@@ -413,8 +560,14 @@ class SetupApp:
         name = form.get("name", "")
         accounts = config.load_accounts_file(accounts_file)
         item = accounts.get(name)
-        if item is None or form.get("confirm") != "yes":
+        if item is None:
             return self.say("Spunta la conferma per scollegare (solo caselle di questa app).", "err")
+        if form.get("confirm") != "yes":
+            return self._fail_form(
+                f"remove:{name}",
+                {"confirm": f"Spunta la conferma per scollegare {name}."},
+                {"confirm": f"remove-{name}-confirm"},
+            )
         secret_name = item.get("refresh_token_name") or item["secret_name"]
         note = ""
         if item["type"] == "gmail":
@@ -445,31 +598,21 @@ class SetupApp:
         raw, secrets_dir, accounts_file, state_dir, providers = self.ctx()
         e = html.escape
         flashes, self.flash = self.flash, []
+        flash_links, self._flash_links = self._flash_links, {}
+        form_states, self.form_states = self.form_states, {}
+
         def form(action, body, button, cls="", attrs="", autocomplete="off"):
             ac = f" autocomplete='{e(autocomplete)}'" if autocomplete else ""
             return (f"<form method='post' action='{action}'{ac}{attrs}>"
                     f"<input type='hidden' name='csrf' value='{e(self.csrf)}'>{body}"
                     f"<button class='{cls}'>{e(button)}</button></form>")
 
-        def field(field_id, label_text, name, kind="text", attrs=""):
-            fid = e(field_id)
-            return (f"<label for='{fid}'>{e(label_text)}</label>"
-                    f"<input id='{fid}' type='{e(kind)}' name='{e(name)}'{attrs}>")
-
-        def select_field(field_id, label_text, name, options):
-            fid = e(field_id)
-            return (f"<label for='{fid}'>{e(label_text)}</label>"
-                    f"<select id='{fid}' name='{e(name)}'>{options}</select>")
-
-        def checkbox_field(field_id, label_text, name, value="yes", cls="check", attrs="", suffix=""):
-            fid = e(field_id)
-            cls_attr = f" class='{e(cls)}'" if cls else ""
-            return (f"<label{cls_attr} for='{fid}'><input id='{fid}' type='checkbox' "
-                    f"name='{e(name)}' value='{e(value)}'{attrs}> {e(label_text)}{suffix}</label>")
-
         def remove_form(name):
+            state = form_states.get(f"remove:{name}")
+            err = state.errors.get("confirm") if state else None
             body = (f"<input type='hidden' name='name' value='{e(name)}'>"
-                    + checkbox_field(f"remove-{name}-confirm", f"Conferma per {name}", "confirm"))
+                    + render_checkbox_field(f"remove-{name}-confirm", f"Conferma per {name}", "confirm",
+                                            error=err))
             return form("/account/remove", body, f"Scollega {name}", "danger", " class='remove-form'")
 
         def checkbox_fieldset(legend, boxes, heading=False):
@@ -485,8 +628,8 @@ class SetupApp:
                + form("/refresh", "", "Aggiorna", "secondary")
                + form("/quit", "", "Chiudi", "secondary")
                + "</div></header>"]
-        for kind, text in flashes:
-            out.append(f"<div class='flash {'err' if kind == 'err' else ''}'>{e(text)}</div>")
+        for idx, (kind, text) in enumerate(flashes):
+            out.append(render_flash(kind, text, flash_links.get(idx)))
 
         # Caselle
         accounts = config.load_accounts_file(accounts_file)
@@ -580,13 +723,24 @@ class SetupApp:
                 tenant = ""
                 if key == "microsoft":
                     tenant = "<p>Solo conti personali (Hotmail / Outlook.com).</p>"
+                oauth_state = form_states.get(f"oauth:{key}") or FormState()
                 out.append(form(
                     "/account/oauth-start",
                     f"<input type='hidden' name='provider' value='{e(key)}'>"
-                    + field(f"oauth-{key}-name", "Nome breve (es. gmail1)", "name",
-                            attrs=" maxlength='20' pattern='[a-z0-9_-]{1,20}' required")
-                    + field(f"oauth-{key}-address", "Indirizzo (facoltativo: si legge dal login)",
-                            "address", kind="email", attrs=" autocomplete='email' maxlength='254'")
+                    + render_field(
+                        f"oauth-{key}-name", "Nome breve (es. gmail1)", "name",
+                        value=oauth_state.values.get("name"),
+                        hint=_NAME_HINT,
+                        error=oauth_state.errors.get("name"),
+                        attrs=f" maxlength='20' pattern='[a-z0-9_-]{{1,20}}' title='{e(_NAME_TITLE)}' required",
+                    )
+                    + render_field(
+                        f"oauth-{key}-address", "Indirizzo (facoltativo: si legge dal login)",
+                        "address", kind="email",
+                        value=oauth_state.values.get("address"),
+                        error=oauth_state.errors.get("address"),
+                        attrs=" autocomplete='email' maxlength='254'",
+                    )
                     + tenant,
                     f"Accedi con {'Google' if key == 'google' else 'Microsoft'}",
                     # Il login si apre a parte: questa scheda resta quella autorizzata.
@@ -594,36 +748,70 @@ class SetupApp:
                     autocomplete="on"))
             else:
                 out.append("<p class='warn'>Da configurare una prima volta (poi non serve più).</p>")
-            extra = "" if "client_secret_name" not in app else field(
+            provider_state = form_states.get(f"provider:{key}") or FormState()
+            extra = "" if "client_secret_name" not in app else render_field(
                 f"provider-{key}-client-secret", "Client secret", "client_secret",
-                kind="password", attrs=" maxlength='512' required")
-            replace = (checkbox_field(
-                f"provider-{key}-replace", f"Sostituisci l'app esistente ({label})", "replace")
+                kind="password",
+                hint=_SECRET_HINT,
+                error=provider_state.errors.get("client_secret"),
+                attrs=f" maxlength='512' title='{e(_SECRET_TITLE)}' required",
+            )
+            replace = (render_checkbox_field(
+                f"provider-{key}-replace", f"Sostituisci l'app esistente ({label})", "replace",
+                error=provider_state.errors.get("replace"))
                 if configured else "")
             summary = "Sostituisci app" if configured else "Configura app"
             hint = "" if configured else provider_hints.get(key, "")
             placeholder = e(provider_placeholders.get(key, ""))
-            out.append(f"<details {'' if configured else 'open'}><summary>{summary}</summary>" + hint +
+            details_open = "open" if (not configured or provider_state.errors) else ""
+            out.append(f"<details {details_open}><summary>{summary}</summary>" + hint +
                        form("/provider/save",
                             f"<input type='hidden' name='provider' value='{e(key)}'>"
-                            + field(f"provider-{key}-client-id", "ID client / ID applicazione",
-                                    "client_id", attrs=f" maxlength='512' spellcheck='false' placeholder='{placeholder}' required")
+                            + render_field(
+                                f"provider-{key}-client-id", "ID client / ID applicazione",
+                                "client_id",
+                                hint=_SECRET_HINT,
+                                error=provider_state.errors.get("client_id"),
+                                attrs=f" maxlength='512' spellcheck='false' placeholder='{placeholder}' title='{e(_SECRET_TITLE)}' required",
+                            )
                             + extra + replace, "Salva app")
                        + "</details></section>")
 
         # PEC
-        hosts = "".join(f"<option>{e(h)}</option>" for h, _ in sorted(ALLOWED_ENDPOINTS))
-        folders = "".join(f"<option>{e(f)}</option>" for f in sorted(ALLOWED_DRAFTS))
+        pec_state = form_states.get("pec") or FormState()
+        hosts = [h for h, _ in sorted(ALLOWED_ENDPOINTS)]
+        folders = sorted(ALLOWED_DRAFTS)
         out.append("<section><h2>PEC (IMAP)</h2>" + form(
             "/account/pec",
-            field("pec-name", "Nome breve (es. pec1)", "name",
-                  attrs=" maxlength='20' pattern='[a-z0-9_-]{1,20}' required")
-            + field("pec-address", "Indirizzo PEC", "address", kind="email",
-                    attrs=" autocomplete='email' maxlength='254' required")
-            + select_field("pec-host", "Server", "host", hosts)
-            + select_field("pec-drafts-folder", "Cartella bozze", "drafts_folder", folders)
-            + field("pec-password", "Password", "password", kind="password",
-                    attrs=" autocomplete='current-password' maxlength='512' required"),
+            render_field(
+                "pec-name", "Nome breve (es. pec1)", "name",
+                value=pec_state.values.get("name"),
+                hint=_NAME_HINT,
+                error=pec_state.errors.get("name"),
+                attrs=f" maxlength='20' pattern='[a-z0-9_-]{{1,20}}' title='{e(_NAME_TITLE)}' required",
+            )
+            + render_field(
+                "pec-address", "Indirizzo PEC", "address", kind="email",
+                value=pec_state.values.get("address"),
+                error=pec_state.errors.get("address"),
+                attrs=" autocomplete='email' maxlength='254' required",
+            )
+            + render_select_field(
+                "pec-host", "Server", "host", hosts,
+                selected=pec_state.values.get("host"),
+                error=pec_state.errors.get("host"),
+            )
+            + render_select_field(
+                "pec-drafts-folder", "Cartella bozze", "drafts_folder", folders,
+                selected=pec_state.values.get("drafts_folder"),
+                error=pec_state.errors.get("drafts_folder"),
+            )
+            + render_field(
+                "pec-password", "Password", "password", kind="password",
+                hint=_PASSWORD_HINT,
+                error=pec_state.errors.get("password"),
+                attrs=f" autocomplete='current-password' maxlength='512' title='{e(_PASSWORD_TITLE)}' required",
+            ),
             "Prova e collega", autocomplete="on") + "</section>")
 
         # Strumenti
@@ -635,8 +823,8 @@ class SetupApp:
             locked = tool not in ceiling
             attrs = f"{' checked' if tool in active else ''}{' disabled' if locked else ''}"
             suffix = " <small>(bloccato da root)</small>" if locked else ""
-            boxes.append(checkbox_field(f"tool-{tool}", TOOL_LABEL[tool], "tool",
-                                        value=tool, cls="", attrs=attrs, suffix=suffix))
+            boxes.append(render_checkbox_field(f"tool-{tool}", TOOL_LABEL[tool], "tool",
+                                               value=tool, cls="", attrs=attrs, suffix=suffix))
         out.append("<section class='tools'>" + form(
             "/tools/save", checkbox_fieldset("Strumenti attivi per i bot", "".join(boxes), heading=True),
             "Salva strumenti") +
