@@ -388,15 +388,77 @@ def test_oauth_guidance_rendered_for_google_and_microsoft(ui):
     ui.b.login()
     text = ui.b.page()
     assert "<script" not in text.lower() and "style=" not in text.lower()
-    sections = dict(re.findall(r"<section><h2>([^<]+)</h2>(.*?)</section>", text, flags=re.S))
-    google = sections["Gmail (Google)"]
-    microsoft = sections["Outlook / Hotmail (Microsoft)"]
+    disclosures = dict(re.findall(
+        r"<details class='add-disclosure'[^>]*><summary>([^<]+)</summary>(.*?)</details></div></details>",
+        text, flags=re.S))
+    google = next(v for k, v in disclosures.items() if k.startswith("Gmail (Google)"))
+    microsoft = next(v for k, v in disclosures.items() if k.startswith("Outlook / Hotmail (Microsoft)"))
     assert "<p><small>" in google
     assert "App desktop" in google and "Gmail API" in google and "In production" in google
     assert "<p><small>" in microsoft
     assert "conti personali" in microsoft and "client pubblico" in microsoft
     assert "http://localhost/oauth/callback" in microsoft
     assert "Mail.ReadWrite" in microsoft and "offline_access" in microsoft and "senza Mail.Send" in microsoft
+
+
+def test_progressive_disclosure_order_and_button_hierarchy(ui):
+    from html.parser import HTMLParser
+
+    class Audit(HTMLParser):
+        def __init__(self):
+            super().__init__()
+            self.details = []
+            self.buttons = []
+            self._btn = None
+
+        def handle_starttag(self, tag, attrs):
+            attr = dict(attrs)
+            if tag == "details":
+                self.details.append({"class": attr.get("class", ""), "open": "open" in attr})
+            elif tag == "button":
+                self._btn = {"class": attr.get("class", ""), "text": []}
+                self.buttons.append(self._btn)
+
+        def handle_endtag(self, tag):
+            if tag == "button":
+                self._btn = None
+
+        def handle_data(self, data):
+            if self._btn is not None:
+                self._btn["text"].append(data)
+
+    ui.b.login()
+    # Empty state: all three add-account disclosures and unconfigured nested OAuth disclosures are open
+    empty_html = ui.b.page()
+    assert empty_html.index("Primo avvio: collega la tua prima casella") < empty_html.index("Strumenti attivi per i bot")
+    assert empty_html.index("Strumenti attivi per i bot") < empty_html.index("Aggiungi una casella")
+    empty_audit = Audit()
+    empty_audit.feed(empty_html)
+    add_empty = [d for d in empty_audit.details if d["class"] == "add-disclosure"]
+    nested_empty = [d for d in empty_audit.details if d["class"] == "nested-disclosure"]
+    assert len(add_empty) == 3 and all(d["open"] for d in add_empty)
+    assert len(nested_empty) == 2 and all(d["open"] for d in nested_empty)
+
+    # Configure both providers and connect an account -> populated state
+    configure_google(ui)
+    ui.b.post("/provider/save", {"provider": "microsoft", "client_id": "MS-APP-ID"})
+    finish(ui, start(ui))
+
+    populated_html = ui.b.page()
+    assert populated_html.index("Caselle collegate") < populated_html.index("Strumenti attivi per i bot")
+    assert populated_html.index("Strumenti attivi per i bot") < populated_html.index("Aggiungi una casella")
+    pop_audit = Audit()
+    pop_audit.feed(populated_html)
+    add_pop = [d for d in pop_audit.details if d["class"] == "add-disclosure"]
+    nested_pop = [d for d in pop_audit.details if d["class"] == "nested-disclosure"]
+    assert len(add_pop) == 3 and not any(d["open"] for d in add_pop)
+    assert len(nested_pop) == 2 and not any(d["open"] for d in nested_pop)
+
+    # Button hierarchy: only "Salva strumenti" uses primary blue (empty class) styling
+    primary_buttons = ["".join(b["text"]).strip() for b in pop_audit.buttons if b["class"] == ""]
+    assert primary_buttons == ["Salva strumenti"]
+    secondary_buttons = ["".join(b["text"]).strip() for b in pop_audit.buttons if b["class"] == "secondary"]
+    assert {"Accedi con Google", "Accedi con Microsoft", "Salva app", "Prova e collega"} <= set(secondary_buttons)
 
 
 def test_stylesheet_supports_account_row_reflow(ui):

@@ -169,9 +169,13 @@ final class Model: ObservableObject {
         }
     }
 
-    private func accountAction(_ op: String, _ args: [String: String], reason: String) {
+    private func accountAction(_ op: String, _ args: [String: String], reason: String,
+                               onSuccess: @escaping @MainActor () -> Void = {}) {
         run({ api -> AccountOutcome in AccountOutcome(try api.admin(op, args, reason: reason)) }) { outcome in
             self.message = outcome.messages.map { visible($0) }.joined(separator: " ")
+            if outcome.ok {
+                onSuccess()
+            }
             if let address = outcome.authURL {
                 if let url = loginURL(address) { NSWorkspace.shared.open(url) }
                 else { self.message = "Indirizzo di login inatteso: non lo apro." }
@@ -180,23 +184,29 @@ final class Model: ObservableObject {
         }
     }
 
-    func saveProvider(_ provider: String, clientID: String, secret: String, replace: Bool) {
+    func saveProvider(_ provider: String, clientID: String, secret: String, replace: Bool,
+                      onSuccess: @escaping @MainActor () -> Void = {}) {
         var args = ["provider": provider, "client_id": clientID]
         if !secret.isEmpty { args["client_secret"] = secret }
         if replace { args["replace"] = "yes" }
-        accountAction("app_provider_save", args, reason: "salvare la configurazione dell'app \(provider)")
+        accountAction("app_provider_save", args, reason: "salvare la configurazione dell'app \(provider)",
+                      onSuccess: onSuccess)
     }
 
-    func connect(_ provider: String, name: String, address: String) {
+    func connect(_ provider: String, name: String, address: String,
+                 onSuccess: @escaping @MainActor () -> Void = {}) {
         accountAction("app_oauth_start", ["provider": provider, "name": name, "address": address],
-                      reason: "collegare la casella «\(shortened(name, 20))» (\(shortened(address, 60)))")
+                      reason: "collegare la casella «\(shortened(name, 20))» (\(shortened(address, 60)))",
+                      onSuccess: onSuccess)
     }
 
-    func addPEC(name: String, address: String, host: String, folder: String, password: String) {
+    func addPEC(name: String, address: String, host: String, folder: String, password: String,
+                onSuccess: @escaping @MainActor () -> Void = {}) {
         accountAction("app_pec_add", ["name": name, "address": address, "host": host,
                                       "drafts_folder": folder, "password": password],
                       reason: "aggiungere la PEC «\(shortened(name, 20))» (\(shortened(address, 60))) "
-                          + "su \(shortened(host, 40))")
+                          + "su \(shortened(host, 40))",
+                      onSuccess: onSuccess)
     }
 
     func remove(_ name: String) {
@@ -272,9 +282,11 @@ private struct AccountList: Sendable {
 }
 
 private struct AccountOutcome: Sendable {
+    let ok: Bool
     let messages: [String], authURL: String?
 
     init(_ reply: [String: Any]) {
+        ok = reply["ok"] as? Bool ?? false
         messages = reply["messages"] as? [String] ?? []
         authURL = reply["auth_url"] as? String
     }

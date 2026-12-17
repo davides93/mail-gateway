@@ -112,6 +112,16 @@ font-size:12px;font-weight:600;flex-shrink:0;background:#e5e5ea;color:#48484a}
 color:#1e3a5f;font-size:13px}
 .hint ul{margin:0;padding-left:18px}.hint li{margin:3px 0}
 details summary{cursor:pointer;font-size:13.5px;font-weight:500;color:#1d1d1f;margin:8px 0 6px}
+.add-disclosure{border-top:1px solid #e5e5ea;padding:10px 0}
+.add-disclosure:first-of-type{border-top:0;padding-top:2px}
+.add-disclosure:last-of-type{padding-bottom:2px}
+.add-disclosure>summary{font-size:14px;font-weight:500;color:#1d1d1f;margin:0;padding:2px 0}
+.add-disclosure>summary:hover{color:#007aff}
+.add-disclosure[open]>summary{margin-bottom:10px}
+.disclosure-body{padding:4px 0 6px 14px}
+.nested-disclosure{margin-top:12px;padding-top:8px;border-top:1px solid #f0f0f5}
+.nested-disclosure>summary{font-size:13px;color:#48484a;margin:0 0 6px}
+.nested-disclosure>summary:hover{color:#007aff}
 code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12.5px}
 """
 
@@ -546,7 +556,26 @@ class SetupApp:
                 out.append(row + "</div>")
             out.append("</section>")
 
-        # App provider + nuova casella OAuth
+        # Strumenti (controlli quotidiani subito dopo le caselle)
+        ceiling = config.parse_enabled_tools(raw.get("enabled_tools"))
+        settings = config.load_settings(accounts_file)
+        active = config.effective_tools(ceiling, settings)
+        boxes = []
+        for tool in ALL_TOOLS:
+            locked = tool not in ceiling
+            attrs = f"{' checked' if tool in active else ''}{' disabled' if locked else ''}"
+            suffix = " <small>(bloccato da root)</small>" if locked else ""
+            boxes.append(checkbox_field(f"tool-{tool}", TOOL_LABEL[tool], "tool",
+                                        value=tool, cls="", attrs=attrs, suffix=suffix))
+        out.append("<section class='tools'>" + form(
+            "/tools/save", checkbox_fieldset("Strumenti attivi per i bot", "".join(boxes), heading=True),
+            "Salva strumenti") +
+            "<p><small>Spegnere create_draft e save_attachment = sola lettura pura. Vale dalla "
+            "richiesta successiva.</small></p></section>")
+
+        # Aggiungi una casella (divulgazione progressiva: chiuso se ci sono già caselle)
+        has_accounts = bool(accounts or raw.get("accounts"))
+        add_open = "" if has_accounts else " open"
         provider_hints = {
             "google": (
                 "<div class='hint'><ul>"
@@ -567,12 +596,15 @@ class SetupApp:
             "google": "1234567890-abc.apps.googleusercontent.com",
             "microsoft": "00000000-0000-0000-0000-000000000000",
         }
+        out.append("<section><h2>Aggiungi una casella</h2>")
         for key, label in PROVIDER_LABEL.items():
             if key not in providers:
                 continue
             app = providers[key]
             configured = secret_exists(secrets_dir, app["client_id_name"])
-            out.append(f"<section><h2>{e(label)}</h2>")
+            status_tag = "App configurata" if configured else "Da configurare"
+            out.append(f"<details class='add-disclosure'{add_open}>"
+                       f"<summary>{e(label)} — {status_tag}</summary><div class='disclosure-body'>")
             if key in PROVIDER_GUIDANCE:
                 out.append(f"<p><small>{e(PROVIDER_GUIDANCE[key])}</small></p>")
             if configured:
@@ -589,6 +621,7 @@ class SetupApp:
                             "address", kind="email", attrs=" autocomplete='email' maxlength='254'")
                     + tenant,
                     f"Accedi con {'Google' if key == 'google' else 'Microsoft'}",
+                    cls="secondary",
                     # Il login si apre a parte: questa scheda resta quella autorizzata.
                     attrs=" target='_blank' rel='noopener'",
                     autocomplete="on"))
@@ -603,18 +636,20 @@ class SetupApp:
             summary = "Sostituisci app" if configured else "Configura app"
             hint = "" if configured else provider_hints.get(key, "")
             placeholder = e(provider_placeholders.get(key, ""))
-            out.append(f"<details {'' if configured else 'open'}><summary>{summary}</summary>" + hint +
+            nested_open = "" if configured else " open"
+            out.append(f"<details class='nested-disclosure'{nested_open}><summary>{summary}</summary>" + hint +
                        form("/provider/save",
                             f"<input type='hidden' name='provider' value='{e(key)}'>"
                             + field(f"provider-{key}-client-id", "ID client / ID applicazione",
                                     "client_id", attrs=f" maxlength='512' spellcheck='false' placeholder='{placeholder}' required")
-                            + extra + replace, "Salva app")
-                       + "</details></section>")
+                            + extra + replace, "Salva app", cls="secondary")
+                       + "</details></div></details>")
 
         # PEC
         hosts = "".join(f"<option>{e(h)}</option>" for h, _ in sorted(ALLOWED_ENDPOINTS))
         folders = "".join(f"<option>{e(f)}</option>" for f in sorted(ALLOWED_DRAFTS))
-        out.append("<section><h2>PEC (IMAP)</h2>" + form(
+        out.append(f"<details class='add-disclosure'{add_open}><summary>PEC (IMAP)</summary>"
+                   "<div class='disclosure-body'>" + form(
             "/account/pec",
             field("pec-name", "Nome breve (es. pec1)", "name",
                   attrs=" maxlength='20' pattern='[a-z0-9_-]{1,20}' required")
@@ -624,24 +659,7 @@ class SetupApp:
             + select_field("pec-drafts-folder", "Cartella bozze", "drafts_folder", folders)
             + field("pec-password", "Password", "password", kind="password",
                     attrs=" autocomplete='current-password' maxlength='512' required"),
-            "Prova e collega", autocomplete="on") + "</section>")
-
-        # Strumenti
-        ceiling = config.parse_enabled_tools(raw.get("enabled_tools"))
-        settings = config.load_settings(accounts_file)
-        active = config.effective_tools(ceiling, settings)
-        boxes = []
-        for tool in ALL_TOOLS:
-            locked = tool not in ceiling
-            attrs = f"{' checked' if tool in active else ''}{' disabled' if locked else ''}"
-            suffix = " <small>(bloccato da root)</small>" if locked else ""
-            boxes.append(checkbox_field(f"tool-{tool}", TOOL_LABEL[tool], "tool",
-                                        value=tool, cls="", attrs=attrs, suffix=suffix))
-        out.append("<section class='tools'>" + form(
-            "/tools/save", checkbox_fieldset("Strumenti attivi per i bot", "".join(boxes), heading=True),
-            "Salva strumenti") +
-            "<p><small>Spegnere create_draft e save_attachment = sola lettura pura. Vale dalla "
-            "richiesta successiva.</small></p></section></main></html>")
+            "Prova e collega", cls="secondary", autocomplete="on") + "</div></details></section></main></html>")
         return "".join(out)
 
     def expired(self) -> bool:
