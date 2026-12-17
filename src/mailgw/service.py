@@ -7,7 +7,7 @@ from . import mime, validate
 from .errors import GatewayError
 from .handles import Handles
 from .limits import Window
-from .providers.base import FOLDERS, MAX_MESSAGE_BYTES, Criteria, Draft
+from .providers.base import FOLDERS, MAX_MESSAGE_BYTES, ORDERS, Criteria, Draft
 from .sanitize import MAX_BODY_CHARS, one_line, untrusted_content
 
 DEFAULT_MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024
@@ -18,7 +18,7 @@ MAX_SHOWN = 300     # campi del contesto mostrato dall'app
 SCHEMA = {
     "list_accounts": ((), ()),
     "search_messages": (("account_id",),
-                        ("folder", "text", "from", "subject", "after", "before", "limit", "cursor")),
+                        ("folder", "text", "from", "to", "subject", "after", "before", "order", "limit", "cursor")),
     "read_message": (("account_id", "message_id"), ("offset", "max_chars")),
     "list_attachments": (("account_id", "message_id"), ()),
     "fetch_attachment": (("account_id", "message_id", "attachment_id"), ()),
@@ -177,10 +177,14 @@ class MailService:
             raise GatewayError("INVALID_ARGUMENT", "folder non valida")
         criteria.text = validate.single_line(params.get("text", ""), "text", 200)
         criteria.sender = validate.single_line(params.get("from", ""), "from", 320)
+        criteria.recipient = validate.single_line(params.get("to", ""), "to", 320)
         criteria.subject = validate.single_line(params.get("subject", ""), "subject", 200)
         for name in ("after", "before"):
             if name in params:
                 setattr(criteria, name, validate.date(params[name], name))
+        criteria.order = params.get("order", "desc")
+        if not isinstance(criteria.order, str) or criteria.order not in ORDERS:
+            raise GatewayError("INVALID_ARGUMENT", "order non valido")
         limit = validate.integer(params.get("limit", 20), "limit", 1, 50)
         signature = repr(criteria)
         cursor = None

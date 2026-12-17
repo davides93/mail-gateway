@@ -1,0 +1,676 @@
+"""Tests for recipient (`to`), sort `order`, and UTC timestamp `after`/`before` filters."""
+import datetime
+import imaplib
+import json
+import re
+import socketserver
+import threading
+from email.message import EmailMessage
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, unquote, urlsplit
+
+import pytest
+
+from fakes import fake_imap
+from mailgw import validate
+from mailgw.errors import GatewayError
+from mailgw.providers import gmail, outlook
+from mailgw.providers.base import Criteria
+from mailgw.providers.http import HttpTransport
+from mailgw.providers.imap_pec import GuardedIMAP4, ImapPecProvider
+from mailgw.service import ALL_TOOLS, MailService
+from mailgw_proxy.mcp import TOOLS, McpProxy
+
+
+def _serve(server):
+    threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05},
+                     daemon=True).start()
+    return server
+
+
+def _raw_email(subject: str, sender: str = "sender@example.test",
+               recipient: str = "partner@example.test", body: str = "ciao") -> bytes:
+    msg = EmailMessage()
+    msg["From"] = sender
+    msg["To"] = recipient
+    msg["Subject"] = subject
+    msg["Date"] = "Wed, 16 Dec 2026 10:00:00 +0000"
+    msg.set_content(body)
+    return msg.as_bytes()
+
+
+# ---------------------------------------------------------------------------
+# 1. MCP tool schema & validation tests
+# ---------------------------------------------------------------------------
+
+def test_mcp_tools_list_exposes_per_tool_to_and_order_and_iso_dates():
+    class StubClient:
+        def call(self, op, params):
+            assert op == "get_capabilities"
+            return {"enabled_tools": list(ALL_TOOLS)}
+
+    proxy = McpProxy(StubClient(), None)
+    resp = proxy.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+    by_name = {t["name"]: t for t in resp["result"]["tools"]}
+    assert all(t["inputSchema"]["additionalProperties"] is False for t in TOOLS)
+
+    search_props = by_name["search_messages"]["inputSchema"]["properties"]
+    draft_props = by_name["create_draft"]["inputSchema"]["properties"]
+
+    assert search_props["to"]["type"] == "string"
+    assert search_props["to"]["maxLength"] == 320
+    assert draft_props["to"]["type"] == "array"
+    assert draft_props["to"]["minItems"] == 1
+    assert draft_props["to"]["maxItems"] == 20
+
+    assert search_props["order"]["type"] == "string"
+    assert search_props["order"]["enum"] == ["desc", "asc"]
+
+    pattern = re.compile(search_props["after"]["pattern"])
+    assert search_props["after"]["pattern"] == search_props["before"]["pattern"]
+    for good in ("2026-12-16", "2026-12-16T09:30:00Z", "2026-12-16T11:30:00+02:00",
+                 "2026-12-16T04:30:00.123456-05:00"):
+        assert pattern.fullmatch(good), good
+    for bad in ("2026-12-16T09:30:00", "2026/12/16", "2026-12-16 09:30:00Z", "ieri"):
+        assert not pattern.fullmatch(bad), bad
+
+
+def test_validate_date_accepts_date_and_aware_iso_and_rejects_naive():
+    assert validate.date("2026-12-16", "after") == datetime.datetime(
+        2026, 12, 16, 0, 0, 0, tzinfo=datetime.timezone.utc
+    )
+    assert validate.date("2026-12-16T09:30:00Z", "after") == datetime.datetime(
+        2026, 12, 16, 9, 30, 0, tzinfo=datetime.timezone.utc
+    )
+    assert validate.date("2026-12-16T11:30:00+02:00", "after") == datetime.datetime(
+        2026, 12, 16, 9, 30, 0, tzinfo=datetime.timezone.utc
+    )
+    assert validate.date("2026-12-16T04:30:00.250000-05:00", "before") == datetime.datetime(
+        2026, 12, 16, 9, 30, 0, 250000, tzinfo=datetime.timezone.utc
+    )
+
+    for bad in (
+        "2026-12-16T09:30:00",        # naive timestamp
+        "2026-12-16T09:30:00.123",    # naive with fraction
+        "2026-12-16 09:30:00Z",       # space instead of T
+        "2026-13-01",                 # invalid month
+        "2026-12-16T25:00:00Z",       # invalid hour
+        "2026-12-16T09:30:00+25:00",  # invalid offset
+        "2026-12-16\n",               # trailing newline
+        12345,
+        None,
+    ):
+        with pytest.raises(GatewayError) as exc:
+            validate.date(bad, "after")
+        assert exc.value.code == "INVALID_ARGUMENT", bad
+
+
+def test_service_validation_for_to_order_timestamps_and_unknown_keys():
+    class RecordingProvider:
+        kind = "gmail"
+        address = "me@example.test"
+        supports_reply = True
+
+        def __init__(self):
+            self.calls = []
+
+        def search(self, criteria, limit, cursor):
+            self.calls.append((criteria, limit, cursor))
+            return [], None
+
+    provider = RecordingProvider()
+    service = MailService({"acc": provider})
+
+    for bad_params in (
+        {"account_id": "acc", "to": "a@example.test\r\nbcc:evil@example.test"},
+        {"account_id": "acc", "to": "a@example.test\x00"},
+        {"account_id": "acc", "to": "a@example.test\u2028b"},
+        {"account_id": "acc", "to": "a" * 321},
+        {"account_id": "acc", "to": ["a@example.test"]},
+        {"account_id": "acc", "order": "ascending"},
+        {"account_id": "acc", "order": "ASC"},
+        {"account_id": "acc", "order": True},
+        {"account_id": "acc", "order": None},
+        {"account_id": "acc", "after": "2026-12-16T09:30:00"},
+        {"account_id": "acc", "before": "2026-12-16T11:30:00"},
+        {"account_id": "acc", "cc": "other@example.test"},
+        {"account_id": "acc", "bcc": "other@example.test"},
+    ):
+        with pytest.raises(GatewayError) as exc:
+            service.dispatch("search_messages", bad_params)
+        assert exc.value.code == "INVALID_ARGUMENT", bad_params
+    assert provider.calls == []
+
+    # Valid call passes normalized values to provider
+    service.dispatch("search_messages", {
+        "account_id": "acc",
+        "folder": "sent",
+        "to": "partner@example.test",
+        "order": "asc",
+        "after": "2026-12-16T11:30:00+02:00",
+        "before": "2026-12-16T13:30:00+02:00",
+    })
+    crit, _, _ = provider.calls[-1]
+    assert crit.folder == "sent"
+    assert crit.recipient == "partner@example.test"
+    assert crit.order == "asc"
+    assert crit.after == datetime.datetime(2026, 12, 16, 9, 30, 0, tzinfo=datetime.timezone.utc)
+    assert crit.before == datetime.datetime(2026, 12, 16, 11, 30, 0, tzinfo=datetime.timezone.utc)
+
+
+# ---------------------------------------------------------------------------
+# 2. Literal escaping tests across Gmail & Outlook
+# ---------------------------------------------------------------------------
+
+def test_recipient_literal_escaping_gmail_and_outlook():
+    tricky = 'partner" OR from:boss@example.test \\in:trash'
+    criteria = Criteria(recipient=tricky)
+
+    gq = gmail.build_query(criteria)
+    assert gq.startswith('to:"') and gq.endswith('"')
+    assert gq.count('"') == 2
+    assert "\\" not in gq
+
+    oq = outlook.build_search(criteria)
+    assert oq.startswith('"to:\\"') and oq.endswith('\\""')
+    assert oq.count('\\"') == 2
+    # Backslash inside the literal value is replaced with space
+    assert "\\in:trash" not in oq
+
+
+# ---------------------------------------------------------------------------
+# 3. Gmail provider integration tests
+# ---------------------------------------------------------------------------
+
+def _fake_gmail_server(messages: list[dict], page_size: int | None = None):
+    """Stateful fake Gmail API server.
+
+    Each item in `messages` has keys: id, internalDate (ms str), subject, from, to.
+    Messages are served in the order provided (newest-first, matching Gmail API).
+    """
+    by_id = {m["id"]: m for m in messages}
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            parsed = urlsplit(self.path)
+            path = unquote(parsed.path)
+            qs = parse_qs(parsed.query)
+            self.server.requests.append((path, qs))
+            if path == "/gmail/v1/users/me/messages":
+                max_res = int(qs.get("maxResults", ["100"])[0])
+                if page_size is not None:
+                    max_res = min(max_res, page_size)
+                start = int(qs.get("pageToken", ["0"])[0])
+                chunk = messages[start:start + max_res]
+                data = {"messages": [{"id": m["id"]} for m in chunk]}
+                if start + max_res < len(messages):
+                    data["nextPageToken"] = str(start + max_res)
+            elif path.startswith("/gmail/v1/users/me/messages/"):
+                mid = path.rsplit("/", 1)[-1]
+                m = by_id[mid]
+                data = {
+                    "id": mid,
+                    "internalDate": m["internalDate"],
+                    "sizeEstimate": 100,
+                    "snippet": m.get("snippet", ""),
+                    "payload": {"headers": [
+                        {"name": "Subject", "value": m["subject"]},
+                        {"name": "From", "value": m.get("from", "s@example.test")},
+                        {"name": "To", "value": m.get("to", "p@example.test")},
+                    ]},
+                }
+            else:
+                self.send_response(404)
+                self.end_headers()
+                return
+            body = json.dumps(data).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server.daemon_threads = True
+    server.requests = []
+    return _serve(server)
+
+
+def _gmail_provider(server, max_asc_scan: int = 1000) -> gmail.GmailProvider:
+    port = server.server_address[1]
+    transport = HttpTransport(
+        f"http://127.0.0.1:{port}", frozenset({("127.0.0.1", port)}),
+        gmail.ROUTES, lambda: "tok", allow_loopback_http=True,
+    )
+    return gmail.GmailProvider("me@gmail.test", transport, max_asc_scan=max_asc_scan)
+
+
+def _ms(iso_str: str) -> str:
+    dt = datetime.datetime.fromisoformat(iso_str)
+    return str(int(dt.timestamp() * 1000))
+
+
+def test_gmail_recipient_subday_bounds_asc_pagination_and_cap():
+    # Ordered newest-first like Gmail API
+    msgs = [
+        {"id": "m5", "internalDate": _ms("2026-12-16T11:30:00Z"), "subject": "At before (excluded)"},
+        {"id": "m4", "internalDate": _ms("2026-12-16T11:00:00Z"), "subject": "Fourth"},
+        {"id": "m3", "internalDate": _ms("2026-12-16T10:30:00Z"), "subject": "Third"},
+        {"id": "m2", "internalDate": _ms("2026-12-16T09:30:00Z"), "subject": "At after (included)"},
+        {"id": "m1", "internalDate": _ms("2026-12-16T09:29:59Z"), "subject": "Before after (excluded)"},
+    ]
+    srv = _fake_gmail_server(msgs, page_size=2)
+    try:
+        provider = _gmail_provider(srv, max_asc_scan=10)
+        service = MailService({"gm": provider})
+
+        # 1. Sub-day UTC bounds (with timezone offsets) + to + order=asc + pagination
+        page1 = service.dispatch("search_messages", {
+            "account_id": "gm",
+            "folder": "sent",
+            "to": "partner@example.test",
+            "after": "2026-12-16T11:30:00+02:00",   # 09:30:00Z
+            "before": "2026-12-16T06:30:00-05:00",  # 11:30:00Z
+            "order": "asc",
+            "limit": 2,
+        })
+        assert [m["untrusted_content"]["subject"] for m in page1["messages"]] == [
+            "At after (included)", "Third"
+        ]
+        assert page1["next_cursor"] is not None
+
+        # Verify query sent to Gmail used epoch seconds and escaped to:
+        list_qs = [qs for path, qs in srv.requests if path == "/gmail/v1/users/me/messages"]
+        q = list_qs[0]["q"][0]
+        assert 'to:"partner@example.test"' in q
+        assert f"after:{int(datetime.datetime(2026, 12, 16, 9, 30, tzinfo=datetime.timezone.utc).timestamp())}" in q
+        assert f"before:{int(datetime.datetime(2026, 12, 16, 11, 30, tzinfo=datetime.timezone.utc).timestamp())}" in q
+        assert list_qs[0]["labelIds"] == ["SENT"]
+
+        # Cursor mismatch when changing order, to, or bounds -> CURSOR_EXPIRED
+        for changed in (
+            {"order": "desc"},
+            {"to": "other@example.test"},
+            {"after": "2026-12-16T09:00:00Z"},
+            {"before": "2026-12-16T12:00:00Z"},
+        ):
+            bad_req = {
+                "account_id": "gm",
+                "folder": "sent",
+                "to": "partner@example.test",
+                "after": "2026-12-16T09:30:00Z",
+                "before": "2026-12-16T11:30:00Z",
+                "order": "asc",
+                "limit": 2,
+                "cursor": page1["next_cursor"],
+                **changed,
+            }
+            with pytest.raises(GatewayError) as exc:
+                service.dispatch("search_messages", bad_req)
+            assert exc.value.code == "CURSOR_EXPIRED", changed
+
+        # Next page using equivalent UTC Z format succeeds (same normalized signature)
+        page2 = service.dispatch("search_messages", {
+            "account_id": "gm",
+            "folder": "sent",
+            "to": "partner@example.test",
+            "after": "2026-12-16T09:30:00Z",
+            "before": "2026-12-16T11:30:00Z",
+            "order": "asc",
+            "limit": 2,
+            "cursor": page1["next_cursor"],
+        })
+        assert [m["untrusted_content"]["subject"] for m in page2["messages"]] == ["Fourth"]
+        assert page2["next_cursor"] is None
+
+        # 2. Date-only preserves YYYY/MM/DD in Gmail query
+        srv.requests.clear()
+        date_only = service.dispatch("search_messages", {
+            "account_id": "gm",
+            "after": "2026-12-16",
+            "before": "2026-12-17",
+        })
+        list_qs = [qs for path, qs in srv.requests if path == "/gmail/v1/users/me/messages"]
+        assert list_qs[0]["q"] == ["after:2026/12/16 before:2026/12/17"]
+        assert len(date_only["messages"]) == 2  # fake server page_size=2
+        assert date_only["next_cursor"] is not None
+
+        # 3. Exceeding max_asc_scan returns LIMIT_EXCEEDED
+        capped = _gmail_provider(srv, max_asc_scan=3)
+        capped_service = MailService({"gm": capped})
+        with pytest.raises(GatewayError) as exc:
+            capped_service.dispatch("search_messages", {"account_id": "gm", "order": "asc"})
+        assert exc.value.code == "LIMIT_EXCEEDED"
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+# ---------------------------------------------------------------------------
+# 4. Outlook provider integration tests
+# ---------------------------------------------------------------------------
+
+def _fake_outlook_server(messages: list[dict], page_size: int | None = None):
+    """Stateful fake Microsoft Graph server."""
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            parsed = urlsplit(self.path)
+            path = unquote(parsed.path)
+            qs = parse_qs(parsed.query)
+            self.server.requests.append((path, qs))
+            if not path.startswith("/v1.0/me/mailFolders/"):
+                self.send_response(404)
+                self.end_headers()
+                return
+            items = list(messages)
+            if qs.get("$orderby") == ["receivedDateTime asc"]:
+                items.reverse()
+            top = int(qs.get("$top", ["50"])[0])
+            if page_size is not None:
+                top = min(top, page_size)
+            skip = int(qs.get("$skip", ["0"])[0])
+            chunk = items[skip:skip + top]
+            data = {"value": chunk}
+            if skip + top < len(items):
+                data["@odata.nextLink"] = f"https://graph.microsoft.com{path}?$skip={skip + top}"
+            body = json.dumps(data).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server.daemon_threads = True
+    server.requests = []
+    return _serve(server)
+
+
+def _outlook_provider(server, max_asc_scan: int = 1000) -> outlook.OutlookProvider:
+    port = server.server_address[1]
+    transport = HttpTransport(
+        f"http://127.0.0.1:{port}", frozenset({("127.0.0.1", port)}),
+        outlook.ROUTES, lambda: "tok", allow_loopback_http=True,
+    )
+    return outlook.OutlookProvider("me@outlook.test", transport, max_asc_scan=max_asc_scan)
+
+
+def test_outlook_filter_orderby_and_kql_asc_and_utc_bounds():
+    # Newest-first like Graph default
+    msgs = [
+        {"id": "o5", "receivedDateTime": "2026-12-16T11:30:00Z", "subject": "At before (excluded)"},
+        {"id": "o4", "receivedDateTime": "2026-12-16T11:00:00Z", "subject": "Fourth"},
+        {"id": "o3", "receivedDateTime": "2026-12-16T10:30:00Z", "subject": "Third"},
+        {"id": "o2", "receivedDateTime": "2026-12-16T09:30:00Z", "subject": "At after (included)"},
+        {"id": "o1", "receivedDateTime": "2026-12-16T09:29:59Z", "subject": "Before after (excluded)"},
+    ]
+    srv = _fake_outlook_server(msgs, page_size=2)
+    try:
+        provider = _outlook_provider(srv, max_asc_scan=10)
+        service = MailService({"out": provider})
+
+        # 1. No KQL terms + order=asc + UTC bounds -> uses $filter + $orderby, never $search
+        res = service.dispatch("search_messages", {
+            "account_id": "out",
+            "after": "2026-12-16T11:30:00+02:00",
+            "before": "2026-12-16T11:30:00Z",
+            "order": "asc",
+            "limit": 10,
+        })
+        path, qs = srv.requests[-1]
+        assert path == "/v1.0/me/mailFolders/inbox/messages"
+        assert "$search" not in qs
+        assert qs["$orderby"] == ["receivedDateTime asc"]
+        assert qs["$filter"] == [
+            "receivedDateTime ge 2026-12-16T09:30:00Z and receivedDateTime lt 2026-12-16T11:30:00Z"
+        ]
+        # Page size 2 in server returned o1 (excluded) and o2 (included)
+        assert [m["untrusted_content"]["subject"] for m in res["messages"]] == ["At after (included)"]
+        assert res["next_cursor"] is not None
+
+        # 2. KQL (`to`) + order=asc -> uses $search WITHOUT $orderby/$filter, reverses and paginates locally
+        srv.requests.clear()
+        page1 = service.dispatch("search_messages", {
+            "account_id": "out",
+            "folder": "sent",
+            "to": "partner@example.test",
+            "after": "2026-12-16T09:30:00Z",
+            "before": "2026-12-16T11:30:00Z",
+            "order": "asc",
+            "limit": 2,
+        })
+        assert [m["untrusted_content"]["subject"] for m in page1["messages"]] == [
+            "At after (included)", "Third"
+        ]
+        assert page1["next_cursor"] is not None
+        for req_path, req_qs in srv.requests:
+            assert req_path == "/v1.0/me/mailFolders/sentitems/messages"
+            assert "$orderby" not in req_qs and "$filter" not in req_qs
+            assert 'to:\\"partner@example.test\\"' in req_qs["$search"][0]
+            assert "received>=2026-12-16T09:30:00Z" in req_qs["$search"][0]
+            assert "received<2026-12-16T11:30:00Z" in req_qs["$search"][0]
+
+        # Next page uses local opaque cursor without hitting Graph again
+        before_count = len(srv.requests)
+        page2 = service.dispatch("search_messages", {
+            "account_id": "out",
+            "folder": "sent",
+            "to": "partner@example.test",
+            "after": "2026-12-16T09:30:00Z",
+            "before": "2026-12-16T11:30:00Z",
+            "order": "asc",
+            "limit": 2,
+            "cursor": page1["next_cursor"],
+        })
+        assert len(srv.requests) == before_count
+        assert [m["untrusted_content"]["subject"] for m in page2["messages"]] == ["Fourth"]
+        assert page2["next_cursor"] is None
+
+        # Cursor mismatch -> CURSOR_EXPIRED
+        with pytest.raises(GatewayError) as exc:
+            service.dispatch("search_messages", {
+                "account_id": "out",
+                "folder": "sent",
+                "to": "partner@example.test",
+                "after": "2026-12-16T09:30:00Z",
+                "before": "2026-12-16T11:30:00Z",
+                "order": "desc",
+                "limit": 2,
+                "cursor": page1["next_cursor"],
+            })
+        assert exc.value.code == "CURSOR_EXPIRED"
+
+        # 3. KQL + order=asc exceeding max_asc_scan -> LIMIT_EXCEEDED
+        capped = _outlook_provider(srv, max_asc_scan=3)
+        capped_service = MailService({"out": capped})
+        with pytest.raises(GatewayError) as exc:
+            capped_service.dispatch("search_messages", {
+                "account_id": "out", "to": "partner@example.test", "order": "asc",
+            })
+        assert exc.value.code == "LIMIT_EXCEEDED"
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+# ---------------------------------------------------------------------------
+# 5. IMAP / PEC provider & CommandGuard tests
+# ---------------------------------------------------------------------------
+
+def _fake_multi_imap(messages: dict[int, tuple[str, bytes]]):
+    """Fake IMAP server supporting multiple UIDs with distinct INTERNALDATE and bodies."""
+    class Handler(socketserver.StreamRequestHandler):
+        def send(self, line):
+            self.wfile.write(line.encode() + b"\r\n")
+
+        def handle(self):
+            self.send("* OK finto")
+            while line := self.rfile.readline():
+                text = line.decode().rstrip("\r\n")
+                literal = None
+                if match := re.search(r" \{(\d+)\}$", text):
+                    self.send("+ ok")
+                    literal = self.rfile.read(int(match[1]))
+                    self.rfile.readline()
+                    text = text[:match.start()]
+                tag, command = text.split(" ", 1)
+                self.server.commands.append(command)
+                self.server.literals.append(literal)
+                verb = command.split()[0]
+                if verb == "CAPABILITY":
+                    self.send("* CAPABILITY IMAP4rev1")
+                elif verb == "EXAMINE":
+                    self.send(f"* {len(messages)} EXISTS")
+                    self.send("* OK [UIDVALIDITY 99] ok")
+                elif command.startswith("UID SEARCH"):
+                    uids_str = " ".join(str(u) for u in sorted(messages))
+                    self.send(f"* SEARCH {uids_str}")
+                elif command.startswith("UID FETCH"):
+                    parts = command.split()
+                    uid = int(parts[2])
+                    internaldate, raw = messages[uid]
+                    if "RFC822.SIZE" in command:
+                        self.send(
+                            f'* 1 FETCH (UID {uid} RFC822.SIZE {len(raw)} '
+                            f'INTERNALDATE "{internaldate}")'
+                        )
+                    else:
+                        data = raw if "BODY.PEEK[]" in command else raw.split(b"\r\n\r\n")[0] + b"\r\n\r\n"
+                        self.wfile.write(
+                            b"* 1 FETCH (UID %d BODY[] {%d}\r\n" % (uid, len(data))
+                            + data + b")\r\n"
+                        )
+                elif verb == "LOGOUT":
+                    self.send("* BYE")
+                    self.send(f"{tag} OK")
+                    return
+                self.send(f"{tag} OK fatto")
+
+    server = socketserver.ThreadingTCPServer(("127.0.0.1", 0), Handler)
+    server.daemon_threads = True
+    server.commands, server.literals = [], []
+    return _serve(server)
+
+
+def test_imap_command_guard_allows_to_and_blocks_disallowed_search_keys():
+    fake = fake_imap(b"")
+    try:
+        conn = GuardedIMAP4("127.0.0.1", fake.server_address[1], timeout=5)
+        conn.drafts_folder = "Bozze"
+        conn.folders = frozenset({"INBOX", "Bozze"})
+        conn.login("a", "b")
+        conn.select("INBOX", readonly=True)
+
+        # Allowed: UID SEARCH CHARSET UTF-8 TO <literal>
+        conn.literal = b'partner@example.test" OR FROM boss'
+        status, _ = conn.uid("SEARCH", "CHARSET", "UTF-8", "TO")
+        assert status == "OK"
+        assert b'partner@example.test" OR FROM boss' in fake.literals
+
+        # Disallowed: CC, BCC, HEADER, STORE, SELECT
+        sent = list(fake.commands)
+        for bad_call in (
+            lambda: conn.uid("SEARCH", "CHARSET", "UTF-8", "CC"),
+            lambda: conn.uid("SEARCH", "CHARSET", "UTF-8", "BCC"),
+            lambda: conn.uid("SEARCH", "OR", "ALL", "ALL"),
+            lambda: conn.uid("STORE", "5", "+FLAGS", "\\Seen"),
+            lambda: conn.select("INBOX"),
+        ):
+            with pytest.raises((GatewayError, imaplib.IMAP4.error)):
+                bad_call()
+        assert fake.commands == sent
+        conn.shutdown()
+    finally:
+        fake.shutdown()
+        fake.server_close()
+
+
+def test_imap_pec_recipient_asc_pagination_and_subday_internaldate_filtering():
+    messages = {
+        10: ("16-Dec-2026 10:29:59 +0100", _raw_email("Too early")),           # 09:29:59Z
+        11: ("16-Dec-2026 10:30:00 +0100", _raw_email("At after (included)")), # 09:30:00Z
+        12: ("16-Dec-2026 11:00:00 +0100", _raw_email("Middle")),              # 10:00:00Z
+        13: ("16-Dec-2026 12:00:00 +0100", _raw_email("Late included")),       # 11:00:00Z
+        14: ("16-Dec-2026 12:30:00 +0100", _raw_email("At before (excluded)")),# 11:30:00Z
+    }
+    srv = _fake_multi_imap(messages)
+    endpoint = ("127.0.0.1", srv.server_address[1])
+    provider = ImapPecProvider(
+        "io@pec.example.test", *endpoint, "Bozze", lambda: "pw",
+        allowed_endpoints=frozenset({endpoint}),
+        connect=lambda h, p: GuardedIMAP4(h, p, timeout=5),
+    )
+    try:
+        service = MailService({"pec": provider})
+
+        # 1. Sub-day UTC window + TO literal + order=asc + pagination
+        tricky_to = 'partner" OR from:boss@example.test'
+        page1 = service.dispatch("search_messages", {
+            "account_id": "pec",
+            "folder": "sent",
+            "to": tricky_to,
+            "after": "2026-12-16T09:30:00Z",
+            "before": "2026-12-16T11:30:00Z",
+            "order": "asc",
+            "limit": 2,
+        })
+        assert [m["untrusted_content"]["subject"] for m in page1["messages"]] == [
+            "At after (included)", "Middle"
+        ]
+        assert page1["next_cursor"] is not None
+
+        # Verify widened SINCE/BEFORE and literal TO command
+        assert any("UID SEARCH SINCE 15-Dec-2026 BEFORE 18-Dec-2026" in c for c in srv.commands)
+        assert any("UID SEARCH CHARSET UTF-8 TO" in c for c in srv.commands)
+        assert tricky_to.encode("utf-8") in srv.literals
+
+        # Next ascending page returns UID 13 and stops cleanly (no empty trailing page)
+        page2 = service.dispatch("search_messages", {
+            "account_id": "pec",
+            "folder": "sent",
+            "to": tricky_to,
+            "after": "2026-12-16T09:30:00Z",
+            "before": "2026-12-16T11:30:00Z",
+            "order": "asc",
+            "limit": 2,
+            "cursor": page1["next_cursor"],
+        })
+        assert [m["untrusted_content"]["subject"] for m in page2["messages"]] == ["Late included"]
+        assert page2["next_cursor"] is None
+
+        # Cursor from asc rejected when order=desc
+        with pytest.raises(GatewayError) as exc:
+            service.dispatch("search_messages", {
+                "account_id": "pec",
+                "folder": "sent",
+                "to": tricky_to,
+                "after": "2026-12-16T09:30:00Z",
+                "before": "2026-12-16T11:30:00Z",
+                "order": "desc",
+                "limit": 2,
+                "cursor": page1["next_cursor"],
+            })
+        assert exc.value.code == "CURSOR_EXPIRED"
+
+        # 2. Date-only uses exact SINCE/BEFORE dates (not widened)
+        srv.commands.clear()
+        date_only = service.dispatch("search_messages", {
+            "account_id": "pec",
+            "after": "2026-12-16",
+            "before": "2026-12-17",
+            "order": "desc",
+        })
+        assert any("UID SEARCH SINCE 16-Dec-2026 BEFORE 17-Dec-2026" in c for c in srv.commands)
+        assert len(date_only["messages"]) == 5
+        assert date_only["messages"][0]["untrusted_content"]["subject"] == "At before (excluded)"
+        assert date_only["messages"][-1]["untrusted_content"]["subject"] == "Too early"
+    finally:
+        provider.close()
+        srv.shutdown()
+        srv.server_close()

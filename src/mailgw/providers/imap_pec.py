@@ -15,7 +15,8 @@ from typing import Callable
 from .. import mime
 from ..errors import ConfigError, GatewayError
 from ..sanitize import one_line
-from .base import (MAX_MESSAGE_BYTES, Criteria, Draft, Fetched, Summary, build_rfc822, iso)
+from .base import (MAX_MESSAGE_BYTES, Criteria, Draft, Fetched, Summary, as_utc,
+                   build_rfc822, in_range, is_subday, iso)
 
 ALLOWED_ENDPOINTS = frozenset({("mail.postecert.it", 993), ("mail.postecertifica.it", 993)})
 ALLOWED_DRAFTS = frozenset({"Drafts", "Bozze", "INBOX.Drafts", "INBOX.Bozze"})
@@ -28,7 +29,7 @@ SNIPPET_MAX_BYTES = 256 * 1024
 _MONTHS = "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split()
 _DATE = r"\d{2}-[A-Z][a-z]{2}-\d{4}"
 _SEARCH = re.compile(
-    rf"ALL|SINCE {_DATE}(?: BEFORE {_DATE})?|BEFORE {_DATE}|CHARSET UTF-8 (?:TEXT|FROM|SUBJECT)")
+    rf"ALL|SINCE {_DATE}(?: BEFORE {_DATE})?|BEFORE {_DATE}|CHARSET UTF-8 (?:TEXT|FROM|TO|SUBJECT)")
 
 
 def _plain(arg) -> str:
@@ -252,18 +253,25 @@ class ImapPecProvider:
                 raise GatewayError("PROVIDER_UNAVAILABLE")
             return {int(u) for u in (data[0] or b"").split()}
 
+        subday = is_subday(criteria.after) or is_subday(criteria.before)
         dates = []
         if criteria.after:
-            dates += ["SINCE", _imap_date(criteria.after)]
+            after_day = as_utc(criteria.after).date()
+            if subday:
+                after_day -= datetime.timedelta(days=1)
+            dates += ["SINCE", _imap_date(after_day)]
         if criteria.before:
-            dates += ["BEFORE", _imap_date(criteria.before)]
+            before_day = as_utc(criteria.before).date()
+            if subday:
+                before_day += datetime.timedelta(days=2)
+            dates += ["BEFORE", _imap_date(before_day)]
         found = run(*(dates or ["ALL"]))
         # imaplib ammette un letterale per comando: una ricerca per filtro, poi intersezione.
         for key, value in (("TEXT", criteria.text), ("FROM", criteria.sender),
-                           ("SUBJECT", criteria.subject)):
+                           ("TO", criteria.recipient), ("SUBJECT", criteria.subject)):
             if value:
                 found &= run("CHARSET", "UTF-8", key, literal=value)
-        return sorted(found, reverse=True)
+        return sorted(found, reverse=criteria.order != "asc")
 
     def search(self, criteria: Criteria, limit: int, cursor: str | None):
         with self._session() as conn:
@@ -273,19 +281,38 @@ class ImapPecProvider:
                 previous, _, last = cursor.partition(":")
                 if previous != validity:
                     raise GatewayError("CURSOR_EXPIRED")
-                uids = [u for u in uids if u < int(last)]
-            page = uids[:limit]
+                last_uid = int(last)
+                if criteria.order == "asc":
+                    uids = [u for u in uids if u > last_uid]
+                else:
+                    uids = [u for u in uids if u < last_uid]
+            if criteria.after is None and criteria.before is None:
+                page = uids[:limit]
+                metas = [(uid, *self._meta(conn, str(uid))) for uid in page]
+                has_more = len(uids) > limit
+            else:
+                metas = []
+                has_more = False
+                for uid in uids:
+                    size, received = self._meta(conn, str(uid))
+                    if not in_range(received, criteria.after, criteria.before):
+                        continue
+                    if len(metas) < limit:
+                        metas.append((uid, size, received))
+                    else:
+                        has_more = True
+                        break
             results = []
-            for uid in map(str, page):
-                size, received = self._meta(conn, uid)
+            for uid, size, received in metas:
+                uid_str = str(uid)
                 small = size is not None and size <= SNIPPET_MAX_BYTES
                 # In elenco mittente e oggetto sono sempre quelli della busta ricevuta.
-                parsed = mime.parse(self._literal(conn, uid, FETCH_FULL if small else FETCH_HEADERS))
+                parsed = mime.parse(self._literal(conn, uid_str, FETCH_FULL if small else FETCH_HEADERS))
                 results.append(Summary(
-                    f"{criteria.folder}:{validity}:{uid}", received, size,
+                    f"{criteria.folder}:{validity}:{uid_str}", received, size,
                     bool(parsed.attachments) if small else None, parsed.subject, parsed.sender,
                     parsed.to, one_line(parsed.body, 300) if small else ""))
-            more = f"{validity}:{page[-1]}" if len(uids) > limit else None
+            more = f"{validity}:{metas[-1][0]}" if has_more and metas else None
             return results, more
 
     def fetch(self, native_id: str) -> Fetched:

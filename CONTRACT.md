@@ -54,8 +54,9 @@ Tutto ciò che è scelto da un mittente (oggetto, indirizzi, nomi, data dichiara
 - Output: `{"accounts":[{"account_id","provider":"gmail|outlook|pec","address","status":"ready|needs_reauth|unavailable"}]}`
 
 ### 4.2 `search_messages`
-- Input: `account_id`*; `folder` = `inbox` (default) | `sent` | `drafts`; `text` (≤200); `from` (≤320); `subject` (≤200); `after`, `before` (`YYYY-MM-DD`); `limit` 1-50 (default 20); `cursor`.
-- I filtri sono testo letterale: il servizio fa l'escape degli operatori Gmail/Graph e usa stringhe letterali IMAP; CR/LF/NUL rifiutati.
+- Input: `account_id`*; `folder` = `inbox` (default) | `sent` | `drafts`; `text` (≤200); `from` (≤320); `to` (≤320); `subject` (≤200); `after`, `before` (`YYYY-MM-DD` interpretato come mezzanotte UTC oppure timestamp ISO-8601 con `Z` o offset `±HH:MM`, normalizzato in UTC; `after` inclusivo, `before` esclusivo); `order` = `desc` (default) | `asc`; `limit` 1-50 (default 20); `cursor`.
+- I filtri sono testo letterale: il servizio fa l'escape degli operatori Gmail/Graph e usa stringhe letterali IMAP; CR/LF/NUL rifiutati. I timestamp privi di fuso orario sono rifiutati con `INVALID_ARGUMENT`.
+- Ordinamento `asc`: su PEC ordina gli UID in senso crescente; su Outlook senza filtri KQL (`text`, `from`, `to`, `subject`) usa `$filter` e `$orderby=receivedDateTime asc`; su Gmail e su Outlook con filtri KQL raccoglie gli elementi fino a un tetto fisso di scansione (1000 messaggi), li inverte e li pagina tramite cursori locali opachi (se i risultati superano il tetto risponde `LIMIT_EXCEEDED`).
 - Output: `{"messages":[{"message_id","received_at","size_bytes","has_attachments","untrusted_content":{source,notice,subject,from,to,snippet}}],"next_cursor":null}`
 - `size_bytes` (intero) e `has_attachments` (booleano) possono essere `null`: il provider non li fornisce, oppure è un messaggio PEC oltre 256 KiB, non scaricato per l'anteprima (anteprima vuota). `null` significa «sconosciuto», non `0` né `false`.
 - PEC: in ricerca mittente e oggetto sono quelli della busta.

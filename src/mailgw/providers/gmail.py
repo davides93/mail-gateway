@@ -1,11 +1,16 @@
 """Gmail API. Lo scope `compose` permetterebbe l'invio: lo impedisce l'elenco ROUTES."""
 import base64
+import collections
 import datetime
+import secrets
+import threading
 from urllib.parse import quote
 
+from ..errors import GatewayError
 from ..mime import addresses, decode_words
 from ..sanitize import one_line
-from .base import Criteria, Draft, Fetched, Summary, build_rfc822, iso
+from .base import (Criteria, Draft, Fetched, Summary, as_utc, build_rfc822,
+                   in_range, is_subday, iso)
 from .http import HttpTransport
 
 ALLOWED_HOSTS = frozenset({("gmail.googleapis.com", 443)})
@@ -17,6 +22,8 @@ ROUTES = (
     ("POST", _ROOT + r"/drafts"),
 )
 _LABELS = {"inbox": "INBOX", "sent": "SENT", "drafts": "DRAFT"}
+MAX_ASC_SCAN = 1000
+_MAX_ASC_CURSORS = 64
 
 
 def _literal(value: str) -> str:
@@ -30,12 +37,22 @@ def build_query(criteria: Criteria) -> str:
         terms.append(_literal(criteria.text))
     if criteria.sender:
         terms.append("from:" + _literal(criteria.sender))
+    if criteria.recipient:
+        terms.append("to:" + _literal(criteria.recipient))
     if criteria.subject:
         terms.append("subject:" + _literal(criteria.subject))
     if criteria.after:
-        terms.append(f"after:{criteria.after:%Y/%m/%d}")
+        if is_subday(criteria.after):
+            terms.append(f"after:{int(as_utc(criteria.after).timestamp())}")
+        else:
+            terms.append(f"after:{criteria.after:%Y/%m/%d}")
     if criteria.before:
-        terms.append(f"before:{criteria.before:%Y/%m/%d}")
+        if is_subday(criteria.before):
+            utc_before = as_utc(criteria.before)
+            epoch = int(utc_before.timestamp()) + (1 if utc_before.microsecond else 0)
+            terms.append(f"before:{epoch}")
+        else:
+            terms.append(f"before:{criteria.before:%Y/%m/%d}")
     return " ".join(terms)
 
 
@@ -49,11 +66,100 @@ class GmailProvider:
     kind = "gmail"
     supports_reply = True
 
-    def __init__(self, address: str, transport: HttpTransport):
+    def __init__(self, address: str, transport: HttpTransport, max_asc_scan: int = MAX_ASC_SCAN):
         self.address = address
         self._http = transport
+        self._max_asc_scan = max_asc_scan
+        self._asc_cursors: collections.OrderedDict[str, list[str]] = collections.OrderedDict()
+        self._asc_lock = threading.Lock()
+
+    def _summary(self, message_id: str) -> Summary:
+        meta = self._http.json(
+            "GET", f"{_ROOT}/messages/{quote(message_id, safe='')}",
+            params={"format": "metadata",
+                    "metadataHeaders": ["From", "To", "Subject", "Date"]})
+        headers = {h["name"].lower(): h["value"]
+                   for h in meta.get("payload", {}).get("headers", [])}
+        return Summary(
+            message_id, _when(meta.get("internalDate")), meta.get("sizeEstimate"), None,
+            decode_words(headers.get("subject", "")),
+            one_line(decode_words(headers.get("from", "")), 320),
+            addresses(headers.get("to", "")), one_line(meta.get("snippet", ""), 300))
+
+    def _store_asc(self, ids: list[str]) -> str:
+        scan_id = secrets.token_hex(12)
+        with self._asc_lock:
+            self._asc_cursors[scan_id] = ids
+            self._asc_cursors.move_to_end(scan_id)
+            while len(self._asc_cursors) > _MAX_ASC_CURSORS:
+                self._asc_cursors.popitem(last=False)
+        return scan_id
+
+    def _load_asc(self, cursor: str) -> tuple[str, list[str], int]:
+        parts = cursor.split(":")
+        if len(parts) != 3 or parts[0] != "asc" or not parts[2].isdigit():
+            raise GatewayError("CURSOR_EXPIRED")
+        scan_id, offset = parts[1], int(parts[2])
+        with self._asc_lock:
+            ids = self._asc_cursors.get(scan_id)
+            if ids is None:
+                raise GatewayError("CURSOR_EXPIRED")
+            self._asc_cursors.move_to_end(scan_id)
+        return scan_id, ids, offset
+
+    def _search_asc(self, criteria: Criteria, limit: int, cursor: str | None):
+        if cursor:
+            scan_id, ids, offset = self._load_asc(cursor)
+        else:
+            ids = []
+            page_token = None
+            query = build_query(criteria)
+            for _ in range(self._max_asc_scan + 2):
+                remaining = self._max_asc_scan - len(ids)
+                params = {"maxResults": min(500, remaining + 1), "labelIds": _LABELS[criteria.folder]}
+                if query:
+                    params["q"] = query
+                if page_token:
+                    params["pageToken"] = page_token
+                found = self._http.json("GET", _ROOT + "/messages", params=params)
+                ids.extend(item["id"] for item in found.get("messages", []))
+                if len(ids) > self._max_asc_scan:
+                    raise GatewayError(
+                        "LIMIT_EXCEEDED",
+                        "troppi messaggi per l'ordinamento crescente: restringere l'intervallo di date",
+                    )
+                page_token = found.get("nextPageToken")
+                if not page_token:
+                    break
+                if len(ids) >= self._max_asc_scan:
+                    raise GatewayError(
+                        "LIMIT_EXCEEDED",
+                        "troppi messaggi per l'ordinamento crescente: restringere l'intervallo di date",
+                    )
+            else:
+                raise GatewayError(
+                    "LIMIT_EXCEEDED",
+                    "troppi messaggi per l'ordinamento crescente: restringere l'intervallo di date",
+                )
+            ids.reverse()
+            scan_id, offset = self._store_asc(ids), 0
+
+        results = []
+        next_offset = offset
+        for idx in range(offset, len(ids)):
+            summary = self._summary(ids[idx])
+            next_offset = idx + 1
+            if not in_range(summary.received_at, criteria.after, criteria.before):
+                continue
+            results.append(summary)
+            if len(results) == limit:
+                break
+        more = f"asc:{scan_id}:{next_offset}" if next_offset < len(ids) else None
+        return results, more
 
     def search(self, criteria: Criteria, limit: int, cursor: str | None):
+        if criteria.order == "asc":
+            return self._search_asc(criteria, limit, cursor)
         params = {"maxResults": limit, "labelIds": _LABELS[criteria.folder]}
         if query := build_query(criteria):
             params["q"] = query
@@ -62,17 +168,10 @@ class GmailProvider:
         found = self._http.json("GET", _ROOT + "/messages", params=params)
         results = []
         for item in found.get("messages", [])[:limit]:
-            meta = self._http.json(
-                "GET", f"{_ROOT}/messages/{quote(item['id'], safe='')}",
-                params={"format": "metadata",
-                        "metadataHeaders": ["From", "To", "Subject", "Date"]})
-            headers = {h["name"].lower(): h["value"]
-                       for h in meta.get("payload", {}).get("headers", [])}
-            results.append(Summary(
-                item["id"], _when(meta.get("internalDate")), meta.get("sizeEstimate"), None,
-                decode_words(headers.get("subject", "")),
-                one_line(decode_words(headers.get("from", "")), 320),
-                addresses(headers.get("to", "")), one_line(meta.get("snippet", ""), 300)))
+            summary = self._summary(item["id"])
+            if not in_range(summary.received_at, criteria.after, criteria.before):
+                continue
+            results.append(summary)
         return results, found.get("nextPageToken")
 
     def fetch(self, native_id: str) -> Fetched:
