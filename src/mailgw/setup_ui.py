@@ -82,6 +82,7 @@ padding:12px 0;border-top:1px solid #e5e5ea} .row:first-of-type{border-top:0} sm
 .reconnect-pec[open]{width:100%;margin-top:8px;padding:10px 12px;background:#f5f5f7;border:1px solid #e5e5ea;border-radius:8px}
 .reconnect-pec[open] summary{margin-bottom:8px;background:#e5e5ea;color:#1d1d1f}
 .reconnect-pec form{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.reconnect-pec label{margin:0}
 .reconnect-pec input[type=password]{width:auto;min-width:180px;flex:1}
 .tools label{display:flex;gap:8px;align-items:center;color:inherit;font-size:14px;margin:6px 0}
 .status-main{max-width:560px;margin:48px auto;padding:0 16px}
@@ -525,17 +526,18 @@ class SetupApp:
                                           f"<input type='hidden' name='address' value='{e(str(item.get('address', '')))}'>")
                                 if acc_type == "outlook" and item.get("tenant"):
                                     hidden += f"<input type='hidden' name='tenant' value='{e(str(item['tenant']))}'>"
-                                actions.append(form("/account/oauth-start", hidden, "Ricollega", "",
+                                actions.append(form("/account/oauth-start", hidden, f"Ricollega {name}", "",
                                                     attrs=" target='_blank' rel='noopener'"))
                         elif acc_type == "pec":
                             pec_hidden = (f"<input type='hidden' name='name' value='{e(name)}'>"
                                           f"<input type='hidden' name='address' value='{e(str(item.get('address', '')))}'>"
                                           f"<input type='hidden' name='host' value='{e(str(item.get('host', '')))}'>"
                                           f"<input type='hidden' name='drafts_folder' value='{e(str(item.get('drafts_folder', '')))}'>"
-                                          "<input type='password' name='password' placeholder='Password PEC' "
-                                          "aria-label='Password PEC' maxlength='512' required>")
-                            actions.append("<details class='reconnect-pec'><summary>Ricollega</summary>"
-                                           + form("/account/pec", pec_hidden, "Prova e ricollega")
+                                          + field(f"reconnect-pec-{name}-password", "Password PEC", "password",
+                                                  kind="password",
+                                                  attrs=" autocomplete='current-password' maxlength='512' required"))
+                            actions.append(f"<details class='reconnect-pec'><summary>Ricollega {e(name)}</summary>"
+                                           + form("/account/pec", pec_hidden, "Prova e ricollega", autocomplete="on")
                                            + "</details>")
                     actions.append(remove_form(name))
                     row += f"<div class='row-actions'>{''.join(actions)}</div>"
