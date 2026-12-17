@@ -5,18 +5,21 @@ from urllib.parse import quote
 
 from ..mime import addresses, decode_words
 from ..sanitize import one_line
-from .base import Criteria, Draft, Fetched, Summary, build_rfc822, iso
+from .base import MAX_FOLDERS, Criteria, Draft, Fetched, Folder, Summary, build_rfc822, iso
 from .http import HttpTransport
 
 ALLOWED_HOSTS = frozenset({("gmail.googleapis.com", 443)})
 BASE_URL = "https://gmail.googleapis.com"
 _ROOT = "/gmail/v1/users/me"
 ROUTES = (
+    ("GET", _ROOT + r"/labels"),
     ("GET", _ROOT + r"/messages"),
     ("GET", _ROOT + r"/messages/[A-Za-z0-9_-]+"),
     ("POST", _ROOT + r"/drafts"),
 )
 _LABELS = {"inbox": "INBOX", "sent": "SENT", "drafts": "DRAFT"}
+_EXCLUDED_LABELS = frozenset({"TRASH", "SPAM"})
+_ROLE_OF_LABEL = {"INBOX": "inbox", "SENT": "sent", "DRAFT": "drafts"}
 
 
 def _literal(value: str) -> str:
@@ -53,8 +56,42 @@ class GmailProvider:
         self.address = address
         self._http = transport
 
+    def list_folders(self) -> tuple[list[Folder], bool]:
+        found = self._http.json("GET", _ROOT + "/labels")
+        raw_labels = []
+        for label in found.get("labels", []):
+            label_id = label.get("id")
+            if not isinstance(label_id, str) or not label_id:
+                continue
+            if label_id.upper() in _EXCLUDED_LABELS:
+                continue
+            raw_labels.append(label)
+        truncated = len(raw_labels) > MAX_FOLDERS
+        kept = raw_labels[:MAX_FOLDERS]
+        by_name = {
+            (lbl.get("name") or lbl["id"]): lbl["id"]
+            for lbl in kept
+        }
+        folders = []
+        for label in kept:
+            label_id = label["id"]
+            name = label.get("name") or label_id
+            role = _ROLE_OF_LABEL.get(label_id)
+            if role is None:
+                role = "system" if label.get("type") == "system" else "custom"
+            parent_native_id = None
+            if "/" in name:
+                parent_name = name.rsplit("/", 1)[0]
+                parent_native_id = by_name.get(parent_name)
+            folders.append(Folder(label_id, one_line(name), role, parent_native_id))
+        return folders, truncated
+
     def search(self, criteria: Criteria, limit: int, cursor: str | None):
-        params = {"maxResults": limit, "labelIds": _LABELS[criteria.folder]}
+        params: dict = {"maxResults": limit}
+        if criteria.folder_native_id is not None:
+            params["labelIds"] = criteria.folder_native_id
+        elif criteria.folder != "all":
+            params["labelIds"] = _LABELS[criteria.folder]
         if query := build_query(criteria):
             params["q"] = query
         if cursor:

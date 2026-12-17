@@ -136,6 +136,15 @@ func mailScreen(op: String, requester: String, details: String) throws -> Screen
         return Screen(operation: "ELENCARE LE CASELLE", requester: requester,
                       fields: [Field(label: "Cosa vede", values: ["nome, indirizzo e stato di ogni casella"])],
                       body: nil, touchID: "mostrare l'elenco delle caselle, \(asked(requester))")
+    case "list_folders":
+        let params = try object(root["params"], required: ["account_id"])
+        let context = try object(root["context"], required: ["account_address"])
+        return Screen(
+            operation: "ELENCARE LE CARTELLE", requester: requester,
+            fields: [try accountField(params, context)],
+            body: nil,
+            touchID: "elencare le cartelle di \(shortened(try string(context, "account_address"), 60)), "
+                + asked(requester))
     case "search_messages":
         let filters = [("folder", "Cartella"), ("text", "Testo"), ("from", "Mittente"), ("subject", "Oggetto"),
                        ("after", "Dopo il"), ("before", "Prima del"), ("cursor", "Pagina successiva")]

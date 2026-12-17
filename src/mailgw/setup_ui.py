@@ -49,6 +49,7 @@ PROVIDER_GUIDANCE = {
 }
 TOOL_LABEL = {
     "list_accounts": "Elenco caselle",
+    "list_folders": "Elenco cartelle",
     "search_messages": "Cerca messaggi",
     "read_message": "Leggi messaggio",
     "list_attachments": "Elenco allegati",
