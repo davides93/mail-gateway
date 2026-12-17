@@ -41,13 +41,6 @@ MAX_FLOWS = 8
 MAX_BODY = 8192
 MAX_FIELD = 512
 PROVIDER_LABEL = {"google": "Gmail (Google)", "microsoft": "Outlook / Hotmail (Microsoft)"}
-PROVIDER_GUIDANCE = {
-    "google": ("Requisiti app Google: client OAuth «App desktop» con Gmail API e stato "
-               "«In production» (in Test i token scadono dopo 7 giorni)."),
-    "microsoft": ("Requisiti app Microsoft: solo conti personali, client pubblico, redirect "
-                  "http://localhost/oauth/callback, permessi Mail.ReadWrite e offline_access "
-                  "(senza Mail.Send)."),
-}
 TOOL_LABEL = {
     "list_accounts": "Elenco caselle",
     "search_messages": "Cerca messaggi",
@@ -110,9 +103,9 @@ fieldset{border:0;margin:0;padding:0} legend{padding:0;margin:0 0 8px} legend h2
 .badge{display:inline-flex;align-items:center;justify-content:center;width:24px;height:24px;border-radius:999px;
 font-size:12px;font-weight:600;flex-shrink:0;background:#e5e5ea;color:#48484a}
 .badge.active{background:#006ee6;color:#fff}
-.hint{background:#f0f7ff;border-left:4px solid #006ee6;border-radius:8px;padding:10px 14px;margin:10px 0 12px;
+.provider-hint{background:#f0f7ff;border-left:4px solid #006ee6;border-radius:8px;padding:10px 14px;margin:10px 0 12px;
 color:#1e3a5f;font-size:13px}
-.hint ul{margin:0;padding-left:18px}.hint li{margin:3px 0}
+.provider-hint ul{margin:0;padding-left:18px}.provider-hint li{margin:3px 0}
 details summary{cursor:pointer;font-size:13.5px;font-weight:500;color:#1d1d1f;margin:8px 0 6px}
 code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12.5px}
 """
@@ -503,9 +496,9 @@ class SetupApp:
                 "<section><h2>Primo avvio: collega la tua prima casella</h2>"
                 "<div class='steps'>"
                 f"<div class='step{s1_cls}'><span class='badge{b1_cls}'>1</span>"
-                "<span>1. Configura l'app del provider (una sola volta)</span></div>"
+                "<span>Configura l'app del provider (una sola volta)</span></div>"
                 f"<div class='step{s2_cls}'><span class='badge{b2_cls}'>2</span>"
-                "<span>2. Accedi per collegare la casella</span></div>"
+                "<span>Accedi per collegare la casella</span></div>"
                 "</div>"
                 "<p><small>Nessuna casella collegata. Inizia da Gmail, Outlook o PEC qui sotto.</small></p>"
                 "</section>"
@@ -552,14 +545,14 @@ class SetupApp:
         # App provider + nuova casella OAuth
         provider_hints = {
             "google": (
-                "<div class='hint'><ul>"
+                "<div class='provider-hint'><ul>"
                 "<li>Tipo client OAuth: App desktop (con Gmail API attiva)</li>"
                 "<li>Stato pubblicazione: In production (in Test i token scadono dopo 7 giorni)</li>"
                 "<li>Permessi richiesti al login: sola lettura e creazione bozze (nessun invio)</li>"
                 "</ul></div>"
             ),
             "microsoft": (
-                "<div class='hint'><ul>"
+                "<div class='provider-hint'><ul>"
                 "<li>Solo conti Microsoft personali: client pubblico con redirect "
                 "<code>http&#58;//localhost/oauth/callback</code></li>"
                 "<li>Permessi: <code>Mail.ReadWrite</code> e <code>offline_access</code> (senza <code>Mail.Send</code>)</li>"
@@ -576,8 +569,6 @@ class SetupApp:
             app = providers[key]
             configured = secret_exists(secrets_dir, app["client_id_name"])
             out.append(f"<section><h2>{e(label)}</h2>")
-            if key in PROVIDER_GUIDANCE:
-                out.append(f"<p><small>{e(PROVIDER_GUIDANCE[key])}</small></p>")
             if configured:
                 out.append("<p class='ok'>App configurata. Per aggiungere una casella basta il login.</p>")
                 tenant = ""
@@ -604,7 +595,7 @@ class SetupApp:
                 f"provider-{key}-replace", f"Sostituisci l'app esistente ({label})", "replace")
                 if configured else "")
             summary = "Sostituisci app" if configured else "Configura app"
-            hint = "" if configured else provider_hints.get(key, "")
+            hint = provider_hints.get(key, "")
             placeholder = e(provider_placeholders.get(key, ""))
             out.append(f"<details {'' if configured else 'open'}><summary>{summary}</summary>" + hint +
                        form("/provider/save",
