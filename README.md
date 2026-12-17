@@ -16,7 +16,7 @@ Sequenza unica dal deploy del demone `_mailgw` fino alla verifica MCP:
 4. **Installazione e firma di `MailGateway.app`**: prepara e installa l'app SwiftUI di approvazione seguendo [`app/README.md` — Un solo utente macOS](app/README.md#un-solo-utente-macos).
 5. **Registrazione delle chiavi dell'app**: apri `MailGateway.app`, copia il comando `register-key.sh` dalla schermata iniziale (o dalla scheda `Chiave`) ed eseguilo in Terminale con `sudo`; l'app si connette automaticamente entro pochi secondi.
 6. **App OAuth e prima casella**: apri `/Applications/Configura Mail Gateway` ([`deploy/README.md` — Collegare le caselle](deploy/README.md#collegare-le-caselle-senza-terminale)) oppure usa la scheda `Caselle` di `MailGateway.app` per configurare il provider (una sola volta) e collegare Gmail, Outlook o PEC.
-7. **Registrazione in OpenMausBot**: configura il server MCP `mailgw_proxy` con i parametri nella sezione [Registrazione in OpenMausBot](#registrazione-in-openmausbot-server-mcp) qui sotto.
+7. **Registrazione nel client MCP**: configura il server MCP `mailgw-proxy` per Claude Desktop, Cursor, Claude Code o OpenMausBot seguendo la sezione [Configurazione client MCP](#configurazione-client-mcp-claude-desktop-cursor-claude-code-openmausbot) qui sotto.
 8. **Verifica end-to-end (senza `sudo`)**: controlla che proxy, socket e caselle rispondano con `.venv/bin/python tools/live_check.py`.
 
 ## Test (solo server finti)
@@ -34,8 +34,21 @@ Suite di sicurezza di Rigel contro lo scheletro (T4-T7 e parte di T1):
 
 ## Avvio del proxy (dopo il Passo 2)
 
-    PYTHONPATH=src python3.12 -m mailgw_proxy --attachments-root /percorso/assoluto/del/task
+Installa il comando `mailgw-proxy` con `uv` oppure avvialo direttamente con `uvx`:
 
+```sh
+# Installazione del comando globale `mailgw-proxy`
+uv tool install .
+mailgw-proxy --attachments-root /percorso/assoluto/del/task
+
+# Oppure avvio diretto senza installazione globale
+uvx --from . mailgw-proxy --attachments-root /percorso/assoluto/del/task
+
+# Generazione della configurazione MCP pronta da incollare per il tuo client
+mailgw-proxy --print-config claude-desktop --attachments-root /percorso/assoluto/del/task
+```
+
+Rimane disponibile anche l'avvio manuale con `PYTHONPATH=src python3.12 -m mailgw_proxy --attachments-root /percorso/assoluto/del/task`.
 Il proxy accetta il servizio solo se gira come `_mailgw`.
 
 ## Account e app OAuth
@@ -51,12 +64,87 @@ Permessi minimi da concedere al consenso (da ricontrollare sulla documentazione 
 - Outlook: `Mail.ReadWrite` e `offline_access`, **senza `Mail.Send`**. Se la risposta del
   token riporta `Mail.Send`, il servizio non lo usa (`AUTH_REQUIRED`).
 
-## Registrazione in OpenMausBot (server MCP)
+## Configurazione client MCP (Claude Desktop, Cursor, Claude Code, OpenMausBot)
+
+Dopo `uv tool install .` (oppure sostituendo `"command": "mailgw-proxy"` con `"command": "uvx", "args": ["--from", "/PERCORSO/mail-gateway", "mailgw-proxy", ...]`), puoi stampare la configurazione pronta da incollare con:
+
+```sh
+mailgw-proxy --print-config claude-desktop --attachments-root /Users/utente/mail-attachments-root
+mailgw-proxy --print-config cursor --attachments-root /Users/utente/mail-attachments-root
+mailgw-proxy --print-config claude-code --attachments-root /Users/utente/mail-attachments-root
+mailgw-proxy --print-config openmausbot --attachments-root /Users/utente/mail-attachments-root
+```
+
+`--attachments-root` è facoltativo (se omesso, il salvataggio allegati resta disabilitato; se impostato, deve essere una cartella assoluta di tua proprietà con permessi `0700` dentro cui il proxy crea `mail-attachments/`).
+
+### Claude Desktop
+
+Aggiungi in `~/Library/Application Support/Claude/claude_desktop_config.json`:
+
+```json
+{
+  "mcpServers": {
+    "mail-gateway": {
+      "command": "mailgw-proxy",
+      "args": [
+        "--attachments-root",
+        "/Users/utente/mail-attachments-root"
+      ]
+    }
+  }
+}
+```
+
+### Cursor
+
+Aggiungi in `.cursor/mcp.json` (o `~/.cursor/mcp.json`):
+
+```json
+{
+  "mcpServers": {
+    "mail-gateway": {
+      "command": "mailgw-proxy",
+      "args": [
+        "--attachments-root",
+        "/Users/utente/mail-attachments-root"
+      ]
+    }
+  }
+}
+```
+
+### Claude Code
+
+```sh
+claude mcp add mail-gateway -- mailgw-proxy --attachments-root /Users/utente/mail-attachments-root
+```
+
+### OpenMausBot
+
+Con il comando installato (`mailgw-proxy --print-config openmausbot`):
+
+```json
+{
+  "mcpServers": {
+    "mail-gateway": {
+      "command": "mailgw-proxy",
+      "args": [
+        "--attachments-root",
+        "/Users/utente/mail-attachments-root"
+      ]
+    }
+  }
+}
+```
+
+In alternativa, avvio manuale senza `uv tool install`:
 - command: `/PERCORSO/mail-gateway/.venv/bin/python` (qualunque Python >= 3.12)
 - args: `["-B","-s","-m","mailgw_proxy","--attachments-root","/Users/utente/mail-attachments-root"]`
   (cartella assoluta, tua, modo 0700; il proxy crea dentro `mail-attachments/`)
 - env: `{"PYTHONPATH":"/PERCORSO/mail-gateway/src"}` (facoltativo `MAILGW_SOCKET`, di default `/var/db/mailgw-run/mailgw.sock`)
-- L'utente che avvia OpenMausBot deve essere nel gruppo `mailgwclients` (vale dopo un nuovo login).
+
+Note comuni a tutti i client:
+- L'utente che avvia il client MCP (Claude Desktop, Cursor, Claude Code, OpenMausBot) deve essere nel gruppo `mailgwclients` (vale dopo un nuovo login).
 - Controllo senza sudo: `.venv/bin/python tools/live_check.py`.
 - Aggiunta account: vedi `deploy/README.md`.
 
@@ -66,8 +154,9 @@ Permessi minimi da concedere al consenso (da ricontrollare sulla documentazione 
 - `size_bytes` e `has_attachments` possono essere `null` nella ricerca (il provider non li dà,
   oppure messaggio PEC oltre 256 KiB, che non viene scaricato per l'anteprima).
 - Outlook: `reply_to_message_id` crea una bozza di risposta nel thread tramite singola chiamata
-  Graph `POST /v1.0/me/messages/{id}/createReply` con `message` (`Text`, senza `comment` né `PATCH`),
-  sostituendo corpo e destinatari senza citare il messaggio originale.
+  Graph `POST /v1.0/me/messages/{id}/createReply` (o `/createReplyAll` con `reply_all: true`)
+  senza `PATCH`, usando `message.body` (`Text`) quando `quote_original: false` oppure `comment`
+  senza `message.body` quando `quote_original: true` per mantenere la citazione del messaggio originale.
 - Allegati con estensione eseguibile salvati con suffisso `.bloccato`; tutti in quarantena macOS.
 - PEC: in ricerca mittente e oggetto sono quelli della busta; in lettura il contenuto interno
   è usato solo con `X-Trasporto: posta-certificata` e porta anche `envelope_from`.

@@ -16,6 +16,18 @@ Run the exact commands used in `.github/workflows/ci.yml` before opening a pull 
   uv run --locked --python 3.12 pytest -q -m "not macos"
   ```
 
+- **Shell script linting (all 17 scripts in `app/` and `deploy/`, matching `.github/workflows/shellcheck.yml` and `.github/workflows/release.yml`)**:
+
+  ```bash
+  shellcheck app/*.sh deploy/*.sh
+  ```
+
+  Or via `pre-commit` (configured in `.pre-commit-config.yaml` with `shellcheck-py`):
+
+  ```bash
+  pre-commit run shellcheck --all-files
+  ```
+
 ## Test markers
 
 Tests that depend on macOS-only APIs or tools (`LOCAL_PEERCRED` in `src/mailgw/peercred.py`, `/usr/bin/xattr` quarantine attributes, `/usr/bin/osacompile`, or `xcrun`/`swiftc`) are marked with `@pytest.mark.macos` (registered in `pyproject.toml`).
@@ -30,6 +42,8 @@ Tests that depend on macOS-only APIs or tools (`LOCAL_PEERCRED` in `src/mailgw/p
 - `test-linux` runs on `ubuntu-latest` for every pull request and `main` push.
 - `test-macos` runs on `macos-15` for every `main` push and for pull requests modifying `src/**`, `app/**`, `tests/**`, `deploy/**`, `pyproject.toml`, `uv.lock`, or `.github/workflows/ci.yml`.
 - `ci-gate` aggregates job results and is the required status check for branch protection so documentation-only pull requests pass cleanly when `test-macos` is skipped.
+
+`.github/workflows/shellcheck.yml` runs `shellcheck app/*.sh deploy/*.sh` on `ubuntu-latest` for every pull request targeting `main` and push to `main`. `.github/workflows/release.yml` also runs `shellcheck` as a prerequisite (`needs: shellcheck`) before the `build` job.
 
 # AGENTS.md
 
