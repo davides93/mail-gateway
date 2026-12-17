@@ -16,17 +16,19 @@ enum AppTool {
     /// apptool SOCKET UID CHIAVE_APPROVAZIONE CHIAVE_CANALE COMANDO [ARGOMENTI]
     static func main() {
         var output: [String: Any]
-        do { output = try run(Array(CommandLine.arguments.dropFirst())) }
-        catch { output = ["error": error.localizedDescription] }
+        do { output = try run(Array(CommandLine.arguments.dropFirst())) } catch {
+            output = ["error": error.localizedDescription]
+        }
         print(String(decoding: try! JSONSerialization.data(withJSONObject: output), as: UTF8.self))
     }
 
     private static func run(_ argv: [String]) throws -> [String: Any] {
         if argv[0] == "login-url" { return ["ok": loginURL(argv[1]) != nil] }
         let approval = try key(argv[2]), channel = try key(argv[3])
-        let api = Api(server: Server(socket: argv[0], uid: uid_t(argv[1])!),
-                      channelSign: { try channel.signature(for: $0).derRepresentation },
-                      approvalSign: { message, _ in try approval.signature(for: message).derRepresentation })
+        let api = Api(
+            server: Server(socket: argv[0], uid: uid_t(argv[1])!),
+            channelSign: { try channel.signature(for: $0).derRepresentation },
+            approvalSign: { message, _ in try approval.signature(for: message).derRepresentation })
         let rest = Array(argv.dropFirst(5))
         func state() throws -> ServiceState { try ServiceState(api.channel("app_status")) }
         func item(_ nonce: String) throws -> PendingItem {
@@ -38,12 +40,16 @@ enum AppTool {
         switch argv[4] {
         case "state":
             let now = try state()
-            return ["modes": now.modes, "approved": now.approved.map(\.nonce),
-                    "expired": now.expired.map { [$0.nonce, $0.approved ? "approvata" : "in attesa"] },
-                    "pending": try now.pending.map { item -> [String: Any] in
-                        ["nonce": item.nonce, "problem": item.problem ?? "",
-                         "screen": try item.screen.map(json) ?? NSNull()]
-                    }]
+            return [
+                "modes": now.modes, "approved": now.approved.map(\.nonce),
+                "expired": now.expired.map { [$0.nonce, $0.approved ? "approvata" : "in attesa"] },
+                "pending": try now.pending.map { item -> [String: Any] in
+                    [
+                        "nonce": item.nonce, "problem": item.problem ?? "",
+                        "screen": try item.screen.map(json) ?? NSNull(),
+                    ]
+                },
+            ]
         case "approve": try api.approve(item(rest[0]))
         case "deny": try api.channel("app_deny", ["nonce": rest[0]])
         case "mode": try api.admin("app_set_mode", ["tool": rest[0], "mode": rest[1]], reason: "prova")
