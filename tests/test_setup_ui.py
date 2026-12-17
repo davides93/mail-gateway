@@ -391,12 +391,20 @@ def test_oauth_guidance_rendered_for_google_and_microsoft(ui):
     sections = dict(re.findall(r"<section><h2>([^<]+)</h2>(.*?)</section>", text, flags=re.S))
     google = sections["Gmail (Google)"]
     microsoft = sections["Outlook / Hotmail (Microsoft)"]
-    assert "<p><small>" in google
+    assert "<p><small>" not in google
+    assert google.count("<div class='provider-hint'>") == 1
     assert "App desktop" in google and "Gmail API" in google and "In production" in google
-    assert "<p><small>" in microsoft
-    assert "conti personali" in microsoft and "client pubblico" in microsoft
-    assert "http://localhost/oauth/callback" in microsoft
-    assert "Mail.ReadWrite" in microsoft and "offline_access" in microsoft and "senza Mail.Send" in microsoft
+    assert "<p><small>" not in microsoft
+    assert microsoft.count("<div class='provider-hint'>") == 1
+    assert "conti Microsoft personali" in microsoft and "client pubblico" in microsoft
+    assert "http&#58;//localhost/oauth/callback" in microsoft
+    assert "Mail.ReadWrite" in microsoft and "offline_access" in microsoft and "senza <code>Mail.Send</code>" in microsoft
+    # When configured, the checklist remains inside the collapsed <details> for app replacement
+    configure_google(ui)
+    configured_sections = dict(re.findall(r"<section><h2>([^<]+)</h2>(.*?)</section>", ui.b.page(), flags=re.S))
+    google_configured = configured_sections["Gmail (Google)"]
+    assert "<details ><summary>Sostituisci app</summary><div class='provider-hint'>" in google_configured
+    assert google_configured.count("<div class='provider-hint'>") == 1
 
 
 def test_stylesheet_supports_account_row_reflow(ui):
@@ -1034,14 +1042,24 @@ def test_tools_form_groups_checkboxes_in_fieldset_with_legend(ui):
 def test_first_run_onboarding_banner_provider_hints_and_visible_client_id(ui):
     ui.b.login()
     text = ui.b.page()
-    # First-run progress banner shown when no accounts exist
+    # First-run progress banner shown when no accounts exist, without doubled numeric prefixes
     assert "Primo avvio: collega la tua prima casella" in text
-    assert "1. Configura l'app del provider (una sola volta)" in text
-    assert "2. Accedi per collegare la casella" in text
-    # Inline provider setup checklists shown before form submission
+    assert "<span class='badge active'>1</span><span>Configura l'app del provider (una sola volta)</span>" in text
+    assert "<span class='badge'>2</span><span>Accedi per collegare la casella</span>" in text
+    assert "1. Configura l'app del provider" not in text
+    assert "2. Accedi per collegare la casella" not in text
+    # Inline provider setup checklists shown once per provider using scoped .provider-hint class
     assert "App desktop" in text and "In production" in text
     assert "client pubblico" in text and "http&#58;//localhost/oauth/callback" in text
     assert "Mail.ReadWrite" in text and "Mail.Send" in text
+    assert text.count("<div class='provider-hint'>") == 2
+    assert "<div class='hint'>" not in text
+    # Stylesheet scopes callout styling to .provider-hint so .status-card .hint stays muted text
+    status, _, css = ui.b.req("GET", "/style.css")
+    assert status == 200
+    assert ".provider-hint{" in css and ".provider-hint ul{" in css and ".provider-hint li{" in css
+    assert ".status-card .hint{" in css
+    assert not re.search(r"(?:^|\n)\.hint\{", css)
     # client_id is visible plain text with spellcheck disabled; secrets remain masked
     assert re.search(r"<input id='[^']*' type='text' name='client_id'[^>]*spellcheck='false'", text)
     assert not re.search(r"<input id='[^']*' type='password' name='client_id'", text)
@@ -1051,7 +1069,7 @@ def test_first_run_onboarding_banner_provider_hints_and_visible_client_id(ui):
     configure_google(ui)
     step2 = ui.b.page()
     assert "Primo avvio: collega la tua prima casella" in step2
-    assert "<div class='step'><span class='badge active'>2</span>" in step2
+    assert "<div class='step'><span class='badge active'>2</span><span>Accedi per collegare la casella</span></div>" in step2
     # After connecting an account, first-run banner is replaced by Caselle collegate
     finish(ui, start(ui))
     connected = ui.b.page()
