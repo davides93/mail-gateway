@@ -16,7 +16,9 @@ struct ContentView: View {
         VStack(alignment: .leading, spacing: 8) {
             verbatim(model.status).font(.headline)
             verbatim("Versione \(appVersion)").font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
-            if !model.message.isEmpty { verbatim(model.message).foregroundStyle(.orange).textSelection(.enabled) }
+            if let banner = model.banner, banner.tab == model.activeTab {
+                FeedbackBannerView(banner: banner) { model.dismissBanner() }
+            }
             TabView(selection: $model.activeTab) {
                 RequestsTab(model: model).tabItem { verbatim("Richieste") }.tag(AppTab.requests)
                 ToolsTab(model: model).tabItem { verbatim("Strumenti") }.tag(AppTab.tools)
@@ -27,7 +29,58 @@ struct ContentView: View {
         }
         .padding(16)
         .frame(minWidth: 760, minHeight: 760)
+        .onChange(of: model.activeTab) { model.dismissBanner() }
         .task { await model.start() }
+    }
+}
+
+private struct FeedbackBannerView: View {
+    let banner: FeedbackBanner
+    let onDismiss: () -> Void
+
+    private var iconName: String {
+        switch banner.severity {
+        case .success: return "checkmark.circle.fill"
+        case .warning: return "exclamationmark.triangle.fill"
+        case .error: return "xmark.octagon.fill"
+        }
+    }
+
+    private var color: Color {
+        switch banner.severity {
+        case .success: return .green
+        case .warning: return .orange
+        case .error: return .red
+        }
+    }
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 8) {
+            Image(systemName: iconName)
+                .foregroundStyle(color)
+                .accessibilityHidden(true)
+            verbatim(banner.text)
+                .foregroundStyle(color)
+                .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 8)
+            Button(action: onDismiss) {
+                Image(systemName: "xmark")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+            }
+            .buttonStyle(.plain)
+            .help("Chiudi avviso")
+            .accessibilityLabel("Chiudi avviso")
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(color.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
+        .overlay(
+            RoundedRectangle(cornerRadius: 8)
+                .stroke(color.opacity(0.35), lineWidth: 1)
+        )
     }
 }
 
@@ -230,7 +283,11 @@ private struct AccountsTab: View {
                 }
                 if model.accounts.isEmpty { verbatim("Nessuna casella.") }
                 if let results = model.state?.accountResult, !results.isEmpty {
-                    verbatim("Ultimo esito: " + results.map { visible($0) }.joined(separator: " ")).font(.caption)
+                    let summary = results.map { visible($0) }.joined(separator: " ")
+                    let shownInBanner = model.banner?.tab == .accounts && model.banner?.text == summary
+                    if !shownInBanner {
+                        verbatim("Ultimo esito: " + summary).font(.caption)
+                    }
                 }
                 GroupBox("Gmail / Outlook (solo conti Microsoft personali)") { oauth }
                 GroupBox("PEC") { pec }

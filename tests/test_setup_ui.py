@@ -1278,3 +1278,75 @@ def test_appapi_callback_truthful_status_codes_and_stylesheet(env, token_server)
     assert "Casella collegata: torna all&#x27;app." in body
     assert (root / "secrets" / "g_ok-refresh").read_text() == REFRESH
 
+
+def test_stylesheet_defines_semantic_flash_severities(ui):
+    status, headers, css = ui.b.req("GET", "/style.css")
+    assert status == 200 and headers["Content-Type"].startswith("text/css")
+    for selector in (".flash.ok{", ".flash.warn{", ".flash.err{"):
+        assert selector in css
+    assert "url(" not in css.lower() and "<script" not in css.lower()
+
+
+def test_unknown_flash_kind_defaults_to_ok(ui):
+    ui.b.login()
+    ui.app.say("Nota generica", "unknown")
+    page = ui.b.page()
+    assert "<div class='flash ok'>Nota generica</div>" in page
+
+
+def test_reload_failure_emits_separate_ok_and_warn_banners_across_actions(ui):
+    ui.b.login()
+    ui.app.reload_service = lambda d: False
+
+    # save_tools
+    status, _, body = ui.b.post("/tools/save", {"tool": ["list_accounts"]})
+    assert status == 200
+    assert re.search(r"<div class='flash ok'>Strumenti attivi: 1 su \d+\.</div>", body)
+    assert "<div class='flash warn'>Salvato, ma il servizio non ha risposto" in body
+
+    # commit_account via PEC
+    ui.app.pec_check = lambda *a: True
+    status, _, body = ui.b.post("/account/pec", PEC)
+    assert status == 200
+    assert "<div class='flash ok'>Casella pec1 (me@pec.it) collegata.</div>" in body
+    assert "<div class='flash warn'>Salvato, ma il servizio non ha risposto" in body
+
+    # remove_account
+    status, _, body = ui.b.post("/account/remove", {"name": "pec1", "confirm": "yes"})
+    assert status == 200
+    assert "<div class='flash ok'>Casella pec1 scollegata.</div>" in body
+    assert "<div class='flash warn'>Salvato, ma il servizio non ha risposto" in body
+
+    # OAuth callback + refresh
+    configure_google(ui)
+    cb_status, _, cb_body = finish(ui, start(ui, name="gmail1"))
+    assert cb_status == 200
+    assert "<p class='ok'>Casella gmail1 (me@gmail.com) collegata.</p>" in cb_body
+    assert "<p class='warn'>Salvato, ma il servizio non ha risposto" in cb_body
+
+    refreshed = ui.b.page()
+    assert "<div class='flash ok'>Casella gmail1 (me@gmail.com) collegata.</div>" in refreshed
+    assert "<div class='flash warn'>Salvato, ma il servizio non ha risposto" in refreshed
+
+
+def test_appapi_run_keeps_ok_true_on_reload_warning(env):
+    from mailgw import appapi
+
+    root, cfg, _ = env
+    setup = setup_ui.SetupApp(
+        str(cfg), root_check=lambda p: None, reload_service=lambda d: False,
+        pec_check=lambda *a: True,
+    )
+
+    class DummyGate:
+        def bump(self):
+            pass
+
+    api = appapi.AppApi(DummyGate(), accounts=setup)
+    result = api._run(lambda app: app.add_pec(PEC))
+    assert result["ok"] is True
+    assert len(result["messages"]) == 2
+    assert "Casella pec1 (me@pec.it) collegata." == result["messages"][0]
+    assert "Salvato, ma il servizio non ha risposto" in result["messages"][1]
+
+

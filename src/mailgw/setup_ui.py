@@ -73,8 +73,10 @@ border:1px solid #d2d2d7;border-radius:8px;background:#fff;color:#1d1d1f}
 button{font:inherit;font-size:13px;font-weight:500;padding:7px 14px;border:0;border-radius:8px;background:#007aff;color:#fff;cursor:pointer;margin-top:12px}
 button.secondary{background:#e5e5ea;color:#1d1d1f} button.danger{background:#ff3b30;color:#fff}
 .ok{color:#248a3d;font-weight:500}.warn{color:#b25000;font-weight:500}.err{color:#a80015;font-weight:500}
-.flash{padding:12px 16px;border-radius:10px;margin:0 0 12px;background:#eef5ff;border:1px solid #cde0ff;color:#004085;font-size:13.5px;font-weight:500}
-.flash.err{background:#fff0f1;border-color:#ffd2d5;color:#a80015}
+.flash{padding:12px 16px;border-radius:8px;margin:0 0 12px;background:#f0fdf4;border-left:4px solid #16a34a;color:#166534;font-size:14px;font-weight:500}
+.flash.ok{background:#f0fdf4;border-left-color:#16a34a;color:#166534}
+.flash.warn{background:#fffbeb;border-left-color:#f59e0b;color:#78350f}
+.flash.err{background:#fef2f2;border-left-color:#dc2626;color:#b91c1c}
 .row{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;
 padding:12px 0;border-top:1px solid #e5e5ea} .row:first-of-type{border-top:0} small{color:#6e6e73}
 .row>div{flex:1 1 200px;min-width:0;overflow-wrap:anywhere} .row>form{flex-shrink:0;max-width:100%}
@@ -121,7 +123,15 @@ def _status_page(title: str, messages, *, kind: str = "err", hint: str | None = 
     e = html.escape
     items = [messages] if isinstance(messages, str) else list(messages)
     cls = "ok" if kind == "ok" else "err"
-    paragraphs = "".join(f"<p class='{cls}'>{e(text)}</p>" for text in items)
+    parts = []
+    for item in items:
+        if isinstance(item, tuple):
+            item_kind, text = item
+            p_cls = item_kind if item_kind in ("ok", "warn", "err") else cls
+        else:
+            p_cls, text = cls, item
+        parts.append(f"<p class='{p_cls}'>{e(text)}</p>")
+    paragraphs = "".join(parts)
     hint_html = f"<p class='hint'>{e(hint)}</p>" if hint else ""
     return (f"<!doctype html><html lang='it'><meta charset='utf-8'><title>{e(title)}</title>"
             "<meta name='viewport' content='width=device-width,initial-scale=1'>"
@@ -207,9 +217,18 @@ class SetupApp:
         return (raw, raw["secrets_dir"], accounts_file, os.path.dirname(accounts_file),
                 config.check_providers(raw.get("providers")))
 
-    def reload(self, state_dir) -> str:
-        return ("Servizio aggiornato." if self.reload_service(state_dir)
-                else "Salvato, ma il servizio non ha risposto: riavvialo (launchctl kickstart -k system/it.mailgw).")
+    def reload(self, state_dir) -> tuple[bool, str]:
+        if self.reload_service(state_dir):
+            return True, "Servizio aggiornato."
+        return False, "Salvato, ma il servizio non ha risposto: riavvialo (launchctl kickstart -k system/it.mailgw)."
+
+    def _say_with_reload(self, text: str, state_dir: str) -> None:
+        ok, note = self.reload(state_dir)
+        if ok:
+            self.say(f"{text} {note}")
+        else:
+            self.say(text)
+            self.say(note, "warn")
 
     def say(self, text: str, kind: str = "ok") -> None:
         self.flash.append((kind, text))
@@ -348,7 +367,7 @@ class SetupApp:
                     pass
                 self.say("Salvataggio non riuscito: nulla è stato cambiato.", "err")
                 return False
-        self.say(f"Casella {name} ({item['address']}) collegata. " + self.reload(state_dir))
+        self._say_with_reload(f"Casella {name} ({item['address']}) collegata.", state_dir)
         return True
 
     def add_pec(self, form):
@@ -431,14 +450,14 @@ class SetupApp:
             accounts.pop(name, None)
             write_json_atomic(accounts_file, {"accounts": accounts})
             remove_secret(secrets_dir, secret_name)
-        self.say(f"Casella {name} scollegata." + note + " " + self.reload(state_dir))
+        self._say_with_reload(f"Casella {name} scollegata.{note}", state_dir)
 
     def save_tools(self, form_lists):
         raw, secrets_dir, accounts_file, state_dir, providers = self.ctx()
         ceiling = config.parse_enabled_tools(raw.get("enabled_tools"))
         chosen = [t for t in ALL_TOOLS if t in set(form_lists.get("tool", [])) and t in ceiling]
         write_json_atomic(os.path.join(state_dir, config.SETTINGS_NAME), {"enabled_tools": chosen})
-        self.say(f"Strumenti attivi: {len(chosen)} su {len(ALL_TOOLS)}. " + self.reload(state_dir))
+        self._say_with_reload(f"Strumenti attivi: {len(chosen)} su {len(ALL_TOOLS)}.", state_dir)
 
     # ---- pagina ----
     def page(self) -> str:
@@ -486,7 +505,8 @@ class SetupApp:
                + form("/quit", "", "Chiudi", "secondary")
                + "</div></header>"]
         for kind, text in flashes:
-            out.append(f"<div class='flash {'err' if kind == 'err' else ''}'>{e(text)}</div>")
+            cls = kind if kind in ("ok", "warn", "err") else "ok"
+            out.append(f"<div class='flash {cls}'>{e(text)}</div>")
 
         # Caselle
         accounts = config.load_accounts_file(accounts_file)
@@ -728,9 +748,9 @@ class Handler(BaseHTTPRequestHandler):
             app.last_activity = app.clock()
             before = len(app.flash)
             ok = app.finish_oauth(query)
-            messages = [text for _, text in app.flash[before:]]
+            messages = list(app.flash[before:])
             if not messages:
-                messages = ["Casella collegata."] if ok else ["Collegamento non riuscito."]
+                messages = [("ok", "Casella collegata.")] if ok else [("err", "Collegamento non riuscito.")]
             return self.send_page(
                 200 if ok else 400,
                 _status_page(
