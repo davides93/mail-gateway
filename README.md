@@ -1,4 +1,4 @@
-# mail-gateway (scheletro)
+# mail-gateway
 
     bot -> mailgw_proxy (MCP stdio) -> socket Unix -> mailgw -> IMAP PEC / Gmail / Outlook
 
@@ -23,7 +23,7 @@ Sequenza unica dal deploy del demone `_mailgw` fino alla verifica MCP:
 
     UV_CACHE_DIR=.uv-cache uv run --python 3.12 pytest
 
-Suite di sicurezza di Rigel contro lo scheletro (T4-T7 e parte di T1):
+Suite di sicurezza (T4-T7 e parte di T1):
 
     export MAILGW_SOCKET=/tmp/mgw-sec/s MAILGW_TEST_CONFIG=/tmp/mgw-sec/cfg.json
     export MAILGW_PROXY_CMD="$PWD/.venv/bin/python $PWD/tests/testproxy.py"
@@ -47,7 +47,7 @@ le caselle stanno in `state/accounts.json` (di `_mailgw`). Gli endpoint sono fis
 Permessi minimi da concedere al consenso (da ricontrollare sulla documentazione dei provider):
 - Gmail: `gmail.readonly` e `gmail.compose`. **`gmail.compose` consente anche l'invio**: qui
   il "mai inviare" dipende solo dalle rotte nel codice e dai permessi Unix dei file dei segreti (proprietario `_mailgw`, 0400).
-  Davide va informato prima del consenso.
+  L'amministratore va informato prima del consenso.
 - Outlook: `Mail.ReadWrite` e `offline_access`, **senza `Mail.Send`**. Se la risposta del
   token riporta `Mail.Send`, il servizio non lo usa (`AUTH_REQUIRED`).
 
@@ -60,7 +60,7 @@ Permessi minimi da concedere al consenso (da ricontrollare sulla documentazione 
 - Controllo senza sudo: `.venv/bin/python tools/live_check.py`.
 - Aggiunta account: vedi `deploy/README.md`.
 
-## Scostamenti da CONTRACT.md (da decidere con Ada)
+## Scostamenti da CONTRACT.md
 - Socket in `/var/db/mailgw-run/` e non `/var/run/mailgw/`: `/var/run` viene svuotata al
   riavvio e `_mailgw` non può ricreare la cartella.
 - `size_bytes` e `has_attachments` possono essere `null` nella ricerca (il provider non li dà,

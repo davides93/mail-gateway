@@ -28,6 +28,12 @@ func shortened(_ text: String, _ limit: Int) -> String {
     return shown.count <= limit ? shown : String(shown.prefix(limit / 2)) + "…" + String(shown.suffix(limit - limit / 2))
 }
 
+func formattedByteCount(_ bytes: Int) -> String {
+    let formatter = ByteCountFormatter()
+    formatter.countStyle = .file
+    return formatter.string(fromByteCount: Int64(bytes))
+}
+
 struct Field: Codable {
     let label: String
     let values: [String]
@@ -124,7 +130,7 @@ func mailScreen(op: String, requester: String, details: String) throws -> Screen
             fields: [try accountField(params, context),
                      Field(label: "Nome file", values: [visible(name)]),
                      Field(label: "Tipo", values: [visible(try string(context, "mime_type"))]),
-                     Field(label: "Byte", values: ["\(try integer(context, "size_bytes"))"]),
+                     Field(label: "Dimensione", values: [formattedByteCount(try integer(context, "size_bytes"))]),
                      Field(label: "SHA-256", values: [visible(try string(context, "sha256"))]),
                      Field(label: "ID messaggio", values: [visible(try string(params, "message_id"))]),
                      Field(label: "ID allegato", values: [visible(try string(params, "attachment_id"))])],
