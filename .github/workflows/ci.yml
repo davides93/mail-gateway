@@ -63,7 +63,7 @@ jobs:
     needs: [changes]
     if: github.event_name == 'push' || needs.changes.outputs.macos == 'true'
     runs-on: macos-15
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
@@ -73,8 +73,17 @@ jobs:
           version: "0.13.5"
           enable-cache: true
           cache-dependency-glob: "uv.lock"
-      - name: Test (macOS full suite)
-        run: uv run --locked --python 3.12 pytest -q
+      # Sulle PR Linux ha già eseguito tutto il resto: macOS prova solo i test che ne hanno bisogno.
+      # Su push a main resta la suite completa.
+      - name: Test (macOS)
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            uv run --locked --python 3.12 pytest -q -m macos
+          else
+            uv run --locked --python 3.12 pytest -q
+          fi
 
   ci-gate:
     needs: [changes, test-linux, test-macos]
