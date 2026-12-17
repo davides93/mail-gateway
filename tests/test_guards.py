@@ -33,6 +33,9 @@ from mailgw_proxy.attachments import AttachmentStore, safe_name
     lambda c: c.uid("MOVE", "5", "Trash"),
     lambda c: c.uid("FETCH", "5", "(BODY[])"),
     lambda c: c.uid("FETCH", "5", "(RFC822)"),
+    lambda c: c.uid("SEARCH", "SEEN"),
+    lambda c: c.uid("SEARCH", "UNSEEN", "DELETED"),
+    lambda c: c.uid("SEARCH", "ALL", "OR", "UNSEEN", "SEEN"),
 ])
 def test_imap_guard_blocks_before_sending(action):
     fake = fake_imap(b"")
@@ -135,6 +138,12 @@ def test_bad_parameters_never_reach_the_provider():
             ({"account_id": "pec", "folder": "Trash"}, "INVALID_ARGUMENT"),
             ({"account_id": "pec", "after": "ieri"}, "INVALID_ARGUMENT"),
             ({"account_id": "pec", "query": "x"}, "INVALID_ARGUMENT"),
+            ({"account_id": "pec", "unread_only": "true"}, "INVALID_ARGUMENT"),
+            ({"account_id": "pec", "unread_only": 1}, "INVALID_ARGUMENT"),
+            ({"account_id": "pec", "unread_only": None}, "INVALID_ARGUMENT"),
+            ({"account_id": "pec", "has_attachments": "false"}, "INVALID_ARGUMENT"),
+            ({"account_id": "pec", "has_attachments": 1}, "INVALID_ARGUMENT"),
+            ({"account_id": "pec", "has_attachments": 0}, "INVALID_ARGUMENT"),
             ({"account_id": "pec", "cursor": "c_inventato"}, "CURSOR_EXPIRED"),
             ({"account_id": "altro"}, "UNKNOWN_ACCOUNT"),
             ({"account_id": "../x"}, "INVALID_ARGUMENT"),

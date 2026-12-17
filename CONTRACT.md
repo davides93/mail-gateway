@@ -54,10 +54,10 @@ Tutto ciò che è scelto da un mittente (oggetto, indirizzi, nomi, data dichiara
 - Output: `{"accounts":[{"account_id","provider":"gmail|outlook|pec","address","status":"ready|needs_reauth|unavailable"}]}`
 
 ### 4.2 `search_messages`
-- Input: `account_id`*; `folder` = `inbox` (default) | `sent` | `drafts`; `text` (≤200); `from` (≤320); `subject` (≤200); `after`, `before` (`YYYY-MM-DD`); `limit` 1-50 (default 20); `cursor`.
-- I filtri sono testo letterale: il servizio fa l'escape degli operatori Gmail/Graph e usa stringhe letterali IMAP; CR/LF/NUL rifiutati.
-- Output: `{"messages":[{"message_id","received_at","size_bytes","has_attachments","untrusted_content":{source,notice,subject,from,to,snippet}}],"next_cursor":null}`
-- `size_bytes` (intero) e `has_attachments` (booleano) possono essere `null`: il provider non li fornisce, oppure è un messaggio PEC oltre 256 KiB, non scaricato per l'anteprima (anteprima vuota). `null` significa «sconosciuto», non `0` né `false`.
+- Input: `account_id`*; `folder` = `inbox` (default) | `sent` | `drafts`; `text` (≤200); `from` (≤320); `subject` (≤200); `after`, `before` (`YYYY-MM-DD`); `unread_only` (booleano, default `false`); `has_attachments` (booleano, default `false`); `limit` 1-50 (default 20); `cursor`.
+- I filtri sono testo letterale: il servizio fa l'escape degli operatori Gmail/Graph e usa stringhe letterali IMAP; CR/LF/NUL rifiutati. I filtri booleani `unread_only` e `has_attachments` sono tradotti dal servizio con predicati fissi del provider.
+- Output: `{"messages":[{"message_id","received_at","size_bytes","has_attachments","is_unread","untrusted_content":{source,notice,subject,from,to,snippet}}],"next_cursor":null}`
+- `size_bytes` (intero), `has_attachments` (booleano) e `is_unread` (booleano) possono essere `null` se il provider non li fornisce (`null` significa «sconosciuto», non `0` né `false`). Per i messaggi PEC oltre 256 KiB, `has_attachments` è ricavato da `BODYSTRUCTURE` senza scaricare il corpo (anteprima vuota).
 - PEC: in ricerca mittente e oggetto sono quelli della busta.
 
 ### 4.3 `read_message`
