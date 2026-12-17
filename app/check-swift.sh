@@ -11,7 +11,7 @@ SWIFT_FORMAT=$(xcrun -f swift-format 2>/dev/null) || {
   echo "xcrun swift-format non disponibile (richiede macOS con Xcode Command Line Tools)" >&2
   exit 1
 }
-SWIFTC=$(xcrun -f swiftc 2>/dev/null) || {
+xcrun -f swiftc >/dev/null 2>&1 || {
   echo "xcrun swiftc non disponibile (richiede macOS con Xcode Command Line Tools)" >&2
   exit 1
 }
@@ -35,10 +35,10 @@ if [ "$FORMAT_FAILED" -ne 0 ]; then
   exit 1
 fi
 
-"$SWIFTC" -typecheck -warnings-as-errors -module-cache-path "$TMP/modules" \
+xcrun swiftc -typecheck -warnings-as-errors -module-cache-path "$TMP/modules" \
   -parse-as-library -target arm64-apple-macos14.0 "$HERE"/Sources/*.swift
 
-"$SWIFTC" -typecheck -warnings-as-errors -module-cache-path "$TMP/modules" \
+xcrun swiftc -typecheck -warnings-as-errors -module-cache-path "$TMP/modules" \
   -parse-as-library \
   "$HERE/Sources/Messages.swift" \
   "$HERE/Sources/Request.swift" \
@@ -46,5 +46,5 @@ fi
   "$HERE/Sources/Service.swift" \
   "$HERE/tests/apptool.swift"
 
-"$SWIFTC" -typecheck -warnings-as-errors -module-cache-path "$TMP/modules" \
+xcrun swiftc -typecheck -warnings-as-errors -module-cache-path "$TMP/modules" \
   "$HERE/profile/main.swift"
