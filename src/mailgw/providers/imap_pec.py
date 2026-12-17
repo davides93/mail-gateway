@@ -29,6 +29,8 @@ _MONTHS = "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split()
 _DATE = r"\d{2}-[A-Z][a-z]{2}-\d{4}"
 _SEARCH = re.compile(
     rf"ALL|SINCE {_DATE}(?: BEFORE {_DATE})?|BEFORE {_DATE}|CHARSET UTF-8 (?:TEXT|FROM|SUBJECT)")
+_UID_SET = re.compile(r"[0-9]+(?:,[0-9]+){0,49}")
+_UID_RE = re.compile(rb"\bUID (\d+)\b")
 
 
 def _plain(arg) -> str:
@@ -54,7 +56,7 @@ class _CommandGuard:
             if plain[0] == "SEARCH":
                 allowed = bool(_SEARCH.fullmatch(" ".join(plain[1:])))
             elif plain[0] == "FETCH":
-                allowed = (len(plain) == 3 and plain[1].isdigit()
+                allowed = (len(plain) == 3 and bool(_UID_SET.fullmatch(plain[1]))
                            and plain[2] in (FETCH_META, FETCH_HEADERS, FETCH_FULL))
         if not allowed:
             raise GatewayError("INTERNAL", "comando IMAP non consentito")
@@ -232,8 +234,8 @@ class ImapPecProvider:
                 return part[1]
         raise GatewayError("NOT_FOUND")
 
-    def _meta(self, conn, uid: str) -> tuple[int | None, str | None]:
-        line = b" ".join(p[0] if isinstance(p, tuple) else p for p in self._fetch(conn, uid, FETCH_META))
+    @staticmethod
+    def _parse_meta(line: bytes) -> tuple[int | None, str | None]:
         size = re.search(rb"RFC822\.SIZE (\d+)", line)
         date = re.search(rb'INTERNALDATE "([^"]{1,40})"', line)
         received = None
@@ -242,6 +244,53 @@ class ImapPecProvider:
                 received = iso(datetime.datetime.strptime(
                     date[1].decode("ascii").strip(), "%d-%b-%Y %H:%M:%S %z"))
         return (int(size[1]) if size else None), received
+
+    def _meta(self, conn, uid: str) -> tuple[int | None, str | None]:
+        line = b" ".join(p[0] if isinstance(p, tuple) else p for p in self._fetch(conn, uid, FETCH_META))
+        return self._parse_meta(line)
+
+    def _metas(self, conn, uids: list[str]) -> dict[str, tuple[int | None, str | None]]:
+        result: dict[str, tuple[int | None, str | None]] = {}
+        data = self._fetch(conn, ",".join(uids), FETCH_META)
+        i = 0
+        while i < len(data):
+            part = data[i]
+            if isinstance(part, tuple):
+                line = part[0]
+                if i + 1 < len(data) and isinstance(data[i + 1], bytes):
+                    line = line + b" " + data[i + 1]
+                    i += 1
+            elif isinstance(part, bytes):
+                line = part
+            else:
+                i += 1
+                continue
+            match = _UID_RE.search(line)
+            if match:
+                result[match[1].decode("ascii")] = self._parse_meta(line)
+            i += 1
+        if any(uid not in result for uid in uids):
+            raise GatewayError("NOT_FOUND")
+        return result
+
+    def _literals(self, conn, uids: list[str], item: str) -> dict[str, bytes]:
+        result: dict[str, bytes] = {}
+        data = self._fetch(conn, ",".join(uids), item)
+        i = 0
+        while i < len(data):
+            part = data[i]
+            if isinstance(part, tuple):
+                header, payload = part
+                match = _UID_RE.search(header)
+                if match is None and i + 1 < len(data) and isinstance(data[i + 1], bytes):
+                    match = _UID_RE.search(data[i + 1])
+                    i += 1
+                if match:
+                    result[match[1].decode("ascii")] = payload
+            i += 1
+        if any(uid not in result for uid in uids):
+            raise GatewayError("NOT_FOUND")
+        return result
 
     def _uids(self, conn, criteria: Criteria) -> list[int]:
         def run(*args, literal=None):
@@ -275,12 +324,25 @@ class ImapPecProvider:
                     raise GatewayError("CURSOR_EXPIRED")
                 uids = [u for u in uids if u < int(last)]
             page = uids[:limit]
+            if not page:
+                return [], None
+            page_uids = [str(u) for u in page]
+            metas = self._metas(conn, page_uids)
+            small_uids = [u for u in page_uids
+                          if metas[u][0] is not None and metas[u][0] <= SNIPPET_MAX_BYTES]
+            large_uids = [u for u in page_uids
+                          if metas[u][0] is None or metas[u][0] > SNIPPET_MAX_BYTES]
+            raws: dict[str, bytes] = {}
+            if small_uids:
+                raws.update(self._literals(conn, small_uids, FETCH_FULL))
+            if large_uids:
+                raws.update(self._literals(conn, large_uids, FETCH_HEADERS))
             results = []
-            for uid in map(str, page):
-                size, received = self._meta(conn, uid)
+            for uid in page_uids:
+                size, received = metas[uid]
                 small = size is not None and size <= SNIPPET_MAX_BYTES
                 # In elenco mittente e oggetto sono sempre quelli della busta ricevuta.
-                parsed = mime.parse(self._literal(conn, uid, FETCH_FULL if small else FETCH_HEADERS))
+                parsed = mime.parse(raws[uid])
                 results.append(Summary(
                     f"{criteria.folder}:{validity}:{uid}", received, size,
                     bool(parsed.attachments) if small else None, parsed.subject, parsed.sender,
