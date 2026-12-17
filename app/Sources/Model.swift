@@ -34,10 +34,15 @@ final class Model: ObservableObject {
     @Published var status = "Avvio…"
     @Published var activeTab: AppTab = .requests
     @Published var connectionProblem: ConnectionProblem?
+    @Published var startupFailed = false
     @Published var state: ServiceState?
     @Published var selected: String?
     @Published var message = ""            // esito dell'ultima azione
     @Published var busy = false
+    @Published var busyLabel = ""
+    @Published var isLoadingAccounts = false
+    @Published var isLoadingHistory = false
+    @Published var hasMoreHistory = false
     @Published var accounts: [[String: String]] = []
     @Published var providers: [(name: String, configured: Bool, needsSecret: Bool)] = []
     @Published var pecHosts: [String] = []
@@ -48,8 +53,25 @@ final class Model: ObservableObject {
     private var historyEnd: Int?
     private let keys: KeyStore = KeychainKeys()
     private var api: Api?
+    private var listenerTask: Task<Void, Never>?
 
-    func start() async {
+    var activeOperation: String? {
+        if busy { return busyLabel.isEmpty ? "Operazione in corso…" : busyLabel }
+        if isLoadingAccounts { return "Caricamento caselle…" }
+        if isLoadingHistory { return "Caricamento cronologia…" }
+        return nil
+    }
+
+    init(autoStart: Bool = true) {
+        if autoStart { start() }
+    }
+
+    func start() {
+        listenerTask?.cancel()
+        listenerTask = nil
+        startupFailed = false
+        connectionProblem = nil
+        status = "Avvio…"
         do {
             let approval = try keys.publicDER(.approval), channel = try keys.publicDER(.channel)
             fingerprintText = fingerprint(approval: approval, channel: channel)
@@ -57,9 +79,14 @@ final class Model: ObservableObject {
                 + " \(approval.base64EncodedString()) \(channel.base64EncodedString())"
         } catch {
             status = "Chiavi non disponibili: \(error.localizedDescription)"
+            startupFailed = true
             return
         }
-        guard let server = installedServer() else { status = "Servizio non installato su questo Mac."; return }
+        guard let server = installedServer() else {
+            status = "Servizio non installato su questo Mac."
+            startupFailed = true
+            return
+        }
         let keys = keys
         let api = Api(
             server: server,
@@ -71,7 +98,9 @@ final class Model: ObservableObject {
                 return try keys.sign(.approval, message, context: context)
             })
         self.api = api
-        await listen(api)
+        listenerTask = Task { [weak self] in
+            await self?.listen(api)
+        }
     }
 
     /// Attesa lunga: il servizio risponde appena qualcosa cambia.
@@ -85,6 +114,7 @@ final class Model: ObservableObject {
                                      ?? api.channel("app_status"))
                 }
             }.value
+            guard !Task.isCancelled else { return }
             switch result {
             case .success(let fresh):
                 version = fresh.version
@@ -120,14 +150,17 @@ final class Model: ObservableObject {
     }
 
     /// Esegue fuori dal thread principale (Touch ID e rete bloccano) e riporta l'esito.
-    private func run<T: Sendable>(_ work: @escaping @Sendable (Api) throws -> T,
+    private func run<T: Sendable>(label: String,
+                                  _ work: @escaping @Sendable (Api) throws -> T,
                                   then: @escaping @MainActor (T) -> Void = { (_: T) in }) {
         guard let api, !busy else { return }
         busy = true
+        busyLabel = label
         message = ""
         Task {
             let result = await Task.detached { Result { try work(api) } }.value
             busy = false
+            busyLabel = ""
             switch result {
             case .success(let value): then(value)
             case .failure(let error): message = "Non fatto: \(error.localizedDescription)"
@@ -136,27 +169,34 @@ final class Model: ObservableObject {
     }
 
     func approve(_ item: PendingItem) {
-        run({ try $0.approve(item) }) { self.message = "Approvata. Si esegue quando il bot ripete la richiesta." }
+        run(label: "Approvazione in corso…", { try $0.approve(item) }) {
+            self.message = "Approvata. Si esegue quando il bot ripete la richiesta."
+        }
     }
 
     func deny(_ item: PendingItem) {
-        run({ api -> Void in try api.channel("app_deny", ["nonce": item.nonce]) }) { self.message = "Rifiutata." }
+        run(label: "Rifiuto in corso…", { api -> Void in try api.channel("app_deny", ["nonce": item.nonce]) }) {
+            self.message = "Rifiutata."
+        }
     }
 
     func setMode(_ tool: String, _ mode: String) {
         let label = modeNames.first { $0.0 == mode }?.1 ?? mode
-        run({ api -> Void in
+        run(label: "Aggiornamento modalità…", { api -> Void in
             try api.admin("app_set_mode", ["tool": tool, "mode": mode],
                           reason: "impostare «\(toolName(tool))» su \(label)")
         })
     }
 
     func loadAccounts() {
-        guard let api else { return }
+        guard let api, !isLoadingAccounts else { return }
+        isLoadingAccounts = true
         Task {
             let result = await Task.detached { () -> Result<AccountList, Error> in
                 Result { AccountList(try api.channel("app_accounts")) }
             }.value
+            isLoadingAccounts = false
+            guard self.api != nil else { return }
             switch result {
             case .success(let list):
                 accounts = list.accounts
@@ -169,8 +209,8 @@ final class Model: ObservableObject {
         }
     }
 
-    private func accountAction(_ op: String, _ args: [String: String], reason: String) {
-        run({ api -> AccountOutcome in AccountOutcome(try api.admin(op, args, reason: reason)) }) { outcome in
+    private func accountAction(_ op: String, _ args: [String: String], reason: String, label: String) {
+        run(label: label, { api -> AccountOutcome in AccountOutcome(try api.admin(op, args, reason: reason)) }) { outcome in
             self.message = outcome.messages.map { visible($0) }.joined(separator: " ")
             if let address = outcome.authURL {
                 if let url = loginURL(address) { NSWorkspace.shared.open(url) }
@@ -184,28 +224,34 @@ final class Model: ObservableObject {
         var args = ["provider": provider, "client_id": clientID]
         if !secret.isEmpty { args["client_secret"] = secret }
         if replace { args["replace"] = "yes" }
-        accountAction("app_provider_save", args, reason: "salvare la configurazione dell'app \(provider)")
+        accountAction("app_provider_save", args, reason: "salvare la configurazione dell'app \(provider)",
+                      label: "Salvataggio fornitore…")
     }
 
     func connect(_ provider: String, name: String, address: String) {
         accountAction("app_oauth_start", ["provider": provider, "name": name, "address": address],
-                      reason: "collegare la casella «\(shortened(name, 20))» (\(shortened(address, 60)))")
+                      reason: "collegare la casella «\(shortened(name, 20))» (\(shortened(address, 60)))",
+                      label: "Avvio collegamento…")
     }
 
     func addPEC(name: String, address: String, host: String, folder: String, password: String) {
         accountAction("app_pec_add", ["name": name, "address": address, "host": host,
                                       "drafts_folder": folder, "password": password],
                       reason: "aggiungere la PEC «\(shortened(name, 20))» (\(shortened(address, 60))) "
-                          + "su \(shortened(host, 40))")
+                          + "su \(shortened(host, 40))",
+                      label: "Salvataggio PEC…")
     }
 
     func remove(_ name: String) {
-        accountAction("app_account_remove", ["name": name], reason: "scollegare la casella «\(shortened(name, 20))»")
+        accountAction("app_account_remove", ["name": name], reason: "scollegare la casella «\(shortened(name, 20))»",
+                      label: "Scollegamento casella…")
     }
 
     func loadHistory(more: Bool = false) {
-        guard let api else { return }
+        guard let api, !isLoadingHistory else { return }
+        if more && (!hasMoreHistory || historyEnd == nil) { return }
         let before = more ? historyEnd : nil
+        isLoadingHistory = true
         Task {
             let result = await Task.detached { () -> Result<HistoryPage, Error> in
                 Result {
@@ -213,10 +259,18 @@ final class Model: ObservableObject {
                                                 ?? ["limit": 100]))
                 }
             }.value
+            isLoadingHistory = false
+            guard self.api != nil else { return }
             switch result {
             case .success(let page):
-                history = more ? history + page.rows : page.rows
+                var seen = more ? Set(history.compactMap { $0["id"].flatMap(Int.init) }) : Set<Int>()
+                let unique = page.rows.filter { row in
+                    guard let id = row["id"].flatMap(Int.init) else { return true }
+                    return seen.insert(id).inserted
+                }
+                history = more ? history + unique : unique
                 historyEnd = page.last ?? (more ? historyEnd : nil)
+                hasMoreHistory = page.rows.count >= 100
             case .failure(let error):
                 message = "Cronologia non leggibile: \(error.localizedDescription)"
             }
@@ -226,12 +280,26 @@ final class Model: ObservableObject {
     func copyRegisterCommand() {
         guard !registerCommand.isEmpty else { return }
         NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(registerCommand, forType: .string)
-        message = "Comando copiato negli appunti. Incollalo in Terminale per registrare la chiave."
+        if NSPasteboard.general.setString(registerCommand, forType: .string) {
+            message = "Comando copiato negli appunti. Incollalo in Terminale per registrare la chiave."
+        } else {
+            message = "Impossibile copiare il comando negli appunti."
+        }
+    }
+
+    func renewSignature() {
+        let renew = URL(fileURLWithPath: "/Library/Application Support/mailgw-app/Rinnova.command")
+        if NSWorkspace.shared.open(renew) {
+            NSApplication.shared.terminate(nil)
+        } else {
+            message = "Impossibile aprire Rinnova.command: verifica che il file esista in "
+                + "/Library/Application Support/mailgw-app/."
+        }
     }
 
     func testKey() {
-        run({ api -> Void in _ = try api.approvalSign(Data("prova".utf8), "provare la chiave di approvazione") }) {
+        run(label: "Verifica chiave…",
+            { api -> Void in _ = try api.approvalSign(Data("prova".utf8), "provare la chiave di approvazione") }) {
             self.message = "La chiave firma con il Touch ID."
         }
     }
@@ -239,8 +307,19 @@ final class Model: ObservableObject {
     func deleteKeys() {
         do {
             try keys.deleteAll()
+            listenerTask?.cancel()
+            listenerTask = nil
+            api = nil
+            state = nil
+            selected = nil
+            connectionProblem = nil
+            startupFailed = false
+            hasMoreHistory = false
+            historyEnd = nil
+            NSApplication.shared.dockTile.badgeLabel = nil
             fingerprintText = ""
             registerCommand = ""
+            status = "Chiavi eliminate."
             message = "Chiavi eliminate. Chiudi l'app."
         } catch {
             message = error.localizedDescription
