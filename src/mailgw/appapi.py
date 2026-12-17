@@ -9,7 +9,7 @@ import json
 import logging
 import sys
 import threading
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
 from . import config, consent
@@ -17,7 +17,7 @@ from .errors import ConfigError, GatewayError
 from .gate import APP_REQUESTER
 from .history import DECISION
 from .providers.imap_pec import ALLOWED_DRAFTS, ALLOWED_ENDPOINTS
-from .setup_ui import CSS, FLOW_SECONDS, _status_page, secret_exists
+from .setup_ui import CSS, MAX_WORKERS, _status_page, secret_exists
 
 EVENT_SECONDS = 25
 MAX_POLLERS = 2
@@ -148,16 +148,16 @@ class AppApi:
         """Esegue un'azione di SetupApp (che parla con messaggi `say`) e ne raccoglie l'esito."""
         app = self._setup()
         with self._admin:
-            app.flash.clear()
+            app.clear_flash()
             try:
                 value = action(app)
             except (ConfigError, OSError, ValueError, KeyError) as exc:
                 log.error("operazione caselle fallita (%s)", type(exc).__name__)
                 app.say("Operazione non riuscita (configurazione non leggibile).", "err")
                 value = None
-            result = {"ok": not any(kind == "err" for kind, _ in app.flash),
-                      "messages": [text for _, text in app.flash]}
-            app.flash.clear()
+            flashes = app.drain_flash()
+            result = {"ok": not any(kind == "err" for kind, _ in flashes),
+                      "messages": [text for _, text in flashes]}
         self._last_result = result
         self.gate.bump()
         return result if value is None else {**result, "auth_url": value}
@@ -226,25 +226,35 @@ class AppApi:
         started = app.clock()
         while True:
             server.handle_request()
-            with self._admin:
+            with server._state_lock:
+                if server.in_flight > 0:
+                    continue
+            if not self._admin.acquire(blocking=False):
+                continue
+            try:
                 now = app.clock()
-                app.flows = {s: f for s, f in app.flows.items() if now - f.created < FLOW_SECONDS}
-                if not app.flows:
-                    if server.handled:
-                        if server.handled_at is None:
-                            server.handled_at = now
-                        if server.css_served or now - server.handled_at >= 0.5:
+                has_flows = app.prune_flows(now)
+                with server._state_lock:
+                    if server.in_flight > 0:
+                        continue
+                    if not has_flows:
+                        if server.handled:
+                            if server.handled_at is None:
+                                server.handled_at = now
+                            if server.css_served or now - server.handled_at >= 0.5:
+                                self._listener = None
+                                break
+                        elif now - started > 1:
                             self._listener = None
                             break
-                    elif now - started > 1:
-                        self._listener = None
-                        break
+            finally:
+                self._admin.release()
         server.server_close()
 
     def finish_callback(self, query: dict) -> tuple[bool, bool]:
         """(known, ok): known=False significa richiesta sconosciuta (nessun effetto)."""
         app = self._setup()
-        flow = app.flows.get(query.get("state", ""))
+        flow = app.get_flow(query.get("state", ""))
         if flow is None:
             return False, False
         self.gate.drop_account(flow.name)
@@ -253,10 +263,41 @@ class AppApi:
         return True, bool(result["ok"])
 
 
-class _Server(HTTPServer):
-    handled = False
-    handled_at = None
-    css_served = False
+class _Server(ThreadingHTTPServer):
+    daemon_threads = True
+    block_on_close = False
+
+    def __init__(self, server_address, RequestHandlerClass, *, max_workers: int = MAX_WORKERS):
+        self._state_lock = threading.Lock()
+        self._workers = threading.BoundedSemaphore(max_workers)
+        self.handled = False
+        self.handled_at = None
+        self.css_served = False
+        self.in_flight = 0
+        super().__init__(server_address, RequestHandlerClass)
+
+    def process_request(self, request, client_address):
+        if not self._workers.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        with self._state_lock:
+            self.in_flight += 1
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            with self._state_lock:
+                self.in_flight -= 1
+            self._workers.release()
+            self.shutdown_request(request)
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            with self._state_lock:
+                self.in_flight -= 1
+            self._workers.release()
 
     def handle_error(self, request, client_address):  # il traceback potrebbe citare dati dell'accesso
         log.error("errore interno nel callback OAuth (%s)", type(sys.exc_info()[1]).__name__)
@@ -287,8 +328,9 @@ class _Callback(BaseHTTPRequestHandler):
         parts = urlsplit(self.path)
         host_ok = self.headers.get("Host") in (f"127.0.0.1:{port}", f"localhost:{port}")
         if host_ok and parts.path == "/style.css":
-            if self.server.handled:
-                self.server.css_served = True
+            with self.server._state_lock:
+                if self.server.handled:
+                    self.server.css_served = True
             return self._send(200, CSS, "text/css; charset=utf-8")
         status, title, kind, text = 404, "Pagina non trovata", "err", "Non trovato."
         if host_ok and parts.path == "/oauth/callback":
@@ -306,7 +348,8 @@ class _Callback(BaseHTTPRequestHandler):
             else:
                 status, title, kind = 400, "Accesso non riconosciuto", "err"
                 text = "Accesso scaduto o non riconosciuto: ricomincia dall'app."
-            self.server.handled = self.server.handled or known
+            with self.server._state_lock:
+                self.server.handled = self.server.handled or known
         self._send(status, _status_page(title, text, kind=kind))
 
 

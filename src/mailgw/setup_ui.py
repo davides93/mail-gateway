@@ -13,6 +13,7 @@ non distinguono le porte): la chiave di sessione sta solo nei campi nascosti del
 azione è un POST che la richiede; controllo di Host e Origin, `state` + PKCE, CSP `default-src 'none'`
 (nessun JavaScript), chiusura dopo 5 minuti senza richieste. Nessun segreto in log, argv, env.
 """
+import contextlib
 import hmac
 import html
 import json
@@ -23,8 +24,9 @@ import signal
 import stat
 import subprocess
 import sys
+import threading
 import time
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
 from . import config, consent, validate
@@ -38,6 +40,7 @@ from .service import ALL_TOOLS
 IDLE_SECONDS = 300
 FLOW_SECONDS = 300
 MAX_FLOWS = 8
+MAX_WORKERS = 16
 MAX_BODY = 8192
 MAX_FIELD = 512
 PROVIDER_LABEL = {"google": "Gmail (Google)", "microsoft": "Outlook / Hotmail (Microsoft)"}
@@ -179,6 +182,8 @@ class SetupApp:
         self.microsoft_kwargs = microsoft_kwargs or {}
         self.revoke_kwargs = revoke_kwargs or {}
         self.pec_check = pec_check or self._pec_check
+        self._lock = threading.Lock()
+        self._local = threading.local()
         self.token = secrets.token_urlsafe(32)
         self.opened = False                    # il token dell'URL vale una volta sola
         self.csrf = secrets.token_urlsafe(32)  # chiave di sessione: mai in URL o cookie
@@ -211,7 +216,68 @@ class SetupApp:
                 else "Salvato, ma il servizio non ha risposto: riavvialo (launchctl kickstart -k system/it.mailgw).")
 
     def say(self, text: str, kind: str = "ok") -> None:
-        self.flash.append((kind, text))
+        item = (kind, text)
+        with self._lock:
+            self.flash.append(item)
+        captured = getattr(self._local, "messages", None)
+        if captured is not None:
+            captured.append(item)
+
+    @contextlib.contextmanager
+    def capture_messages(self):
+        messages: list[tuple[str, str]] = []
+        prev = getattr(self._local, "messages", None)
+        self._local.messages = messages
+        try:
+            yield messages
+        finally:
+            self._local.messages = prev
+
+    def clear_flash(self) -> None:
+        with self._lock:
+            self.flash.clear()
+
+    def drain_flash(self) -> list[tuple[str, str]]:
+        with self._lock:
+            flashes, self.flash = self.flash, []
+            return flashes
+
+    def try_open(self, token: str) -> tuple[bool, bool]:
+        """Tenta di aprire la sessione col token monouso. Ritorna (aperta_ora, gia_aperta)."""
+        with self._lock:
+            if self.opened:
+                return False, True
+            if hmac.compare_digest(token.encode(), self.token.encode()):
+                self.opened = True
+                self.last_activity = self.clock()
+                return True, False
+            return False, False
+
+    def is_opened(self) -> bool:
+        with self._lock:
+            return self.opened
+
+    def touch(self) -> None:
+        with self._lock:
+            self.last_activity = self.clock()
+
+    def mark_done(self) -> None:
+        with self._lock:
+            self.done = True
+
+    def has_flow(self, state: str) -> bool:
+        with self._lock:
+            return state in self.flows
+
+    def get_flow(self, state: str) -> Flow | None:
+        with self._lock:
+            return self.flows.get(state)
+
+    def prune_flows(self, now: float | None = None) -> bool:
+        with self._lock:
+            current = self.clock() if now is None else now
+            self.flows = {s: f for s, f in self.flows.items() if current - f.created < FLOW_SECONDS}
+            return bool(self.flows)
 
     # ---- azioni ----
     def save_provider(self, form):
@@ -261,21 +327,27 @@ class SetupApp:
         if key == "microsoft" and tenant != "consumers":
             return self.say("Sono ammessi solo i conti Microsoft personali (Hotmail / Outlook.com).",
                             "err")
-        now = self.clock()
-        self.flows = {s: f for s, f in self.flows.items() if now - f.created < FLOW_SECONDS}
-        if len(self.flows) >= MAX_FLOWS:
-            return self.say("Troppi accessi in sospeso: riprova tra qualche minuto.", "err")
         verifier, challenge = consent.pkce_pair()
         state = secrets.token_urlsafe(24)
         host = "127.0.0.1" if key == "google" else "localhost"   # Microsoft ammette solo "localhost"
         redirect = f"http://{host}:{self.port}/oauth/callback"
-        self.flows[state] = Flow(key, name, address, tenant, verifier, redirect, now)
+        with self._lock:
+            now = self.clock()
+            self.flows = {s: f for s, f in self.flows.items() if now - f.created < FLOW_SECONDS}
+            if len(self.flows) >= MAX_FLOWS:
+                over_limit = True
+            else:
+                over_limit = False
+                self.flows[state] = Flow(key, name, address, tenant, verifier, redirect, now)
+        if over_limit:
+            return self.say("Troppi accessi in sospeso: riprova tra qualche minuto.", "err")
         if key == "google":
             return consent.google_auth_url(client_id, redirect, state, challenge, address)
         return consent.microsoft_auth_url(client_id, redirect, state, challenge, tenant, address)
 
     def finish_oauth(self, query: dict) -> bool:
-        flow = self.flows.pop(query.get("state", ""), None)
+        with self._lock:
+            flow = self.flows.pop(query.get("state", ""), None)
         if flow is None or self.clock() - flow.created >= FLOW_SECONDS:
             self.say("Accesso scaduto o non riconosciuto: ricomincia.", "err")
             return False
@@ -443,7 +515,7 @@ class SetupApp:
     def page(self) -> str:
         raw, secrets_dir, accounts_file, state_dir, providers = self.ctx()
         e = html.escape
-        flashes, self.flash = self.flash, []
+        flashes = self.drain_flash()
         def form(action, body, button, cls="", attrs="", autocomplete="off"):
             ac = f" autocomplete='{e(autocomplete)}'" if autocomplete else ""
             return (f"<form method='post' action='{action}'{ac}{attrs}>"
@@ -641,7 +713,8 @@ class SetupApp:
         return "".join(out)
 
     def expired(self) -> bool:
-        return self.done or self.clock() - self.last_activity > self.idle_seconds
+        with self._lock:
+            return self.done or self.clock() - self.last_activity > self.idle_seconds
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -722,13 +795,13 @@ class Handler(BaseHTTPRequestHandler):
         if parts.path == "/oauth/callback":
             # Raggiunto da un redirect del provider: protetto da state + PKCE. La risposta NON contiene
             # la chiave di sessione, quindi chi chiama questo indirizzo non ottiene la pagina.
-            if query.get("state") not in app.flows:
+            if not app.has_flow(query.get("state", "")):
                 return self.deny(400, "Accesso scaduto o non riconosciuto: ricomincia dalla pagina.",
                                  title="Accesso non riconosciuto")
-            app.last_activity = app.clock()
-            before = len(app.flash)
-            ok = app.finish_oauth(query)
-            messages = [text for _, text in app.flash[before:]]
+            app.touch()
+            with app.capture_messages() as captured:
+                ok = app.finish_oauth(query)
+            messages = [text for _, text in captured]
             if not messages:
                 messages = ["Casella collegata."] if ok else ["Collegamento non riuscito."]
             return self.send_page(
@@ -740,18 +813,17 @@ class Handler(BaseHTTPRequestHandler):
                     hint="Chiudi questa scheda, torna a quella precedente e premi «Aggiorna» in alto.",
                 ),
             )
-        if (parts.path == "/" and not app.opened
-                and hmac.compare_digest(query.get("token", "").encode(), app.token.encode())):
-            app.opened = True
-            app.last_activity = app.clock()
-            return self.show_app()
-        if parts.path == "/" and app.opened:
-            return self.deny(
-                403,
-                "Il ricaricamento del browser è bloccato per sicurezza (il collegamento iniziale vale una sola volta).",
-                title="Ricaricamento bloccato",
-                hint="Usa il pulsante «Aggiorna» in alto nella scheda aperta, oppure rilancia «Configura Mail Gateway» per aprire una nuova sessione.",
-            )
+        if parts.path == "/":
+            opened_now, already_opened = app.try_open(query.get("token", ""))
+            if opened_now:
+                return self.show_app()
+            if already_opened:
+                return self.deny(
+                    403,
+                    "Il ricaricamento del browser è bloccato per sicurezza (il collegamento iniziale vale una sola volta).",
+                    title="Ricaricamento bloccato",
+                    hint="Usa il pulsante «Aggiorna» in alto nella scheda aperta, oppure rilancia «Configura Mail Gateway» per aprire una nuova sessione.",
+                )
         return self.deny(
             403,
             "Accesso negato.",
@@ -763,7 +835,7 @@ class Handler(BaseHTTPRequestHandler):
         app = self.app
         if not self.host_ok():
             return self.deny(421, "Host non valido.")
-        if not app.opened or not self.origin_ok():
+        if not app.is_opened() or not self.origin_ok():
             return self.deny()
         if (self.headers.get("Content-Type") or "").split(";")[0].strip() != "application/x-www-form-urlencoded":
             return self.deny(415, "Tipo non supportato.")
@@ -780,33 +852,34 @@ class Handler(BaseHTTPRequestHandler):
             return self.deny(400, "Richiesta non valida.")
         if not hmac.compare_digest(lists.get("csrf", [""])[0].encode(), app.csrf.encode()):
             return self.deny()
-        app.last_activity = app.clock()   # solo chi è autorizzato tiene viva la pagina
+        app.touch()   # solo chi è autorizzato tiene viva la pagina
         form = {k: v[0] for k, v in lists.items() if k != "csrf"}
         path = urlsplit(self.path).path
         try:
             if path == "/quit":
-                app.done = True
-                return self.send_page(200, _status_page(
-                    "Configurazione chiusa",
-                    "Chiuso. Puoi chiudere questa scheda.",
-                    kind="ok",
-                ))
-            if path == "/account/oauth-start":
-                before = len(app.flash)
-                try:
-                    target = app.start_oauth(form)
-                except (ConfigError, GatewayError, OSError, ValueError, KeyError):
-                    msg = "Operazione non riuscita (configurazione non leggibile)."
-                    app.say(msg, "err")
-                    return self.send_page(500, _status_page(
-                        "Accesso non avviato",
-                        msg,
-                        kind="err",
-                        hint="Chiudi questa scheda e riprova dalla scheda precedente.",
+                with self.server._quit_lock:
+                    app.mark_done()
+                    return self.send_page(200, _status_page(
+                        "Configurazione chiusa",
+                        "Chiuso. Puoi chiudere questa scheda.",
+                        kind="ok",
                     ))
+            if path == "/account/oauth-start":
+                with app.capture_messages() as captured:
+                    try:
+                        target = app.start_oauth(form)
+                    except (ConfigError, GatewayError, OSError, ValueError, KeyError):
+                        msg = "Operazione non riuscita (configurazione non leggibile)."
+                        app.say(msg, "err")
+                        return self.send_page(500, _status_page(
+                            "Accesso non avviato",
+                            msg,
+                            kind="err",
+                            hint="Chiudi questa scheda e riprova dalla scheda precedente.",
+                        ))
                 if target:
                     return self.redirect(target)
-                messages = [text for _, text in app.flash[before:]] or ["Richiesta non valida."]
+                messages = [text for _, text in captured] or ["Richiesta non valida."]
                 return self.send_page(400, _status_page(
                     "Accesso non avviato",
                     messages,
@@ -826,18 +899,41 @@ class Handler(BaseHTTPRequestHandler):
         self.show_app()
 
 
-class SetupServer(HTTPServer):
+class SetupServer(ThreadingHTTPServer):
     allow_reuse_address = False
+    daemon_threads = True
+    block_on_close = False
 
-    def __init__(self, app: SetupApp):
+    def __init__(self, app: SetupApp, *, max_workers: int = MAX_WORKERS):
+        self._workers = threading.BoundedSemaphore(max_workers)
+        self._quit_lock = threading.Lock()
         super().__init__(("127.0.0.1", 0), Handler)
         self.app = app
         app.port = self.server_address[1]
         self.timeout = 0.25
 
+    def process_request(self, request, client_address):
+        if not self._workers.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self._workers.release()
+            self.shutdown_request(request)
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._workers.release()
+
     def run(self) -> None:
         while not self.app.expired():
             self.handle_request()
+        with self._quit_lock:
+            pass
         self.server_close()
 
 
