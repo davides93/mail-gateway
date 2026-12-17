@@ -14,7 +14,9 @@ Il codice installato è coperto dal manifest: `bash deploy/manifest.sh | shasum 
 (servizio, plist, launcher e sorgente della mini-app). Va annotato alla review.
 
 ## Aggiornare un'installazione v2 esistente
-    sudo /var/root/mailgw-deploy/upgrade.sh --esegui /PERCORSO/mail-gateway MANIFEST_SHA256
+    sudo /var/root/mailgw-deploy/upgrade.sh --execute /PERCORSO/mail-gateway MANIFEST_SHA256
+
+Alias italiano compatibile: `--esegui`.
 
 Aggiorna il codice, crea `state/`, aggiunge `accounts_file` e `providers` a `config.json`, copia
 `gmail1-id` / `gmail1-secret` (se ci sono) in `google-client-id` / `google-client-secret`, riavvia e
@@ -22,7 +24,9 @@ installa la mini-app. Se il servizio non riparte, ripristina codice e configuraz
 Gli originali dei segreti restano.
 
 ## Prima installazione
-    sudo /var/root/mailgw-deploy/install.sh --esegui PROGETTO MANIFEST_SHA256 PYTHON_TAR_GZ PYTHON_SHA256 UID_CLIENT
+    sudo /var/root/mailgw-deploy/install.sh --execute PROJECT MANIFEST_SHA256 PYTHON_TAR_GZ PYTHON_SHA256 CLIENT_UID
+
+Alias italiano compatibile: `--esegui`.
 
 `PYTHON_TAR_GZ` è una build "install_only" di python-build-standalone (>= 3.12), con l'hash
 pubblicato dall'editore. Poi esci e rientra nella sessione (gruppo `mailgwclients`).
@@ -50,7 +54,11 @@ Spegnere `create_draft` e `save_attachment` dà sola lettura; il servizio rispon
 anche a chi parla direttamente al socket.
 
 ## Rimozione
-`sudo /var/root/mailgw-deploy/uninstall.sh --esegui`
+`sudo /var/root/mailgw-deploy/uninstall.sh --execute` (alias italiano: `--esegui`).
+
+## Installazione con un solo utente (`one-user.sh`)
+Comandi canonici in inglese: `app-hash`, `prepare`, `upgrade`, `restore`, `remove-app`
+(alias italiani compatibili: `impronta-app`, `prepara`, `aggiorna`, `ripristina`, `rimuovi-app`).
 
 ## Limiti noti
 - `gmail.compose` consente tecnicamente anche l'invio: "mai inviare" lo garantisce il codice.
