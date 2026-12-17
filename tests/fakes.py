@@ -52,18 +52,29 @@ class _ImapHandler(socketserver.StreamRequestHandler):
             if verb == "CAPABILITY":
                 self.send("* CAPABILITY IMAP4rev1")
             elif verb == "EXAMINE":
-                self.send("* 1 EXISTS")
-                self.send("* OK [UIDVALIDITY 77] ok")
+                self.send(f"* {len(self.server.uids)} EXISTS")
+                self.send(f"* OK [UIDVALIDITY {self.server.uidvalidity}] ok")
             elif command.startswith("UID SEARCH"):
-                self.send("* SEARCH 5")
+                if self.server.search_handler is not None:
+                    uids = list(self.server.search_handler(command, literal))
+                else:
+                    uids = list(self.server.uids)
+                    if bound := re.search(r"\bUID 1:(\d+)\b", command):
+                        hi = int(bound[1])
+                        uids = [u for u in uids if u <= hi]
+                reply = "* SEARCH" + (" " + " ".join(str(u) for u in uids) if uids else "")
+                self.send(reply)
             elif command.startswith("UID FETCH"):
                 raw = self.server.raw
+                uid = command.split()[2]
                 if "RFC822.SIZE" in command:
-                    self.send(f'* 1 FETCH (UID 5 RFC822.SIZE {len(raw)} '
+                    self.send(f'* 1 FETCH (UID {uid} RFC822.SIZE {len(raw)} '
                               'INTERNALDATE " 7-Dec-2026 10:00:00 +0100")')
                 else:
                     data = raw if "BODY.PEEK[]" in command else raw.split(b"\n\n")[0] + b"\n\n"
-                    self.wfile.write(b"* 1 FETCH (UID 5 BODY[] {%d}\r\n" % len(data) + data + b")\r\n")
+                    self.wfile.write(
+                        f"* 1 FETCH (UID {uid} BODY[] {{{len(data)}}}\r\n".encode("ascii")
+                        + data + b")\r\n")
             elif verb == "LOGOUT":
                 self.send("* BYE")
                 self.send(f"{tag} OK")
@@ -71,10 +82,13 @@ class _ImapHandler(socketserver.StreamRequestHandler):
             self.send(f"{tag} OK fatto")
 
 
-def fake_imap(raw: bytes):
+def fake_imap(raw: bytes, uids=(5,), search_handler=None, uidvalidity: int = 77):
     server = socketserver.ThreadingTCPServer(("127.0.0.1", 0), _ImapHandler)
     server.daemon_threads = True
     server.raw, server.commands, server.literals = raw, [], []
+    server.uids = tuple(uids)
+    server.search_handler = search_handler
+    server.uidvalidity = uidvalidity
     return _serve(server)
 
 

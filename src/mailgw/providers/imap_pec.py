@@ -5,6 +5,7 @@ Il vincolo è imposto in `_command`, il punto da cui imaplib invia ogni comando.
 import collections
 import contextlib
 import datetime
+import heapq
 import imaplib
 import re
 import ssl
@@ -27,8 +28,14 @@ FETCH_FULL = "(BODY.PEEK[])"
 SNIPPET_MAX_BYTES = 256 * 1024
 _MONTHS = "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split()
 _DATE = r"\d{2}-[A-Z][a-z]{2}-\d{4}"
+_UID_RANGE = r"UID 1:[1-9]\d*"
+_DATES = rf"(?:SINCE {_DATE}(?: BEFORE {_DATE})?|BEFORE {_DATE})"
 _SEARCH = re.compile(
-    rf"ALL|SINCE {_DATE}(?: BEFORE {_DATE})?|BEFORE {_DATE}|CHARSET UTF-8 (?:TEXT|FROM|SUBJECT)")
+    rf"ALL"
+    rf"|{_UID_RANGE}(?: {_DATES})?"
+    rf"|{_DATES}"
+    rf"|CHARSET UTF-8 (?:{_UID_RANGE} )?(?:{_DATES} )?(?:TEXT|FROM|SUBJECT)"
+)
 
 
 def _plain(arg) -> str:
@@ -243,37 +250,71 @@ class ImapPecProvider:
                     date[1].decode("ascii").strip(), "%d-%b-%Y %H:%M:%S %z"))
         return (int(size[1]) if size else None), received
 
-    def _uids(self, conn, criteria: Criteria) -> list[int]:
+    def _uids(self, conn, criteria: Criteria, limit: int | None = None,
+              max_uid: int | None = None) -> list[int]:
+        if max_uid is not None and max_uid < 1:
+            return []
+
         def run(*args, literal=None):
             if literal is not None:
                 conn.literal = literal.encode("utf-8")  # letterale: nessuna iniezione
-            status, data = conn.uid("SEARCH", *args)
+            try:
+                status, data = conn.uid("SEARCH", *args)
+            finally:
+                conn.literal = None
             if status != "OK":
                 raise GatewayError("PROVIDER_UNAVAILABLE")
-            return {int(u) for u in (data[0] or b"").split()}
+            uids = {int(u) for u in (data[0] or b"").split()}
+            if max_uid is not None:
+                uids = {u for u in uids if u <= max_uid}
+            return uids
 
-        dates = []
+        base: list[str] = []
+        if max_uid is not None:
+            base += ["UID", f"1:{max_uid}"]
         if criteria.after:
-            dates += ["SINCE", _imap_date(criteria.after)]
+            base += ["SINCE", _imap_date(criteria.after)]
         if criteria.before:
-            dates += ["BEFORE", _imap_date(criteria.before)]
-        found = run(*(dates or ["ALL"]))
-        # imaplib ammette un letterale per comando: una ricerca per filtro, poi intersezione.
-        for key, value in (("TEXT", criteria.text), ("FROM", criteria.sender),
-                           ("SUBJECT", criteria.subject)):
-            if value:
-                found &= run("CHARSET", "UTF-8", key, literal=value)
-        return sorted(found, reverse=True)
+            base += ["BEFORE", _imap_date(criteria.before)]
+
+        # imaplib ammette un letterale per comando: ordina per selettività e interseca.
+        filters = [
+            (key, value)
+            for key, value in (("FROM", criteria.sender),
+                               ("SUBJECT", criteria.subject),
+                               ("TEXT", criteria.text))
+            if value
+        ]
+        if filters:
+            first_key, first_value = filters[0]
+            found = run("CHARSET", "UTF-8", *base, first_key, literal=first_value)
+            for key, value in filters[1:]:
+                if not found:
+                    return []
+                found &= run("CHARSET", "UTF-8", *base, key, literal=value)
+        elif base:
+            found = run(*base)
+        else:
+            found = run("ALL")
+
+        if not found:
+            return []
+        if limit is None:
+            return sorted(found, reverse=True)
+        return heapq.nlargest(limit + 1, found)
 
     def search(self, criteria: Criteria, limit: int, cursor: str | None):
         with self._session() as conn:
             validity = self._examine(conn, criteria.folder)
-            uids = self._uids(conn, criteria)
+            max_uid = None
             if cursor:
                 previous, _, last = cursor.partition(":")
                 if previous != validity:
                     raise GatewayError("CURSOR_EXPIRED")
-                uids = [u for u in uids if u < int(last)]
+                max_uid = int(last) - 1
+                if max_uid < 1:
+                    return [], None
+            uids = self._uids(conn, criteria, limit=limit, max_uid=max_uid)
             page = uids[:limit]
             results = []
             for uid in map(str, page):

@@ -628,3 +628,241 @@ def test_service_reload_and_pec_check_close_providers(tmp_path, monkeypatch):
     finally:
         fake.shutdown()
         fake.server_close()
+
+
+@pytest.mark.parametrize("args,literal", [
+    (("ALL",), None),
+    (("UID", "1:1"), None),
+    (("UID", "1:99"), None),
+    (("UID", "1:99", "SINCE", "01-Dec-2026"), None),
+    (("UID", "1:99", "BEFORE", "10-Dec-2026"), None),
+    (("UID", "1:99", "SINCE", "01-Dec-2026", "BEFORE", "10-Dec-2026"), None),
+    (("SINCE", "01-Dec-2026"), None),
+    (("BEFORE", "10-Dec-2026"), None),
+    (("SINCE", "01-Dec-2026", "BEFORE", "10-Dec-2026"), None),
+    (("CHARSET", "UTF-8", "FROM"), b"alice@pec.example.it"),
+    (("CHARSET", "UTF-8", "SUBJECT"), b"fattura"),
+    (("CHARSET", "UTF-8", "TEXT"), b"ciao"),
+    (("CHARSET", "UTF-8", "UID", "1:99", "FROM"), b"alice@pec.example.it"),
+    (("CHARSET", "UTF-8", "SINCE", "01-Dec-2026", "SUBJECT"), b"fattura"),
+    (("CHARSET", "UTF-8", "BEFORE", "10-Dec-2026", "TEXT"), b"ciao"),
+    (("CHARSET", "UTF-8", "UID", "1:99", "SINCE", "01-Dec-2026", "BEFORE", "10-Dec-2026", "FROM"),
+     b"alice@pec.example.it"),
+])
+def test_imap_guard_allows_valid_uid_search_combinations(args, literal):
+    fake = fake_imap(b"")
+    try:
+        conn = GuardedIMAP4("127.0.0.1", fake.server_address[1], timeout=5)
+        conn.drafts_folder = "Bozze"
+        conn.folders = frozenset({"INBOX", "Bozze"})
+        conn.login("a", "b")
+        conn.select("INBOX", readonly=True)
+        if literal is not None:
+            conn.literal = literal
+        status, _ = conn.uid("SEARCH", *args)
+        assert status == "OK"
+        assert fake.commands[-1] == "UID SEARCH " + " ".join(args)
+        conn.logout()
+    finally:
+        fake.shutdown()
+        fake.server_close()
+
+
+@pytest.mark.parametrize("args", [
+    ("UID", "1:*"),
+    ("UID", "1:99,100"),
+    ("UID", "0:5"),
+    ("UID", "1:0"),
+    ("UID", "1:05"),
+    ("UID", "2:99"),
+    ("UID", "1:99", "ALL"),
+    ("UID", "1:99", "UID", "1:50"),
+    ("UID", "1:99", "\\Seen"),
+    ("CHARSET", "UTF-8", "UID", "1:99"),
+    ("CHARSET", "UTF-8", "FROM", "SUBJECT"),
+    ("CHARSET", "UTF-8", "UID", "1:*", "FROM"),
+    ("UID", "1:99 OR ALL"),
+    ("UID", "1:99\r\nEXPUNGE"),
+])
+def test_imap_guard_rejects_malformed_uid_search(args):
+    fake = fake_imap(b"")
+    try:
+        conn = GuardedIMAP4("127.0.0.1", fake.server_address[1], timeout=5)
+        conn.drafts_folder = "Bozze"
+        conn.folders = frozenset({"INBOX", "Bozze"})
+        conn.login("a", "b")
+        conn.state = "SELECTED"
+        sent = list(fake.commands)
+        with pytest.raises(GatewayError) as caught:
+            conn.uid("SEARCH", *args)
+        assert caught.value.code == "INTERNAL"
+        assert caught.value.message == "comando IMAP non consentito"
+        assert fake.commands == sent
+        conn.shutdown()
+    finally:
+        fake.shutdown()
+        fake.server_close()
+
+
+def test_pec_filtered_search_without_dates_skips_uid_search_all():
+    import datetime
+
+    fake = fake_imap(hostile_email("http://127.0.0.1:9"), uids=(5, 10))
+    provider = imap_provider(fake)
+    try:
+        for criteria, expected_cmd, expected_lit in (
+            (Criteria(folder="inbox", sender="alice@pec.example.it"),
+             "UID SEARCH CHARSET UTF-8 FROM", b"alice@pec.example.it"),
+            (Criteria(folder="inbox", subject="Fattura"),
+             "UID SEARCH CHARSET UTF-8 SUBJECT", b"Fattura"),
+            (Criteria(folder="inbox", text="allegato"),
+             "UID SEARCH CHARSET UTF-8 TEXT", b"allegato"),
+            (Criteria(folder="inbox", sender="alice@pec.example.it",
+                      after=datetime.date(2026, 12, 1), before=datetime.date(2026, 12, 10)),
+             "UID SEARCH CHARSET UTF-8 SINCE 01-Dec-2026 BEFORE 10-Dec-2026 FROM",
+             b"alice@pec.example.it"),
+        ):
+            fake.commands.clear()
+            fake.literals.clear()
+            summaries, cursor = provider.search(criteria, 20, None)
+            search_cmds = [c for c in fake.commands if c.startswith("UID SEARCH")]
+            assert search_cmds == [expected_cmd]
+            assert "UID SEARCH ALL" not in search_cmds
+            assert expected_lit in fake.literals
+            assert [s.native_id for s in summaries] == ["inbox:77:10", "inbox:77:5"]
+            assert cursor is None
+
+        # Unfiltered first page still uses UID SEARCH ALL
+        fake.commands.clear()
+        provider.search(Criteria(folder="inbox"), 20, None)
+        search_cmds = [c for c in fake.commands if c.startswith("UID SEARCH")]
+        assert search_cmds == ["UID SEARCH ALL"]
+    finally:
+        provider.close()
+        fake.shutdown()
+        fake.server_close()
+
+
+def test_pec_multi_filter_selectivity_order_and_empty_short_circuit():
+    import datetime
+
+    def handle_empty_first(command, literal):
+        if "FROM" in command:
+            return []
+        return [10, 20, 30]
+
+    fake = fake_imap(hostile_email("http://127.0.0.1:9"), search_handler=handle_empty_first)
+    provider = imap_provider(fake)
+    try:
+        # First filter (FROM) returns empty -> stops after 1 UID SEARCH command
+        crit = Criteria(
+            folder="inbox",
+            after=datetime.date(2026, 1, 1),
+            before=datetime.date(2026, 12, 31),
+            sender="nobody@pec.example.it",
+            subject="fattura",
+            text="pagamento",
+        )
+        summaries, cursor = provider.search(crit, 20, None)
+        search_cmds = [c for c in fake.commands if c.startswith("UID SEARCH")]
+        assert summaries == [] and cursor is None
+        assert search_cmds == [
+            "UID SEARCH CHARSET UTF-8 SINCE 01-Jan-2026 BEFORE 31-Dec-2026 FROM",
+        ]
+
+        # Second filter (SUBJECT) produces empty intersection -> stops after 2 UID SEARCH commands
+        def handle_empty_second(command, literal):
+            if "FROM" in command:
+                return [10, 20]
+            if "SUBJECT" in command:
+                return [30]
+            return [10, 20, 30]
+
+        fake.search_handler = handle_empty_second
+        fake.commands.clear()
+        summaries, cursor = provider.search(crit, 20, None)
+        search_cmds = [c for c in fake.commands if c.startswith("UID SEARCH")]
+        assert summaries == [] and cursor is None
+        assert search_cmds == [
+            "UID SEARCH CHARSET UTF-8 SINCE 01-Jan-2026 BEFORE 31-Dec-2026 FROM",
+            "UID SEARCH CHARSET UTF-8 SINCE 01-Jan-2026 BEFORE 31-Dec-2026 SUBJECT",
+        ]
+
+        # All three intersect on UID 20 -> FROM, SUBJECT, TEXT order with date bounds on each
+        def handle_intersect(command, literal):
+            if "FROM" in command:
+                return [10, 20]
+            if "SUBJECT" in command:
+                return [20, 30]
+            return [5, 20]
+
+        fake.search_handler = handle_intersect
+        fake.commands.clear()
+        summaries, cursor = provider.search(crit, 20, None)
+        search_cmds = [c for c in fake.commands if c.startswith("UID SEARCH")]
+        assert [s.native_id for s in summaries] == ["inbox:77:20"]
+        assert cursor is None
+        assert search_cmds == [
+            "UID SEARCH CHARSET UTF-8 SINCE 01-Jan-2026 BEFORE 31-Dec-2026 FROM",
+            "UID SEARCH CHARSET UTF-8 SINCE 01-Jan-2026 BEFORE 31-Dec-2026 SUBJECT",
+            "UID SEARCH CHARSET UTF-8 SINCE 01-Jan-2026 BEFORE 31-Dec-2026 TEXT",
+        ]
+    finally:
+        provider.close()
+        fake.shutdown()
+        fake.server_close()
+
+
+def test_pec_cursor_pagination_pushdown_validity_and_last_le_1():
+    fake = fake_imap(hostile_email("http://127.0.0.1:9"), uids=(1, 2, 3, 4, 5))
+    provider = imap_provider(fake)
+    try:
+        # Page 1: descending UID order, lookahead sets cursor to 77:4
+        p1, c1 = provider.search(Criteria(folder="inbox"), 2, None)
+        assert [s.native_id for s in p1] == ["inbox:77:5", "inbox:77:4"]
+        assert c1 == "77:4"
+        assert [c for c in fake.commands if c.startswith("UID SEARCH")] == ["UID SEARCH ALL"]
+
+        # Page 2: pushes UID 1:3 to the server
+        fake.commands.clear()
+        p2, c2 = provider.search(Criteria(folder="inbox"), 2, c1)
+        assert [s.native_id for s in p2] == ["inbox:77:3", "inbox:77:2"]
+        assert c2 == "77:2"
+        assert [c for c in fake.commands if c.startswith("UID SEARCH")] == ["UID SEARCH UID 1:3"]
+
+        # Page 3: pushes UID 1:1 to the server, no more pages
+        fake.commands.clear()
+        p3, c3 = provider.search(Criteria(folder="inbox"), 2, c2)
+        assert [s.native_id for s in p3] == ["inbox:77:1"]
+        assert c3 is None
+        assert [c for c in fake.commands if c.startswith("UID SEARCH")] == ["UID SEARCH UID 1:1"]
+
+        # Filtered cursor pagination sends UID 1:<last-1> on every UID SEARCH command
+        fake.commands.clear()
+        pf, cf = provider.search(
+            Criteria(folder="inbox", sender="alice@pec.example.it", subject="fattura"), 2, "77:4")
+        assert [s.native_id for s in pf] == ["inbox:77:3", "inbox:77:2"]
+        assert cf == "77:2"
+        assert [c for c in fake.commands if c.startswith("UID SEARCH")] == [
+            "UID SEARCH CHARSET UTF-8 UID 1:3 FROM",
+            "UID SEARCH CHARSET UTF-8 UID 1:3 SUBJECT",
+        ]
+
+        # last <= 1 short-circuits without sending UID SEARCH
+        for terminal_cursor in ("77:1", "77:0"):
+            fake.commands.clear()
+            empty, next_c = provider.search(Criteria(folder="inbox"), 2, terminal_cursor)
+            assert empty == [] and next_c is None
+            assert [c for c in fake.commands if c.startswith("UID SEARCH")] == []
+
+        # UIDVALIDITY mismatch raises CURSOR_EXPIRED before calling UID SEARCH
+        fake.commands.clear()
+        with pytest.raises(GatewayError) as caught:
+            provider.search(Criteria(folder="inbox"), 2, "99:4")
+        assert caught.value.code == "CURSOR_EXPIRED"
+        assert [c for c in fake.commands if c.startswith("UID SEARCH")] == []
+    finally:
+        provider.close()
+        fake.shutdown()
+        fake.server_close()
+
