@@ -32,6 +32,8 @@ if [ "$TEST" = 0 ]; then
   pkill -u _mailgw -f 'import setup_ui' 2>/dev/null || true
 fi
 
+LOG_OFFSET=$(wc -c < "$ERRLOG" 2>/dev/null | tr -d '[:space:]' || true)
+LOG_OFFSET=${LOG_OFFSET:-0}
 exec 3< <(
   cd /
   exec ${AS_SERVICE[@]+"${AS_SERVICE[@]}"} "$PY" -I -B -c '
@@ -43,7 +45,27 @@ sys.exit(setup_ui.main(sys.argv[2:]))' "$BASE/app" --config "$CFG" </dev/null 2>
 URL=""
 IFS= read -r -t 15 URL <&3 || true
 exec 3<&-
-[[ "$URL" =~ ^http://127\.0\.0\.1:[0-9]{4,5}/\?token=[A-Za-z0-9_-]{20,}$ ]] \
-  || { echo "la pagina non è partita (vedi $ERRLOG)" >&2; exit 1; }
+if [[ ! "$URL" =~ ^http://127\.0\.0\.1:[0-9]{4,5}/\?token=[A-Za-z0-9_-]{20,}$ ]]; then
+  SUMMARY=""
+  if [ -r "$ERRLOG" ]; then
+    SUMMARY=$(
+      tail -c +"$((LOG_OFFSET + 1))" "$ERRLOG" 2>/dev/null \
+        | sed -E \
+          -e 's#https?://[^[:space:]"'\'']+#[url]#g' \
+          -e 's#[Tt][Oo][Kk][Ee][Nn][[:space:]]*[:=][[:space:]]*[^[:space:]&,"'\'']+#token=[rimosso]#g' \
+          -e 's#[Cc][Oo][Dd][Ee][[:space:]]*[:=][[:space:]]*[^[:space:]&,"'\'']+#code=[rimosso]#g' \
+          -e 's#[Ss][Ee][Cc][Rr][Ee][Tt][[:space:]]*[:=][[:space:]]*[^[:space:]&,"'\'']+#secret=[rimosso]#g' \
+          -e 's#[Pp][Aa][Ss][Ss][Ww][Oo][Rr][Dd][[:space:]]*[:=][[:space:]]*[^[:space:]&,"'\'']+#password=[rimosso]#g' \
+        | grep -v '^[[:space:]]*$' \
+        | tail -n 5 || true
+    )
+  fi
+  echo "la pagina non è partita" >&2
+  if [ -n "$SUMMARY" ]; then
+    printf 'dettaglio avvio:\n%s\n' "$SUMMARY" >&2
+  fi
+  echo "per il log completo esegui: sudo tail -n 50 $ERRLOG" >&2
+  exit 1
+fi
 printf 'open location "%s"\n' "$URL" | "${OPENER[@]}" >/dev/null
 echo "Pagina aperta nel browser. Si chiude da sola dopo 5 minuti di inattività."

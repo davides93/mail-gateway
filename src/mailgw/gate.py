@@ -292,7 +292,7 @@ class Gate:
                         while True:
                             self._purge()
                             if self._jobs.get(identity) is not record:  # scaduta, annullata o ritirata
-                                raise GatewayError("APPROVAL_PENDING")
+                                raise GatewayError("APPROVAL_EXPIRED")
                             state = record["state"]
                             if state == "approved":
                                 if self.modes()[tool] == OFF:
@@ -314,7 +314,18 @@ class Gate:
                                 raise GatewayError("APPROVAL_DENIED")
                             left = until - self._monotonic()
                             if left <= 0:
-                                raise GatewayError("APPROVAL_PENDING")
+                                remaining_mono = record["deadline"] - self._monotonic()
+                                if remaining_mono <= 0 or self._clock() >= record["expires"]:
+                                    self._purge()
+                                    if self._jobs.get(identity) is not record:
+                                        raise GatewayError("APPROVAL_EXPIRED")
+                                remaining = max(1, int(remaining_mono))
+                                retry_after = min(5, remaining)
+                                raise GatewayError(
+                                    "APPROVAL_PENDING",
+                                    retry_after=retry_after,
+                                    expires_at=int(record["expires"]),
+                                )
                             self.changed.wait(min(left, 0.2))
                     finally:
                         if waiting:

@@ -702,3 +702,99 @@ def test_windows_evicts_expired_and_caps_keys():
     now[0] += 10.0
     assert not win.full("k6")
     assert len(win._times) == 0
+
+
+def test_gateway_error_as_dict_metadata_and_approval_expired():
+    base = GatewayError("INTERNAL").as_dict()
+    assert base == {"code": "INTERNAL", "message": "errore interno", "retryable": False}
+
+    pending_err = GatewayError("APPROVAL_PENDING", retry_after=5, expires_at=1_700_000_300).as_dict()
+    assert pending_err["code"] == "APPROVAL_PENDING"
+    assert pending_err["retryable"] is True
+    assert pending_err["retry_after"] == 5
+    assert pending_err["expires_at"] == 1_700_000_300
+
+    expired_err = GatewayError("APPROVAL_EXPIRED").as_dict()
+    assert expired_err["code"] == "APPROVAL_EXPIRED"
+    assert expired_err["retryable"] is False
+    assert "retry_after" not in expired_err and "expires_at" not in expired_err
+
+
+def test_gate_ask_returns_retry_metadata_and_terminal_approval_expired(short_dir):
+    now = [1_700_000_000.0]
+    mono = [100.0]
+
+    class _StubService:
+        enabled = frozenset(ALL_TOOLS)
+
+        def has_account(self, name):
+            return name == "pec"
+
+        def precheck(self, op, params):
+            return {"account_address": "io@pec.example.test"}
+
+        def address_of(self, name):
+            return "io@pec.example.test"
+
+    gate = gatemod.Gate(
+        _StubService(),
+        lambda: (b"k1", b"k2"),
+        History(str(short_dir / "h.sqlite3"), clock=lambda: int(now[0])),
+        state_dir=None,
+        wait=0.05,
+        ttl=30,
+        clock=lambda: now[0],
+        monotonic=lambda: mono[0],
+    )
+
+    # First call: wait expires while pending -> APPROVAL_PENDING with retry_after and expires_at
+    def _advance_short():
+        time.sleep(0.02)
+        mono[0] += 0.1
+        gate.bump()
+
+    t = threading.Thread(target=_advance_short)
+    t.start()
+    with pytest.raises(GatewayError) as exc:
+        gate.dispatch("create_draft", DRAFT, requester="bot-a")
+    t.join()
+    err = exc.value.as_dict()
+    assert err["code"] == "APPROVAL_PENDING"
+    assert err["retryable"] is True
+    assert isinstance(err["retry_after"], int) and 1 <= err["retry_after"] <= 5
+    assert isinstance(err["expires_at"], int) and err["expires_at"] == int(now[0]) + 30
+    assert len(gate.pending()) == 1
+
+    # Second call: job expires mid-wait -> non-retryable APPROVAL_EXPIRED without opening a new job
+    def _expire_mid_wait():
+        time.sleep(0.02)
+        now[0] += 35.0
+        mono[0] += 35.0
+        gate.bump()
+
+    gate._wait = 2.0
+    t2 = threading.Thread(target=_expire_mid_wait)
+    t2.start()
+    with pytest.raises(GatewayError) as exc2:
+        gate.dispatch("create_draft", DRAFT, requester="bot-a")
+    t2.join()
+    err2 = exc2.value.as_dict()
+    assert err2["code"] == "APPROVAL_EXPIRED"
+    assert err2["retryable"] is False
+    assert gate.pending() == []
+
+    # Third case: job cancelled mid-wait via drop_account -> non-retryable APPROVAL_EXPIRED
+    def _cancel_mid_wait():
+        time.sleep(0.05)
+        gate.drop_account("pec")
+
+    t3 = threading.Thread(target=_cancel_mid_wait)
+    t3.start()
+    with pytest.raises(GatewayError) as exc3:
+        gate.dispatch("create_draft", DRAFT, requester="bot-a")
+    t3.join()
+    err3 = exc3.value.as_dict()
+    assert err3["code"] == "APPROVAL_EXPIRED"
+    assert err3["retryable"] is False
+    assert gate.pending() == []
+
