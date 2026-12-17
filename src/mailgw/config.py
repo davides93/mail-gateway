@@ -22,7 +22,7 @@ class Config:
     allowed_uids: list[int]
     max_attachment_bytes: int
     accounts: dict
-    enabled_tools: frozenset = frozenset(ALL_TOOLS)   # effettivi = tetto di root ∩ scelta di Davide
+    enabled_tools: frozenset = frozenset(ALL_TOOLS)   # effettivi = tetto di root ∩ scelta dell'amministratore
     tools_ceiling: frozenset = frozenset(ALL_TOOLS)   # tetto in config.json (root)
     accounts_file: str | None = None
     keys_file: str | None = None   # chiavi pubbliche dell'app, scritte da root (register_key)
@@ -261,7 +261,7 @@ def load_accounts_file(path: str) -> dict:
 
 
 def load_settings(accounts_file: str | None):
-    """Scelta di Davide dalla Setup UI (state/settings.json): per ora solo enabled_tools."""
+    """Scelta dell'amministratore dalla Setup UI (state/settings.json): per ora solo enabled_tools."""
     if not accounts_file:
         return None
     raw = read_state_file(os.path.join(os.path.dirname(accounts_file), SETTINGS_NAME), "settings.json")

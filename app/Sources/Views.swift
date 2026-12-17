@@ -192,6 +192,26 @@ private func oauthProvider(for type: String?) -> String? {
     }
 }
 
+func accountTypeLabel(_ type: String?) -> String {
+    switch type {
+    case "gmail": return "Gmail"
+    case "outlook": return "Outlook"
+    case "pec": return "PEC"
+    case let other?: return visible(other)
+    case nil: return "—"
+    }
+}
+
+func accountStatusLabel(_ status: String?) -> String {
+    switch status {
+    case "ready": return "Pronta"
+    case "needs_reauth": return "Da ricollegare"
+    case "unavailable": return "Non raggiungibile"
+    case let other?: return visible(other)
+    case nil: return "—"
+    }
+}
+
 private struct AccountsTab: View {
     @ObservedObject var model: Model
     @State private var removing: String?
@@ -212,8 +232,12 @@ private struct AccountsTab: View {
             VStack(alignment: .leading, spacing: 10) {
                 ForEach(model.accounts, id: \.self) { account in
                     HStack {
-                        verbatim(["name", "type", "address", "status"].map { visible(account[$0] ?? "—") }
-                            .joined(separator: " · ")).textSelection(.enabled)
+                        verbatim([
+                            visible(account["name"] ?? "—"),
+                            accountTypeLabel(account["type"]),
+                            visible(account["address"] ?? "—"),
+                            accountStatusLabel(account["status"]),
+                        ].joined(separator: " · ")).textSelection(.enabled)
                         Spacer()
                         if account["managed"] == "yes" {
                             if account["status"] == "needs_reauth",
@@ -273,7 +297,7 @@ private struct AccountsTab: View {
                 clientSecret = ""
             }.disabled(model.busy || clientID.isEmpty)
             Divider()
-            TextField("Nome breve (es. gmail1)", text: $name)
+            TextField(provider == "google" ? "Nome breve (es. gmail1)" : "Nome breve (es. outlook1)", text: $name)
             TextField("Indirizzo", text: $address)
             Button("Collega (Touch ID, poi login nel browser)") {
                 model.connect(provider, name: name, address: address)
@@ -304,11 +328,39 @@ private struct AccountsTab: View {
 }
 
 private let outcomeNames = [
-    "ok": "eseguita", "APPROVAL_PENDING": "in attesa di approvazione", "APPROVAL_DENIED": "rifiutata",
-    "APPROVAL_EXPIRED": "scaduta senza risposta", "APPROVAL_UNUSED": "approvata ma mai eseguita",
-    "MODE_OFF": "impostato su Spento", "MODE_FREE": "impostato su Libero", "MODE_ASK": "impostato su Chiedi",
-    "PROVIDER_SAVED": "app del fornitore salvata", "ACCOUNT_SAVED": "casella collegata",
+    "ok": "eseguita",
+    "APPROVAL_PENDING": "in attesa di approvazione",
+    "APPROVAL_DENIED": "rifiutata",
+    "APPROVAL_EXPIRED": "scaduta senza risposta",
+    "APPROVAL_UNUSED": "approvata ma mai eseguita",
+    "MODE_OFF": "impostato su Spento",
+    "MODE_FREE": "impostato su Libero",
+    "MODE_ASK": "impostato su Chiedi",
+    "PROVIDER_SAVED": "app del fornitore salvata",
+    "ACCOUNT_SAVED": "casella collegata",
     "ACCOUNT_REMOVED": "casella scollegata",
+    "INVALID_ARGUMENT": "argomento non valido",
+    "UNKNOWN_ACCOUNT": "account non configurato",
+    "NOT_FOUND": "messaggio o allegato non trovato",
+    "CURSOR_EXPIRED": "cursore scaduto",
+    "LIMIT_EXCEEDED": "dimensione o lunghezza oltre il limite",
+    "RATE_LIMITED": "troppe richieste",
+    "AUTH_REQUIRED": "account da ricollegare",
+    "PROVIDER_UNAVAILABLE": "provider non raggiungibile",
+    "ATTACHMENTS_DISABLED": "cartella allegati non disponibile",
+    "FILE_EXISTS": "file già presente",
+    "DRAFT_STATE_UNKNOWN": "bozza forse creata: controllare le Bozze",
+    "SERVICE_UNAVAILABLE": "servizio non disponibile",
+    "UNSUPPORTED_VERSION": "versione non supportata",
+    "TOOL_DISABLED": "strumento disattivato",
+    "APPROVAL_UNAVAILABLE": "app non registrata",
+    "CONTENT_CHANGED": "contenuto cambiato dopo l'approvazione",
+    "UNAUTHORIZED": "app non autenticata",
+    "BAD_SIGNATURE": "firma non valida",
+    "UNKNOWN_REQUEST": "richiesta inesistente o scaduta",
+    "ALREADY_DECIDED": "richiesta già decisa",
+    "TOOL_LOCKED": "strumento bloccato dalla configurazione di sistema",
+    "INTERNAL": "errore interno",
 ]
 
 private struct HistoryTab: View {

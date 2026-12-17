@@ -1,5 +1,5 @@
 #!/bin/bash
-# Prima installazione (segreti in file di _mailgw, niente Portachiavi) - NON ESEGUIRE prima della review di Rigel.
+# Prima installazione (segreti in file di _mailgw, niente Portachiavi) - eseguire solo dopo la verifica di sicurezza.
 #
 #   sudo ./install.sh --esegui PROGETTO MANIFEST_SHA256 PYTHON_TAR_GZ PYTHON_SHA256 UID_CLIENT
 #

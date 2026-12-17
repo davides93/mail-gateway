@@ -209,7 +209,7 @@ class SetupApp:
 
     def reload(self, state_dir) -> str:
         return ("Servizio aggiornato." if self.reload_service(state_dir)
-                else "Salvato, ma il servizio non ha risposto: riavvialo (launchctl kickstart -k system/it.mailgw).")
+                else "Salvato, ma il servizio non ha risposto: riavvia Mail Gateway per applicare le modifiche.")
 
     def say(self, text: str, kind: str = "ok") -> None:
         self.flash.append((kind, text))
@@ -219,7 +219,7 @@ class SetupApp:
         raw, secrets_dir, accounts_file, state_dir, providers = self.ctx()
         key = form.get("provider")
         if key not in providers:
-            return self.say("Provider non abilitato in config.json.", "err")
+            return self.say("Provider non abilitato nella configurazione di sistema.", "err")
         client_id = form.get("client_id", "")
         if not _SECRET_VALUE.fullmatch(client_id):
             return self.say("ID client non valido.", "err")
@@ -242,7 +242,7 @@ class SetupApp:
         raw, secrets_dir, accounts_file, state_dir, providers = self.ctx()
         key, name = form.get("provider"), form.get("name", "")
         if key not in providers:
-            return self.say("Provider non abilitato in config.json.", "err")
+            return self.say("Provider non abilitato nella configurazione di sistema.", "err")
         if not consent.NAME.fullmatch(name):
             return self.say("Nome non valido (a-z 0-9 _ -, max 20).", "err")
         address = form.get("address", "").strip().lower()
@@ -516,7 +516,7 @@ class SetupApp:
                 state = "<span class='ok'>collegata</span>" if ok else "<span class='warn'>token mancante</span>"
                 label = {"gmail": "Gmail", "outlook": "Outlook", "pec": "PEC"}.get(item.get("type"), "?")
                 row = (f"<div class='row'><div><b>{e(name)}</b> · {e(label)} · {e(str(item.get('address', '')))}"
-                       f"<br>{state if managed else '<small>gestita da root (config.json)</small>'}</div>")
+                       f"<br>{state if managed else '<small>gestita dalla configurazione di sistema</small>'}</div>")
                 if managed:
                     actions = []
                     if not ok:
@@ -580,10 +580,11 @@ class SetupApp:
                 tenant = ""
                 if key == "microsoft":
                     tenant = "<p>Solo conti personali (Hotmail / Outlook.com).</p>"
+                short_example = "gmail1" if key == "google" else "outlook1"
                 out.append(form(
                     "/account/oauth-start",
                     f"<input type='hidden' name='provider' value='{e(key)}'>"
-                    + field(f"oauth-{key}-name", "Nome breve (es. gmail1)", "name",
+                    + field(f"oauth-{key}-name", f"Nome breve (es. {short_example})", "name",
                             attrs=" maxlength='20' pattern='[a-z0-9_-]{1,20}' required")
                     + field(f"oauth-{key}-address", "Indirizzo (facoltativo: si legge dal login)",
                             "address", kind="email", attrs=" autocomplete='email' maxlength='254'")
@@ -634,14 +635,14 @@ class SetupApp:
         for tool in ALL_TOOLS:
             locked = tool not in ceiling
             attrs = f"{' checked' if tool in active else ''}{' disabled' if locked else ''}"
-            suffix = " <small>(bloccato da root)</small>" if locked else ""
+            suffix = " <small>(bloccato dalla configurazione di sistema)</small>" if locked else ""
             boxes.append(checkbox_field(f"tool-{tool}", TOOL_LABEL[tool], "tool",
                                         value=tool, cls="", attrs=attrs, suffix=suffix))
         out.append("<section class='tools'>" + form(
             "/tools/save", checkbox_fieldset("Strumenti attivi per i bot", "".join(boxes), heading=True),
             "Salva strumenti") +
-            "<p><small>Spegnere create_draft e save_attachment = sola lettura pura. Vale dalla "
-            "richiesta successiva.</small></p></section></main></html>")
+            "<p><small>Disattivare «Crea bozza» e «Salva allegato su disco» abilita la sola lettura. "
+            "Vale dalla richiesta successiva.</small></p></section></main></html>")
         return "".join(out)
 
     def expired(self) -> bool:

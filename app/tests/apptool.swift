@@ -23,6 +23,12 @@ enum AppTool {
 
     private static func run(_ argv: [String]) throws -> [String: Any] {
         if argv[0] == "login-url" { return ["ok": loginURL(argv[1]) != nil] }
+        if argv[0] == "error-desc" {
+            let code = argv.count > 1 ? argv[1] : nil
+            let msg = argv.count > 2 ? argv[2] : nil
+            let err = ServiceError(code: code, message: msg)
+            return ["code": err.code ?? "", "description": err.localizedDescription]
+        }
         let approval = try key(argv[2]), channel = try key(argv[3])
         let api = Api(server: Server(socket: argv[0], uid: uid_t(argv[1])!),
                       channelSign: { try channel.signature(for: $0).derRepresentation },
@@ -31,7 +37,7 @@ enum AppTool {
         func state() throws -> ServiceState { try ServiceState(api.channel("app_status")) }
         func item(_ nonce: String) throws -> PendingItem {
             guard let found = try state().pending.first(where: { $0.nonce == nonce }) else {
-                throw ServiceError(code: "non in attesa")
+                throw ServiceError(message: "non in attesa")
             }
             return found
         }
@@ -51,7 +57,7 @@ enum AppTool {
             let args = try JSONSerialization.jsonObject(with: Data(rest[1].utf8)) as! [String: Any]
             return try api.admin(rest[0], args, reason: "prova")
         case "channel": return try api.channel(rest[0])
-        default: throw ServiceError(code: "comando sconosciuto")
+        default: throw ServiceError(message: "comando sconosciuto")
         }
         return [:]
     }
