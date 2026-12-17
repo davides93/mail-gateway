@@ -10,7 +10,7 @@ private func clock(_ epoch: Int) -> String {
 private let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "sconosciuta"
 
 struct ContentView: View {
-    @StateObject private var model = Model()
+    @ObservedObject var model: Model
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
