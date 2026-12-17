@@ -35,6 +35,7 @@ from .providers.imap_pec import ALLOWED_DRAFTS, ALLOWED_ENDPOINTS
 from .service import ALL_TOOLS
 
 IDLE_SECONDS = 300
+ALLOWED_IDLE_SECONDS = (300, 900, 1800, 3600)
 FLOW_SECONDS = 300
 MAX_FLOWS = 8
 MAX_BODY = 8192
@@ -66,6 +67,12 @@ p.sub{color:#6e6e73;font-size:13px;margin:0}
 .header-row{display:flex;justify-content:space-between;align-items:flex-start;gap:16px;flex-wrap:wrap;margin:0 0 20px}
 .header-actions{display:flex;gap:8px;flex-shrink:0}
 .header-actions form{margin:0} .header-actions button{margin-top:0}
+.session-timeout{padding:14px 20px}
+.session-form{display:flex;flex-wrap:wrap;align-items:center;gap:8px 10px;margin:0}
+.session-form label{flex:1 0 100%;margin:0;font-size:12.5px;font-weight:500}
+.session-form select{width:auto;min-width:190px;max-width:100%;padding:7px 10px}
+.session-form button{margin-top:0}
+.session-note{margin:8px 0 0;font-size:12.5px;color:#6e6e73}
 section{background:#fff;border-radius:12px;padding:18px 20px;margin:0 0 16px;box-shadow:0 1px 3px #0001;border:1px solid #0000000a}
 label{display:block;font-size:13px;color:#6e6e73;margin:10px 0 3px}
 input[type=text],input[type=email],input[type=password],select{width:100%;padding:8px 10px;font:inherit;
@@ -440,6 +447,16 @@ class SetupApp:
         write_json_atomic(os.path.join(state_dir, config.SETTINGS_NAME), {"enabled_tools": chosen})
         self.say(f"Strumenti attivi: {len(chosen)} su {len(ALL_TOOLS)}. " + self.reload(state_dir))
 
+    def set_idle_seconds(self, form):
+        raw_value = form.get("idle_seconds", "")
+        if not raw_value.isascii() or not raw_value.isdigit():
+            return self.say("Durata sessione non valida.", "err")
+        value = int(raw_value)
+        if value not in ALLOWED_IDLE_SECONDS:
+            return self.say("Durata sessione non valida.", "err")
+        self.idle_seconds = value
+        self.say(f"Durata sessione impostata a {value // 60} minuti.")
+
     # ---- pagina ----
     def page(self) -> str:
         raw, secrets_dir, accounts_file, state_dir, providers = self.ctx()
@@ -476,15 +493,28 @@ class SetupApp:
             title = f"<h2>{e(legend)}</h2>" if heading else e(legend)
             return f"<fieldset><legend>{title}</legend>{boxes}</fieldset>"
 
+        idle_minutes = max(1, self.idle_seconds // 60)
+        idle_unit = "minuto" if idle_minutes == 1 else "minuti"
+        idle_options = "".join(
+            f"<option value='{seconds}'{' selected' if self.idle_seconds == seconds else ''}>"
+            f"{seconds // 60} minuti{' (predefinito)' if seconds == IDLE_SECONDS else ''}</option>"
+            for seconds in ALLOWED_IDLE_SECONDS
+        )
         out = ["<!doctype html><html lang='it'><meta charset='utf-8'><title>Configura Mail Gateway</title>"
                "<meta name='viewport' content='width=device-width,initial-scale=1'>"
                "<link rel='stylesheet' href='/style.css'><main>"
                "<header class='header-row'><div class='header-text'>"
                "<h1>Configura Mail Gateway</h1><p class='sub'>Pagina locale, si chiude da sola dopo "
-               "5 minuti di inattività.</p></div><div class='header-actions'>"
+               f"{idle_minutes} {idle_unit} di inattività.</p></div><div class='header-actions'>"
                + form("/refresh", "", "Aggiorna", "secondary")
                + form("/quit", "", "Chiudi", "secondary")
-               + "</div></header>"]
+               + "</div></header>"
+               "<section class='session-timeout'>"
+               + form("/session/timeout",
+                      select_field("idle-seconds", "Durata sessione", "idle_seconds", idle_options),
+                      "Applica", "secondary", " class='session-form'")
+               + "<p class='session-note'><small>Puoi estendere il limite fino a 60 minuti prima di "
+               "compilare i moduli.</small></p></section>"]
         for kind, text in flashes:
             out.append(f"<div class='flash {'err' if kind == 'err' else ''}'>{e(text)}</div>")
 
@@ -814,7 +844,7 @@ class Handler(BaseHTTPRequestHandler):
                     hint="Chiudi questa scheda, correggi i dati nella scheda precedente e riprova.",
                 ))
             actions = {"/provider/save": app.save_provider, "/account/pec": app.add_pec,
-                       "/account/remove": app.remove_account}
+                       "/account/remove": app.remove_account, "/session/timeout": app.set_idle_seconds}
             if path in actions:
                 actions[path](form)
             elif path == "/tools/save":
@@ -856,6 +886,13 @@ def main(argv=None) -> int:
     import argparse
     parser = argparse.ArgumentParser(prog="mailgw-setup")
     parser.add_argument("--config", required=True)
+    parser.add_argument(
+        "--idle-seconds",
+        type=int,
+        default=IDLE_SECONDS,
+        choices=ALLOWED_IDLE_SECONDS,
+        help="Durata massima di inattività in secondi prima della chiusura automatica.",
+    )
     args = parser.parse_args(argv)
     if os.geteuid() == 0:
         print("la configurazione non deve girare come root", file=sys.stderr)
@@ -864,7 +901,7 @@ def main(argv=None) -> int:
         signal.signal(signal.SIGHUP, signal.SIG_IGN)
     except ValueError:      # solo fuori dal thread principale (test)
         pass
-    app = SetupApp(args.config)
+    app = SetupApp(args.config, idle_seconds=args.idle_seconds)
     try:
         app.raw()
         server = SetupServer(app)
