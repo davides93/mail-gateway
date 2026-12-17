@@ -1148,9 +1148,11 @@ def test_inline_reconnect_for_missing_token_gmail_outlook_and_pec(ui):
     text = ui.b.page()
     assert text.count("token mancante") == 3
     assert text.count("Ricollega") == 3
+    assert "Ricollega g_lost" in text
+    assert "Ricollega o_lost" in text
     assert "name='name' value='g_lost'" in text and "name='address' value='me@gmail.com'" in text
     assert "name='name' value='o_lost'" in text and "name='address' value='me@hotmail.it'" in text
-    assert "<details class='reconnect-pec'><summary>Ricollega</summary>" in text
+    assert "<details class='reconnect-pec'><summary>Ricollega p_lost</summary>" in text
     assert "name='host' value='mail.postecert.it'" in text and "name='drafts_folder' value='Bozze'" in text
 
     # Reconnect Gmail end-to-end
@@ -1176,6 +1178,94 @@ def test_inline_reconnect_for_missing_token_gmail_outlook_and_pec(ui):
     # Once reconnected, no token mancante or Ricollega controls remain
     final_page = ui.b.page()
     assert "token mancante" not in final_page and "Ricollega" not in final_page
+
+
+def test_inline_reconnect_accessibility_autocomplete_and_escaping(ui, monkeypatch):
+    from html.parser import HTMLParser
+
+    class FormParser(HTMLParser):
+        def __init__(self):
+            super().__init__()
+            self.forms = []
+            self._current = None
+
+        def handle_starttag(self, tag, attrs):
+            attr_map = dict(attrs)
+            if tag == "form":
+                self._current = {"attrs": attr_map, "inputs": []}
+                self.forms.append(self._current)
+            elif tag == "input" and self._current is not None:
+                self._current["inputs"].append(attr_map)
+
+        def handle_endtag(self, tag):
+            if tag == "form":
+                self._current = None
+
+    ui.b.login()
+    configure_google(ui)
+    ui.b.post("/provider/save", {"provider": "microsoft", "client_id": "MS-APP-ID"})
+    write_accounts(ui.root, {"accounts": {
+        "g_lost": {"type": "gmail", "address": "me@gmail.com", "refresh_token_name": "g_lost-refresh"},
+        "o_lost": {"type": "outlook", "address": "me@hotmail.it", "refresh_token_name": "o_lost-refresh",
+                   "tenant": "consumers"},
+        "p_lost": {"type": "pec", "address": "me@pec.it", "host": "mail.postecert.it",
+                   "port": 993, "drafts_folder": "Bozze", "secret_name": "p_lost-pec"},
+    }})
+    page = ui.b.page()
+
+    # Every form control has a unique id and a matching non-empty <label for>
+    audit = _FormAuditParser(page)
+    assert len(audit.ids) == len(set(audit.ids))
+    control_ids = {ctrl["id"] for ctrl in audit.controls}
+    labels_by_for = {lbl["for"]: lbl["text"] for lbl in audit.labels}
+    for ctrl in audit.controls:
+        assert ctrl["id"], f"controllo senza id: {ctrl}"
+        assert ctrl["id"] in labels_by_for and labels_by_for[ctrl["id"]], f"label mancante per {ctrl}"
+
+    assert "reconnect-pec-p_lost-password" in control_ids
+    assert labels_by_for["reconnect-pec-p_lost-password"] == "Password PEC"
+    oauth_buttons = [btn["text"] for btn in audit.buttons if btn["action"] == "/account/oauth-start"]
+    assert "Ricollega g_lost" in oauth_buttons
+    assert "Ricollega o_lost" in oauth_buttons
+
+    # Inline PEC reconnect form has autocomplete='on' and password has autocomplete='current-password'
+    parser = FormParser()
+    parser.feed(page)
+    pec_forms = [f for f in parser.forms if f["attrs"].get("action") == "/account/pec"]
+    assert len(pec_forms) == 2
+    reconnect_pec_form = next(
+        f for f in pec_forms
+        if any(i.get("id") == "reconnect-pec-p_lost-password" for i in f["inputs"])
+    )
+    assert reconnect_pec_form["attrs"].get("autocomplete") == "on"
+    pw_input = next(i for i in reconnect_pec_form["inputs"] if i.get("id") == "reconnect-pec-p_lost-password")
+    assert pw_input.get("type") == "password"
+    assert pw_input.get("name") == "password"
+    assert pw_input.get("autocomplete") == "current-password"
+    assert "required" in pw_input
+
+    # Provider secret forms keep autocomplete='off'
+    provider_forms = [f for f in parser.forms if f["attrs"].get("action") == "/provider/save"]
+    assert len(provider_forms) == 2
+    for form in provider_forms:
+        assert form["attrs"].get("autocomplete") == "off"
+
+    assert ".reconnect-pec label{margin:0}" in setup_ui.CSS
+
+    # Hostile account names are HTML-escaped across OAuth buttons, PEC <summary>, and PEC field id/for
+    hostile_g = "g'\"<script>"
+    hostile_p = "p'\"<script>"
+    monkeypatch.setattr(config, "load_accounts_file", lambda _: {
+        hostile_g: {"type": "gmail", "address": "g@gmail.com", "refresh_token_name": "missing-g"},
+        hostile_p: {"type": "pec", "address": "p@pec.it", "host": "mail.postecert.it",
+                    "port": 993, "drafts_folder": "Bozze", "secret_name": "missing-p"},
+    })
+    escaped_page = ui.b.page()
+    assert "<script>" not in escaped_page
+    assert "Ricollega g&#x27;&quot;&lt;script&gt;" in escaped_page
+    assert "<details class='reconnect-pec'><summary>Ricollega p&#x27;&quot;&lt;script&gt;</summary>" in escaped_page
+    assert "for='reconnect-pec-p&#x27;&quot;&lt;script&gt;-password'" in escaped_page
+    assert "id='reconnect-pec-p&#x27;&quot;&lt;script&gt;-password'" in escaped_page
 
 
 def test_pec_probe_distinguishes_auth_required_and_provider_unavailable(ui, monkeypatch):
