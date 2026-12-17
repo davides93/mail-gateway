@@ -729,6 +729,8 @@ class Handler(BaseHTTPRequestHandler):
             before = len(app.flash)
             ok = app.finish_oauth(query)
             messages = [text for _, text in app.flash[before:]]
+            if not ok:
+                del app.flash[before:]
             if not messages:
                 messages = ["Casella collegata."] if ok else ["Collegamento non riuscito."]
             return self.send_page(
@@ -796,8 +798,8 @@ class Handler(BaseHTTPRequestHandler):
                 try:
                     target = app.start_oauth(form)
                 except (ConfigError, GatewayError, OSError, ValueError, KeyError):
+                    del app.flash[before:]
                     msg = "Operazione non riuscita (configurazione non leggibile)."
-                    app.say(msg, "err")
                     return self.send_page(500, _status_page(
                         "Accesso non avviato",
                         msg,
@@ -807,6 +809,7 @@ class Handler(BaseHTTPRequestHandler):
                 if target:
                     return self.redirect(target)
                 messages = [text for _, text in app.flash[before:]] or ["Richiesta non valida."]
+                del app.flash[before:]
                 return self.send_page(400, _status_page(
                     "Accesso non avviato",
                     messages,

@@ -507,9 +507,9 @@ def test_second_gmail_reuses_the_same_app_without_asking_again(ui):
 def test_login_with_other_address_is_refused_and_nothing_saved(ui):
     ui.b.login()
     configure_google(ui)
-    finish(ui, start(ui, address="someone@gmail.com"))
+    status, _, text = finish(ui, start(ui, address="someone@gmail.com"))
+    assert status == 400
     assert not (ui.root / "state" / "accounts.json").exists() and "gmail1-refresh" not in listing(ui.root)
-    text = ui.b.page()
     assert "me@gmail.com" in text and "someone@gmail.com" in text and "nulla salvato" in text
 
 
@@ -520,9 +520,10 @@ def test_google_wrong_or_wider_scopes_refused(ui, scope):
     ui.b.login()
     configure_google(ui)
     ui.tokens.reply = (200, {"refresh_token": REFRESH, "scope": scope, "id_token": id_token("me@gmail.com")})
-    finish(ui, start(ui))
+    status, _, text = finish(ui, start(ui))
+    assert status == 400
     assert listing(ui.root) == ["google-client-id", "google-client-secret"]
-    assert "permessi" in ui.b.page()
+    assert "permessi" in text
 
 
 def test_state_must_match_is_single_use_and_expires(ui):
@@ -546,8 +547,8 @@ def test_state_must_match_is_single_use_and_expires(ui):
 
 def test_callback_without_provider_app_or_code(ui):
     ui.b.login()
-    ui.b.post("/account/oauth-start", {"provider": "google", "name": "g1"})
-    assert ui.app.flows == {} and "Prima configura" in ui.b.page()
+    status, _, text = ui.b.post("/account/oauth-start", {"provider": "google", "name": "g1"})
+    assert status == 400 and ui.app.flows == {} and "Prima configura" in text
 
 
 @pytest.mark.parametrize("name", ["Bad Name", "../x", "", "a" * 21, "g;1"])
@@ -564,8 +565,8 @@ def test_name_clash_with_root_managed_account_refused(ui):
     ui.cfg.write_text(json.dumps(ui.raw))
     ui.b.login()
     configure_google(ui)
-    ui.b.post("/account/oauth-start", {"provider": "google", "name": "old"})
-    assert ui.app.flows == {} and "già usato" in ui.b.page()
+    status, _, text = ui.b.post("/account/oauth-start", {"provider": "google", "name": "old"})
+    assert status == 400 and ui.app.flows == {} and "già usato" in text
     assert "gestita da root" in ui.b.page()
 
 
@@ -1132,6 +1133,48 @@ def test_oauth_callback_returns_400_on_failure_and_200_on_success(ui):
     assert status == 200 and "Set-Cookie" not in headers
     _assert_styled_status(text, ui.app.csrf)
     assert "status-card ok" in text and "Aggiorna" in text and "collegata" in text
+
+
+def test_oauth_start_400_error_does_not_leak_flash_to_main_tab(ui):
+    ui.b.login()
+    configure_google(ui)
+    ui.app.say("Messaggio precedente.")
+    status, _, text = ui.b.post("/account/oauth-start", {"provider": "google", "name": "Bad Name"})
+    assert status == 400 and "Nome non valido" in text
+    save_status, _, save_page = ui.b.post("/tools/save", {"tool": "list_accounts"})
+    assert save_status == 200
+    assert "flash err" not in save_page
+    assert "Nome non valido" not in save_page
+    assert "Messaggio precedente." in save_page
+
+
+def test_oauth_start_500_config_error_does_not_leak_flash_to_main_tab(ui):
+    ui.b.login()
+    configure_google(ui)
+    ui.app.say("Messaggio precedente.")
+    saved_cfg = ui.cfg.read_text()
+    ui.cfg.write_text("{broken json")
+    status, _, text = ui.b.post("/account/oauth-start", {"provider": "google", "name": "gmail1"})
+    assert status == 500 and "configurazione non leggibile" in text
+    ui.cfg.write_text(saved_cfg)
+    save_status, _, save_page = ui.b.post("/tools/save", {"tool": "list_accounts"})
+    assert save_status == 200
+    assert "flash err" not in save_page
+    assert "configurazione non leggibile" not in save_page
+    assert "Messaggio precedente." in save_page
+
+
+def test_oauth_callback_400_error_does_not_leak_flash_to_main_tab(ui):
+    ui.b.login()
+    configure_google(ui)
+    ui.app.say("Messaggio precedente.")
+    ui.tokens.reply = (400, {"error": "invalid_grant", "error_description": "LEAK-TEST"})
+    status, _, text = finish(ui, start(ui))
+    assert status == 400 and "status-card err" in text
+    save_status, _, save_page = ui.b.post("/tools/save", {"tool": "list_accounts"})
+    assert save_status == 200
+    assert "flash err" not in save_page
+    assert "Messaggio precedente." in save_page
 
 
 def test_inline_reconnect_for_missing_token_gmail_outlook_and_pec(ui):
