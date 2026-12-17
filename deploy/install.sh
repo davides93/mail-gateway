@@ -75,8 +75,8 @@ echo "$PY_SHA  $STAGE/python.tar.gz" | shasum -a 256 -c - >/dev/null
 
 # 2. Utente di servizio e gruppo dei client.
 free_id() { local i; for i in $(seq 350 499); do
-  dscl . -list /Users UniqueID | awk '{print $2}' | grep -qx "$i" && continue
-  dscl . -list /Groups PrimaryGroupID | awk '{print $2}' | grep -qx "$i" && continue
+  grep -qx "$i" < <(dscl . -list /Users UniqueID | awk '{print $2}') && continue
+  grep -qx "$i" < <(dscl . -list /Groups PrimaryGroupID | awk '{print $2}') && continue
   echo "$i"; return; done; return 1; }
 make_group() { local id; id=$(free_id) || { echo "nessun id libero" >&2; exit 1; }
   MADE_GROUPS="$MADE_GROUPS $1"
