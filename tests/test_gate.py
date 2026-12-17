@@ -94,7 +94,11 @@ def make(short_dir, keys, token_server):  # noqa: F811
             return reload_cfg()
 
         cfg = load()
-        service = MailService(cfg.accounts, enabled_tools=sorted(cfg.enabled_tools))
+        service = MailService(
+            cfg.accounts, enabled_tools=sorted(cfg.enabled_tools),
+            state_dir=str(root / "state"), secrets_dir=str(root / "secrets"),
+            initial_status={n: "needs_reauth" for n in cfg.missing_secrets},
+        )
 
         def load_keys():
             if not registered:
@@ -515,8 +519,10 @@ def test_connect_and_remove_pec(w, caplog):
     assert response["ok"] and response["result"]["ok"], response
     assert os.stat(w.secrets / "pec2-pec").st_mode & 0o777 == 0o400
     listed = channel(w, "app_accounts")["result"]
+    expected_pec = pec_form()
     assert {"name": "pec2", "type": "pec", "address": PEC["address"], "managed": True,
-            "status": "ready"} in listed["accounts"]
+            "status": "ready", "host": expected_pec["host"],
+            "drafts_folder": expected_pec["drafts_folder"]} in listed["accounts"]
     assert w.service.has_account("pec2")
     removed = admin(w, "app_account_remove", {"name": "pec2"})
     assert removed["result"]["ok"], removed

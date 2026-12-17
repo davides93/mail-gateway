@@ -28,7 +28,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.parse import parse_qs, urlsplit
 
 from . import config, consent, validate
-from .config import write_json_atomic, write_secret
+from .config import secret_exists, write_json_atomic, write_secret
 from .errors import ConfigError, GatewayError
 from .providers.base import Criteria
 from .providers.imap_pec import ALLOWED_DRAFTS, ALLOWED_ENDPOINTS
@@ -84,6 +84,7 @@ padding:12px 0;border-top:1px solid #e5e5ea} .row:first-of-type{border-top:0} sm
 .inline-check{display:inline-flex;align-items:center;gap:5px;margin:0;font-size:13px;color:#6e6e73;cursor:pointer}
 .reconnect-pec{display:inline-block}
 .reconnect-pec summary{list-style:none;display:inline-block;padding:7px 14px;border-radius:8px;background:#007aff;color:#fff;font-size:13px;font-weight:500;cursor:pointer}
+.reconnect-pec.secondary summary{background:#e5e5ea;color:#1d1d1f}
 .reconnect-pec summary::-webkit-details-marker{display:none}
 .reconnect-pec[open]{width:100%;margin-top:8px;padding:10px 12px;background:#f5f5f7;border:1px solid #e5e5ea;border-radius:8px}
 .reconnect-pec[open] summary{margin-bottom:8px;background:#e5e5ea;color:#1d1d1f}
@@ -128,14 +129,6 @@ def _status_page(title: str, messages, *, kind: str = "err", hint: str | None = 
             "<link rel='stylesheet' href='/style.css'>"
             f"<main class='status-main'><section class='status-card {cls}'>"
             f"<h1>{e(title)}</h1>{paragraphs}{hint_html}</section></main></html>")
-
-
-def secret_exists(directory: str, name: str) -> bool:
-    try:
-        info = os.lstat(os.path.join(directory, validate.account_id(name)))
-    except (OSError, GatewayError):
-        return False
-    return stat.S_ISREG(info.st_mode)
 
 
 def remove_secret(directory: str, name: str) -> None:
@@ -337,6 +330,7 @@ class SetupApp:
                 config.check_account_item(name, item, strict=True)
                 write_json_atomic(accounts_file, {"accounts": accounts})
                 config.load_accounts_file(accounts_file)
+                config.clear_account_health(state_dir, secrets_dir, name, locked=True)
             except (OSError, ConfigError, GatewayError):
                 try:     # niente a metà: si torna a com'era
                     write_json_atomic(accounts_file, {"accounts": previous})
@@ -431,6 +425,7 @@ class SetupApp:
             accounts.pop(name, None)
             write_json_atomic(accounts_file, {"accounts": accounts})
             remove_secret(secrets_dir, secret_name)
+            config.clear_account_health(state_dir, secrets_dir, name, locked=True)
         self.say(f"Casella {name} scollegata." + note + " " + self.reload(state_dir))
 
     def save_tools(self, form_lists):
@@ -509,38 +504,47 @@ class SetupApp:
             )
         else:
             out.append("<section><h2>Caselle collegate</h2>")
+            health = config.load_health(state_dir, secrets_dir)
             for name, item in sorted({**raw.get("accounts", {}), **accounts}.items()):
                 managed = name in accounts
-                sname = item.get("refresh_token_name") or item.get("secret_name") or ""
-                ok = secret_exists(secrets_dir, sname) if managed else True
-                state = "<span class='ok'>collegata</span>" if ok else "<span class='warn'>token mancante</span>"
+                sname = config.account_secret_name(item)
+                has_secret = secret_exists(secrets_dir, sname) if managed else True
+                needs_reauth = health.get(name) == "needs_reauth"
+                if not has_secret:
+                    state = "<span class='warn'>token mancante</span>"
+                elif needs_reauth:
+                    state = "<span class='warn'>riautenticazione richiesta</span>"
+                else:
+                    state = "<span class='ok'>collegata</span>"
+                needs_attention = (not has_secret) or needs_reauth
                 label = {"gmail": "Gmail", "outlook": "Outlook", "pec": "PEC"}.get(item.get("type"), "?")
                 row = (f"<div class='row'><div><b>{e(name)}</b> · {e(label)} · {e(str(item.get('address', '')))}"
                        f"<br>{state if managed else '<small>gestita da root (config.json)</small>'}</div>")
                 if managed:
                     actions = []
-                    if not ok:
-                        acc_type = item.get("type")
-                        if acc_type in ("gmail", "outlook"):
-                            pkey = "google" if acc_type == "gmail" else "microsoft"
-                            if pkey in providers and secret_exists(secrets_dir, providers[pkey]["client_id_name"]):
-                                hidden = (f"<input type='hidden' name='provider' value='{pkey}'>"
-                                          f"<input type='hidden' name='name' value='{e(name)}'>"
-                                          f"<input type='hidden' name='address' value='{e(str(item.get('address', '')))}'>")
-                                if acc_type == "outlook" and item.get("tenant"):
-                                    hidden += f"<input type='hidden' name='tenant' value='{e(str(item['tenant']))}'>"
-                                actions.append(form("/account/oauth-start", hidden, "Ricollega", "",
-                                                    attrs=" target='_blank' rel='noopener'"))
-                        elif acc_type == "pec":
-                            pec_hidden = (f"<input type='hidden' name='name' value='{e(name)}'>"
-                                          f"<input type='hidden' name='address' value='{e(str(item.get('address', '')))}'>"
-                                          f"<input type='hidden' name='host' value='{e(str(item.get('host', '')))}'>"
-                                          f"<input type='hidden' name='drafts_folder' value='{e(str(item.get('drafts_folder', '')))}'>"
-                                          "<input type='password' name='password' placeholder='Password PEC' "
-                                          "aria-label='Password PEC' maxlength='512' required>")
-                            actions.append("<details class='reconnect-pec'><summary>Ricollega</summary>"
-                                           + form("/account/pec", pec_hidden, "Prova e ricollega")
-                                           + "</details>")
+                    acc_type = item.get("type")
+                    if acc_type in ("gmail", "outlook"):
+                        pkey = "google" if acc_type == "gmail" else "microsoft"
+                        if pkey in providers and secret_exists(secrets_dir, providers[pkey]["client_id_name"]):
+                            hidden = (f"<input type='hidden' name='provider' value='{pkey}'>"
+                                      f"<input type='hidden' name='name' value='{e(name)}'>"
+                                      f"<input type='hidden' name='address' value='{e(str(item.get('address', '')))}'>")
+                            if acc_type == "outlook" and item.get("tenant"):
+                                hidden += f"<input type='hidden' name='tenant' value='{e(str(item['tenant']))}'>"
+                            btn_cls = "" if needs_attention else "secondary"
+                            actions.append(form("/account/oauth-start", hidden, "Ricollega", btn_cls,
+                                                attrs=" target='_blank' rel='noopener'"))
+                    elif acc_type == "pec":
+                        pec_hidden = (f"<input type='hidden' name='name' value='{e(name)}'>"
+                                      f"<input type='hidden' name='address' value='{e(str(item.get('address', '')))}'>"
+                                      f"<input type='hidden' name='host' value='{e(str(item.get('host', '')))}'>"
+                                      f"<input type='hidden' name='drafts_folder' value='{e(str(item.get('drafts_folder', '')))}'>"
+                                      "<input type='password' name='password' placeholder='Password PEC' "
+                                      "aria-label='Password PEC' maxlength='512' required>")
+                        pec_cls = "reconnect-pec" if needs_attention else "reconnect-pec secondary"
+                        actions.append(f"<details class='{pec_cls}'><summary>Ricollega</summary>"
+                                       + form("/account/pec", pec_hidden, "Prova e ricollega")
+                                       + "</details>")
                     actions.append(remove_form(name))
                     row += f"<div class='row-actions'>{''.join(actions)}</div>"
                 out.append(row + "</div>")

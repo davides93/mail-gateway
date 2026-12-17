@@ -2,6 +2,7 @@
 import contextlib
 import fcntl
 import json
+import logging
 import os
 import secrets as _random
 import stat
@@ -13,6 +14,8 @@ from .providers import gmail, oauth, outlook
 from .providers.http import HttpTransport
 from .providers.imap_pec import ImapPecProvider
 from .service import ALL_TOOLS, DEFAULT_MAX_ATTACHMENT_BYTES, parse_enabled_tools
+
+log = logging.getLogger("mailgw")
 
 
 @dataclass
@@ -26,6 +29,8 @@ class Config:
     tools_ceiling: frozenset = frozenset(ALL_TOOLS)   # tetto in config.json (root)
     accounts_file: str | None = None
     keys_file: str | None = None   # chiavi pubbliche dell'app, scritte da root (register_key)
+    secrets_dir: str | None = None
+    missing_secrets: frozenset = frozenset()
 
 
 MAX_SECRET_BYTES = 8192
@@ -115,8 +120,21 @@ def require_secrets_dir(path: str) -> None:
         raise ConfigError(f"{path}: deve essere una cartella del servizio, modo 0700")
 
 
+def secret_exists(directory: str, name: str) -> bool:
+    try:
+        info = os.lstat(os.path.join(directory, validate.account_id(name)))
+    except (OSError, GatewayError):
+        return False
+    return stat.S_ISREG(info.st_mode)
+
+
+def account_secret_name(item: dict) -> str:
+    return item.get("refresh_token_name") or item.get("secret_name") or ""
+
+
 PROVIDER_OF = {"gmail": "google", "outlook": "microsoft"}
-SETTINGS_NAME, PID_NAME = "settings.json", "mailgw.pid"
+SETTINGS_NAME, PID_NAME, HEALTH_NAME = "settings.json", "mailgw.pid", "health.json"
+ALLOWED_HEALTH_STATUSES = frozenset({"needs_reauth"})
 # Campi ammessi per ciascun tipo di casella in accounts.json (file di stato del servizio): un campo
 # sconosciuto è un rifiuto e le app OAuth NON si scelgono da lì (solo providers di config.json, di root).
 ACCOUNT_KEYS = {
@@ -272,6 +290,85 @@ def load_settings(accounts_file: str | None):
     return raw
 
 
+def _health_lock(secrets_dir: str | None, locked: bool):
+    if secrets_dir and not locked:
+        return secrets_lock(secrets_dir)
+    return contextlib.nullcontext()
+
+
+def _valid_account_id(value) -> bool:
+    try:
+        validate.account_id(value)
+        return True
+    except GatewayError:
+        return False
+
+
+def _read_health_unlocked(state_dir: str) -> dict[str, str]:
+    path = os.path.join(state_dir, HEALTH_NAME)
+    try:
+        raw = read_state_file(path, HEALTH_NAME)
+    except (ConfigError, OSError) as exc:
+        log.warning("stato salute caselle non leggibile (%s)", type(exc).__name__)
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    return {
+        k: v for k, v in raw.items()
+        if isinstance(k, str) and _valid_account_id(k) and v in ALLOWED_HEALTH_STATUSES
+    }
+
+
+def load_health(state_dir: str | None, secrets_dir: str | None = None, *, locked: bool = False) -> dict[str, str]:
+    """Legge lo stato persistente di salute delle caselle (solo nome -> needs_reauth)."""
+    if not state_dir:
+        return {}
+    try:
+        with _health_lock(secrets_dir, locked):
+            return _read_health_unlocked(state_dir)
+    except OSError as exc:
+        log.warning("stato salute caselle non leggibile (%s)", type(exc).__name__)
+        return {}
+
+
+def set_account_health(state_dir: str | None, secrets_dir: str | None, name: str, status: str, *,
+                       locked: bool = False) -> None:
+    if not state_dir or status not in ALLOWED_HEALTH_STATUSES:
+        return
+    validate.account_id(name)
+    with _health_lock(secrets_dir, locked):
+        current = _read_health_unlocked(state_dir)
+        if current.get(name) == status:
+            return
+        updated = {**current, name: status}
+        write_json_atomic(os.path.join(state_dir, HEALTH_NAME), updated)
+
+
+def clear_account_health(state_dir: str | None, secrets_dir: str | None, name: str, *,
+                         locked: bool = False) -> None:
+    if not state_dir:
+        return
+    with _health_lock(secrets_dir, locked):
+        current = _read_health_unlocked(state_dir)
+        if name not in current:
+            return
+        updated = {k: v for k, v in current.items() if k != name}
+        write_json_atomic(os.path.join(state_dir, HEALTH_NAME), updated)
+
+
+def prune_account_health(state_dir: str | None, secrets_dir: str | None, valid_names, *,
+                         locked: bool = False) -> dict[str, str]:
+    if not state_dir:
+        return {}
+    valid = set(valid_names)
+    with _health_lock(secrets_dir, locked):
+        current = _read_health_unlocked(state_dir)
+        updated = {k: v for k, v in current.items() if k in valid}
+        if updated != current:
+            write_json_atomic(os.path.join(state_dir, HEALTH_NAME), updated)
+        return updated
+
+
 def effective_tools(ceiling, settings) -> frozenset:
     """Root fissa il tetto; la Setup UI può solo spegnere dentro il tetto, mai accendere oltre."""
     if not settings or "enabled_tools" not in settings:
@@ -307,8 +404,13 @@ def build(raw: dict, extra_accounts: dict | None = None, settings: dict | None =
         if name in entries:
             raise ConfigError(f"account {name}: definito sia in config.json sia in accounts.json")
     entries.update(extra_accounts or {})
+    secrets_dir = raw.get("secrets_dir")
     accounts = {name: build_account(name, item, raw["secrets_dir"], providers)
                 for name, item in entries.items()}
+    missing_secrets = frozenset(
+        name for name, item in entries.items()
+        if secrets_dir and (sname := account_secret_name(item)) and not secret_exists(secrets_dir, sname)
+    )
     return Config(
         socket_path=raw["socket_path"],
         socket_gid=raw.get("socket_gid"),
@@ -320,6 +422,8 @@ def build(raw: dict, extra_accounts: dict | None = None, settings: dict | None =
         tools_ceiling=ceiling,
         accounts_file=raw.get("accounts_file"),
         keys_file=raw.get("keys_file"),
+        secrets_dir=secrets_dir,
+        missing_secrets=missing_secrets,
     )
 
 

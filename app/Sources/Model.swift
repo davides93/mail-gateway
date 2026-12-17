@@ -199,6 +199,13 @@ final class Model: ObservableObject {
                           + "su \(shortened(host, 40))")
     }
 
+    func updatePECPassword(name: String, address: String, host: String, folder: String, password: String) {
+        accountAction("app_pec_add", ["name": name, "address": address, "host": host,
+                                      "drafts_folder": folder, "password": password],
+                      reason: "aggiornare la password PEC di «\(shortened(name, 20))» (\(shortened(address, 60))) "
+                          + "su \(shortened(host, 40))")
+    }
+
     func remove(_ name: String) {
         accountAction("app_account_remove", ["name": name], reason: "scollegare la casella «\(shortened(name, 20))»")
     }

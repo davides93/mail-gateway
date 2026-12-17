@@ -192,9 +192,19 @@ private func oauthProvider(for type: String?) -> String? {
     }
 }
 
+private func accountStatusColor(for status: String) -> Color {
+    switch status {
+    case "needs_reauth": return .orange
+    case "ready": return .green
+    default: return .secondary
+    }
+}
+
 private struct AccountsTab: View {
     @ObservedObject var model: Model
     @State private var removing: String?
+    @State private var updatingPEC: String?
+    @State private var reconnectPassword = ""
     @State private var provider = "google"
     @State private var clientID = ""
     @State private var clientSecret = ""
@@ -211,20 +221,60 @@ private struct AccountsTab: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 10) {
                 ForEach(model.accounts, id: \.self) { account in
-                    HStack {
-                        verbatim(["name", "type", "address", "status"].map { visible(account[$0] ?? "—") }
-                            .joined(separator: " · ")).textSelection(.enabled)
-                        Spacer()
-                        if account["managed"] == "yes" {
-                            if account["status"] == "needs_reauth",
-                               let provider = oauthProvider(for: account["type"]),
-                               let name = account["name"], !name.isEmpty,
-                               let address = account["address"], !address.isEmpty {
-                                Button("Ricollega (Touch ID)") {
-                                    model.connect(provider, name: name, address: address)
-                                }.disabled(model.busy)
+                    let accountName = account["name"] ?? ""
+                    let accountAddress = account["address"] ?? ""
+                    let accountStatus = account["status"] ?? "—"
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            verbatim(["name", "type", "address"].map { visible(account[$0] ?? "—") }
+                                .joined(separator: " · ")).textSelection(.enabled)
+                            verbatim(visible(accountStatus))
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(accountStatusColor(for: accountStatus))
+                                .textSelection(.enabled)
+                            Spacer()
+                            if account["managed"] == "yes" {
+                                if let provider = oauthProvider(for: account["type"]),
+                                   !accountName.isEmpty, !accountAddress.isEmpty {
+                                    Button("Ricollega (Touch ID)") {
+                                        model.connect(provider, name: accountName, address: accountAddress)
+                                    }.disabled(model.busy)
+                                } else if account["type"] == "pec",
+                                          !accountName.isEmpty, !accountAddress.isEmpty,
+                                          let pecHost = account["host"], !pecHost.isEmpty,
+                                          let pecFolder = account["drafts_folder"], !pecFolder.isEmpty {
+                                    Button(updatingPEC == accountName ? "Annulla" : "Aggiorna password") {
+                                        if updatingPEC == accountName {
+                                            updatingPEC = nil
+                                            reconnectPassword = ""
+                                        } else {
+                                            updatingPEC = accountName
+                                            reconnectPassword = ""
+                                        }
+                                    }.disabled(model.busy)
+                                }
+                                Button("Scollega") { removing = account["name"] }.disabled(model.busy)
                             }
-                            Button("Scollega") { removing = account["name"] }.disabled(model.busy)
+                        }
+                        if account["managed"] == "yes",
+                           account["type"] == "pec",
+                           updatingPEC == accountName,
+                           let pecHost = account["host"], !pecHost.isEmpty,
+                           let pecFolder = account["drafts_folder"], !pecFolder.isEmpty {
+                            HStack {
+                                verbatim("\(visible(pecHost)) · \(visible(pecFolder))")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                SecureField("Nuova password PEC", text: $reconnectPassword)
+                                Button("Salva password (Touch ID)") {
+                                    let pwd = reconnectPassword
+                                    reconnectPassword = ""
+                                    updatingPEC = nil
+                                    model.updatePECPassword(name: accountName, address: accountAddress,
+                                                            host: pecHost, folder: pecFolder, password: pwd)
+                                }.disabled(model.busy || reconnectPassword.isEmpty)
+                            }
+                            .padding(.leading, 8)
                         }
                     }
                 }
@@ -241,7 +291,15 @@ private struct AccountsTab: View {
         .onChange(of: model.state?.version) { model.loadAccounts() }
         .confirmationDialog("Scollegare la casella \(visible(removing ?? ""))?", isPresented: Binding(
             get: { removing != nil }, set: { if !$0 { removing = nil } })) {
-            Button("Scollega", role: .destructive) { if let removing { model.remove(removing) } }
+            Button("Scollega", role: .destructive) {
+                if let removing {
+                    if updatingPEC == removing {
+                        updatingPEC = nil
+                        reconnectPassword = ""
+                    }
+                    model.remove(removing)
+                }
+            }
         }
     }
 

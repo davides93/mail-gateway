@@ -131,13 +131,35 @@ class AppApi:
 
     def _account_list(self):
         app = self._setup()
-        raw, secrets_dir, accounts_file, _, providers = app.ctx()
+        raw, secrets_dir, accounts_file, state_dir, providers = app.ctx()
         managed = config.load_accounts_file(accounts_file)
+        health = config.load_health(state_dir, secrets_dir)
         status = {a["account_id"]: a["status"] for a in self.gate.service.list_accounts()["accounts"]}
+        rows = []
+        for n, i in sorted({**raw.get("accounts", {}), **managed}.items()):
+            is_managed = n in managed
+            sname = config.account_secret_name(i)
+            if is_managed and (not sname or not secret_exists(secrets_dir, sname)):
+                acc_status = "needs_reauth"
+            else:
+                acc_status = status.get(n)
+                if acc_status is None:
+                    acc_status = health.get(n, "unavailable")
+                elif health.get(n) == "needs_reauth" and acc_status == "ready":
+                    acc_status = "needs_reauth"
+            row = {
+                "name": n,
+                "type": i.get("type"),
+                "address": i.get("address"),
+                "managed": is_managed,
+                "status": acc_status,
+            }
+            if is_managed and i.get("type") == "pec":
+                row["host"] = i.get("host", "")
+                row["drafts_folder"] = i.get("drafts_folder", "")
+            rows.append(row)
         return {
-            "accounts": [{"name": n, "type": i.get("type"), "address": i.get("address"),
-                          "managed": n in managed, "status": status.get(n, "unavailable")}
-                         for n, i in sorted({**raw.get("accounts", {}), **managed}.items())],
+            "accounts": rows,
             "providers": [{"provider": key, "configured": secret_exists(secrets_dir, p["client_id_name"]),
                            "needs_secret": "client_secret_name" in p} for key, p in providers.items()],
             "pec": {"hosts": sorted(h for h, _ in ALLOWED_ENDPOINTS),

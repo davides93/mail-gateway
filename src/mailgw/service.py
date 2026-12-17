@@ -1,14 +1,17 @@
 """Le sole sei operazioni (CONTRACT.md §4). Chiavi sconosciute = rifiuto."""
 import base64
 import hashlib
+import logging
 import secrets
 
 from . import mime, validate
-from .errors import GatewayError
+from .errors import ConfigError, GatewayError
 from .handles import Handles
 from .limits import Window
 from .providers.base import FOLDERS, MAX_MESSAGE_BYTES, Criteria, Draft
 from .sanitize import MAX_BODY_CHARS, one_line, untrusted_content
+
+log = logging.getLogger("mailgw")
 
 DEFAULT_MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024
 MAX_LISTED_ATTACHMENTS = 50
@@ -57,14 +60,52 @@ def check_keys(schema: tuple, params) -> None:
 class MailService:
     def __init__(self, accounts: dict, max_attachment_bytes: int = DEFAULT_MAX_ATTACHMENT_BYTES,
                  requests: Window | None = None, drafts: Window | None = None,
-                 enabled_tools=None):
+                 enabled_tools=None, *, state_dir: str | None = None,
+                 secrets_dir: str | None = None, initial_status: dict[str, str] | None = None):
         self._accounts = accounts
         self._enabled = parse_enabled_tools(enabled_tools)
         self._max_attachment = max_attachment_bytes
         self._requests = requests or Window(60, 60)
         self._drafts = drafts or Window(10, 3600)
         self._handles = Handles()
+        self._state_dir = state_dir
+        self._secrets_dir = secrets_dir
         self._status: dict[str, str] = {}
+        self._load_persisted_status(accounts, initial_status)
+
+    def _load_persisted_status(self, accounts: dict, initial_status: dict[str, str] | None = None) -> None:
+        status: dict[str, str] = {}
+        if self._state_dir:
+            from . import config
+            persisted = config.load_health(self._state_dir, self._secrets_dir)
+            for name, state in persisted.items():
+                if name in accounts and state == "needs_reauth":
+                    status[name] = state
+        for name, state in (initial_status or {}).items():
+            if name in accounts:
+                status[name] = state
+        self._status = status
+
+    def _persist_needs_reauth(self, account: str) -> None:
+        self._status[account] = "needs_reauth"
+        if not self._state_dir:
+            return
+        from . import config
+        try:
+            config.set_account_health(self._state_dir, self._secrets_dir, account, "needs_reauth")
+        except (OSError, ConfigError, GatewayError) as exc:
+            log.warning("impossibile salvare stato salute casella (%s)", type(exc).__name__)
+
+    def _clear_needs_reauth(self, account: str) -> None:
+        was_reauth = self._status.get(account) == "needs_reauth"
+        self._status[account] = "ready"
+        if not was_reauth or not self._state_dir:
+            return
+        from . import config
+        try:
+            config.clear_account_health(self._state_dir, self._secrets_dir, account)
+        except (OSError, ConfigError, GatewayError) as exc:
+            log.warning("impossibile aggiornare stato salute casella (%s)", type(exc).__name__)
 
     def set_enabled_tools(self, value) -> None:
         """Sostituzione atomica (un riferimento): vale dalla richiesta successiva."""
@@ -115,12 +156,26 @@ class MailService:
                                reply_subject=one_line(original.subject)[:MAX_SHOWN])
         return context
 
-    def reload(self, accounts: dict, enabled_tools, max_attachment_bytes: int) -> None:
+    def reload(self, accounts: dict, enabled_tools, max_attachment_bytes: int, *,
+               missing_secrets=()) -> None:
         """Sostituisce account e strumenti con riferimenti nuovi (nessun lock: una richiesta in volo
         finisce con quelli vecchi). Lo stato delle caselle sparite si scorda."""
         enabled = parse_enabled_tools(enabled_tools)
         old_accounts = self._accounts
-        self._status = {n: v for n, v in self._status.items() if n in accounts}
+        if self._state_dir:
+            from . import config
+            try:
+                persisted = config.prune_account_health(self._state_dir, self._secrets_dir, accounts.keys())
+            except (OSError, ConfigError, GatewayError) as exc:
+                log.warning("impossibile aggiornare stato salute caselle (%s)", type(exc).__name__)
+                persisted = {n: v for n, v in self._status.items() if n in accounts and v == "needs_reauth"}
+            new_status = {n: v for n, v in persisted.items() if n in accounts and v == "needs_reauth"}
+        else:
+            new_status = {n: v for n, v in self._status.items() if n in accounts}
+        for name in missing_secrets:
+            if name in accounts:
+                new_status[name] = "needs_reauth"
+        self._status = new_status
         self._max_attachment = max_attachment_bytes
         self._accounts = accounts
         self._enabled = enabled
@@ -158,11 +213,12 @@ class MailService:
             result = getattr(self, "_" + operation)(account, provider, params)
         except GatewayError as exc:
             if exc.code == "AUTH_REQUIRED":
-                self._status[account] = "needs_reauth"
+                self._persist_needs_reauth(account)
             elif exc.code == "PROVIDER_UNAVAILABLE":
-                self._status[account] = "unavailable"
+                if self._status.get(account) != "needs_reauth":
+                    self._status[account] = "unavailable"
             raise
-        self._status[account] = "ready"
+        self._clear_needs_reauth(account)
         return result
 
     def _list_accounts(self):

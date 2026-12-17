@@ -1173,9 +1173,13 @@ def test_inline_reconnect_for_missing_token_gmail_outlook_and_pec(ui):
     assert status == 200
     assert (ui.root / "secrets" / "p_lost-pec").read_text() == "NUOVA-PASSWORD"
 
-    # Once reconnected, no token mancante or Ricollega controls remain
+    # Once reconnected, token mancante disappears while Ricollega remains available for all managed accounts
     final_page = ui.b.page()
-    assert "token mancante" not in final_page and "Ricollega" not in final_page
+    assert "token mancante" not in final_page
+    assert "riautenticazione richiesta" not in final_page
+    assert final_page.count("<span class='ok'>collegata</span>") == 3
+    assert final_page.count("Ricollega") == 3
+    assert "<details class='reconnect-pec secondary'><summary>Ricollega</summary>" in final_page
 
 
 def test_pec_probe_distinguishes_auth_required_and_provider_unavailable(ui, monkeypatch):
