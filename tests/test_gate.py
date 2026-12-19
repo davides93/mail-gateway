@@ -178,7 +178,6 @@ def writes(w):
             or " APPEND " in c.upper()]
 
 
-@pytest.mark.macos
 def test_defaults_reads_free_writes_ask(w):
     assert channel(w, "app_status")["result"]["modes"] == gatemod.DEFAULT_MODES
     assert [t["name"] for t in w.proxy.rpc("tools/list")["result"]["tools"]] == SIX
@@ -186,7 +185,6 @@ def test_defaults_reads_free_writes_ask(w):
     assert pending(w) == []
 
 
-@pytest.mark.macos
 def test_draft_waits_runs_once_for_identical_request(w):
     failed, error = w.proxy.tool("create_draft", **DRAFT)
     assert failed and error["code"] == "APPROVAL_PENDING" and error["retryable"]
@@ -211,7 +209,6 @@ def test_draft_waits_runs_once_for_identical_request(w):
     assert not failed and again == done and len(writes(w)) == 1
 
 
-@pytest.mark.macos
 def test_waiting_call_returns_result_when_approved(make):
     w = make(wait=20)
     result = {}
@@ -229,7 +226,6 @@ def call_long(w, params):
     return w.proxy.tool("create_draft", **params)
 
 
-@pytest.mark.macos
 def test_deny(w):
     w.proxy.tool("create_draft", **DRAFT)
     [item] = pending(w)
@@ -254,7 +250,6 @@ def test_save_attachment_through_approval(w):
     assert len(list(w.attachments.iterdir())) == 1
 
 
-@pytest.mark.macos
 def test_content_changed_delivers_nothing(w, monkeypatch):
     args = attachment_args(w, "pec")
     w.proxy.tool("save_attachment", **args)
@@ -266,7 +261,6 @@ def test_content_changed_delivers_nothing(w, monkeypatch):
     assert failed and error["code"] == "CONTENT_CHANGED"
 
 
-@pytest.mark.macos
 def test_same_name_other_mailbox_delivers_nothing(w, monkeypatch):
     w.proxy.tool("create_draft", **DRAFT)
     [item] = pending(w)
@@ -276,7 +270,6 @@ def test_same_name_other_mailbox_delivers_nothing(w, monkeypatch):
     assert failed and error["code"] == "CONTENT_CHANGED" and writes(w) == []
 
 
-@pytest.mark.macos
 def test_invalid_request_is_not_shown_to_the_user(w):
     for bad in ({**DRAFT, "to": ["non-un-indirizzo"]}, {**DRAFT, "body_text": "a b"},
                 {**DRAFT, "account_id": "ignoto"}):
@@ -285,7 +278,6 @@ def test_invalid_request_is_not_shown_to_the_user(w):
     assert pending(w) == []
 
 
-@pytest.mark.macos
 def test_slow_provider_never_exceeds_wait_and_runs_once(make, monkeypatch):
     w = make(wait=0.5)
     w.proxy.tool("create_draft", **DRAFT)
@@ -313,7 +305,6 @@ def test_slow_provider_never_exceeds_wait_and_runs_once(make, monkeypatch):
     assert gatemod.WAIT_SECONDS < 60
 
 
-@pytest.mark.macos
 def test_set_mode_requires_approver_and_fresh_challenge(w):
     off = {"tool": "read_message", "mode": "off"}
     assert admin(w, "app_set_mode", off, key=w.channel)["error"]["code"] == "BAD_SIGNATURE"
@@ -341,7 +332,6 @@ def test_set_mode_requires_approver_and_fresh_challenge(w):
     assert "message_subject" in json.loads(pending(w)[0]["details"])["context"]
 
 
-@pytest.mark.macos
 def test_turning_a_tool_off_cancels_its_pending_requests(w):
     w.proxy.tool("create_draft", **DRAFT)
     [item] = pending(w)
@@ -350,7 +340,6 @@ def test_turning_a_tool_off_cancels_its_pending_requests(w):
     assert approve(w, item)["error"]["code"] == "UNKNOWN_REQUEST"
 
 
-@pytest.mark.macos
 def test_root_ceiling_locks_tool(make):
     w = make(ceiling=["list_accounts"])
     assert admin(w, "app_set_mode", {"tool": "create_draft", "mode": "ask"})["error"]["code"] \
@@ -359,7 +348,6 @@ def test_root_ceiling_locks_tool(make):
     assert "create_draft" in channel(w, "app_status")["result"]["locked"]
 
 
-@pytest.mark.macos
 def test_set_mode_writes_only_modes_and_ceiling_reload_preserves_modes(w):
     assert admin(w, "app_set_mode", {"tool": "create_draft", "mode": "free"})["ok"]
     assert not (w.state / "settings.json").exists()
@@ -387,7 +375,6 @@ def test_migration_keeps_disabled_tools_off(make):
                               "list_accounts": "free", "create_draft": "ask"}
 
 
-@pytest.mark.macos
 @pytest.mark.parametrize("damage", ["garbage", "shape", "unknown", "world", "link", "dir"])
 def test_unreadable_modes_close_everything(w, damage):
     path = w.state / "modes.json"
@@ -409,7 +396,6 @@ def test_unreadable_modes_close_everything(w, damage):
     assert w.proxy.rpc("tools/list")["result"]["tools"] == []
 
 
-@pytest.mark.macos
 def test_without_registered_keys_ask_and_app_are_closed(make):
     w = make(registered=False)
     free_tools = ["list_accounts", "search_messages", "read_message", "list_attachments"]
@@ -425,7 +411,6 @@ def test_without_registered_keys_ask_and_app_are_closed(make):
     assert writes(w) == []
 
 
-@pytest.mark.macos
 def test_app_channel_auth_and_events(w):
     for op in ("app_status", "app_events", "app_history", "app_accounts", "app_challenge"):
         args = {"since": 0} if op == "app_events" else {}
@@ -444,7 +429,6 @@ def test_app_channel_auth_and_events(w):
     assert time.monotonic() - started < 4 and state["version"] != version
 
 
-@pytest.mark.macos
 def test_requester_is_validated(w):
     for bad in ("A B", "x" * 33, 7, "a\nb"):
         assert call(w, "list_accounts", {}, requester=bad)["error"]["code"] == "INVALID_ARGUMENT"
@@ -452,7 +436,6 @@ def test_requester_is_validated(w):
     assert history(w)[0]["requester"] == "sconosciuto"
 
 
-@pytest.mark.macos
 def test_pending_limits(w):
     codes = []
     for requester, n in (("a", 3), ("b", 2), ("c", 2), ("d", 1)):
@@ -465,7 +448,6 @@ def test_pending_limits(w):
     assert len(pending(w)) == 6
 
 
-@pytest.mark.macos
 def test_expired_approval_is_not_used(make):
     w = make(ttl=2)
     w.proxy.tool("create_draft", **DRAFT)
@@ -479,7 +461,6 @@ def test_expired_approval_is_not_used(make):
     assert gone["nonce"] == item["nonce"] and gone["approved"] is True
 
 
-@pytest.mark.macos
 def test_history_has_no_content(w, caplog):
     caplog.set_level(logging.DEBUG, "mailgw")
     secret = {**DRAFT, "subject": "OGGETTO-CANARINO", "body_text": "TESTO-CANARINO",
@@ -531,7 +512,6 @@ def pec_form():
     return {**PEC, "host": sorted(ALLOWED_ENDPOINTS)[0][0], "drafts_folder": sorted(ALLOWED_DRAFTS)[0]}
 
 
-@pytest.mark.macos
 def test_connect_and_remove_pec(w, caplog):
     caplog.set_level(logging.DEBUG, "mailgw")
     assert admin(w, "app_pec_add", pec_form(), key=w.channel)["error"]["code"] == "BAD_SIGNATURE"
@@ -563,7 +543,6 @@ def callback(url_text, query, host=None):
     return response.status, body
 
 
-@pytest.mark.macos
 def test_connect_gmail_with_loopback_callback(w, token_server, caplog):  # noqa: F811
     caplog.set_level(logging.DEBUG, "mailgw")
     saved = admin(w, "app_provider_save", {"provider": "google", "client_id": CLIENT_ID,
@@ -588,7 +567,6 @@ def test_connect_gmail_with_loopback_callback(w, token_server, caplog):  # noqa:
         callback(url, f"state={state}&code=x")
 
 
-@pytest.mark.macos
 def test_oauth_without_confirmed_identity_saves_nothing(w, token_server):  # noqa: F811
     token_server.reply = (200, {**token_server.reply[1], "id_token": "x.e30.y"})
     put(w.root, "google-client-id", CLIENT_ID)
@@ -604,7 +582,6 @@ def test_oauth_without_confirmed_identity_saves_nothing(w, token_server):  # noq
 
 # ---- 2b ------------------------------------------------------------------------------------------
 
-@pytest.mark.macos
 def test_changing_requester_cannot_flush_decisions_from_history(w, monkeypatch):
     for kind in (history_mod.ROUTINE, history_mod.REQUEST):
         monkeypatch.setitem(history_mod.MAX_ROWS, kind, 5)
@@ -629,12 +606,10 @@ def test_changing_requester_cannot_flush_decisions_from_history(w, monkeypatch):
     assert any(o[2] == "RATE_LIMITED" for o in outcomes) and len(rows) <= 5 + 5 + 3
 
 
-@pytest.mark.macos
 def test_requester_app_is_reserved(w):
     assert call(w, "list_accounts", {}, requester="app")["error"]["code"] == "INVALID_ARGUMENT"
 
 
-@pytest.mark.macos
 def test_approved_request_survives_saturated_limits(w):
     w.proxy.tool("create_draft", **DRAFT)
     [item] = pending(w)
@@ -649,7 +624,6 @@ def test_approved_request_survives_saturated_limits(w):
     assert len(writes(w)) == 1
 
 
-@pytest.mark.macos
 @pytest.mark.parametrize("approve_after_hangup", [True, False])
 def test_disconnected_bot_gets_the_outcome_already_produced(make, approve_after_hangup):
     w = make(wait=20)
@@ -675,7 +649,6 @@ def test_disconnected_bot_gets_the_outcome_already_produced(make, approve_after_
     assert len(writes(w)) == 1 and pending(w) == []
 
 
-@pytest.mark.macos
 def test_finished_results_do_not_fill_the_open_limit(w):
     for i in range(4):
         draft = {**DRAFT, "subject": str(i)}
@@ -684,7 +657,6 @@ def test_finished_results_do_not_fill_the_open_limit(w):
         assert not w.proxy.tool("create_draft", **draft)[0]
 
 
-@pytest.mark.macos
 def test_rotating_requesters_hit_global_call_limit_and_bound_windows(w):
     rate_limited = 0
     for i in range(1500):
@@ -700,7 +672,6 @@ def test_rotating_requesters_hit_global_call_limit_and_bound_windows(w):
     assert channel(w, "app_status")["ok"]
 
 
-@pytest.mark.macos
 def test_single_requester_rate_limit_does_not_exhaust_global_call_limit(w):
     for _ in range(gatemod.CALL_LIMIT[0] + 10):
         call(w, "list_accounts", {"invalid": 1}, requester="bot-spam")

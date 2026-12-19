@@ -23,12 +23,10 @@ def socket_op(w, op, params):
     return raw_call(w, {"v": 1, "id": "t", "op": op, "params": params})
 
 
-@pytest.mark.macos
 def test_default_is_all_six_and_contract_names(world):
     assert listed(world) == SIX and tuple(SIX) == ALL_TOOLS
 
 
-@pytest.mark.macos
 def test_get_capabilities_is_internal_not_a_tool(world):
     reply = socket_op(world, "get_capabilities", {})
     assert reply["ok"] and reply["result"] == {"enabled_tools": SIX}
@@ -37,7 +35,6 @@ def test_get_capabilities_is_internal_not_a_tool(world):
     assert not socket_op(world, "get_capabilities", {"x": 1})["ok"]
 
 
-@pytest.mark.macos
 def test_disabled_tools_hidden_in_proxy_and_refused_by_service(world):
     args = attachment_args(world, "pec")           # prima di spegnere
     world.server._service.set_enabled_tools(["list_accounts", "search_messages", "read_message"])
@@ -58,7 +55,6 @@ def test_disabled_tools_hidden_in_proxy_and_refused_by_service(world):
     assert first_message(world, "pec")
 
 
-@pytest.mark.macos
 def test_read_only_pure_and_reenable(world):
     world.server._service.set_enabled_tools(["list_accounts", "search_messages", "read_message",
                                              "list_attachments"])
@@ -68,7 +64,6 @@ def test_read_only_pure_and_reenable(world):
     assert world.proxy.tool("create_draft", **DRAFT)[0] is False
 
 
-@pytest.mark.macos
 def test_everything_off_even_list_accounts(world):
     world.server._service.set_enabled_tools([])
     assert listed(world) == []

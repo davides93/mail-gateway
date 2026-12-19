@@ -40,7 +40,7 @@ jobs:
           changed=$(git -c core.quotePath=false diff --name-only HEAD^1 HEAD)
           echo "Changed files:"
           echo "$changed"
-          if grep -Eq '^(src/|app/|tests/|deploy/|pyproject\.toml$|uv\.lock$|\.github/workflows/ci\.yml$|\.github/workflows/release\.yml$)' <<< "$changed"; then
+          if grep -Eq '^(app/|deploy/|src/mailgw/peercred\.py$|src/mailgw/verify\.py$|src/mailgw_proxy/attachments\.py$|tests/test_app\.py$|tests/test_deploy\.py$|tests/test_guards\.py$|tests/test_review\.py$|tests/test_gate\.py$|tests/test_flow\.py$|pyproject\.toml$|uv\.lock$|\.github/workflows/ci\.yml$)' <<< "$changed"; then
             echo "macos=true" >> "$GITHUB_OUTPUT"
           else
             echo "macos=false" >> "$GITHUB_OUTPUT"
@@ -82,7 +82,7 @@ jobs:
         run: uv run --locked --python 3.12 pytest -q -m "not macos"
 
   test-macos:
-    needs: [changes]
+    needs: [changes, test-linux]
     if: github.event_name == 'push' || needs.changes.outputs.macos == 'true' || needs.changes.outputs.release == 'true'
     runs-on: macos-15
     timeout-minutes: 30
