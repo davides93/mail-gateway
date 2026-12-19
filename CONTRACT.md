@@ -54,10 +54,10 @@ Tutto ciò che è scelto da un mittente (oggetto, indirizzi, nomi, data dichiara
 - Output: `{"accounts":[{"account_id","provider":"gmail|outlook|pec","address","status":"ready|needs_reauth|unavailable"}]}`
 
 ### 4.2 `search_messages`
-- Input: `account_id`*; `folder` = `inbox` (default) | `sent` | `drafts`; `text` (≤200); `from` (≤320); `subject` (≤200); `after`, `before` (`YYYY-MM-DD`); `limit` 1-50 (default 20); `cursor`.
-- I filtri sono testo letterale: il servizio fa l'escape degli operatori Gmail/Graph e usa stringhe letterali IMAP; CR/LF/NUL rifiutati.
-- Output: `{"messages":[{"message_id","received_at","size_bytes","has_attachments","untrusted_content":{source,notice,subject,from,to,snippet}}],"next_cursor":null}`
-- `size_bytes` (intero) e `has_attachments` (booleano) possono essere `null`: il provider non li fornisce, oppure è un messaggio PEC oltre 256 KiB, non scaricato per l'anteprima (anteprima vuota). `null` significa «sconosciuto», non `0` né `false`.
+- Input: `account_id`*; `folder` = `inbox` (default) | `sent` | `drafts`; `text` (≤200); `from` (≤320); `subject` (≤200); `after`, `before` (`YYYY-MM-DD`); `unread_only` (booleano, default `false`); `has_attachments` (booleano, default `false`); `limit` 1-50 (default 20); `cursor`.
+- I filtri sono testo letterale: il servizio fa l'escape degli operatori Gmail/Graph e usa stringhe letterali IMAP; CR/LF/NUL rifiutati. I filtri booleani `unread_only` e `has_attachments` sono tradotti dal servizio con predicati fissi del provider.
+- Output: `{"messages":[{"message_id","received_at","size_bytes","has_attachments","is_unread","untrusted_content":{source,notice,subject,from,to,snippet}}],"next_cursor":null}`
+- `size_bytes` (intero), `has_attachments` (booleano) e `is_unread` (booleano) possono essere `null` se il provider non li fornisce (`null` significa «sconosciuto», non `0` né `false`). Per i messaggi PEC oltre 256 KiB, `has_attachments` è ricavato da `BODYSTRUCTURE` senza scaricare il corpo (anteprima vuota).
 - PEC: in ricerca mittente e oggetto sono quelli della busta.
 
 ### 4.3 `read_message`
@@ -150,7 +150,7 @@ Analisi su OpenMausBot 0.1.199 (documentazione e codice del server), 2026-12-08.
 - OpenMausBot taglia o riassume i risultati dei server stdio oltre 8000 caratteri (`OMB_MCP_RESULT_BUDGET`), meno del `max_chars` di 20000: da provare con `read_message`; se disturba, abbassare `max_chars`. Il bot vedrebbe anche lo strumento di sola interrogazione `query_result`, da ammettere nel criterio sopra.
 
 ## Strumenti attivi (`enabled_tools`)
-`config.json` (root, 0644) può contenere `"enabled_tools": [...]`, lista senza doppioni di nomi tra i sei strumenti; assente = tutti. Qualunque altro nome fa rifiutare la configurazione. Il servizio rifiuta con `TOOL_DISABLED` l'operazione di uno strumento spento (per `save_attachment` l'operazione socket è `fetch_attachment`). L'operazione interna di sola lettura `get_capabilities` restituisce `{"enabled_tools": [...]}`: non è uno strumento MCP, e il proxy la usa per mostrare in `tools/list` solo gli strumenti accesi. `SIGHUP` al servizio rilegge `config.json`, `accounts.json` e `settings.json`. I modi di §9 si sommano a questa lista: ciò che qui è spento resta spento.
+`config.json` (root, 0644) può contenere `"enabled_tools": [...]`, lista senza doppioni di nomi tra i sei strumenti; assente = tutti. Qualunque altro nome fa rifiutare la configurazione. È il tetto massimo (`tools_ceiling`) imposto da root. Il servizio rifiuta con `TOOL_DISABLED` l'operazione di uno strumento spento (per `save_attachment` l'operazione socket è `fetch_attachment`). L'operazione interna di sola lettura `get_capabilities` restituisce `{"enabled_tools": [...]}`: non è uno strumento MCP, e il proxy la usa per mostrare in `tools/list` solo gli strumenti utilizzabili (omette anche gli strumenti `ask` finché `keys.json` non è registrato). `SIGHUP` al servizio rilegge `config.json` e `accounts.json`. I modi di §9 si combinano con questo tetto: ciò che qui è escluso resta spento.
 
 ## 9. Gate: modi, approvazioni, cronologia
 Il gate sta davanti a `MailService.dispatch`: dal socket non c'è un'altra strada.
@@ -158,7 +158,7 @@ Il gate sta davanti a `MailService.dispatch`: dal socket non c'è un'altra strad
 ### 9.1 Modi
 Per ognuno dei sei strumenti: `off` (Spento), `free` (Libero), `ask` (Chiedi). Predefiniti: `ask` per `create_draft` e `save_attachment` (operazione `fetch_attachment`), `free` per gli altri.
 - Stato in `modes.json`, nella cartella di stato di `_mailgw` (0700; file 0600). Assente = predefiniti. Illeggibile, con permessi larghi, link o forma sbagliata = **tutto spento**.
-- Modo effettivo = `off` se lo strumento non è in `enabled_tools` (migrazione: spento resta spento), altrimenti quello salvato. Uno strumento escluso dal `config.json` di root è bloccato (`locked`). Chi ha i diritti di amministratore può ancora accenderlo da `set-tools.sh` o dalla vecchia Setup UI se non è mai stato spento dall'app: prende il modo predefinito.
+- Modo effettivo = `off` se lo strumento non è nel tetto `enabled_tools` di `config.json` (di root), altrimenti quello salvato in `state/modes.json`. Uno strumento escluso dal `config.json` di root è bloccato (`locked`) senza modificare `modes.json`.
 - Cambia solo dall'app con firma dell'approvatore (§10).
 
 ### 9.2 Richiedente
@@ -177,7 +177,7 @@ La richiesta può avere `"requester": "[a-z0-9_-]{1,32}"` (proxy: `--requester` 
 `history.sqlite3` (0600) nella cartella di stato: `ts`, `account` (`-` se nessuna o sconosciuta), `tool`, `requester`, `outcome`. Nient'altro. 90 giorni. Tre classi con tetti separati, così una non espelle le altre: **decisioni** (50 000: approvazioni eseguite, `APPROVAL_DENIED`, `APPROVAL_UNUSED` = approvata e mai ripetuta, scritture in Libero riuscite o `DRAFT_STATE_UNKNOWN`, `MODE_OFF|MODE_FREE|MODE_ASK`, `PROVIDER_SAVED`, `ACCOUNT_SAVED`, `ACCOUNT_REMOVED`), **richieste** (10 000: `APPROVAL_PENDING`, `APPROVAL_EXPIRED`), **ordinarie** (30 000: letture, errori, rifiuti dei limiti del servizio). Le righe dell'app hanno richiedente `app`; per le caselle `tool` è `account`. `get_capabilities` e le chiamate fermate dai limiti per richiedente non sono registrate. Se il database è guasto il servizio continua e `app_history` risponde `INTERNAL`.
 
 ## 10. Protocollo dell'app
-Stesso socket e stessi frame di §2; richiesta `{"v":1,"id","op","params"}`. Chiavi pubbliche P-256 in `keys.json` accanto a `config.json` (di root, scritto da `mailgw.register_key`): **approvazione** (Secure Enclave, Touch ID) e **canale** (silenziosa). Senza, tutto ciò che è `ask` e tutte le operazioni app rispondono `APPROVAL_UNAVAILABLE`. Firme ECDSA SHA-256 in DER, base64.
+Stesso socket e stessi frame di §2; richiesta `{"v":1,"id","op","params"}`. Chiavi pubbliche P-256 in `keys.json` accanto a `config.json` (di root, scritto da `mailgw.register_key`): **approvazione** (Secure Enclave, Touch ID) e **canale** (silenziosa). Senza, `get_capabilities` omette gli strumenti `ask` mentre le chiamate dirette a strumenti `ask` e tutte le operazioni app rispondono `APPROVAL_UNAVAILABLE`. Firme ECDSA SHA-256 in DER, base64.
 
 L'app deve verificare, prima di scrivere sul socket, che l'altro capo sia `_mailgw` (`LOCAL_PEERCRED`).
 
