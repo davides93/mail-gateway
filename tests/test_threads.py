@@ -511,8 +511,9 @@ def test_read_thread_gate_modes_and_enabled_tools(tmp_path):
 
         state_dir = tmp_path / "state"
         state_dir.mkdir(mode=0o700)
+        ceiling = [frozenset(ALL_TOOLS)]
         gate = gatemod.Gate(service, lambda: (b"k1", b"k2"), history,
-                            state_dir=str(state_dir), wait=2.0)
+                            state_dir=str(state_dir), ceiling=lambda: ceiling[0], wait=2.0)
 
         # Default mode is free: works without approval
         tid = gate.dispatch("search_messages", {"account_id": "pec1"}, "bot1")["messages"][0]["thread_id"]
@@ -520,13 +521,16 @@ def test_read_thread_gate_modes_and_enabled_tools(tmp_path):
         assert res["returned_messages"] == 1
 
         # Disabling read_thread in enabled_tools hides it from get_capabilities and returns TOOL_DISABLED
-        service.set_enabled_tools([t for t in ALL_TOOLS if t != "read_thread"])
+        reduced = [t for t in ALL_TOOLS if t != "read_thread"]
+        ceiling[0] = frozenset(reduced)
+        service.set_enabled_tools(reduced)
         assert "read_thread" not in gate.dispatch("get_capabilities", {}, "bot1")["enabled_tools"]
         with pytest.raises(GatewayError) as exc:
             gate.dispatch("read_thread", {"account_id": "pec1", "thread_id": tid}, "bot1")
         assert exc.value.code == "TOOL_DISABLED"
 
         # Re-enable and set mode to ask -> routes through precheck and waits for approval
+        ceiling[0] = frozenset(ALL_TOOLS)
         service.set_enabled_tools(None)
         gate.set_mode("read_thread", gatemod.ASK)
         assert gate.modes()["read_thread"] == gatemod.ASK
