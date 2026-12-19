@@ -73,6 +73,13 @@ private func integer(_ object: [String: Any], _ key: String) throws -> Int {
     return value.intValue
 }
 
+private func boolean(_ object: [String: Any], _ key: String) throws -> Bool {
+    guard let value = object[key] as? NSNumber, CFGetTypeID(value) == CFBooleanGetTypeID() else {
+        throw Refused(reason: "\(key) non è un booleano")
+    }
+    return value.boolValue
+}
+
 /// Come compare chi chiede: il nome è scelto dal chiamante, nessuno lo ha verificato.
 func requesterLabel(_ requester: String) -> String { "\(requester) — nome dichiarato, non verificato" }
 
@@ -94,11 +101,26 @@ func mailScreen(op: String, requester: String, details: String) throws -> Screen
     switch op {
     case "create_draft":
         let params = try object(root["params"], required: ["account_id", "to", "subject", "body_text"],
-                                optional: ["cc", "reply_to_message_id"])
+                                optional: ["cc", "reply_to_message_id", "quote_original", "reply_all"])
         let reply = params["reply_to_message_id"] != nil
+        let paramQuote = params["quote_original"] != nil ? try boolean(params, "quote_original") : false
+        let paramReplyAll = params["reply_all"] != nil ? try boolean(params, "reply_all") : false
+        if !reply && (paramQuote || paramReplyAll) {
+            throw Refused(reason: "opzioni di risposta senza reply_to_message_id")
+        }
         let context = try object(root["context"], required: reply
-            ? ["account_address", "reply_from", "reply_subject"] : ["account_address"])
-        let to = try strings(params, "to"), cc = try strings(params, "cc")
+            ? ["account_address", "quote_original", "reply_all", "resolved_to", "resolved_cc", "reply_from", "reply_subject"]
+            : ["account_address", "quote_original", "reply_all", "resolved_to", "resolved_cc"])
+        let quoteOriginal = try boolean(context, "quote_original")
+        let replyAll = try boolean(context, "reply_all")
+        guard quoteOriginal == paramQuote && replyAll == paramReplyAll else {
+            throw Refused(reason: "opzioni di risposta incoerenti")
+        }
+        let paramTo = try strings(params, "to"), paramCc = try strings(params, "cc")
+        let to = try strings(context, "resolved_to"), cc = try strings(context, "resolved_cc")
+        if !replyAll && (to != paramTo || cc != paramCc) {
+            throw Refused(reason: "destinatari incoerenti")
+        }
         guard let first = to.first else { throw Refused(reason: "nessun destinatario") }
         var fields = [try accountField(params, context),
                       Field(label: "A (\(to.count))", values: to.map { visible($0) }),
@@ -108,6 +130,10 @@ func mailScreen(op: String, requester: String, details: String) throws -> Screen
             fields.append(Field(label: "In risposta a", values: [
                 visible(try string(context, "reply_from")), visible(try string(context, "reply_subject")),
                 visible(try string(params, "reply_to_message_id"))]))
+        }
+        if reply || params["quote_original"] != nil || params["reply_all"] != nil {
+            fields.append(Field(label: "Rispondi a tutti", values: [replyAll ? "Sì" : "No"]))
+            fields.append(Field(label: "Cita originale", values: [quoteOriginal ? "Sì" : "No"]))
         }
         let others = to.count + cc.count - 1
         return Screen(
@@ -137,6 +163,15 @@ func mailScreen(op: String, requester: String, details: String) throws -> Screen
         return Screen(operation: "ELENCARE LE CASELLE", requester: requester,
                       fields: [Field(label: "Cosa vede", values: ["nome, indirizzo e stato di ogni casella"])],
                       body: nil, touchID: "mostrare l'elenco delle caselle, \(asked(requester))")
+    case "list_folders":
+        let params = try object(root["params"], required: ["account_id"])
+        let context = try object(root["context"], required: ["account_address"])
+        return Screen(
+            operation: "ELENCARE LE CARTELLE", requester: requester,
+            fields: [try accountField(params, context)],
+            body: nil,
+            touchID: "elencare le cartelle di \(shortened(try string(context, "account_address"), 60)), "
+                + asked(requester))
     case "search_messages":
         let filters = [("folder", "Cartella"), ("text", "Testo"), ("from", "Mittente"), ("subject", "Oggetto"),
                        ("after", "Dopo il"), ("before", "Prima del"), ("cursor", "Pagina successiva")]
@@ -172,6 +207,38 @@ func mailScreen(op: String, requester: String, details: String) throws -> Screen
             fields: fields, body: nil,
             touchID: (reading ? "far leggere il messaggio" : "elencare gli allegati di")
                 + " «\(shortened(subject, 40))», \(asked(requester))")
+    case "read_messages":
+        let params = try object(root["params"], required: ["account_id", "message_ids"],
+                                optional: ["max_chars", "max_total_chars"])
+        let context = try object(root["context"], required: ["account_address", "messages"])
+        let ids = try strings(params, "message_ids")
+        guard (1...10).contains(ids.count), Set(ids).count == ids.count else {
+            throw Refused(reason: "message_ids non valido")
+        }
+        guard let rawMessages = context["messages"] as? [[String: Any]], rawMessages.count == ids.count else {
+            throw Refused(reason: "elenco messaggi non coerente")
+        }
+        var lines: [String] = []
+        for (index, rawItem) in rawMessages.enumerated() {
+            let item = try object(rawItem, required: ["message_id", "from", "subject"])
+            let mid = try string(item, "message_id")
+            guard mid == ids[index] else { throw Refused(reason: "ordine message_ids non coerente") }
+            let sender = visible(try string(item, "from"))
+            let subject = visible(try string(item, "subject"))
+            let summary = sender.isEmpty ? subject : "\(sender) — \(subject)"
+            lines.append("\(summary) [\(visible(mid))]")
+        }
+        var fields = [try accountField(params, context),
+                      Field(label: "Messaggi (\(ids.count))", values: lines)]
+        for (key, label) in [("max_chars", "Caratteri/msg"), ("max_total_chars", "Caratteri totali")]
+        where params[key] != nil {
+            fields.append(Field(label: label, values: ["\(try integer(params, key))"]))
+        }
+        return Screen(
+            operation: "LEGGERE PIÙ MESSAGGI", requester: requester,
+            fields: fields, body: nil,
+            touchID: "far leggere \(ids.count) messaggi da \(shortened(try string(context, "account_address"), 60)), "
+                + asked(requester))
     default:
         throw Refused(reason: "operazione sconosciuta")
     }
