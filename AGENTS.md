@@ -45,10 +45,20 @@ Tests that depend on macOS-only APIs or tools (`LOCAL_PEERCRED` in `src/mailgw/p
 
 `.github/workflows/ci.yml` runs on pull requests targeting `main` and pushes to `main`:
 
+- `changes` detects modified paths on pull requests and sets `macos` and `release` outputs (both are always `true` on pushes to `main`).
 - `lint-workflows` runs on `ubuntu-latest` for every pull request and `main` push, validating `.github/workflows/*.yml` with `actionlint` and `shellcheck`.
 - `test-linux` runs on `ubuntu-latest` for every pull request and `main` push.
-- `test-macos` runs on `macos-15` for every `main` push and for pull requests modifying `src/**`, `app/**`, `tests/**`, `deploy/**`, `pyproject.toml`, `uv.lock`, or `.github/workflows/ci.yml`.
-- `ci-gate` aggregates job results and is the required status check for branch protection so documentation-only pull requests pass cleanly when `test-macos` is skipped.
+- `test-macos` runs on `macos-15` for every `main` push and for pull requests modifying `src/**`, `app/**`, `tests/**`, `deploy/**`, `pyproject.toml`, `uv.lock`, `.github/workflows/ci.yml`, or `.github/workflows/release.yml`.
+- When `release` is `true` (every `main` push and pull requests modifying `app/**`, `deploy/**`, `src/**`, `.github/workflows/ci.yml`, or `.github/workflows/release.yml`), `test-macos` also verifies a clean git tree across `app`, `deploy`, and `src`, runs `app/release.sh "$RUNNER_TEMP/release"` without a tag argument, verifies `shasum -a 256 -c SHA256SUMS` and the generated artifacts on macOS, and uploads them as `ci-release-dry-run` (`retention-days: 1`).
+- `verify-release-linux` runs on `ubuntu-latest` whenever `release` is `true`, downloads `ci-release-dry-run`, verifies `sha256sum -c SHA256SUMS`, and checks that `IMPRONTE.txt` contains `versione:`, `commit:`, and `impronta-app:` entries.
+- `ci-gate` aggregates `changes`, `lint-workflows`, `test-linux`, `test-macos`, and `verify-release-linux` results and is the required status check for branch protection so documentation-only pull requests pass cleanly when `test-macos` and `verify-release-linux` are skipped.
+
+To reproduce the CI release dry run locally (on macOS for packaging, and on macOS/Linux for checksum verification):
+
+```sh
+app/release.sh /tmp/mailgw-release
+cd /tmp/mailgw-release && sha256sum -c SHA256SUMS
+```
 
 `.github/workflows/shellcheck.yml` runs `shellcheck app/*.sh deploy/*.sh` on `ubuntu-latest` for every pull request targeting `main` and push to `main`. `.github/workflows/release.yml` also runs `shellcheck` as a prerequisite (`needs: shellcheck`) before the `build` job.
 
