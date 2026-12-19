@@ -134,7 +134,7 @@ final class Model: ObservableObject {
                     status = "Servizio: \(error.localizedDescription)"
                 }
                 do {
-                    try await Task.sleep(nanoseconds: 3_000_000_000)
+                    try await Task.sleep(for: .seconds(3))
                 } catch {
                     return
                 }

@@ -15,7 +15,7 @@ from fakes import fake_http, fake_imap, hostile_email
 from mailgw import config
 from mailgw.providers import oauth, outlook
 from test_gate import (DRAFT, admin, approve, callback, channel, keys, make, pending, w)  # noqa: F401
-from test_setup_ui import REFRESH, id_token, token_server  # noqa: F401
+from test_accounts import REFRESH, id_token, token_server  # noqa: F401
 
 pytestmark = pytest.mark.macos
 
@@ -82,7 +82,13 @@ def allow(w, name, **arguments):
 def use(w, name):
     failed, found = w.proxy.tool("search_messages", account_id=name)
     assert not failed, found
-    message_id = found["messages"][0]["message_id"]
+    first = found["messages"][0]
+    assert first["is_unread"] is True
+    assert first["has_attachments"] is True
+    failed, filtered = w.proxy.tool(
+        "search_messages", account_id=name, unread_only=True, has_attachments=True)
+    assert not failed and len(filtered["messages"]) == 1, filtered
+    message_id = first["message_id"]
     failed, read = w.proxy.tool("read_message", account_id=name, message_id=message_id)
     assert not failed and read["untrusted_content"]["source"] == "email", read
     allow(w, "create_draft", **{**DRAFT, "account_id": name})

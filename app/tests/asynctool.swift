@@ -33,7 +33,7 @@ enum AsyncTool {
             let poll = Task {
                 _ = try await api.channelAsync("app_events", ["since": version], seconds: 45)
             }
-            try await Task.sleep(nanoseconds: 150_000_000)
+            try await Task.sleep(for: .milliseconds(150))
             let start = DispatchTime.now().uptimeNanoseconds
             poll.cancel()
             let result = await poll.result

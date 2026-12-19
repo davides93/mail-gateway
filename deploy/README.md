@@ -1,72 +1,98 @@
 # Installazione e uso (macOS)
 
 I segreti sono file in `/Library/Application Support/mailgw/secrets/` (di `_mailgw`, 0400, cartella
-0700). Il tuo utente (e quindi i bot) non li legge.
+0700). Il tuo utente (e quindi i bot) non li legge. Tutte le operazioni quotidiane — richieste di
+approvazione, modi degli strumenti (`Spento` / `Libero` / `Chiedi`), caselle e cronologia — passano
+da **`MailGateway.app`**.
 
-## Prima di qualunque `sudo`
+## 1. Prima di qualunque `sudo`
 Mai `sudo` su un file dentro il progetto: si copia in un'area di root e si verifica lì.
 
     sudo install -d -o root -g wheel -m 0700 /var/root/mailgw-deploy
-    sudo install -o root -g wheel -m 0700 deploy/install.sh deploy/upgrade.sh deploy/manifest.sh deploy/uninstall.sh deploy/set-tools.sh /var/root/mailgw-deploy/
+    sudo install -o root -g wheel -m 0700 deploy/install.sh deploy/upgrade.sh deploy/manifest.sh deploy/uninstall.sh deploy/set-tools.sh deploy/one-user.sh /var/root/mailgw-deploy/
     sudo sh -c 'shasum -a 256 /var/root/mailgw-deploy/*.sh'   # devono coincidere con la review
 
-Il codice installato è coperto dal manifest: `bash deploy/manifest.sh | shasum -a 256`
-(servizio, plist, launcher e sorgente della mini-app). Va annotato alla review.
+Le impronte da annotare alla review (non dal progetto non verificato):
+- Servizio (codice, plist, launcher e `register-key.sh`): `bash deploy/manifest.sh | shasum -a 256`
+- Sorgente di `MailGateway.app`: `bash deploy/one-user.sh impronta-app .`
 
-## Aggiornare un'installazione v2 esistente
-    sudo /var/root/mailgw-deploy/upgrade.sh --esegui /PERCORSO/mail-gateway MANIFEST_SHA256
-
-Aggiorna il codice, crea `state/`, aggiunge `accounts_file` e `providers` a `config.json`, copia
-`gmail1-id` / `gmail1-secret` (se ci sono) in `google-client-id` / `google-client-secret`, riavvia e
-installa la mini-app. Se il servizio non riparte, ripristina codice e configurazione precedenti.
-Gli originali dei segreti restano.
-
-## Prima installazione
+## 2. Prima installazione del servizio
     sudo /var/root/mailgw-deploy/install.sh --esegui PROGETTO MANIFEST_SHA256 PYTHON_TAR_GZ PYTHON_SHA256 UID_CLIENT
 
 `PYTHON_TAR_GZ` è una build "install_only" di python-build-standalone (>= 3.12), con l'hash
 pubblicato dall'editore. Poi esci e rientra nella sessione (gruppo `mailgwclients`).
 
-## Collegare le caselle (senza terminale)
-Apri **/Library/Application Support/mailgw/Configura Mail Gateway.app**, autorizza con la password di amministratore e usa la
-pagina che si apre nel browser.
+Prima della registrazione delle chiavi di `MailGateway.app`, il servizio lascia attivi solo gli
+strumenti in modo `Libero` e non espone quelli in modo `Chiedi` (`create_draft`, `save_attachment`)
+in `get_capabilities`; eventuali chiamate dirette ricevono `APPROVAL_UNAVAILABLE`.
 
-- **App OAuth, una sola volta per provider.** Google: client OAuth "App desktop" con Gmail API;
-  stato **In production** (in "Test" i token scadono dopo 7 giorni). Microsoft: app registrata come
-  client pubblico con redirect `http://localhost/oauth/callback`, permessi `Mail.ReadWrite` e `offline_access`,
-  **senza `Mail.Send`**.
-- **Caselle:** nome breve, "Accedi con Google / Microsoft", consenso. Dopo un aggiornamento anche
-  `gmail1` va collegata così (un login).
-- **PEC:** server, cartella bozze e password; il login è provato prima di salvare.
-- **Strumenti attivi:** i 6 interruttori; vale dalla richiesta successiva.
-- Il login Google / Microsoft si apre in una nuova scheda: finito, torna a quella di prima e premi
-  "Aggiorna".
-- La pagina si chiude dopo 5 minuti di inattività o con "Chiudi". Riaprendo l'app se ne crea una nuova.
+## 3. Preparare e installare `MailGateway.app`
+Serve un certificato Apple Development (anche Personal Team gratuito) nel portachiavi dell'utente.
 
-## Tetto agli strumenti (facoltativo)
-`sudo /var/root/mailgw-deploy/set-tools.sh show|all|set ELENCO|set none` scrive `enabled_tools` in
-`config.json` (di root). È il limite massimo: la pagina può solo spegnere dentro quel limite.
-Spegnere `create_draft` e `save_attachment` dà sola lettura; il servizio risponde `TOOL_DISABLED`
+1. **Una volta** (e ogni volta che cambia il sorgente dell'app):
+   ```
+   sudo /var/root/mailgw-deploy/one-user.sh prepara PROGETTO IMPRONTA_APP TEAM_ID SHA1_CERTIFICATO
+   ```
+2. **Installare o rinnovare:** doppio clic su `/Library/Application Support/mailgw-app/Rinnova.command`
+   (o il pulsante «Rinnova la firma» nell'app finché non è scaduta). Chiede la password di
+   amministratore. Il profilo gratuito dura 7 giorni.
+
+## 4. Registrare le chiavi dell'app
+1. Apri `/Library/Application Support/mailgw-app/MailGateway.app` e vai nella scheda **Chiave**.
+2. Copia il comando proposto dall'app ed eseguilo nel terminale come amministratore:
+   ```
+   sudo '/Library/Application Support/mailgw/app/register-key.sh' BASE64_APPROVAZIONE BASE64_CANALE
+   ```
+3. Quando richiesto, ricopia i primi 16 caratteri dell'impronta mostrati nella finestra dell'app.
+   Le chiavi vengono salvate in `/Library/Application Support/mailgw/etc/keys.json` (root, 0644).
+
+## 5. Collegare le caselle e gestire gli strumenti in `MailGateway.app`
+Apri `MailGateway.app`: ogni modifica a caselle o modi richiede **Touch ID**.
+
+- **App OAuth, una sola volta per provider** (scheda **Caselle**):
+  - **Google:** client OAuth "App desktop" con Gmail API; stato **In production** (in "Test" i token
+    scadono dopo 7 giorni).
+  - **Microsoft:** app registrata come client pubblico con redirect `http://localhost/oauth/callback`,
+    permessi `Mail.ReadWrite` e `offline_access`, **senza `Mail.Send`** (solo conti personali).
+- **Caselle Gmail / Outlook:** inserisci nome breve e indirizzo, conferma con Touch ID e completa
+  il login nel browser (il servizio ascolta su `127.0.0.1` solo finché l'accesso è in sospeso).
+- **PEC (IMAP):** nome breve, indirizzo, server, cartella bozze e password; il login in sola lettura
+  è provato prima di salvare.
+- **Strumenti** (scheda **Strumenti**): imposta `Spento`, `Libero` o `Chiedi` per ciascuno dei 6
+  strumenti (salvato in `state/modes.json`, modo 0600).
+- **Richieste e Cronologia:** approva o rifiuta le chiamate in modo `Chiedi` e consulta lo storico.
+
+## 6. Aggiornare un'installazione esistente
+    sudo /var/root/mailgw-deploy/one-user.sh aggiorna /PERCORSO/mail-gateway MANIFEST_SHA256
+
+Salva il servizio attuale in `/var/root/mailgw-backup` ed esegue `upgrade.sh --esegui`:
+- aggiorna codice e configurazione (`accounts_file`, `providers`), riusa eventuali `gmail1-id` /
+  `gmail1-secret` in `google-client-id` / `google-client-secret`;
+- migra eventuali strumenti spenti da `state/settings.json` in `state/modes.json` prima di
+  rimuovere `settings.json`;
+- rimuove eventuali copie residue della vecchia `Configura Mail Gateway.app`;
+- riavvia il servizio e ripristina automaticamente codice e configurazione precedenti se non parte.
+
+Per tornare al salvataggio precedente: `sudo /var/root/mailgw-deploy/one-user.sh ripristina`.
+
+## 7. Tetto agli strumenti (solo root, emergenza)
+`sudo /var/root/mailgw-deploy/set-tools.sh show|all|set ELENCO|set none` scrive `enabled_tools`
+(il tetto massimo `tools_ceiling`) in `config.json` (di root) e invia `SIGHUP` al servizio.
+`MailGateway.app` mostra subito gli strumenti esclusi come bloccati, senza modificare `state/modes.json`.
+Spegnere `create_draft` e `save_attachment` impone sola lettura; il servizio risponde `TOOL_DISABLED`
 anche a chi parla direttamente al socket.
 
-## Rimozione
-`sudo /var/root/mailgw-deploy/uninstall.sh --esegui`
+## 8. Rimozione
+- Servizio: `sudo /var/root/mailgw-deploy/uninstall.sh --esegui`
+- App e chiavi: `sudo /var/root/mailgw-deploy/one-user.sh rimuovi-app`
 
 ## Limiti noti
+- **Un solo utente macOS:** un bot dello stesso utente può firmare un'app gemella e ingannare
+  l'utente sul Touch ID (dettagli: `CONTRACT.md` §12). Rischio accettato; restano il gate nel
+  servizio, le impronte verificate prima di `sudo` e app/sorgente in cartelle di root.
 - `gmail.compose` consente tecnicamente anche l'invio: "mai inviare" lo garantisce il codice.
-- La richiesta di amministratore protegge l'apertura della pagina. `Configura Mail Gateway.app` è
-  installata in `/Library/Application Support/mailgw/Configura Mail Gateway.app` (di `root:wheel`,
-  non scrivibile dagli amministratori), ma un programma del tuo utente può comunque mostrare una
-  finestra simile: autorizza solo quando l'hai aperta tu.
-- Mentre la pagina è aperta, il browser che la usa ha accesso a configurazione e strumenti: non
-  usare un browser controllato dai bot.
 - Nessuna cifratura a riposo oltre FileVault; chi ha `sudo` legge tutto. Escludi `secrets/` da
   Time Machine e sincronizzazioni.
 - Il token di rinnovo ruotato da Microsoft è salvato dal servizio al posto del precedente
   (`secrets/<casella>-refresh`, 0400). Se la scrittura fallisce resta valido solo in memoria e il
-  log lo segnala; se Microsoft lo revoca o scade, ricollega la casella.
-
-## Strumenti da terminale (alternativa, non necessari)
-`add-account.sh`, `set-secret.sh`, `test-secrets.sh` e `tools/google_consent.py` restano per il
-vecchio modello "un'app per casella" e per le prove. `google_consent.py` passa il token dagli
-appunti: usalo solo a bot fermi.
+  log lo segnala; se Microsoft lo revoca o scade, ricollega la casella da `MailGateway.app`.
