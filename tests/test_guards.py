@@ -60,11 +60,11 @@ def test_imap_guard_blocks_before_sending(action):
     (gmail, "POST", "/gmail/v1/users/me/drafts/send"),
     (gmail, "POST", "/gmail/v1/users/me/messages/1/trash"),
     (gmail, "POST", "/gmail/v1/users/me/messages/1/modify"),
+    (gmail, "POST", "/v1.0/me/messages/1/createReplyAll"),
     (gmail, "DELETE", "/gmail/v1/users/me/messages/1"),
     (outlook, "POST", "/v1.0/me/sendMail"),
     (outlook, "POST", "/v1.0/me/messages/1/send"),
     (outlook, "POST", "/v1.0/me/messages/1/move"),
-    (outlook, "POST", "/v1.0/me/messages/1/createReplyAll"),
     (outlook, "POST", "/v1.0/me/messages/1/forward"),
     (outlook, "PATCH", "/v1.0/me/messages/1"),
     (outlook, "DELETE", "/v1.0/me/messages/1"),
@@ -77,6 +77,18 @@ def test_http_guard_blocks_before_sending(module, method, path):
         with pytest.raises(GatewayError) as caught:
             provider._http.request(method, path)
         assert caught.value.message == "chiamata API non consentita" and fake.requests == []
+    finally:
+        fake.shutdown()
+        fake.server_close()
+
+
+def test_outlook_create_reply_all_route_is_allowed_only_on_outlook():
+    fake = fake_http()
+    try:
+        out_provider = http_provider(outlook, outlook.OutlookProvider, fake)
+        out_provider._http.request("POST", "/v1.0/me/messages/AAMk=1/createReplyAll", payload={"message": {}})
+        assert len(fake.requests) == 1
+        assert fake.requests[0][:2] == ("POST", "/v1.0/me/messages/AAMk=1/createReplyAll")
     finally:
         fake.shutdown()
         fake.server_close()
@@ -637,3 +649,226 @@ def test_service_reload_and_pec_check_close_providers(tmp_path, monkeypatch):
     finally:
         fake.shutdown()
         fake.server_close()
+
+
+def _group_thread_email(body: str = "Ciao\u202e\u200b\x07team\nSeconda riga") -> bytes:
+    msg = EmailMessage()
+    msg["From"] = "Alice Rossi <alice@example.test>"
+    msg["To"] = "Io <io@example.test>, Bob <bob@example.test>, Malformed <not-an-email>"
+    msg["Cc"] = "Carol <carol@example.test>, BOB@example.test, NonAscii <spìa@example.test>"
+    msg["Subject"] = "Aggiornamento progetto"
+    msg["Date"] = "Mon, 07 Dec 2026 10:00:00 +0100"
+    msg["Message-ID"] = "<orig-1@example.test>"
+    msg.set_content(body)
+    return msg.as_bytes()
+
+
+def test_mcp_schema_advertises_outlook_reply_quote_original_and_reply_all():
+    from mailgw_proxy.mcp import TOOLS
+
+    by_name = {t["name"]: t for t in TOOLS}
+    assert all(t["inputSchema"]["additionalProperties"] is False for t in TOOLS)
+    props = by_name["create_draft"]["inputSchema"]["properties"]
+    reply_desc = props["reply_to_message_id"]["description"]
+    assert all(p in reply_desc for p in ("Gmail", "Outlook", "PEC"))
+    assert "rifiutato" not in reply_desc.lower()
+    assert props["quote_original"]["type"] == "boolean"
+    assert props["reply_all"]["type"] == "boolean"
+    all_descs = {
+        k: v["description"]
+        for t in TOOLS
+        for k, v in t["inputSchema"]["properties"].items()
+    }
+    assert len(all_descs) == 19
+    assert len(set(all_descs.values())) == 19
+
+
+def test_quote_original_and_reply_all_validation_rejects_bad_inputs_before_provider():
+    fake = fake_imap(b"")
+    try:
+        service = MailService({"pec": imap_provider(fake)})
+        base = {"account_id": "pec", "to": ["a@example.test"], "subject": "s", "body_text": "t"}
+        for extra in (
+            {"quote_original": True},
+            {"reply_all": True},
+            {"quote_original": "true", "reply_to_message_id": "m_1"},
+            {"quote_original": 1, "reply_to_message_id": "m_1"},
+            {"quote_original": None, "reply_to_message_id": "m_1"},
+            {"reply_all": "true", "reply_to_message_id": "m_1"},
+            {"reply_all": 0, "reply_to_message_id": "m_1"},
+            {"reply_all": None, "reply_to_message_id": "m_1"},
+        ):
+            with pytest.raises(GatewayError) as caught:
+                service.precheck("create_draft", {**base, **extra})
+            assert caught.value.code == "INVALID_ARGUMENT", extra
+            with pytest.raises(GatewayError) as caught:
+                service.dispatch("create_draft", {**base, **extra})
+            assert caught.value.code == "INVALID_ARGUMENT", extra
+        assert fake.commands == []
+    finally:
+        fake.shutdown()
+        fake.server_close()
+
+
+def test_outlook_quoted_reply_and_reply_all_payloads_and_precheck():
+    import json
+
+    raw = _group_thread_email()
+    out_srv = fake_http(raw)
+    try:
+        provider = http_provider(outlook, outlook.OutlookProvider, out_srv)
+        provider.address = "IO@example.test"
+        service = MailService({"outlook": provider})
+        msg_id = service.dispatch("search_messages", {"account_id": "outlook"})["messages"][0]["message_id"]
+
+        # Quoted single reply -> /createReply with comment and NO message.body
+        out_srv.requests.clear()
+        params_q = {
+            "account_id": "outlook", "to": ["alice@example.test"],
+            "subject": "Re: Aggiornamento", "body_text": "Perfetto, grazie.",
+            "reply_to_message_id": msg_id, "quote_original": True,
+        }
+        ctx_q = service.precheck("create_draft", params_q)
+        assert ctx_q["quote_original"] is True and ctx_q["reply_all"] is False
+        assert ctx_q["resolved_to"] == ["alice@example.test"] and ctx_q["resolved_cc"] == []
+        done_q = service.dispatch("create_draft", params_q)
+        assert done_q["to"] == ["alice@example.test"] and done_q["cc"] == []
+        posts = [(p, json.loads(b)) for m, p, _, b in out_srv.requests if m == "POST"]
+        assert len(posts) == 1
+        assert posts[0][0] == "/v1.0/me/messages/AAMk=1/createReply"
+        assert posts[0][1]["comment"] == "Perfetto, grazie."
+        assert "body" not in posts[0][1]["message"]
+        assert posts[0][1]["message"] == {
+            "subject": "Re: Aggiornamento",
+            "toRecipients": [{"emailAddress": {"address": "alice@example.test"}}],
+            "ccRecipients": [],
+        }
+
+        # Quoted reply-all -> /createReplyAll with comment, NO message.body, derived & merged recipients
+        out_srv.requests.clear()
+        params_ra = {
+            "account_id": "outlook", "to": ["extra@example.test"], "cc": ["cc-extra@example.test"],
+            "subject": "Re: Aggiornamento", "body_text": "Risposta a tutti",
+            "reply_to_message_id": msg_id, "quote_original": True, "reply_all": True,
+        }
+        ctx_ra = service.precheck("create_draft", params_ra)
+        assert ctx_ra["quote_original"] is True and ctx_ra["reply_all"] is True
+        assert ctx_ra["resolved_to"] == ["extra@example.test", "alice@example.test", "bob@example.test"]
+        assert ctx_ra["resolved_cc"] == ["cc-extra@example.test", "carol@example.test"]
+        done_ra = service.dispatch("create_draft", params_ra)
+        assert done_ra["to"] == ctx_ra["resolved_to"]
+        assert done_ra["cc"] == ctx_ra["resolved_cc"]
+        posts = [(p, json.loads(b)) for m, p, _, b in out_srv.requests if m == "POST"]
+        assert len(posts) == 1
+        assert posts[0][0] == "/v1.0/me/messages/AAMk=1/createReplyAll"
+        assert posts[0][1]["comment"] == "Risposta a tutti"
+        assert "body" not in posts[0][1]["message"]
+        assert posts[0][1]["message"]["toRecipients"] == [
+            {"emailAddress": {"address": a}} for a in ctx_ra["resolved_to"]
+        ]
+        assert posts[0][1]["message"]["ccRecipients"] == [
+            {"emailAddress": {"address": a}} for a in ctx_ra["resolved_cc"]
+        ]
+
+        # Unquoted reply-all -> /createReplyAll with message.body and NO comment
+        out_srv.requests.clear()
+        service.dispatch("create_draft", {**params_ra, "quote_original": False})
+        posts = [(p, json.loads(b)) for m, p, _, b in out_srv.requests if m == "POST"]
+        assert len(posts) == 1
+        assert posts[0][0] == "/v1.0/me/messages/AAMk=1/createReplyAll"
+        assert "comment" not in posts[0][1]
+        assert posts[0][1]["message"]["body"] == {"contentType": "Text", "content": "Risposta a tutti"}
+    finally:
+        out_srv.shutdown()
+        out_srv.server_close()
+
+
+def test_gmail_and_pec_quoted_reply_all_sanitization_and_bounds():
+    import base64
+    import email
+    import json
+    from mailgw.providers.base import MAX_QUOTED_DRAFT_CHARS
+
+    # Hostile HTML + bidi + control + zero-width + oversized body
+    big_raw = _group_thread_email("Ciao\u202e\u200b\x07team\u2028Seconda riga\n" + ("A" * 60_000))
+    gm_srv = fake_http(big_raw)
+    imap_srv = fake_imap(hostile_email("http://127.0.0.1:9"))
+    try:
+        gm_prov = http_provider(gmail, gmail.GmailProvider, gm_srv)
+        gm_prov.address = "io@example.test"
+        pec_prov = imap_provider(imap_srv)
+        pec_prov.address = "vittima@example.test"
+        service = MailService({"gmail": gm_prov, "pec": pec_prov})
+
+        gm_id = service.dispatch("search_messages", {"account_id": "gmail"})["messages"][0]["message_id"]
+        pec_id = service.dispatch("search_messages", {"account_id": "pec"})["messages"][0]["message_id"]
+
+        # Gmail quoted reply-all
+        gm_done = service.dispatch("create_draft", {
+            "account_id": "gmail", "to": [], "subject": "Re: Aggiornamento",
+            "body_text": "Mia risposta", "reply_to_message_id": gm_id,
+            "quote_original": True, "reply_all": True,
+        })
+        assert gm_done["to"] == ["alice@example.test", "bob@example.test"]
+        assert gm_done["cc"] == ["carol@example.test"]
+        gm_posts = [json.loads(b) for m, p, _, b in gm_srv.requests if m == "POST" and p.endswith("/drafts")]
+        assert len(gm_posts) == 1 and gm_posts[0]["message"]["threadId"] == "t1"
+        gm_mime = email.message_from_bytes(base64.urlsafe_b64decode(gm_posts[0]["message"]["raw"]))
+        assert gm_mime.get_content_type() == "text/plain"
+        assert gm_mime["In-Reply-To"] == "<orig-1@example.test>"
+        assert gm_mime["References"] == "<orig-1@example.test>"
+        assert gm_mime["To"] == "alice@example.test, bob@example.test"
+        assert gm_mime["Cc"] == "carol@example.test"
+        gm_body = gm_mime.get_payload(decode=True).decode("utf-8").replace("\r\n", "\n").rstrip("\n")
+        assert gm_body.startswith("Mia risposta\n\nOn Mon, 07 Dec 2026 10:00:00 +0100, Alice Rossi <alice@example.test> wrote:\n")
+        assert "\n> Ciaoteam\n> Seconda riga\n" in gm_body
+        assert len(gm_body) <= MAX_QUOTED_DRAFT_CHARS and gm_body.endswith("\n> [...]")
+        for forbidden in ("\u202e", "\u200b", "\x07", "\u2028"):
+            assert forbidden not in gm_body
+
+        # PEC quoted reply-all on hostile HTML email
+        pec_done = service.dispatch("create_draft", {
+            "account_id": "pec", "to": [], "subject": "Re: Hostile",
+            "body_text": "Risposta PEC", "reply_to_message_id": pec_id,
+            "quote_original": True, "reply_all": True,
+        })
+        assert pec_done["to"] == ["evil@example.test"] and pec_done["cc"] == []
+        appends = [lit for c, lit in zip(imap_srv.commands, imap_srv.literals) if c.startswith("APPEND")]
+        assert len(appends) == 1
+        pec_mime = email.message_from_bytes(appends[0])
+        assert pec_mime.get_content_type() == "text/plain"
+        pec_body = pec_mime.get_payload(decode=True).decode("utf-8").replace("\r\n", "\n")
+        assert pec_body.startswith("Risposta PEC\n\n")
+        assert "> Ciao" in pec_body and "> Fine" in pec_body
+        for forbidden in ("<html", "<script", "fetch(", "\u202e"):
+            assert forbidden not in pec_body
+    finally:
+        gm_srv.shutdown()
+        gm_srv.server_close()
+        imap_srv.shutdown()
+        imap_srv.server_close()
+
+
+def test_reply_all_enforces_recipient_limits():
+    msg = EmailMessage()
+    msg["From"] = "s0@example.test"
+    msg["To"] = ", ".join(f"u{i}@example.test" for i in range(1, 22))
+    msg["Subject"] = "Tanti"
+    msg.set_content("corpo")
+    srv = fake_http(msg.as_bytes())
+    try:
+        provider = http_provider(gmail, gmail.GmailProvider, srv)
+        provider.address = "io@example.test"
+        service = MailService({"gmail": provider})
+        msg_id = service.dispatch("search_messages", {"account_id": "gmail"})["messages"][0]["message_id"]
+        for fn in (service.precheck, service.dispatch):
+            with pytest.raises(GatewayError) as caught:
+                fn("create_draft", {
+                    "account_id": "gmail", "to": [], "subject": "Re: Tanti",
+                    "body_text": "ok", "reply_to_message_id": msg_id, "reply_all": True,
+                })
+            assert caught.value.code == "INVALID_ARGUMENT"
+        assert not any(m == "POST" for m, _, _, _ in srv.requests)
+    finally:
+        srv.shutdown()
+        srv.server_close()

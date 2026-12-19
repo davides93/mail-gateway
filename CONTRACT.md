@@ -80,10 +80,11 @@ Tutto ciò che è scelto da un mittente (oggetto, indirizzi, nomi, data dichiara
 - Output: `{"relative_path":"mail-attachments/…","size_bytes","sha256","untrusted_content":{source,notice,filename,mime_type}}`. Anche il contenuto del file è non fidato.
 
 ### 4.6 `create_draft`
-- Input: `account_id`*; `to`* (1-20); `cc` (0-20); `subject`* (≤200); `body_text`* (≤20000 caratteri); `reply_to_message_id`.
+- Input: `account_id`*; `to`* (1-20; può essere `[]` solo se `reply_all: true` e i destinatari derivati sono 1-20); `cc` (0-20); `subject`* (≤200); `body_text`* (≤20000 caratteri); `reply_to_message_id`; `quote_original` (booleano, default `false`, richiede `reply_to_message_id`); `reply_all` (booleano, default `false`, richiede `reply_to_message_id`).
 - Destinatari: solo indirizzo semplice ASCII (`utente@dominio.tld`), senza nome visualizzato, virgole o `<>`.
-- `reply_to_message_id` (Gmail e PEC): il servizio ricava `In-Reply-To`, `References` e, se disponibile, il thread. Non copia destinatari né testo.
-- Outlook: con `reply_to_message_id` il servizio esegue una singola chiamata Graph `POST /v1.0/me/messages/{id}/createReply` con `message` (`subject`, `body` `Text`, `toRecipients`, `ccRecipients`) e senza `comment`, mantenendo la bozza nel thread originale senza `PATCH` e sostituendo corpo e destinatari (senza citare il testo originale).
+- `reply_all: true` (Gmail, Outlook, PEC): il servizio ricava i partecipanti da `From`, `To` e `Cc` del messaggio originale, estrae gli indirizzi nudi ASCII validi (scartando eventuali indirizzi malformati), esclude l'indirizzo della casella (senza distinzione tra maiuscole e minuscole), fonde gli eventuali `to` e `cc` del chiamante senza doppioni e applica i limiti 1-20 su `to` e 0-20 su `cc`. I destinatari risolti e i flag compaiono nella schermata di approvazione prima della firma Touch ID.
+- `reply_to_message_id` (Gmail e PEC): il servizio ricava `In-Reply-To`, `References` e, se disponibile, il thread. Con `quote_original: false` non copia il testo originale; con `quote_original: true` aggiunge un blocco citato in testo semplice (`text/plain`) sanificato (senza controlli, override bidirezionali, caratteri a larghezza zero o HTML grezzo), con prefisso `> ` e lunghezza complessiva limitata.
+- Outlook: con `reply_to_message_id` il servizio esegue una singola chiamata Graph `POST /v1.0/me/messages/{id}/createReply` (o `/createReplyAll` se `reply_all: true`) senza `PATCH`. Con `quote_original: false` invia `message` (`subject`, `body` `Text`, `toRecipients`, `ccRecipients`) senza `comment`, sostituendo corpo e destinatari senza citare il testo originale. Con `quote_original: true` invia `comment` (`body_text`) e `message` senza `message.body` (mutua esclusione Graph): Graph preserva nella bozza il formato citato del messaggio originale.
 - Il servizio costruisce il MIME con una libreria. Gmail: `drafts.create`. Outlook: creazione messaggio in Bozze. PEC: `APPEND` con flag `\Draft` nella sola cartella Bozze (nome fissato in configurazione).
 - `draft_id` è un riferimento opaco del servizio (`d_` + casuale), non l'ID del provider: non è persistito e nessun tool lo accetta.
 - Output: `{"draft_id","account_id","to","cc","note":"Bozza non inviata. Controlla destinatari e testo prima di inviarla a mano."}`
@@ -195,12 +196,12 @@ L'app deve verificare, prima di scrivere sul socket, che l'altro capo sia `_mail
 | `app_events` | canale | `{since}` → stato, appena `version != since` o dopo 25 s. Massimo 2 insieme. Il timeout di lettura dell'app deve superare 25 s |
 | `app_deny` | canale | `{nonce}` |
 | `app_history` | canale | `{limit?≤200, before_id?}` → `{entries}`, dalla più recente |
-| `app_accounts` | canale | `{}` → `{accounts:[{name,type,address,managed,status}], providers:[{provider,configured,needs_secret}], pec:{hosts,drafts_folders}}` |
+| `app_accounts` | canale | `{}` → `{accounts:[{name,type,address,managed,status,tenant?}], providers:[{provider,configured,needs_secret}], pec:{hosts,drafts_folders}}` (`tenant` presente per le caselle `outlook`) |
 | `app_challenge` | canale | `{}` → `{challenge}` |
 | `app_approve` | decisione | — |
 | `app_set_mode` | approvatore | `{tool, mode}` → `{modes}` |
 | `app_provider_save` | approvatore | `{provider, client_id, client_secret?, replace?:"yes"}` |
-| `app_oauth_start` | approvatore | `{provider, name, address}` → `{auth_url}`; `address` obbligatorio. Microsoft: solo conti personali (`consumers`) |
+| `app_oauth_start` | approvatore | `{provider, name, address, tenant?}` → `{auth_url}`; `address` obbligatorio. Microsoft: `tenant` facoltativo (`consumers`, `organizations`, `common`, o ID/dominio Entra ID valido `[A-Za-z0-9][A-Za-z0-9.-]{0,63}`; predefinito da `providers.microsoft.tenant` o `consumers`) |
 | `app_pec_add` | approvatore | `{name, address, host, drafts_folder, password}` |
 | `app_account_remove` | approvatore | `{name}` |
 

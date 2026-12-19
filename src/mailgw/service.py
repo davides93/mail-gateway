@@ -2,12 +2,13 @@
 import base64
 import hashlib
 import secrets
+from email.utils import getaddresses
 
 from . import mime, validate
 from .errors import GatewayError
 from .handles import Handles
 from .limits import Window
-from .providers.base import FOLDERS, MAX_MESSAGE_BYTES, Criteria, Draft
+from .providers.base import FOLDERS, MAX_MESSAGE_BYTES, Criteria, Draft, build_quoted_body
 from .sanitize import MAX_BODY_CHARS, one_line, untrusted_content
 
 DEFAULT_MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024
@@ -23,7 +24,8 @@ SCHEMA = {
     "read_message": (("account_id", "message_id"), ("offset", "max_chars")),
     "list_attachments": (("account_id", "message_id"), ()),
     "fetch_attachment": (("account_id", "message_id", "attachment_id"), ()),
-    "create_draft": (("account_id", "to", "subject", "body_text"), ("cc", "reply_to_message_id")),
+    "create_draft": (("account_id", "to", "subject", "body_text"),
+                     ("cc", "reply_to_message_id", "quote_original", "reply_all")),
     # Interna, di sola lettura: NON è uno strumento MCP (il proxy la usa per tools/list).
     "get_capabilities": ((), ()),
 }
@@ -109,11 +111,17 @@ class MailService:
                            mime_type=found["mime_type"][:MAX_SHOWN],
                            size_bytes=found["size_bytes"], sha256=found["sha256"])
         else:
-            self._draft(provider, params)
+            draft = self._draft(provider, params)
+            resolved_to, resolved_cc = list(draft.to), list(draft.cc)
             if "reply_to_message_id" in params:
                 _, original = self._load(account, provider, params["reply_to_message_id"])
+                if draft.reply_all:
+                    resolved_to, resolved_cc = _resolve_reply_all(
+                        provider.address, original, draft.to, draft.cc)
                 context.update(reply_from=one_line(original.sender)[:MAX_SHOWN],
                                reply_subject=one_line(original.subject)[:MAX_SHOWN])
+            context.update(quote_original=draft.quote_original, reply_all=draft.reply_all,
+                           resolved_to=resolved_to, resolved_cc=resolved_cc)
         return context
 
     def reload(self, accounts: dict, enabled_tools, max_attachment_bytes: int) -> None:
@@ -266,15 +274,25 @@ class MailService:
 
     @staticmethod
     def _draft(provider, params) -> Draft:
+        quote_original = validate.boolean(params.get("quote_original", False), "quote_original")
+        reply_all = validate.boolean(params.get("reply_all", False), "reply_all")
+        has_reply = "reply_to_message_id" in params
+        if not has_reply and (quote_original or reply_all):
+            raise GatewayError("INVALID_ARGUMENT",
+                               "quote_original e reply_all richiedono reply_to_message_id")
+        if has_reply:
+            validate.opaque(params["reply_to_message_id"], "reply_to_message_id")
+            if not provider.supports_reply:
+                raise GatewayError("INVALID_ARGUMENT",
+                                   "reply_to_message_id non supportato per questo account")
         draft = Draft(
-            to=validate.recipients(params["to"], "to", 1),
+            to=validate.recipients(params["to"], "to", 0 if reply_all else 1),
             cc=validate.recipients(params.get("cc", []), "cc", 0),
             subject=validate.draft_subject(params["subject"]),
             body=validate.draft_body(params["body_text"]),
+            quote_original=quote_original,
+            reply_all=reply_all,
         )
-        if "reply_to_message_id" in params and not provider.supports_reply:
-            raise GatewayError("INVALID_ARGUMENT",
-                               "reply_to_message_id non supportato per questo account")
         return draft
 
     def _create_draft(self, account, provider, params):
@@ -284,8 +302,55 @@ class MailService:
             draft.reply_to_native_id = self._resolve_message(account, reply_id)
             fetched, original = self._load(account, provider, reply_id)
             draft.in_reply_to, draft.thread_id = original.message_id, fetched.thread_id
+            if draft.reply_all:
+                draft.to, draft.cc = _resolve_reply_all(
+                    provider.address, original, draft.to, draft.cc)
+            if draft.quote_original and provider.kind != "outlook":
+                draft.body = build_quoted_body(
+                    draft.body, original.sender, original.date, original.body)
         self._drafts.take()
         provider.create_draft(draft)
         return {"draft_id": "d_" + secrets.token_hex(12), "account_id": account,
                 "to": draft.to, "cc": draft.cc,
                 "note": "Bozza non inviata. Controlla destinatari e testo prima di inviarla a mano."}
+
+
+def _extract_valid_addresses(raw_values: list[str], self_lower: str) -> list[str]:
+    """Estrae indirizzi nudi ASCII validi, scartando malformati e il proprio indirizzo."""
+    extracted: list[str] = []
+    for _, addr in getaddresses(raw_values):
+        addr = addr.strip()
+        if not addr or len(addr) > 254 or not validate.ADDRESS.fullmatch(addr):
+            continue
+        if addr.lower() == self_lower:
+            continue
+        extracted.append(addr)
+    return extracted
+
+
+def _resolve_reply_all(self_address: str, original: mime.ParsedMessage,
+                       caller_to: list[str], caller_cc: list[str]) -> tuple[list[str], list[str]]:
+    """Deriva e fonde i destinatari reply-all, escludendo se stessi e deduplicando."""
+    self_lower = self_address.strip().lower()
+    derived_to = _extract_valid_addresses(
+        ([original.sender] if original.sender else []) + list(original.to), self_lower)
+    derived_cc = _extract_valid_addresses(list(original.cc), self_lower)
+
+    seen: set[str] = set()
+    resolved_to: list[str] = []
+    for addr in list(caller_to) + derived_to:
+        key = addr.lower()
+        if key not in seen:
+            seen.add(key)
+            resolved_to.append(addr)
+
+    resolved_cc: list[str] = []
+    for addr in list(caller_cc) + derived_cc:
+        key = addr.lower()
+        if key not in seen:
+            seen.add(key)
+            resolved_cc.append(addr)
+
+    validate.recipients(resolved_to, "to", 1)
+    validate.recipients(resolved_cc, "cc", 0)
+    return resolved_to, resolved_cc
