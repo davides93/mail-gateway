@@ -18,8 +18,9 @@ ROUTES = (
     ("GET", r"/v1\.0/me/messages/[A-Za-z0-9_%=-]+/\$value"),
     ("POST", r"/v1\.0/me/messages"),  # POST sulla collezione = nuova bozza
     ("POST", r"/v1\.0/me/messages/[A-Za-z0-9_%=-]+/createReply"),
+    ("POST", r"/v1\.0/me/messages/[A-Za-z0-9_%=-]+/createReplyAll"),
 )
-_SELECT = "id,subject,from,toRecipients,receivedDateTime,hasAttachments,bodyPreview"
+_SELECT = "id,subject,from,toRecipients,receivedDateTime,hasAttachments,isRead,bodyPreview"
 MAX_ASC_SCAN = 1000
 _MAX_ASC_CURSORS = 64
 
@@ -47,11 +48,19 @@ def build_search(criteria: Criteria) -> str:
         terms.append(f"received>={iso_utc(criteria.after)}")
     if criteria.before:
         terms.append(f"received<{iso_utc(criteria.before)}")
+    if criteria.unread_only:
+        terms.append("isRead:false")
+    if criteria.has_attachments:
+        terms.append("hasAttachments:true")
     return f'"{" AND ".join(terms)}"' if terms else ""
 
 
 def build_filter(criteria: Criteria) -> str:
     clauses = []
+    if criteria.unread_only:
+        clauses.append("isRead eq false")
+    if criteria.has_attachments:
+        clauses.append("hasAttachments eq true")
     if criteria.after:
         clauses.append(f"receivedDateTime ge {iso_utc(criteria.after)}")
     if criteria.before:
@@ -68,7 +77,8 @@ def _summary(item: dict) -> Summary:
         item["id"], item.get("receivedDateTime"), None, item.get("hasAttachments"),
         one_line(item.get("subject") or ""), _address(item.get("from")),
         [_address(r) for r in (item.get("toRecipients") or [])[:50]],
-        one_line(item.get("bodyPreview") or "", 300))
+        one_line(item.get("bodyPreview") or "", 300),
+        is_unread=None if item.get("isRead") is None else not bool(item["isRead"]))
 
 
 def _next_token(found: dict) -> str | None:
@@ -186,12 +196,18 @@ class OutlookProvider:
 
         message = {
             "subject": draft.subject,
-            "body": {"contentType": "Text", "content": draft.body},
             "toRecipients": recipients(draft.to),
             "ccRecipients": recipients(draft.cc),
         }
         if draft.reply_to_native_id:
-            path = f"/v1.0/me/messages/{quote(draft.reply_to_native_id, safe='=')}/createReply"
-            self._http.request("POST", path, payload={"message": message})
+            action = "createReplyAll" if draft.reply_all else "createReply"
+            path = f"/v1.0/me/messages/{quote(draft.reply_to_native_id, safe='=')}/{action}"
+            if draft.quote_original:
+                payload = {"comment": draft.body, "message": message}
+            else:
+                message["body"] = {"contentType": "Text", "content": draft.body}
+                payload = {"message": message}
+            self._http.request("POST", path, payload=payload)
             return
+        message["body"] = {"contentType": "Text", "content": draft.body}
         self._http.request("POST", "/v1.0/me/messages", payload=message)

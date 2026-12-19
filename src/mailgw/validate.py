@@ -49,6 +49,12 @@ def integer(value, name: str, low: int, high: int) -> int:
     return value
 
 
+def boolean(value, name: str) -> bool:
+    if type(value) is not bool:
+        raise _bad(f"{name} deve essere un booleano")
+    return value
+
+
 _DATE_ONLY = re.compile(r"\d{4}-\d{2}-\d{2}")
 _ISO_TS = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}:\d{2})")
 
