@@ -543,7 +543,7 @@ def test_modes_json_backward_compatibility_and_precheck_ask_mode(tmp_path):
 
     service = MailService({"g": SimpleProvider()})
     history = History(str(tmp_path / "history.sqlite3"))
-    gate = Gate(service, lambda: (b"", b""), history, state_dir=str(state_dir))
+    gate = Gate(service, lambda: (b"", b""), history, ceiling=lambda: service.enabled, state_dir=str(state_dir))
     assert DEFAULT_MODES["read_messages"] == "free"
     assert gate.modes()["read_messages"] == "free"
 
