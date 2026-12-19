@@ -82,6 +82,9 @@ TOOLS = [
 ]
 
 
+READ_ONLY_TOOLS = frozenset({"list_accounts", "search_messages", "read_message", "list_attachments"})
+
+
 class McpProxy:
     def __init__(
         self,
@@ -89,6 +92,7 @@ class McpProxy:
         store: AttachmentStore,
         max_workers: int = DEFAULT_MAX_WORKERS,
         max_inflight: int | None = None,
+        *, read_only: bool = False,
     ):
         if max_workers < 1:
             raise ValueError("max_workers deve essere >= 1")
@@ -96,6 +100,7 @@ class McpProxy:
             max_inflight = max_workers * 2
         if max_inflight < 1:
             raise ValueError("max_inflight deve essere >= 1")
+        self._read_only = read_only
         self._client = client
         self._store = store
         self._max_workers = max_workers
@@ -103,6 +108,8 @@ class McpProxy:
         self._write_lock = threading.Lock()
 
     def call_tool(self, name: str, arguments) -> dict:
+        if self._read_only and name not in READ_ONLY_TOOLS:
+            raise GatewayError("INVALID_ARGUMENT", "Strumento non disponibile in sola lettura")
         check_keys(TOOL_SCHEMA[name], arguments)
         if name != "save_attachment":
             return self._client.call(name, arguments)
@@ -139,6 +146,8 @@ class McpProxy:
                 enabled = set(self._client.call("get_capabilities", {})["enabled_tools"])
             except (GatewayError, KeyError, TypeError):
                 return _error(request_id, -32000, "servizio di posta non disponibile")
+            if self._read_only:
+                enabled.intersection_update(READ_ONLY_TOOLS)
             return _result(request_id, {"tools": [t for t in TOOLS if t["name"] in enabled]})
         if method == "tools/call":
             name = params.get("name")
