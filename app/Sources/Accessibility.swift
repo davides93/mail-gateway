@@ -168,11 +168,14 @@ struct ToolModeRow: View {
 struct AccountRow: View {
     let account: [String: String]
     let busy: Bool
-    let onReconnect: (String, String, String) -> Void
+    let onReconnect: (String, String, String, String?) -> Void
     let onDisconnect: (String?) -> Void
 
     private var summaryText: String {
-        ["name", "type", "address", "status"]
+        let fields = ["name", "type", "address"]
+            + (account["type"] == "outlook" && !(account["tenant"] ?? "").isEmpty ? ["tenant"] : [])
+            + ["status"]
+        return fields
             .map { visible(account[$0] ?? "—") }
             .joined(separator: " · ")
     }
@@ -195,7 +198,7 @@ struct AccountRow: View {
                    let name = account["name"], !name.isEmpty,
                    let address = account["address"], !address.isEmpty {
                     Button("Ricollega (Touch ID)") {
-                        onReconnect(provider, name, address)
+                        onReconnect(provider, name, address, account["tenant"])
                     }
                     .accessibilityLabel(Text(verbatim: "Ricollega \(visible(name)) con Touch ID"))
                     .disabled(busy)

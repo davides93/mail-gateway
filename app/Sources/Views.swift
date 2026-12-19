@@ -1,4 +1,54 @@
+import AppKit
 import SwiftUI
+
+/// Colori semantici di stato adattivi (Light/Dark e Aumenta contrasto) conformi a WCAG 2.2 AA/AAA.
+enum StatusColor {
+    static let warning = Color(nsColor: dynamic(
+        light: 0x9A4700,
+        lightHighContrast: 0x7A3500,
+        dark: 0xFFB340,
+        darkHighContrast: 0xFFC466
+    ))
+
+    static let error = Color(nsColor: dynamic(
+        light: 0xB71C1C,
+        lightHighContrast: 0x8E0000,
+        dark: 0xFF6961,
+        darkHighContrast: 0xFF9990
+    ))
+
+    private static func dynamic(
+        light: UInt32,
+        lightHighContrast: UInt32,
+        dark: UInt32,
+        darkHighContrast: UInt32
+    ) -> NSColor {
+        NSColor(name: nil) { appearance in
+            switch appearance.bestMatch(from: [
+                .accessibilityHighContrastDarkAqua,
+                .accessibilityHighContrastAqua,
+                .darkAqua,
+                .vibrantDark,
+                .aqua,
+                .vibrantLight,
+            ]) ?? .aqua {
+            case .accessibilityHighContrastDarkAqua: return srgb(darkHighContrast)
+            case .accessibilityHighContrastAqua: return srgb(lightHighContrast)
+            case .darkAqua, .vibrantDark: return srgb(dark)
+            default: return srgb(light)
+            }
+        }
+    }
+
+    private static func srgb(_ hex: UInt32) -> NSColor {
+        NSColor(
+            srgbRed: CGFloat((hex >> 16) & 0xFF) / 255.0,
+            green: CGFloat((hex >> 8) & 0xFF) / 255.0,
+            blue: CGFloat(hex & 0xFF) / 255.0,
+            alpha: 1.0
+        )
+    }
+}
 
 /// Tutto ciò che arriva da fuori passa da `visible` e da qui: nessuna interpretazione di markdown.
 private func verbatim(_ text: String) -> Text { Text(verbatim: text) }
@@ -16,13 +66,13 @@ struct ContentView: View {
         VStack(alignment: .leading, spacing: 8) {
             verbatim(model.status).font(.headline)
             verbatim("Versione \(appVersion)").font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
-            if !model.message.isEmpty { verbatim(model.message).foregroundStyle(.orange).textSelection(.enabled) }
-            TabView {
-                RequestsTab(model: model).tabItem { verbatim("Richieste") }
-                ToolsTab(model: model).tabItem { verbatim("Strumenti") }
-                AccountsTab(model: model).tabItem { verbatim("Caselle") }
-                HistoryTab(model: model).tabItem { verbatim("Cronologia") }
-                KeyTab(model: model).tabItem { verbatim("Chiave") }
+            if !model.message.isEmpty { verbatim(model.message).foregroundStyle(StatusColor.warning).textSelection(.enabled) }
+            TabView(selection: $model.activeTab) {
+                RequestsTab(model: model).tabItem { verbatim("Richieste") }.tag(AppTab.requests)
+                ToolsTab(model: model).tabItem { verbatim("Strumenti") }.tag(AppTab.tools)
+                AccountsTab(model: model).tabItem { verbatim("Caselle") }.tag(AppTab.accounts)
+                HistoryTab(model: model).tabItem { verbatim("Cronologia") }.tag(AppTab.history)
+                KeyTab(model: model).tabItem { verbatim("Chiave") }.tag(AppTab.key)
             }
         }
         .padding(16)
@@ -38,10 +88,40 @@ private struct RequestsTab: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
+            if model.connectionProblem == .unregisteredKey {
+                GroupBox("Registrazione della chiave richiesta") {
+                    VStack(alignment: .leading, spacing: 8) {
+                        verbatim("Questa app ha generato le sue chiavi locali, ma non è ancora autorizzata dal servizio _mailgw.")
+                            .fixedSize(horizontal: false, vertical: true)
+                        verbatim("1. Copia il comando di registrazione qui sotto.\n2. Incollalo in Terminale e conferma con la password di amministratore.\n3. Attendi pochi secondi: questa schermata si aggiorna da sola appena la registrazione termina.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        HStack {
+                            Button("Copia comando di registrazione") { model.copyRegisterCommand() }
+                                .disabled(model.registerCommand.isEmpty)
+                            Button("Apri scheda Chiave") { model.activeTab = .key }
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(6)
+                }
+            } else if model.connectionProblem == .serviceUnavailable {
+                GroupBox("Servizio non raggiungibile") {
+                    VStack(alignment: .leading, spacing: 6) {
+                        verbatim("Il servizio _mailgw non risponde sul socket locale. Verifica che sia installato e avviato; l'app riprova automaticamente ogni 3 secondi.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(6)
+                }
+            }
             let pending = model.state?.pending ?? []
             let approved = model.state?.approved ?? []
             let expired = model.state?.expired ?? []
-            if pending.isEmpty && approved.isEmpty && expired.isEmpty {
+            if model.connectionProblem == nil && pending.isEmpty && approved.isEmpty && expired.isEmpty {
                 verbatim("Nessuna richiesta in attesa. Quando un bot chiede un'operazione in modalità «Chiedi», "
                     + "la richiesta comparirà qui per l'approvazione con Touch ID. Usa «Caselle» per collegare "
                     + "gli account e «Strumenti» per scegliere le operazioni consentite.")
@@ -58,7 +138,7 @@ private struct RequestsTab: View {
             }
             if let item = pending.first(where: { $0.nonce == model.selected }) {
                 if let shown = item.screen { RequestView(shown: shown).id(item.nonce) } else {
-                    verbatim(item.problem ?? "Richiesta non leggibile").foregroundStyle(.red)
+                    verbatim(item.problem ?? "Richiesta non leggibile").foregroundStyle(StatusColor.error)
                 }
                 verbatim("Scade alle \(clock(item.expires)).").font(.caption)
                 HStack {
@@ -69,7 +149,7 @@ private struct RequestsTab: View {
                 }
                 .task(id: item.nonce) {
                     armed = nil
-                    try? await Task.sleep(nanoseconds: 1_000_000_000)
+                    try? await Task.sleep(for: .seconds(1))
                     if !Task.isCancelled { armed = item.nonce }
                 }
             }
@@ -89,7 +169,7 @@ private struct RequestsTab: View {
             ForEach(expired.suffix(5).reversed()) { item in
                 verbatim((item.approved ? "Scaduta SENZA essere eseguita (era approvata): " : "Scaduta senza risposta: ")
                     + "\(toolName(item.op)) · \(item.requester) · \(clock(item.expires))")
-                    .font(.caption).foregroundStyle(item.approved ? .orange : .secondary)
+                    .font(.caption).foregroundStyle(item.approved ? StatusColor.warning : .secondary)
             }
         }
     }
@@ -113,8 +193,8 @@ private struct RequestView: View {
                 }
             }.frame(maxWidth: .infinity, alignment: .leading)
             if shown.fields.reduce(0, { $0 + max(1, $1.values.count) }) > 12 {
-                verbatim("⚠️ Elenco lungo: scorri per vedere tutti i campi e i destinatari.").foregroundStyle(.orange)
-                ScrollView { list }.frame(height: 260).border(.orange)
+                verbatim("⚠️ Elenco lungo: scorri per vedere tutti i campi e i destinatari.").foregroundStyle(StatusColor.warning)
+                ScrollView { list }.frame(height: 260).border(StatusColor.warning)
             } else {
                 list
             }
@@ -160,6 +240,8 @@ private struct AccountsTab: View {
     @State private var replace = false
     @State private var name = ""
     @State private var address = ""
+    @State private var msTenantMode = "consumers"
+    @State private var msCustomTenant = ""
     @State private var pecName = ""
     @State private var pecAddress = ""
     @State private var host = ""
@@ -173,8 +255,8 @@ private struct AccountsTab: View {
                     AccountRow(
                         account: account,
                         busy: model.busy,
-                        onReconnect: { provider, name, address in
-                            model.connect(provider, name: name, address: address)
+                        onReconnect: { provider, name, address, tenant in
+                            model.connect(provider, name: name, address: address, tenant: tenant)
                         },
                         onDisconnect: { removing = $0 })
                 }
@@ -183,7 +265,7 @@ private struct AccountsTab: View {
                 if !accountResultText.isEmpty {
                     verbatim(accountResultText).font(.caption)
                 }
-                GroupBox("Gmail / Outlook (solo conti Microsoft personali)") { oauth }
+                GroupBox("Gmail / Outlook (Microsoft 365)") { oauth }
                 GroupBox("PEC") { pec }
                 Button("Aggiorna elenco") { model.loadAccounts() }
             }.padding(8)
@@ -199,8 +281,15 @@ private struct AccountsTab: View {
         }
     }
 
+    private var resolvedMicrosoftTenant: String {
+        msTenantMode == "custom"
+            ? msCustomTenant.trimmingCharacters(in: .whitespacesAndNewlines)
+            : msTenantMode
+    }
+
     private var oauth: some View {
         let current = model.providers.first { $0.name == provider }
+        let missingTenant = provider == "microsoft" && resolvedMicrosoftTenant.isEmpty
         return VStack(alignment: .leading, spacing: 6) {
             Picker("Fornitore", selection: $provider) {
                 verbatim("Google").tag("google")
@@ -212,9 +301,10 @@ private struct AccountsTab: View {
                     .font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
                     .fixedSize(horizontal: false, vertical: true)
             } else {
-                verbatim("Requisiti app Microsoft: solo conti personali, client pubblico, redirect "
-                    + "http://localhost/oauth/callback, permessi Mail.ReadWrite e offline_access "
-                    + "(senza Mail.Send).")
+                verbatim("Requisiti app Microsoft: conti personali (consumers) o aziendali/scolastici "
+                    + "Microsoft 365 / Entra ID (organizations, common o tenant personalizzato), "
+                    + "client pubblico, redirect http://localhost/oauth/callback, permessi "
+                    + "Mail.ReadWrite e offline_access (senza Mail.Send).")
                     .font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -229,9 +319,21 @@ private struct AccountsTab: View {
             Divider()
             TextField("Nome breve (es. gmail1)", text: $name)
             TextField("Indirizzo", text: $address)
+            if provider == "microsoft" {
+                Picker("Tipo di account Microsoft", selection: $msTenantMode) {
+                    verbatim("Personale (consumers)").tag("consumers")
+                    verbatim("Aziendale o scolastico (organizations)").tag("organizations")
+                    verbatim("Qualsiasi account Microsoft (common)").tag("common")
+                    verbatim("Tenant personalizzato (Entra ID)").tag("custom")
+                }
+                if msTenantMode == "custom" {
+                    TextField("Tenant ID o dominio (es. contoso.onmicrosoft.com)", text: $msCustomTenant)
+                }
+            }
             Button("Collega (Touch ID, poi login nel browser)") {
-                model.connect(provider, name: name, address: address)
-            }.disabled(model.busy || name.isEmpty || address.isEmpty)
+                model.connect(provider, name: name, address: address,
+                              tenant: provider == "microsoft" ? resolvedMicrosoftTenant : nil)
+            }.disabled(model.busy || name.isEmpty || address.isEmpty || missingTenant)
         }.padding(6)
     }
 
@@ -293,20 +395,35 @@ private struct KeyTab: View {
     @State private var confirmDelete = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Circle()
+                    .fill(connectionColor)
+                    .frame(width: 9, height: 9)
+                verbatim(connectionLabel).font(.subheadline.weight(.medium))
+            }
+            GroupBox("Come registrare la chiave (una sola volta)") {
+                VStack(alignment: .leading, spacing: 4) {
+                    verbatim("1. Copia il comando di registrazione con il pulsante qui sotto.")
+                    verbatim("2. Incollalo in Terminale ed eseguilo con la password di amministratore.")
+                    verbatim("3. Torna qui: l'app verifica la connessione ogni 3 secondi e si attiva automaticamente.")
+                }
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(6)
+            }
             verbatim("Impronta: \(model.fingerprintText)")
                 .font(.system(.body, design: .monospaced)).textSelection(.enabled)
             HStack {
-                Button("Copia comando di registrazione") {
-                    NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString(model.registerCommand, forType: .string)
-                }.disabled(model.registerCommand.isEmpty)
+                Button("Copia comando di registrazione") { model.copyRegisterCommand() }
+                    .disabled(model.registerCommand.isEmpty)
                 Button("Prova la chiave") { model.testKey() }.disabled(model.busy)
                 Button("Elimina le chiavi") { confirmDelete = true }
             }
             // Profilo gratuito: ogni 7 giorni. Lo script è di root e si apre in Terminale.
             Button("Rinnova la firma (chiude l'app)") {
-                let renew = URL(fileURLWithPath: "/Library/Application Support/mailgw-app/Rinnova.command")
+                let renew = URL(filePath: "/Library/Application Support/mailgw-app/Rinnova.command", directoryHint: .notDirectory)
                 if NSWorkspace.shared.open(renew) { NSApplication.shared.terminate(nil) }
             }
             Spacer()
@@ -315,5 +432,21 @@ private struct KeyTab: View {
         .confirmationDialog("Eliminare le chiavi?", isPresented: $confirmDelete) {
             Button("Elimina", role: .destructive) { model.deleteKeys() }
         }
+    }
+
+    private var connectionColor: Color {
+        if model.state != nil { return .green }
+        if model.connectionProblem == .unregisteredKey { return .orange }
+        if model.connectionProblem == .serviceUnavailable { return .red }
+        return .secondary
+    }
+
+    private var connectionLabel: String {
+        if model.state != nil { return "Connesso al servizio _mailgw" }
+        if model.connectionProblem == .unregisteredKey {
+            return "In attesa di registrazione nel servizio _mailgw (controllo ogni 3 s)"
+        }
+        if model.connectionProblem == .serviceUnavailable { return "Servizio _mailgw non raggiungibile" }
+        return model.status
     }
 }

@@ -20,9 +20,20 @@ func toolName(_ id: String) -> String {
 
 private func quoted(_ text: String) -> String { "'" + text.replacingOccurrences(of: "'", with: "'\\''") + "'" }
 
+enum AppTab: Hashable {
+    case requests, tools, accounts, history, key
+}
+
+enum ConnectionProblem: Equatable {
+    case unregisteredKey
+    case serviceUnavailable
+}
+
 @MainActor
 final class Model: ObservableObject {
     @Published var status = "Avvio…"
+    @Published var activeTab: AppTab = .requests
+    @Published var connectionProblem: ConnectionProblem?
     @Published var state: ServiceState?
     @Published var selected: String?
     @Published var message = ""            // esito dell'ultima azione
@@ -81,13 +92,24 @@ final class Model: ObservableObject {
             case .failure(let error):
                 version = nil
                 state = nil
-                status = "Servizio: \(error.localizedDescription)"
-                try? await Task.sleep(nanoseconds: 3_000_000_000)
+                switch (error as? ServiceError)?.errorCode {
+                case "APPROVAL_UNAVAILABLE":
+                    connectionProblem = .unregisteredKey
+                    status = "Chiave dell'app non ancora registrata nel servizio."
+                case "SERVICE_UNAVAILABLE":
+                    connectionProblem = .serviceUnavailable
+                    status = "Servizio _mailgw non raggiungibile."
+                default:
+                    connectionProblem = nil
+                    status = "Servizio: \(error.localizedDescription)"
+                }
+                try? await Task.sleep(for: .seconds(3))
             }
         }
     }
 
     private func apply(_ fresh: ServiceState) {
+        connectionProblem = nil
         let arrived = fresh.pending.contains { item in !(state?.pending.contains { $0.nonce == item.nonce } ?? false) }
         state = fresh
         // La richiesta mostrata resta ferma finché è in attesa: nessuno scambio sotto il dito.
@@ -165,9 +187,15 @@ final class Model: ObservableObject {
         accountAction("app_provider_save", args, reason: "salvare la configurazione dell'app \(provider)")
     }
 
-    func connect(_ provider: String, name: String, address: String) {
-        accountAction("app_oauth_start", ["provider": provider, "name": name, "address": address],
-                      reason: "collegare la casella «\(shortened(name, 20))» (\(shortened(address, 60)))")
+    func connect(_ provider: String, name: String, address: String, tenant: String? = nil) {
+        var args = ["provider": provider, "name": name, "address": address]
+        let cleanTenant = tenant?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        var reason = "collegare la casella «\(shortened(name, 20))» (\(shortened(address, 60)))"
+        if provider == "microsoft", !cleanTenant.isEmpty {
+            args["tenant"] = cleanTenant
+            reason += " [tenant: \(shortened(cleanTenant, 64))]"
+        }
+        accountAction("app_oauth_start", args, reason: reason)
     }
 
     func addPEC(name: String, address: String, host: String, folder: String, password: String) {
@@ -199,6 +227,13 @@ final class Model: ObservableObject {
                 message = "Cronologia non leggibile: \(error.localizedDescription)"
             }
         }
+    }
+
+    func copyRegisterCommand() {
+        guard !registerCommand.isEmpty else { return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(registerCommand, forType: .string)
+        message = "Comando copiato negli appunti. Incollalo in Terminale per registrare la chiave."
     }
 
     func testKey() {
