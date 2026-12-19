@@ -8,18 +8,26 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
-from urllib.request import HTTPCookieProcessor, Request, build_opener
-from urllib.parse import urlencode
 
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 DEPLOY = ROOT / "deploy"
+APP = ROOT / "app"
 
 
 def test_scripts_pass_bash_syntax_check():
-    for script in DEPLOY.glob("*.sh"):
+    scripts = sorted(DEPLOY.glob("*.sh"))
+    assert scripts
+    for script in scripts:
         subprocess.run(["/bin/bash", "-n", str(script)], check=True)
+
+
+def test_app_scripts_pass_posix_sh_syntax_check():
+    scripts = sorted(APP.glob("*.sh"))
+    assert scripts
+    for script in scripts:
+        subprocess.run(["/bin/sh", "-n", str(script)], check=True)
 
 
 def _prepare_installer(box: Path, script: str, *, manifest_uid: int = 0):
@@ -50,7 +58,6 @@ def _prepare_installer(box: Path, script: str, *, manifest_uid: int = 0):
             ('BASE="/Library/Application Support/mailgw"', f'BASE="{base}"'),
             ("RUN=/var/db/mailgw-run", f"RUN={box}/run"),
             ("PLIST=/Library/LaunchDaemons/it.mailgw.plist", f"PLIST={box}/it.mailgw.plist"),
-            ('APP="$BASE/Configura Mail Gateway.app"', f'APP="{box}/Configura.app"'),
             ("/var/root/mailgw-stage", f"{box}/stage"),
             ("LOG=/var/log/mailgw.log", f"LOG={box}/log"),
         )
@@ -100,7 +107,8 @@ def test_manifest_digest_parity_and_no_duplicate_pipeline():
                                   capture_output=True, check=True).stdout
     assert default_out == explicit_out
     listed = {line.split("  ", 1)[1] for line in default_out.decode().splitlines()}
-    assert {"deploy/setup-ui.sh", "deploy/setup-app.applescript"} <= listed
+    assert "deploy/register-key.sh" in listed
+    assert not ({"deploy/setup-ui.sh", "deploy/setup-app.applescript"} & listed)
     for script in ("install.sh", "upgrade.sh"):
         text = (DEPLOY / script).read_text()
         assert "printf '%s\\n' deploy/" not in text
@@ -182,53 +190,6 @@ def test_installers_reject_whitespace_filenames_via_sibling_manifest(box, script
     assert "il codice non coincide con quello revisionato" not in res.stderr
 
 
-@pytest.mark.skipif(os.geteuid() == 0, reason="il percorso di prova rifiuta root")
-def test_launcher_passes_token_only_on_stdin(tmp_path):
-    """La pagina parte davvero (config non di root: sostituito solo quel controllo), l'indirizzo
-    arriva all'apri-browser su stdin e non compare in argomenti o file."""
-    base = tmp_path / "base"
-    for d in ("etc", "state", "secrets", "app/mailgw"):
-        (base / d).mkdir(parents=True, mode=0o700)
-    for d in (base / "state", base / "secrets"):
-        os.chmod(d, 0o700)
-    # pacchetto-ombra: il codice vero, senza il controllo "config di root"
-    (base / "app/mailgw/__init__.py").write_text(
-        f"__path__ = [{str(ROOT / 'src/mailgw')!r}]\n"
-        "from mailgw import config\n"
-        "config.require_root_owned = lambda path: None\n"
-        # HTTPServer risolve il nome di 127.0.0.1: sui runner macOS supera i 15 s del launcher
-        "import socket\nsocket.getfqdn = lambda name='': 'localhost'\n")
-    (base / "etc/config.json").write_text(json.dumps({
-        "socket_path": "/x/s", "allowed_uids": [501], "secrets_dir": str(base / "secrets"),
-        "accounts_file": str(base / "state/accounts.json"), "accounts": {}}))
-    opener = tmp_path / "open.sh"
-    opener.write_text(f"#!/bin/sh\necho \"$#\" > {tmp_path}/argc\ncat > {tmp_path}/stdin\n")
-    opener.chmod(0o755)
-    env = {"MAILGW_TEST_ROOT": str(base), "MAILGW_TEST_PY": sys.executable,
-           "MAILGW_TEST_OPEN": str(opener)}
-    run = subprocess.run(["/bin/bash", str(DEPLOY / "setup-ui.sh")], env=env,
-                         capture_output=True, text=True, timeout=30)
-    log = base / "setup.log"
-    assert run.returncode == 0, run.stderr + (log.read_text() if log.exists() else "")
-    line = (tmp_path / "stdin").read_text()
-    url = re.fullmatch(r'open location "(http://127\.0\.0\.1:\d+/\?token=([A-Za-z0-9_-]+))"\n', line)
-    assert url and (tmp_path / "argc").read_text() == "0\n"
-    token = url.group(2)
-    assert token not in run.stdout + run.stderr
-    assert not any(token in p.read_text(errors="ignore") for p in base.rglob("*") if p.is_file())
-    # il server è ancora vivo dopo l'uscita del launcher: si apre la pagina e la si chiude
-    web = build_opener(HTTPCookieProcessor())
-    page = web.open(url.group(1), timeout=5)
-    body = page.read().decode()
-    assert page.headers["Referrer-Policy"] == "same-origin"
-    assert "https://login.live.com http://localhost:" in page.headers["Content-Security-Policy"]
-    csrf = re.search(r"name='csrf' value='([^']+)'", body).group(1)
-    origin = url.group(1).split("/?")[0]
-    reply = web.open(Request(origin + "/quit", data=urlencode({"csrf": csrf}).encode(),
-                             headers={"Origin": origin}), timeout=5)
-    assert "Chiuso" in reply.read().decode()
-
-
 def _fake_v2(box: Path, healthy: bool):
     """Installazione v2 finta e upgrade.sh con percorsi spostati e comandi privilegiati simulati."""
     base, stubs = box / "base", box / "bin"
@@ -295,6 +256,13 @@ def box():
 @pytest.mark.skipif(os.geteuid() == 0, reason="simulazione senza privilegi")
 def test_upgrade_dry_run_reuses_google_app_and_is_repeatable(box):
     base, cfg, run = _fake_v2(box, healthy=True)
+    # Simula un'installazione precedente con settings.json e Configura Mail Gateway.app
+    (base / "state").mkdir(mode=0o700)
+    os.chmod(base / "state", 0o700)
+    settings = base / "state/settings.json"
+    settings.write_text(json.dumps({"enabled_tools": ["list_accounts", "create_draft"]}))
+    os.chmod(settings, 0o600)
+    (box / "Configura.app").mkdir()
     for _ in range(2):
         result = run()
         assert result.returncode == 0, result.stderr
@@ -305,8 +273,12 @@ def test_upgrade_dry_run_reuses_google_app_and_is_repeatable(box):
     new = json.loads((base / "etc/config.json").read_text())
     assert new["accounts_file"] == f"{base}/state/accounts.json" and "google" in new["providers"]
     assert json.loads((base / "state/accounts.json").read_text()) == {"accounts": {}}
-    assert os.access(base / "app/setup-ui.sh", os.X_OK) and not (base / "app.prev").exists()
-    assert (box / "Configura.app").is_dir() and "FINTO" not in result.stdout + result.stderr
+    assert not settings.exists()
+    modes = json.loads((base / "state/modes.json").read_text())["modes"]
+    assert modes["list_accounts"] == "free" and modes["create_draft"] == "ask"
+    assert modes["read_message"] == "off" and modes["save_attachment"] == "off"
+    assert not (base / "app/setup-ui.sh").exists() and not (base / "app.prev").exists()
+    assert not (box / "Configura.app").exists() and "FINTO" not in result.stdout + result.stderr
 
 
 @pytest.mark.macos
@@ -340,13 +312,9 @@ def test_register_key_wrapper_finds_the_installed_module(tmp_path):
 
 
 @pytest.mark.parametrize("script", ["install.sh", "upgrade.sh"])
-def test_installers_place_setup_app_inside_root_owned_base(script):
+def test_installers_do_not_build_legacy_setup_app(script):
     text = (DEPLOY / script).read_text()
-    assert 'APP="$BASE/Configura Mail Gateway.app"' in text
-    assert not re.search(r'^\s*APP="/Applications/', text, re.MULTILINE)
-    assert not re.search(r'(?:osacompile|cp|mv|install)\b[^\n]*/Applications/[^\n]*\.app', text)
-    assert 'osacompile -o "$STAGE/setup.app"' in text
-    assert 'chown -R root:wheel "$STAGE/setup.app"' in text
-    assert 'chmod -R go-w "$STAGE/setup.app"' in text
-    assert 'mv "$STAGE/setup.app" "$APP"' in text
+    assert "osacompile" not in text
+    assert "setup-ui.sh" not in text
+    assert "setup-app.applescript" not in text
 

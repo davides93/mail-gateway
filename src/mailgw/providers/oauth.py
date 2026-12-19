@@ -10,11 +10,11 @@ import logging
 import re
 import threading
 import time
-from typing import Callable
+from collections.abc import Callable
 from urllib.parse import urlencode
 
 from ..errors import ConfigError, GatewayError
-from .http import check_endpoint, open_connection
+from .http import check_endpoint, post_form
 
 GOOGLE_HOSTS = frozenset({("oauth2.googleapis.com", 443)})
 GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token"
@@ -138,14 +138,8 @@ class OAuthToken:
         self._expires = started + lifetime - margin
 
     def _post(self, body: bytes) -> tuple[int, bytes]:
-        conn = open_connection(*self._endpoint, timeout=self._timeout)
         try:
-            conn.request("POST", self._path, body=body, headers={
-                "Content-Type": "application/x-www-form-urlencoded",
-                "Accept": "application/json"})
-            response = conn.getresponse()  # i redirect non vengono seguiti
-            return response.status, response.read(MAX_TOKEN_RESPONSE)
+            return post_form(*self._endpoint, self._path, body, MAX_TOKEN_RESPONSE,
+                             timeout=self._timeout)
         except (OSError, http.client.HTTPException):
             raise GatewayError("PROVIDER_UNAVAILABLE") from None
-        finally:
-            conn.close()

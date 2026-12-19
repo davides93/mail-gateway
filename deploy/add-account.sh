@@ -82,7 +82,7 @@ SOCK=$("$PY" -I -B -c 'import json,sys;print(json.load(open(sys.argv[1]))["socke
 up() {
   for _ in $(seq 1 20); do
     sleep 0.5
-    if [ -S "$SOCK" ] && launchctl print system/it.mailgw 2>/dev/null | grep -q "state = running"; then
+    if [ -S "$SOCK" ] && grep -q "state = running" < <(launchctl print system/it.mailgw 2>/dev/null); then
       return 0
     fi
   done
@@ -93,8 +93,11 @@ if launchctl kickstart -k system/it.mailgw && up; then
 fi
 echo "ERRORE: il servizio non è ripartito: ripristino la configurazione precedente." >&2
 BACK=$(mktemp "$BASE/etc/.config.XXXXXX")
-cp -p "$CFG.prev" "$BACK" && chmod 0644 "$BACK" && chown root:wheel "$BACK" && mv -f "$BACK" "$CFG" \
-  || { rm -f "$BACK"; echo "RIPRISTINO FALLITO: controlla a mano $CFG e $CFG.prev" >&2; exit 1; }
+if ! { cp -p "$CFG.prev" "$BACK" && chmod 0644 "$BACK" && chown root:wheel "$BACK" && mv -f "$BACK" "$CFG"; }; then
+  rm -f "$BACK"
+  echo "RIPRISTINO FALLITO: controlla a mano $CFG e $CFG.prev" >&2
+  exit 1
+fi
 if launchctl kickstart -k system/it.mailgw && up; then
   echo "Configurazione precedente ripristinata e servizio attivo." >&2
 else

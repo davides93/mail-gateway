@@ -1,6 +1,6 @@
 # mail-gateway
 
-    bot -> mailgw_proxy (MCP stdio) -> socket Unix -> mailgw -> IMAP PEC / Gmail / Outlook
+    bot -> mailgw_proxy (MCP stdio / Streamable HTTP) -> socket Unix -> mailgw -> IMAP PEC / Gmail / Outlook
 
 Interfaccia: `CONTRACT.md`. Sei tool: `list_accounts`, `search_messages`, `read_message`,
 `list_attachments`, `save_attachment`, `create_draft`. Nessun invio, cancellazione,
@@ -15,7 +15,7 @@ Sequenza unica dal deploy del demone `_mailgw` fino alla verifica MCP:
 3. **Esci e rientra nella sessione macOS**: obbligatorio affinché il tuo utente acquisisca l'appartenenza al gruppo `mailgwclients` per parlare al socket `/var/db/mailgw-run/mailgw.sock`.
 4. **Installazione e firma di `MailGateway.app`**: prepara e installa l'app SwiftUI di approvazione seguendo [`app/README.md` — Un solo utente macOS](app/README.md#un-solo-utente-macos).
 5. **Registrazione delle chiavi dell'app**: apri `MailGateway.app`, copia il comando `register-key.sh` dalla schermata iniziale (o dalla scheda `Chiave`) ed eseguilo in Terminale con `sudo`; l'app si connette automaticamente entro pochi secondi.
-6. **App OAuth e prima casella**: apri `/Applications/Configura Mail Gateway` ([`deploy/README.md` — Collegare le caselle](deploy/README.md#collegare-le-caselle-senza-terminale)) oppure usa la scheda `Caselle` di `MailGateway.app` per configurare il provider (una sola volta) e collegare Gmail, Outlook o PEC.
+6. **App OAuth e prima casella**: usa la scheda `Caselle` di `MailGateway.app` ([`deploy/README.md`](deploy/README.md)) per configurare il provider (una sola volta) e collegare Gmail, Outlook o PEC.
 7. **Registrazione in OpenMausBot**: configura il server MCP `mailgw_proxy` con i parametri nella sezione [Registrazione in OpenMausBot](#registrazione-in-openmausbot-server-mcp) qui sotto.
 8. **Verifica end-to-end (senza `sudo`)**: controlla che proxy, socket e caselle rispondano con `.venv/bin/python tools/live_check.py`.
 
@@ -34,13 +34,22 @@ Suite di sicurezza (T4-T7 e parte di T1):
 
 ## Avvio del proxy (dopo il Passo 2)
 
+Modalità predefinita (`stdio`):
+
     PYTHONPATH=src python3.12 -m mailgw_proxy --attachments-root /percorso/assoluto/del/task
 
-Il proxy accetta il servizio solo se gira come `_mailgw`.
+Modalità Streamable HTTP locale (endpoint `/mcp`, solo loopback `127.0.0.1`, `localhost` o `::1`):
+
+    export MAILGW_HTTP_TOKEN="$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')"
+    PYTHONPATH=src python3.12 -m mailgw_proxy \
+      --transport streamable-http --host 127.0.0.1 --port 8765 \
+      --attachments-root /percorso/assoluto/del/task
+
+In alternativa a `MAILGW_HTTP_TOKEN` è possibile leggere il token da un file con permessi ristretti (`0600`) tramite `--auth-token-file /percorso/al/token` (il token non viene mai accettato come argomento CLI in chiaro). Il proxy verifica gli header `Host`, `Origin` e `Authorization: Bearer <token>` prima di elaborare le richieste JSON-RPC e accetta il servizio solo se gira come `_mailgw`.
 
 ## Account e app OAuth
 
-Le caselle si collegano dalla mini-app «Configura Mail Gateway» (`deploy/README.md`). L'app OAuth si
+Le caselle e i modi degli strumenti si gestiscono da `MailGateway.app` (`deploy/README.md`). L'app OAuth si
 salva una volta per provider (`providers` in `config.json`, di root: solo i nomi dei file segreti);
 le caselle stanno in `state/accounts.json` (di `_mailgw`). Gli endpoint sono fissi nel codice.
 
@@ -60,14 +69,22 @@ Permessi minimi da concedere al consenso (da ricontrollare sulla documentazione 
 - Controllo senza sudo: `.venv/bin/python tools/live_check.py`.
 - Aggiunta account: vedi `deploy/README.md`.
 
+## Registrazione in client MCP Streamable HTTP (Claude Connectors, ChatGPT Developer Mode, Open WebUI)
+- Avvia il proxy in locale con `--transport streamable-http --host 127.0.0.1 --port 8765` e `MAILGW_HTTP_TOKEN` (o `--auth-token-file`).
+- URL del server MCP: `http://127.0.0.1:8765/mcp`
+- Intestazione di autenticazione: `Authorization: Bearer <token>`
+- Il server gestisce sessioni tramite `Mcp-Session-Id` (emesso su `initialize`, revocabile con `DELETE /mcp`) e risponde `405` a `GET /mcp` (solo richieste/risposte, nessuno stream SSE).
+- Le configurazioni `stdio` esistenti continuano a funzionare invariate perché `--transport` ha `stdio` come valore predefinito.
+
 ## Scostamenti da CONTRACT.md
 - Socket in `/var/db/mailgw-run/` e non `/var/run/mailgw/`: `/var/run` viene svuotata al
   riavvio e `_mailgw` non può ricreare la cartella.
 - `size_bytes` e `has_attachments` possono essere `null` nella ricerca (il provider non li dà,
   oppure messaggio PEC oltre 256 KiB, che non viene scaricato per l'anteprima).
 - Outlook: `reply_to_message_id` crea una bozza di risposta nel thread tramite singola chiamata
-  Graph `POST /v1.0/me/messages/{id}/createReply` con `message` (`Text`, senza `comment` né `PATCH`),
-  sostituendo corpo e destinatari senza citare il messaggio originale.
+  Graph `POST /v1.0/me/messages/{id}/createReply` (o `/createReplyAll` con `reply_all: true`)
+  senza `PATCH`, usando `message.body` (`Text`) quando `quote_original: false` oppure `comment`
+  senza `message.body` quando `quote_original: true` per mantenere la citazione del messaggio originale.
 - Allegati con estensione eseguibile salvati con suffisso `.bloccato`; tutti in quarantena macOS.
 - PEC: in ricerca mittente e oggetto sono quelli della busta; in lettura il contenuto interno
   è usato solo con `X-Trasporto: posta-certificata` e porta anche `envelope_from`.

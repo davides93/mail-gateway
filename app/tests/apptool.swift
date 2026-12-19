@@ -29,6 +29,36 @@ enum AppTool {
             let err = ServiceError(code: code, message: msg)
             return ["code": err.code ?? "", "description": err.localizedDescription]
         }
+        if argv[0] == "a11y-tool-label" {
+            let payload = try JSONSerialization.jsonObject(with: Data(argv[1].utf8)) as! [String: Any]
+            return ["label": toolPickerAccessibilityLabel(payload["label"] as? String ?? "")]
+        }
+        if argv[0] == "a11y-disconnect-label" {
+            let payload = try JSONSerialization.jsonObject(with: Data(argv[1].utf8)) as! [String: Any]
+            return ["label": disconnectButtonAccessibilityLabel(
+                accountName: payload["name"] as? String,
+                address: payload["address"] as? String)]
+        }
+        if argv[0] == "a11y-account-result" {
+            let payload = try JSONSerialization.jsonObject(with: Data(argv[1].utf8)) as! [String: Any]
+            return ["announcement": accountResultAnnouncement(payload["results"] as? [String])]
+        }
+        if argv[0] == "a11y-announce" {
+            let payload = try JSONSerialization.jsonObject(with: Data(argv[1].utf8)) as! [String: Any]
+            let items = payload["items"] as? [String] ?? []
+            let sanitized = payload["sanitized"] as? Bool ?? false
+            let posted: [String] = MainActor.assumeIsolated {
+                var captured: [String] = []
+                let announcer = VoiceOverAnnouncer { text, _ in
+                    captured.append(text)
+                }
+                for item in items {
+                    announcer.announce(item, sanitized: sanitized)
+                }
+                return captured
+            }
+            return ["announced": posted]
+        }
         let approval = try key(argv[2]), channel = try key(argv[3])
         let api = Api(server: Server(socket: argv[0], uid: uid_t(argv[1])!),
                       channelSign: { try channel.signature(for: $0).derRepresentation },

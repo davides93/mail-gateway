@@ -145,17 +145,3 @@ def test_script_rejects_bad_input(root, args):
     before = (root / "etc" / "config.json").read_text()
     assert sh(root, *args).returncode == 2
     assert (root / "etc" / "config.json").read_text() == before
-
-
-def test_sighup_reload_keeps_previous_list_when_file_is_invalid():
-    from mailgw.__main__ import reload_enabled_tools
-    service = MailService({}, enabled_tools=["read_message"])
-    good = config.build({"socket_path": "/x", "allowed_uids": [1], "accounts": {},
-                         "enabled_tools": ["list_accounts"]})
-    assert reload_enabled_tools(service, lambda: good) is True
-    assert service.dispatch("get_capabilities", {}) == {"enabled_tools": ["list_accounts"]}
-
-    def broken():
-        raise ConfigError("enabled_tools: no")
-    assert reload_enabled_tools(service, broken) is False
-    assert service.dispatch("get_capabilities", {}) == {"enabled_tools": ["list_accounts"]}

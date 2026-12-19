@@ -13,7 +13,7 @@ import secrets
 from urllib.parse import urlencode
 
 from .providers import oauth
-from .providers.http import check_endpoint, open_connection
+from .providers.http import check_endpoint, post_form
 from .validate import ADDRESS
 
 GOOGLE_AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
@@ -40,9 +40,11 @@ def pkce_pair() -> tuple[str, str]:
     return verifier, base64.urlsafe_b64encode(digest).rstrip(b"=").decode("ascii")
 
 
-def google_auth_url(client_id, redirect_uri, state, challenge, login_hint="") -> str:
+def google_auth_url(client_id, redirect_uri, state, challenge, login_hint="",
+                    include_identity: bool = True) -> str:
+    scopes = GOOGLE_SCOPES + GOOGLE_IDENTITY if include_identity else GOOGLE_SCOPES
     query = {"client_id": client_id, "redirect_uri": redirect_uri, "response_type": "code",
-             "scope": " ".join(GOOGLE_SCOPES + GOOGLE_IDENTITY), "state": state,
+             "scope": " ".join(scopes), "state": state,
              "code_challenge": challenge, "code_challenge_method": "S256",
              "access_type": "offline", "prompt": "consent"}
     if login_hint:
@@ -62,16 +64,11 @@ def microsoft_auth_url(client_id, redirect_uri, state, challenge, tenant, login_
 
 def _post(url, hosts, loopback, form: dict) -> tuple[int, dict | None]:
     parts, port = check_endpoint(url, hosts, loopback)
-    conn = open_connection(parts.scheme, parts.hostname, port, timeout=20)
     try:
-        conn.request("POST", parts.path, body=urlencode(form).encode(), headers={
-            "Content-Type": "application/x-www-form-urlencoded", "Accept": "application/json"})
-        response = conn.getresponse()      # nessun redirect seguito
-        status, data = response.status, response.read(MAX_REPLY)
+        status, data = post_form(parts.scheme, parts.hostname, port, parts.path,
+                                 form, MAX_REPLY, timeout=20)
     except (OSError, http.client.HTTPException):
         raise ConsentError("provider non raggiungibile") from None
-    finally:
-        conn.close()
     try:
         reply = json.loads(data) if data else None
     except (ValueError, RecursionError):
