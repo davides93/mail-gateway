@@ -39,13 +39,15 @@ def _status_page(title: str, messages, *, kind: str = "err", hint: str | None = 
     e = html.escape
     items = [messages] if isinstance(messages, str) else list(messages)
     cls = "ok" if kind == "ok" else "err"
+    role, live = ("status", "polite") if kind == "ok" else ("alert", "assertive")
     paragraphs = "".join(f"<p class='{cls}'>{e(text)}</p>" for text in items)
     hint_html = f"<p class='hint'>{e(hint)}</p>" if hint else ""
     return (f"<!doctype html><html lang='it'><meta charset='utf-8'><title>{e(title)}</title>"
             "<meta name='viewport' content='width=device-width,initial-scale=1'>"
             "<link rel='stylesheet' href='/style.css'>"
             f"<main class='status-main'><section class='status-card {cls}'>"
-            f"<h1>{e(title)}</h1>{paragraphs}{hint_html}</section></main></html>")
+            f"<h1>{e(title)}</h1><div role='{role}' aria-live='{live}'>{paragraphs}</div>"
+            f"{hint_html}</section></main></html>")
 
 EVENT_SECONDS = 25
 MAX_POLLERS = 2

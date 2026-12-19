@@ -817,6 +817,7 @@ def test_appapi_callback_truthful_status_codes_and_stylesheet(env, token_server)
     assert status == 400
     assert headers["Content-Security-Policy"] == "default-src 'none'; style-src 'self'"
     assert_styled_status(body)
+    assert "<div role='alert' aria-live='assertive'>" in body
     assert "Collegamento non riuscito: torna all&#x27;app per i dettagli." in body
     assert "Fatto" not in body
     assert not (root / "secrets" / "g_fail-refresh").exists()
@@ -830,6 +831,7 @@ def test_appapi_callback_truthful_status_codes_and_stylesheet(env, token_server)
     assert status == 200
     assert headers["Content-Security-Policy"] == "default-src 'none'; style-src 'self'"
     assert_styled_status(body)
+    assert "<div role='status' aria-live='polite'>" in body
     assert "Casella collegata: torna all&#x27;app." in body
     assert (root / "secrets" / "g_ok-refresh").read_text() == REFRESH
 
