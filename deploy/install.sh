@@ -31,10 +31,9 @@ CLIENT_USER=$(id -un "$CLIENT_UID")
 BASE="/Library/Application Support/mailgw"
 RUN=/var/db/mailgw-run
 PLIST=/Library/LaunchDaemons/it.mailgw.plist
-APP="$BASE/Configura Mail Gateway.app"
 # Prima installazione soltanto: nessuna sovrascrittura silenziosa.
 LOG=/var/log/mailgw.log
-for p in "$BASE" "$PLIST" "$RUN" "$APP"; do
+for p in "$BASE" "$PLIST" "$RUN"; do
   [ ! -e "$p" ] && [ ! -L "$p" ] || { echo "esiste già: $p (aggiornamento: upgrade.sh; rimozione: deploy/README.md)" >&2; exit 1; }
 done
 # Utenti o gruppi preesistenti non vengono riusati: attributi e membri sono ignoti.
@@ -46,7 +45,7 @@ done
 # 1. Copia in un'area di root e SOLO DOPO verifica (evita modifiche tra verifica e uso).
 STAGE=$(mktemp -d /var/root/mailgw-stage.XXXXXX)
 # Se qualcosa fallisce si rimuove solo ciò che QUESTA esecuzione ha creato.
-DONE=0 MADE_USER=0 MADE_GROUPS="" MADE_FILES=0 MADE_LOG=0 MADE_APP=0
+DONE=0 MADE_USER=0 MADE_GROUPS="" MADE_FILES=0 MADE_LOG=0
 finish() {
   set +e
   if [ "$DONE" != 1 ]; then
@@ -56,7 +55,6 @@ finish() {
       rm -f "$PLIST"; rm -rf "$BASE" "$RUN"
     fi
     [ "$MADE_LOG" = 1 ] && rm -f "$LOG"
-    [ "$MADE_APP" = 1 ] && rm -rf "$APP"
     [ "$MADE_USER" = 1 ] && dscl . -delete /Users/_mailgw
     for g in $MADE_GROUPS; do dseditgroup -o delete "$g"; done
   fi
@@ -76,8 +74,8 @@ echo "$PY_SHA  $STAGE/python.tar.gz" | shasum -a 256 -c - >/dev/null
 
 # 2. Utente di servizio e gruppo dei client.
 free_id() { local i; for i in $(seq 350 499); do
-  dscl . -list /Users UniqueID | awk '{print $2}' | grep -qx "$i" && continue
-  dscl . -list /Groups PrimaryGroupID | awk '{print $2}' | grep -qx "$i" && continue
+  grep -qx "$i" < <(dscl . -list /Users UniqueID | awk '{print $2}') && continue
+  grep -qx "$i" < <(dscl . -list /Groups PrimaryGroupID | awk '{print $2}') && continue
   echo "$i"; return; done; return 1; }
 make_group() { local id; id=$(free_id) || { echo "nessun id libero" >&2; exit 1; }
   MADE_GROUPS="$MADE_GROUPS $1"
@@ -104,13 +102,12 @@ install -d -o root -g wheel -m 0755 "$BASE" "$BASE/app" "$BASE/etc"
 tar -xzf "$STAGE/python.tar.gz" -C "$BASE"      # crea $BASE/python
 cp -R "$STAGE/src/mailgw" "$BASE/app/"
 cp "$STAGE/deploy/launch.py" "$BASE/app/"
-install -m 0755 "$STAGE/deploy/setup-ui.sh" "$BASE/app/setup-ui.sh"
 install -m 0755 "$STAGE/deploy/register-key.sh" "$BASE/app/register-key.sh"
 chown -R root:wheel "$BASE"
 chmod -R go-w "$BASE"
 sudo -u _mailgw "$BASE/python/bin/python3" -I -B -c 'import sys,ssl,imaplib,ctypes; sys.exit(sys.version_info < (3,12))'
 
-# 4. Segreti e stato (caselle, strumenti scelti): solo _mailgw (0700). Li scrive la pagina di configurazione.
+# 4. Segreti e stato (caselle, modi degli strumenti): solo _mailgw (0700). Li scrive il servizio tramite MailGateway.app.
 install -d -o _mailgw -g _mailgw -m 0700 "$BASE/secrets" "$BASE/state"
 
 # 5. Configurazione senza account (si aggiungono dalla app), socket, log, launchd.
@@ -141,14 +138,8 @@ install -o root -g wheel -m 0644 "$STAGE/deploy/it.mailgw.plist" "$PLIST"
 launchctl bootstrap system "$PLIST"
 for _ in 1 2 3 4 5 6 7 8 9 10; do [ -S "$RUN/mailgw.sock" ] && break; sleep 1; done
 [ -S "$RUN/mailgw.sock" ] || { echo "il servizio non parte" >&2; tail -n 20 "$LOG" >&2; exit 1; }
-# 6. App «Configura Mail Gateway», di root (dal sorgente verificato).
-/usr/bin/osacompile -o "$STAGE/setup.app" "$STAGE/deploy/setup-app.applescript"
-chown -R root:wheel "$STAGE/setup.app"
-chmod -R go-w "$STAGE/setup.app"
-MADE_APP=1
-mv "$STAGE/setup.app" "$APP"
 DONE=1
 
-echo "Caselle e app OAuth: apri $APP."
+echo "Prossimo passo: prepara e installa MailGateway.app con one-user.sh, poi registra le chiavi (deploy/README.md)."
 echo "Fatto. uid del servizio (il proxy lo ricava da solo): $(id -u _mailgw)"
 echo "Esci e rientra nella sessione per rendere effettivo il gruppo mailgwclients."
