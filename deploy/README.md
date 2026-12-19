@@ -9,7 +9,7 @@ da **`MailGateway.app`**.
 Mai `sudo` su un file dentro il progetto: si copia in un'area di root e si verifica lì.
 
     sudo install -d -o root -g wheel -m 0700 /var/root/mailgw-deploy
-    sudo install -o root -g wheel -m 0700 deploy/install.sh deploy/upgrade.sh deploy/manifest.sh deploy/uninstall.sh deploy/set-tools.sh deploy/one-user.sh /var/root/mailgw-deploy/
+    sudo install -o root -g wheel -m 0700 deploy/install.sh deploy/upgrade.sh deploy/manifest.sh deploy/commit-config.sh deploy/uninstall.sh deploy/set-tools.sh deploy/one-user.sh /var/root/mailgw-deploy/
     sudo sh -c 'shasum -a 256 /var/root/mailgw-deploy/*.sh'   # devono coincidere con la review
 
 Le impronte da annotare alla review (non dal progetto non verificato):
