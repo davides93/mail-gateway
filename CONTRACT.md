@@ -54,15 +54,16 @@ Tutto ciò che è scelto da un mittente (oggetto, indirizzi, nomi, data dichiara
 - Output: `{"accounts":[{"account_id","provider":"gmail|outlook|pec","address","status":"ready|needs_reauth|unavailable"}]}`
 
 ### 4.2 `search_messages`
-- Input: `account_id`*; `folder` = `inbox` (default) | `sent` | `drafts`; `text` (≤200); `from` (≤320); `subject` (≤200); `after`, `before` (`YYYY-MM-DD`); `limit` 1-50 (default 20); `cursor`.
-- I filtri sono testo letterale: il servizio fa l'escape degli operatori Gmail/Graph e usa stringhe letterali IMAP; CR/LF/NUL rifiutati.
-- Output: `{"messages":[{"message_id","received_at","size_bytes","has_attachments","untrusted_content":{source,notice,subject,from,to,snippet}}],"next_cursor":null}`
-- `size_bytes` (intero) e `has_attachments` (booleano) possono essere `null`: il provider non li fornisce, oppure è un messaggio PEC oltre 256 KiB, non scaricato per l'anteprima (anteprima vuota). `null` significa «sconosciuto», non `0` né `false`.
+- Input: `account_id`*; `folder` = `inbox` (default) | `sent` | `drafts`; `text` (≤200); `from` (≤320); `subject` (≤200); `after`, `before` (`YYYY-MM-DD`); `unread_only` (booleano, default `false`); `has_attachments` (booleano, default `false`); `limit` 1-50 (default 20); `cursor`.
+- I filtri sono testo letterale: il servizio fa l'escape degli operatori Gmail/Graph e usa stringhe letterali IMAP; CR/LF/NUL rifiutati. I filtri booleani `unread_only` e `has_attachments` sono tradotti dal servizio con predicati fissi del provider.
+- Output: `{"messages":[{"message_id","received_at","size_bytes","has_attachments","is_unread","untrusted_content":{source,notice,subject,from,to,snippet}}],"next_cursor":null}`
+- `size_bytes` (intero), `has_attachments` (booleano) e `is_unread` (booleano) possono essere `null` se il provider non li fornisce (`null` significa «sconosciuto», non `0` né `false`). Per i messaggi PEC oltre 256 KiB, `has_attachments` è ricavato da `BODYSTRUCTURE` senza scaricare il corpo (anteprima vuota).
 - PEC: in ricerca mittente e oggetto sono quelli della busta.
 
 ### 4.3 `read_message`
 - Input: `account_id`*, `message_id`*; `offset` 0-200000 (default 0); `max_chars` 1-20000 (default 20000).
-- Output: `{"message_id","received_at","total_chars","truncated","next_offset","body_source":"message|pec_inner","untrusted_content":{source,notice,subject,from,to,cc,date_header,body_text}}`
+- Output: `{"message_id","received_at","total_chars","truncated","next_offset","body_source":"message|pec_inner","attachments":[{"attachment_id","size_bytes","downloadable","untrusted_content":{source,notice,filename,mime_type}}],"attachments_truncated":false,"untrusted_content":{source,notice,subject,from,to,cc,reply_to,date_header,body_text,links}}`
+- `attachments` elenca fino a 50 allegati con gli stessi campi e handle di `list_attachments`; `attachments_truncated` indica se ce ne sono altri (indipendente da `truncated`, che riguarda il corpo).
 - Non cambia lo stato di lettura. PEC: il messaggio interno `postacert.eml` è usato (`body_source: pec_inner`) solo se la busta ha `X-Trasporto: posta-certificata`; in quel caso `untrusted_content` porta anche `envelope_from`, il mittente della busta, distinto dal `from` interno. Firma e validità legale **non** vengono verificate: intestazione e busta sono falsificabili, `pec_inner` non prova l'autenticità.
 
 ### 4.4 `list_attachments`
@@ -80,10 +81,11 @@ Tutto ciò che è scelto da un mittente (oggetto, indirizzi, nomi, data dichiara
 - Output: `{"relative_path":"mail-attachments/…","size_bytes","sha256","untrusted_content":{source,notice,filename,mime_type}}`. Anche il contenuto del file è non fidato.
 
 ### 4.6 `create_draft`
-- Input: `account_id`*; `to`* (1-20); `cc` (0-20); `subject`* (≤200); `body_text`* (≤20000 caratteri); `reply_to_message_id`.
+- Input: `account_id`*; `to`* (1-20; può essere `[]` solo se `reply_all: true` e i destinatari derivati sono 1-20); `cc` (0-20); `subject`* (≤200); `body_text`* (≤20000 caratteri); `reply_to_message_id`; `quote_original` (booleano, default `false`, richiede `reply_to_message_id`); `reply_all` (booleano, default `false`, richiede `reply_to_message_id`).
 - Destinatari: solo indirizzo semplice ASCII (`utente@dominio.tld`), senza nome visualizzato, virgole o `<>`.
-- `reply_to_message_id` (Gmail e PEC): il servizio ricava `In-Reply-To`, `References` e, se disponibile, il thread. Non copia destinatari né testo.
-- Outlook: con `reply_to_message_id` il servizio esegue una singola chiamata Graph `POST /v1.0/me/messages/{id}/createReply` con `message` (`subject`, `body` `Text`, `toRecipients`, `ccRecipients`) e senza `comment`, mantenendo la bozza nel thread originale senza `PATCH` e sostituendo corpo e destinatari (senza citare il testo originale).
+- `reply_all: true` (Gmail, Outlook, PEC): il servizio ricava i partecipanti da `From`, `To` e `Cc` del messaggio originale, estrae gli indirizzi nudi ASCII validi (scartando eventuali indirizzi malformati), esclude l'indirizzo della casella (senza distinzione tra maiuscole e minuscole), fonde gli eventuali `to` e `cc` del chiamante senza doppioni e applica i limiti 1-20 su `to` e 0-20 su `cc`. I destinatari risolti e i flag compaiono nella schermata di approvazione prima della firma Touch ID.
+- `reply_to_message_id` (Gmail e PEC): il servizio ricava `In-Reply-To`, `References` e, se disponibile, il thread. Con `quote_original: false` non copia il testo originale; con `quote_original: true` aggiunge un blocco citato in testo semplice (`text/plain`) sanificato (senza controlli, override bidirezionali, caratteri a larghezza zero o HTML grezzo), con prefisso `> ` e lunghezza complessiva limitata.
+- Outlook: con `reply_to_message_id` il servizio esegue una singola chiamata Graph `POST /v1.0/me/messages/{id}/createReply` (o `/createReplyAll` se `reply_all: true`) senza `PATCH`. Con `quote_original: false` invia `message` (`subject`, `body` `Text`, `toRecipients`, `ccRecipients`) senza `comment`, sostituendo corpo e destinatari senza citare il testo originale. Con `quote_original: true` invia `comment` (`body_text`) e `message` senza `message.body` (mutua esclusione Graph): Graph preserva nella bozza il formato citato del messaggio originale.
 - Il servizio costruisce il MIME con una libreria. Gmail: `drafts.create`. Outlook: creazione messaggio in Bozze. PEC: `APPEND` con flag `\Draft` nella sola cartella Bozze (nome fissato in configurazione).
 - `draft_id` è un riferimento opaco del servizio (`d_` + casuale), non l'ID del provider: non è persistito e nessun tool lo accetta.
 - Output: `{"draft_id","account_id","to","cc","note":"Bozza non inviata. Controlla destinatari e testo prima di inviarla a mano."}`
@@ -196,12 +198,12 @@ L'app deve verificare, prima di scrivere sul socket, che l'altro capo sia `_mail
 | `app_deny` | canale | `{nonce}` |
 | `app_extend` | canale | `{nonce}` → `{expires, extensions_left}` (massimo 10 estensioni; oltre: `LIMIT_EXCEEDED`) |
 | `app_history` | canale | `{limit?≤200, before_id?}` → `{entries}`, dalla più recente |
-| `app_accounts` | canale | `{}` → `{accounts:[{name,type,address,managed,status}], providers:[{provider,configured,needs_secret}], pec:{hosts,drafts_folders}}` |
+| `app_accounts` | canale | `{}` → `{accounts:[{name,type,address,managed,status,tenant?}], providers:[{provider,configured,needs_secret}], pec:{hosts,drafts_folders}}` (`tenant` presente per le caselle `outlook`) |
 | `app_challenge` | canale | `{}` → `{challenge}` |
 | `app_approve` | decisione | — |
 | `app_set_mode` | approvatore | `{tool, mode}` → `{modes}` |
 | `app_provider_save` | approvatore | `{provider, client_id, client_secret?, replace?:"yes"}` |
-| `app_oauth_start` | approvatore | `{provider, name, address}` → `{auth_url}`; `address` obbligatorio. Microsoft: solo conti personali (`consumers`) |
+| `app_oauth_start` | approvatore | `{provider, name, address, tenant?}` → `{auth_url}`; `address` obbligatorio. Microsoft: `tenant` facoltativo (`consumers`, `organizations`, `common`, o ID/dominio Entra ID valido `[A-Za-z0-9][A-Za-z0-9.-]{0,63}`; predefinito da `providers.microsoft.tenant` o `consumers`) |
 | `app_pec_add` | approvatore | `{name, address, host, drafts_folder, password}` |
 | `app_account_remove` | approvatore | `{name}` |
 
