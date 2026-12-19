@@ -206,6 +206,38 @@ func mailScreen(op: String, requester: String, details: String) throws -> Screen
             fields: fields, body: nil,
             touchID: (reading ? "far leggere il messaggio" : "elencare gli allegati di")
                 + " «\(shortened(subject, 40))», \(asked(requester))")
+    case "read_messages":
+        let params = try object(root["params"], required: ["account_id", "message_ids"],
+                                optional: ["max_chars", "max_total_chars"])
+        let context = try object(root["context"], required: ["account_address", "messages"])
+        let ids = try strings(params, "message_ids")
+        guard (1...10).contains(ids.count), Set(ids).count == ids.count else {
+            throw Refused(reason: "message_ids non valido")
+        }
+        guard let rawMessages = context["messages"] as? [[String: Any]], rawMessages.count == ids.count else {
+            throw Refused(reason: "elenco messaggi non coerente")
+        }
+        var lines: [String] = []
+        for (index, rawItem) in rawMessages.enumerated() {
+            let item = try object(rawItem, required: ["message_id", "from", "subject"])
+            let mid = try string(item, "message_id")
+            guard mid == ids[index] else { throw Refused(reason: "ordine message_ids non coerente") }
+            let sender = visible(try string(item, "from"))
+            let subject = visible(try string(item, "subject"))
+            let summary = sender.isEmpty ? subject : "\(sender) — \(subject)"
+            lines.append("\(summary) [\(visible(mid))]")
+        }
+        var fields = [try accountField(params, context),
+                      Field(label: "Messaggi (\(ids.count))", values: lines)]
+        for (key, label) in [("max_chars", "Caratteri/msg"), ("max_total_chars", "Caratteri totali")]
+        where params[key] != nil {
+            fields.append(Field(label: label, values: ["\(try integer(params, key))"]))
+        }
+        return Screen(
+            operation: "LEGGERE PIÙ MESSAGGI", requester: requester,
+            fields: fields, body: nil,
+            touchID: "far leggere \(ids.count) messaggi da \(shortened(try string(context, "account_address"), 60)), "
+                + asked(requester))
     default:
         throw Refused(reason: "operazione sconosciuta")
     }
