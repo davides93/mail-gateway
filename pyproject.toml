@@ -12,7 +12,11 @@ dependencies = []  # solo libreria standard: nulla di terzi nel servizio privile
 mailgw-proxy = "mailgw_proxy.__main__:main"
 
 [dependency-groups]
-dev = ["pytest>=8"]
+dev = [
+    "actionlint-py",
+    "pytest>=8",
+    "shellcheck-py",
+]
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/mailgw", "src/mailgw_proxy"]
@@ -22,5 +26,5 @@ testpaths = ["tests"]
 pythonpath = ["src", "tests"]
 addopts = "-p no:cacheprovider"
 markers = [
-    "macos: tests requiring macOS (LOCAL_PEERCRED, xattr quarantine, osacompile, or xcrun/swiftc)",
+    "macos: tests requiring macOS (xattr quarantine, osacompile, or xcrun/swiftc)",
 ]
