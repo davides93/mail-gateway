@@ -28,7 +28,7 @@ from mailgw.providers import gmail, outlook
 from mailgw.server import UnixServer
 from mailgw.service import ALL_TOOLS, MailService
 from mailgw.verify import KeyError_
-from test_flow import DRAFT, SIX, attachment_args, first_message, raw_call
+from test_flow import DRAFT, EXPECTED_TOOLS, attachment_args, first_message, raw_call
 from test_accounts import CLIENT_ID, CLIENT_SECRET, REFRESH, put, token_server  # noqa: F401
 
 
@@ -180,7 +180,7 @@ def writes(w):
 
 def test_defaults_reads_free_writes_ask(w):
     assert channel(w, "app_status")["result"]["modes"] == gatemod.DEFAULT_MODES
-    assert [t["name"] for t in w.proxy.rpc("tools/list")["result"]["tools"]] == SIX
+    assert [t["name"] for t in w.proxy.rpc("tools/list")["result"]["tools"]] == EXPECTED_TOOLS
     first_message(w, "pec")  # lettura libera
     assert pending(w) == []
 
@@ -317,7 +317,7 @@ def test_set_mode_requires_approver_and_fresh_challenge(w):
     assert call(w, "app_set_mode", {"tool": "read_message", "mode": "free"})["error"]["code"] \
         == "INVALID_ARGUMENT"
     assert [t["name"] for t in w.proxy.rpc("tools/list")["result"]["tools"]] \
-        == [t for t in SIX if t != "read_message"]
+        == [t for t in EXPECTED_TOOLS if t != "read_message"]
     response = call(w, "read_message", {"account_id": "pec", "message_id": "x"})
     assert response["error"]["code"] == "TOOL_DISABLED"
     assert os.stat(w.state / "modes.json").st_mode & 0o777 == 0o600
@@ -398,7 +398,7 @@ def test_unreadable_modes_close_everything(w, damage):
 
 def test_without_registered_keys_ask_and_app_are_closed(make):
     w = make(registered=False)
-    free_tools = ["list_accounts", "list_folders", "search_messages", "read_message", "list_attachments"]
+    free_tools = ["list_accounts", "list_folders", "search_messages", "read_message", "read_messages", "list_attachments"]
     assert [t["name"] for t in w.proxy.rpc("tools/list")["result"]["tools"]] == free_tools
     assert call(w, "get_capabilities", {})["result"] == {"enabled_tools": free_tools}
     first_message(w, "pec")
