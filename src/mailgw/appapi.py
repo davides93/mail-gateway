@@ -1,10 +1,11 @@
 """Operazioni riservate all'app (CONTRACT.md §10): eventi, approvazioni, modi, cronologia, caselle.
 
 L'app firma sempre gli ESATTI byte di `args` (una stringa JSON che ha scritto lei): nessuna forma
-canonica da ricostruire in due linguaggi. Le caselle riusano la logica di `setup_ui.SetupApp`.
+canonica da ricostruire in due linguaggi. Le caselle riusano `accounts.AccountStore`.
 I segreti (client secret, password PEC) arrivano solo qui, non finiscono in log, argv o risposte.
 """
 import base64
+import html
 import json
 import logging
 import sys
@@ -16,8 +17,35 @@ from . import config, consent
 from .errors import ConfigError, GatewayError
 from .gate import APP_REQUESTER
 from .history import DECISION
-from .providers.imap_pec import ALLOWED_DRAFTS, ALLOWED_ENDPOINTS
-from .setup_ui import CSS, FLOW_SECONDS, _status_page, secret_exists
+from .providers.imap_pec import ALLOWED_DRAFTS
+from .accounts import FLOW_SECONDS, secret_exists
+
+CSS = """
+*{box-sizing:border-box}
+body{font:14px/1.45 -apple-system,BlinkMacSystemFont,system-ui,sans-serif;margin:0;background:#f5f5f7;color:#1d1d1f}
+.ok{color:#248a3d;font-weight:500}.err{color:#a80015;font-weight:500}
+.status-main{max-width:560px;margin:48px auto;padding:0 16px}
+.status-card{background:#fff;border-radius:12px;padding:24px;box-shadow:0 1px 3px #0001;border:1px solid #e5e5ea}
+.status-card.ok{border-top:4px solid #248a3d}
+.status-card.err{border-top:4px solid #ff3b30}
+.status-card h1{font-size:20px;margin:0 0 10px}
+.status-card p{margin:0 0 10px}
+.status-card .hint{color:#6e6e73;font-size:13px;margin:14px 0 0}
+"""
+
+
+def _status_page(title: str, messages, *, kind: str = "err", hint: str | None = None) -> str:
+    """Pagina di stato autonoma (callback OAuth): senza CSRF né moduli."""
+    e = html.escape
+    items = [messages] if isinstance(messages, str) else list(messages)
+    cls = "ok" if kind == "ok" else "err"
+    paragraphs = "".join(f"<p class='{cls}'>{e(text)}</p>" for text in items)
+    hint_html = f"<p class='hint'>{e(hint)}</p>" if hint else ""
+    return (f"<!doctype html><html lang='it'><meta charset='utf-8'><title>{e(title)}</title>"
+            "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+            "<link rel='stylesheet' href='/style.css'>"
+            f"<main class='status-main'><section class='status-card {cls}'>"
+            f"<h1>{e(title)}</h1>{paragraphs}{hint_html}</section></main></html>")
 
 EVENT_SECONDS = 25
 MAX_POLLERS = 2
@@ -34,7 +62,7 @@ CHANNEL_OPS = {
 ADMIN_OPS = {
     "app_set_mode": (("tool", "mode"), ()),
     "app_provider_save": (("provider", "client_id"), ("client_secret", "replace")),
-    "app_oauth_start": (("provider", "name", "address"), ()),
+    "app_oauth_start": (("provider", "name", "address"), ("tenant",)),
     "app_pec_add": (("name", "address", "host", "drafts_folder", "password"), ()),
     "app_account_remove": (("name",), ()),
 }
@@ -43,7 +71,7 @@ OPS = frozenset(CHANNEL_OPS) | frozenset(ADMIN_OPS) | {"app_approve"}
 
 class AppApi:
     def __init__(self, gate, accounts=None, event_seconds=EVENT_SECONDS):
-        """accounts: `SetupApp` (configurazione e segreti), o None se non c'è un file di caselle."""
+        """accounts: `AccountStore` (configurazione e segreti), o None se non c'è un file di caselle."""
         self.gate = gate
         self._store = accounts
         self._event_seconds = event_seconds
@@ -132,9 +160,11 @@ class AppApi:
     def _account_list(self):
         app = self._setup()
         raw, secrets_dir, accounts_file, state_dir, providers = app.ctx()
-        managed = config.load_accounts_file(accounts_file)
+        allowed_endpoints = app.allowed_imap_endpoints(raw)
+        managed = app._load_accounts(accounts_file, allowed_endpoints)
         health = config.load_health(state_dir, secrets_dir)
         status = {a["account_id"]: a["status"] for a in self.gate.service.list_accounts()["accounts"]}
+        ms_default = providers.get("microsoft", {}).get("tenant") or "consumers"
         rows = []
         for n, i in sorted({**raw.get("accounts", {}), **managed}.items()):
             is_managed = n in managed
@@ -154,6 +184,8 @@ class AppApi:
                 "managed": is_managed,
                 "status": acc_status,
             }
+            if i.get("type") == "outlook":
+                row["tenant"] = i.get("tenant") or ms_default
             if is_managed and i.get("type") == "pec":
                 row["host"] = i.get("host", "")
                 row["drafts_folder"] = i.get("drafts_folder", "")
@@ -162,12 +194,12 @@ class AppApi:
             "accounts": rows,
             "providers": [{"provider": key, "configured": secret_exists(secrets_dir, p["client_id_name"]),
                            "needs_secret": "client_secret_name" in p} for key, p in providers.items()],
-            "pec": {"hosts": sorted(h for h, _ in ALLOWED_ENDPOINTS),
+            "pec": {"hosts": sorted(h for h, _ in allowed_endpoints),
                     "drafts_folders": sorted(ALLOWED_DRAFTS)},
         }
 
     def _run(self, action) -> dict:
-        """Esegue un'azione di SetupApp (che parla con messaggi `say`) e ne raccoglie l'esito."""
+        """Esegue un'azione di AccountStore (che parla con messaggi `say`) e ne raccoglie l'esito."""
         app = self._setup()
         with self._admin:
             app.flash.clear()

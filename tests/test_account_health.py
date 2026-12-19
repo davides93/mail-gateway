@@ -5,10 +5,22 @@ import stat
 
 import pytest
 
-from mailgw import appapi, config, setup_ui
+from mailgw import accounts, appapi, config
 from mailgw.errors import GatewayError
 from mailgw.service import ALL_TOOLS, MailService
-from test_setup_ui import CLIENT_ID, CLIENT_SECRET, G_SCOPE, REFRESH, id_token, put, token_server, write_accounts  # noqa: F401
+from test_accounts import CLIENT_ID, CLIENT_SECRET, G_SCOPE, REFRESH, id_token, token_server  # noqa: F401
+
+
+def put(root, name, value):
+    path = root / "secrets" / name
+    path.write_text(value, encoding="utf-8")
+    os.chmod(path, 0o400)
+
+
+def write_accounts(root, data):
+    path = root / "state" / "accounts.json"
+    path.write_text(json.dumps(data), encoding="utf-8")
+    os.chmod(path, 0o600)
 
 
 class StubProvider:
@@ -151,8 +163,8 @@ def test_reload_preserves_unfixed_needs_reauth_clears_reconnected_and_prunes_rem
                        missing_secrets=cfg.missing_secrets)
         return True
 
-    app = setup_ui.SetupApp(str(cfg_path), root_check=lambda p: None, reload_service=do_reload,
-                            pec_check=lambda *a: True)
+    app = accounts.AccountStore(str(cfg_path), root_check=lambda p: None, reload_service=do_reload,
+                                pec_check=lambda *a: True)
     app.add_pec({
         "name": "p1", "address": "a@pec.it", "host": "mail.postecert.it",
         "drafts_folder": "Bozze", "password": "NEW-PWD",
@@ -195,7 +207,7 @@ def test_appapi_account_list_returns_pec_fields_and_missing_secret_status(tmp_pa
         def __init__(self, svc):
             self.service = svc
 
-    setup = setup_ui.SetupApp(str(cfg_path), root_check=lambda p: None, reload_service=lambda d: True)
+    setup = accounts.AccountStore(str(cfg_path), root_check=lambda p: None, reload_service=lambda d: True)
     api = appapi.AppApi(DummyGate(service), accounts=setup)
     rows = {r["name"]: r for r in api._account_list()["accounts"]}
 
@@ -214,7 +226,7 @@ def test_appapi_account_list_returns_pec_fields_and_missing_secret_status(tmp_pa
     }
 
 
-def test_setup_ui_shows_persisted_needs_reauth_and_always_renders_reconnect(tmp_path):
+def test_account_store_rotates_healthy_pec_and_clears_health_on_remove(tmp_path):
     root, cfg_path, _ = _setup_dirs(tmp_path)
     state_dir = str(root / "state")
     secrets_dir = str(root / "secrets")
@@ -233,23 +245,16 @@ def test_setup_ui_shows_persisted_needs_reauth_and_always_renders_reconnect(tmp_
     }})
     config.set_account_health(state_dir, secrets_dir, "g1", "needs_reauth")
 
-    app = setup_ui.SetupApp(str(cfg_path), root_check=lambda p: None, reload_service=lambda d: True,
-                            pec_check=lambda *a: True)
-    html = app.page()
-    assert "<span class='warn'>riautenticazione richiesta</span>" in html
-    assert html.count("<span class='ok'>collegata</span>") == 2
-    assert "token mancante" not in html
-    assert html.count("Ricollega") == 3
-    # Healthy PEC uses secondary styling while still providing inline password update
-    assert "<details class='reconnect-pec secondary'><summary>Ricollega</summary>" in html
+    store = accounts.AccountStore(str(cfg_path), root_check=lambda p: None, reload_service=lambda d: True,
+                                  pec_check=lambda *a: True)
 
-    # Updating PEC password inline works even when already healthy and secret exists
-    app.add_pec({
+    # Updating PEC password works even when already healthy and secret exists
+    store.add_pec({
         "name": "p1", "address": "me@pec.it", "host": "mail.postecert.it",
         "drafts_folder": "Bozze", "password": "ROTATED-PASSWORD",
     })
     assert (root / "secrets" / "p1-pec").read_text() == "ROTATED-PASSWORD"
 
     # Removing a needs_reauth account clears its persisted health entry
-    app.remove_account({"name": "g1", "confirm": "yes"})
+    store.remove_account({"name": "g1", "confirm": "yes"})
     assert config.load_health(state_dir, secrets_dir) == {}

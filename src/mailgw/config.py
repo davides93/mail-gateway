@@ -1,9 +1,11 @@
 """Configurazione di produzione: JSON di root, senza segreti. Endpoint fissati nel codice."""
 import contextlib
 import fcntl
+import ipaddress
 import json
 import logging
 import os
+import re
 import secrets as _random
 import stat
 from dataclasses import dataclass
@@ -12,7 +14,9 @@ from . import validate
 from .errors import ConfigError, GatewayError
 from .providers import gmail, oauth, outlook
 from .providers.http import HttpTransport
-from .providers.imap_pec import ImapPecProvider
+from .providers.imap_pec import (
+    ALLOWED_DRAFTS, ALLOWED_ENDPOINTS, ALLOWED_SENT, ImapPecProvider, default_folders_for_host,
+)
 from .service import ALL_TOOLS, DEFAULT_MAX_ATTACHMENT_BYTES, parse_enabled_tools
 
 log = logging.getLogger("mailgw")
@@ -25,12 +29,53 @@ class Config:
     allowed_uids: list[int]
     max_attachment_bytes: int
     accounts: dict
-    enabled_tools: frozenset = frozenset(ALL_TOOLS)   # effettivi = tetto di root ∩ scelta di Davide
+    enabled_tools: frozenset = frozenset(ALL_TOOLS)   # tetto in config.json (root)
     tools_ceiling: frozenset = frozenset(ALL_TOOLS)   # tetto in config.json (root)
     accounts_file: str | None = None
     keys_file: str | None = None   # chiavi pubbliche dell'app, scritte da root (register_key)
     secrets_dir: str | None = None
     missing_secrets: frozenset = frozenset()
+    allowed_imap_endpoints: frozenset = ALLOWED_ENDPOINTS
+
+
+_DNS_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
+_DNS_TLD = re.compile(r"[a-z]{2,63}|xn--[a-z0-9]{1,59}")
+_NON_PUBLIC_SUFFIXES = (".local", ".localhost", ".localdomain", ".internal", ".home.arpa")
+MAX_CUSTOM_IMAP_HOSTS = 100
+
+
+def _validate_public_hostname(value) -> str:
+    if not isinstance(value, str):
+        raise ConfigError("allowed_imap_hosts: ogni host deve essere una stringa")
+    if not value or value != value.strip() or len(value) > 253:
+        raise ConfigError("allowed_imap_hosts: hostname non valido")
+    host = value.lower()
+    # Rifiuta indirizzi IP letterali (IPv4, IPv6 o tra parentesi quadre).
+    candidate = host[1:-1] if host.startswith("[") and host.endswith("]") else host
+    try:
+        ipaddress.ip_address(candidate)
+    except ValueError:
+        pass
+    else:
+        raise ConfigError("allowed_imap_hosts: indirizzi IP letterali non ammessi")
+    if host == "localhost" or host.endswith(_NON_PUBLIC_SUFFIXES):
+        raise ConfigError("allowed_imap_hosts: hostname locali o riservati non ammessi")
+    labels = host.split(".")
+    if len(labels) < 2 or not all(_DNS_LABEL.fullmatch(label) for label in labels):
+        raise ConfigError("allowed_imap_hosts: hostname DNS non valido")
+    if not _DNS_TLD.fullmatch(labels[-1]):
+        raise ConfigError("allowed_imap_hosts: TLD non valido")
+    return host
+
+
+def parse_allowed_imap_hosts(raw) -> frozenset[tuple[str, int]]:
+    """Unisce gli host IMAP curati con `allowed_imap_hosts` (solo da config.json di root, porta 993)."""
+    if raw is None:
+        return ALLOWED_ENDPOINTS
+    if not isinstance(raw, list) or len(raw) > MAX_CUSTOM_IMAP_HOSTS:
+        raise ConfigError("allowed_imap_hosts: deve essere una lista di hostname")
+    custom = frozenset((_validate_public_hostname(host), 993) for host in raw)
+    return ALLOWED_ENDPOINTS | custom
 
 
 MAX_SECRET_BYTES = 8192
@@ -133,7 +178,7 @@ def account_secret_name(item: dict) -> str:
 
 
 PROVIDER_OF = {"gmail": "google", "outlook": "microsoft"}
-SETTINGS_NAME, PID_NAME, HEALTH_NAME = "settings.json", "mailgw.pid", "health.json"
+PID_NAME, HEALTH_NAME = "mailgw.pid", "health.json"
 ALLOWED_HEALTH_STATUSES = frozenset({"needs_reauth"})
 # Campi ammessi per ciascun tipo di casella in accounts.json (file di stato del servizio): un campo
 # sconosciuto è un rifiuto e le app OAuth NON si scelgono da lì (solo providers di config.json, di root).
@@ -257,15 +302,16 @@ def read_state_file(path: str, what: str):
 MAX_STATE_BYTES = 256 * 1024
 
 
-def validate_pec_item(name: str, item: dict) -> None:
-    from .providers.imap_pec import ALLOWED_DRAFTS, ALLOWED_ENDPOINTS
-    if ((item["host"], item["port"]) not in ALLOWED_ENDPOINTS
-            or item["drafts_folder"] not in ALLOWED_DRAFTS or not validate.ADDRESS.fullmatch(item["address"])):
+def validate_pec_item(name: str, item: dict, allowed_endpoints=ALLOWED_ENDPOINTS) -> None:
+    if ((item["host"], item["port"]) not in allowed_endpoints
+            or item["drafts_folder"] not in ALLOWED_DRAFTS
+            or ("sent_folder" in item and item["sent_folder"] not in ALLOWED_SENT)
+            or not validate.ADDRESS.fullmatch(item["address"])):
         raise ConfigError(f"account {name}: server o cartella PEC non ammessi")
     validate.account_id(item["secret_name"])
 
 
-def load_accounts_file(path: str) -> dict:
+def load_accounts_file(path: str, allowed_endpoints=ALLOWED_ENDPOINTS) -> dict:
     raw = read_state_file(path, "accounts.json")
     if raw is None:
         return {}
@@ -274,20 +320,8 @@ def load_accounts_file(path: str) -> dict:
     for name, item in raw["accounts"].items():
         check_account_item(name, item, strict=True)
         if item["type"] == "pec":
-            validate_pec_item(name, item)
+            validate_pec_item(name, item, allowed_endpoints=allowed_endpoints)
     return raw["accounts"]
-
-
-def load_settings(accounts_file: str | None):
-    """Scelta di Davide dalla Setup UI (state/settings.json): per ora solo enabled_tools."""
-    if not accounts_file:
-        return None
-    raw = read_state_file(os.path.join(os.path.dirname(accounts_file), SETTINGS_NAME), "settings.json")
-    if raw is None:
-        return None
-    if not isinstance(raw, dict) or set(raw) - {"enabled_tools"}:
-        raise ConfigError("settings.json: campi non ammessi")
-    return raw
 
 
 def _health_lock(secrets_dir: str | None, locked: bool):
@@ -369,43 +403,39 @@ def prune_account_health(state_dir: str | None, secrets_dir: str | None, valid_n
         return updated
 
 
-def effective_tools(ceiling, settings) -> frozenset:
-    """Root fissa il tetto; la Setup UI può solo spegnere dentro il tetto, mai accendere oltre."""
-    if not settings or "enabled_tools" not in settings:
-        return ceiling
-    try:
-        return ceiling & parse_enabled_tools(settings["enabled_tools"])
-    except ValueError as exc:
-        raise ConfigError(str(exc)) from None
-
-
-def build_account(name: str, item: dict, secrets_dir: str, providers: dict | None = None):
+def build_account(name: str, item: dict, secrets_dir: str, providers: dict | None = None,
+                  allowed_endpoints=ALLOWED_ENDPOINTS):
     check_account_item(name, item)
     if item["type"] in ("gmail", "outlook"):
         try:
             return oauth_account(item["type"], item, secrets_dir, providers)
         except KeyError as exc:
             raise ConfigError(f"account {name}: manca il campo {exc.args[0]}") from None
+    default_sent = default_folders_for_host(item["host"])[1]
     return ImapPecProvider(
         address=item["address"], host=item["host"], port=item["port"],
-        drafts_folder=item["drafts_folder"], sent_folder=item.get("sent_folder", "Sent"),
+        drafts_folder=item["drafts_folder"],
+        sent_folder=item["sent_folder"] if "sent_folder" in item else default_sent,
         password=file_secret(secrets_dir, validate.account_id(item["secret_name"])),
+        allowed_endpoints=allowed_endpoints,
     )
 
 
-def build(raw: dict, extra_accounts: dict | None = None, settings: dict | None = None) -> Config:
+def build(raw: dict, extra_accounts: dict | None = None) -> Config:
     try:
         ceiling = parse_enabled_tools(raw.get("enabled_tools"))
     except ValueError as exc:
         raise ConfigError(str(exc)) from None
     providers = check_providers(raw.get("providers"))
+    allowed_endpoints = parse_allowed_imap_hosts(raw.get("allowed_imap_hosts"))
     entries = dict(raw.get("accounts", {}))
     for name in extra_accounts or {}:
         if name in entries:
             raise ConfigError(f"account {name}: definito sia in config.json sia in accounts.json")
     entries.update(extra_accounts or {})
     secrets_dir = raw.get("secrets_dir")
-    accounts = {name: build_account(name, item, raw["secrets_dir"], providers)
+    accounts = {name: build_account(name, item, raw["secrets_dir"], providers,
+                                    allowed_endpoints=allowed_endpoints)
                 for name, item in entries.items()}
     missing_secrets = frozenset(
         name for name, item in entries.items()
@@ -418,12 +448,13 @@ def build(raw: dict, extra_accounts: dict | None = None, settings: dict | None =
         max_attachment_bytes=min(raw.get("max_attachment_bytes", DEFAULT_MAX_ATTACHMENT_BYTES),
                                  DEFAULT_MAX_ATTACHMENT_BYTES),
         accounts=accounts,
-        enabled_tools=effective_tools(ceiling, settings),
+        enabled_tools=ceiling,
         tools_ceiling=ceiling,
         accounts_file=raw.get("accounts_file"),
         keys_file=raw.get("keys_file"),
         secrets_dir=secrets_dir,
         missing_secrets=missing_secrets,
+        allowed_imap_endpoints=allowed_endpoints,
     )
 
 
@@ -440,5 +471,6 @@ def load(path: str) -> Config:
     keys_file = raw.setdefault("keys_file", os.path.join(os.path.dirname(path), "keys.json"))
     if not isinstance(keys_file, str) or not os.path.isabs(keys_file):
         raise ConfigError("keys_file deve essere un percorso assoluto")
-    extra = load_accounts_file(accounts_file) if accounts_file else {}
-    return build(raw, extra, load_settings(accounts_file))
+    allowed_endpoints = parse_allowed_imap_hosts(raw.get("allowed_imap_hosts"))
+    extra = load_accounts_file(accounts_file, allowed_endpoints=allowed_endpoints) if accounts_file else {}
+    return build(raw, extra)

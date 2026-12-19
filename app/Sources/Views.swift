@@ -1,4 +1,54 @@
+import AppKit
 import SwiftUI
+
+/// Colori semantici di stato adattivi (Light/Dark e Aumenta contrasto) conformi a WCAG 2.2 AA/AAA.
+enum StatusColor {
+    static let warning = Color(nsColor: dynamic(
+        light: 0x9A4700,
+        lightHighContrast: 0x7A3500,
+        dark: 0xFFB340,
+        darkHighContrast: 0xFFC466
+    ))
+
+    static let error = Color(nsColor: dynamic(
+        light: 0xB71C1C,
+        lightHighContrast: 0x8E0000,
+        dark: 0xFF6961,
+        darkHighContrast: 0xFF9990
+    ))
+
+    private static func dynamic(
+        light: UInt32,
+        lightHighContrast: UInt32,
+        dark: UInt32,
+        darkHighContrast: UInt32
+    ) -> NSColor {
+        NSColor(name: nil) { appearance in
+            switch appearance.bestMatch(from: [
+                .accessibilityHighContrastDarkAqua,
+                .accessibilityHighContrastAqua,
+                .darkAqua,
+                .vibrantDark,
+                .aqua,
+                .vibrantLight,
+            ]) ?? .aqua {
+            case .accessibilityHighContrastDarkAqua: return srgb(darkHighContrast)
+            case .accessibilityHighContrastAqua: return srgb(lightHighContrast)
+            case .darkAqua, .vibrantDark: return srgb(dark)
+            default: return srgb(light)
+            }
+        }
+    }
+
+    private static func srgb(_ hex: UInt32) -> NSColor {
+        NSColor(
+            srgbRed: CGFloat((hex >> 16) & 0xFF) / 255.0,
+            green: CGFloat((hex >> 8) & 0xFF) / 255.0,
+            blue: CGFloat(hex & 0xFF) / 255.0,
+            alpha: 1.0
+        )
+    }
+}
 
 /// Tutto ciò che arriva da fuori passa da `visible` e da qui: nessuna interpretazione di markdown.
 private func verbatim(_ text: String) -> Text { Text(verbatim: text) }
@@ -10,13 +60,13 @@ private func clock(_ epoch: Int) -> String {
 private let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "sconosciuta"
 
 struct ContentView: View {
-    @StateObject private var model = Model()
+    @ObservedObject var model: Model
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             verbatim(model.status).font(.headline)
             verbatim("Versione \(appVersion)").font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
-            if !model.message.isEmpty { verbatim(model.message).foregroundStyle(.orange).textSelection(.enabled) }
+            if !model.message.isEmpty { verbatim(model.message).foregroundStyle(StatusColor.warning).textSelection(.enabled) }
             TabView(selection: $model.activeTab) {
                 RequestsTab(model: model).tabItem { verbatim("Richieste") }.tag(AppTab.requests)
                 ToolsTab(model: model).tabItem { verbatim("Strumenti") }.tag(AppTab.tools)
@@ -28,6 +78,7 @@ struct ContentView: View {
         .padding(16)
         .frame(minWidth: 760, minHeight: 760)
         .task { await model.start() }
+        .announceOnChange(of: model.message) { $0 }
     }
 }
 
@@ -87,7 +138,7 @@ private struct RequestsTab: View {
             }
             if let item = pending.first(where: { $0.nonce == model.selected }) {
                 if let shown = item.screen { RequestView(shown: shown).id(item.nonce) } else {
-                    verbatim(item.problem ?? "Richiesta non leggibile").foregroundStyle(.red)
+                    verbatim(item.problem ?? "Richiesta non leggibile").foregroundStyle(StatusColor.error)
                 }
                 verbatim("Scade alle \(clock(item.expires)).").font(.caption)
                 HStack {
@@ -98,7 +149,7 @@ private struct RequestsTab: View {
                 }
                 .task(id: item.nonce) {
                     armed = nil
-                    try? await Task.sleep(nanoseconds: 1_000_000_000)
+                    try? await Task.sleep(for: .seconds(1))
                     if !Task.isCancelled { armed = item.nonce }
                 }
             }
@@ -118,7 +169,7 @@ private struct RequestsTab: View {
             ForEach(expired.suffix(5).reversed()) { item in
                 verbatim((item.approved ? "Scaduta SENZA essere eseguita (era approvata): " : "Scaduta senza risposta: ")
                     + "\(toolName(item.op)) · \(item.requester) · \(clock(item.expires))")
-                    .font(.caption).foregroundStyle(item.approved ? .orange : .secondary)
+                    .font(.caption).foregroundStyle(item.approved ? StatusColor.warning : .secondary)
             }
         }
     }
@@ -142,8 +193,8 @@ private struct RequestView: View {
                 }
             }.frame(maxWidth: .infinity, alignment: .leading)
             if shown.fields.reduce(0, { $0 + max(1, $1.values.count) }) > 12 {
-                verbatim("⚠️ Elenco lungo: scorri per vedere tutti i campi e i destinatari.").foregroundStyle(.orange)
-                ScrollView { list }.frame(height: 260).border(.orange)
+                verbatim("⚠️ Elenco lungo: scorri per vedere tutti i campi e i destinatari.").foregroundStyle(StatusColor.warning)
+                ScrollView { list }.frame(height: 260).border(StatusColor.warning)
             } else {
                 list
             }
@@ -166,35 +217,55 @@ private struct ToolsTab: View {
             verbatim("Ogni cambio richiede il Touch ID.").font(.caption)
             ForEach(toolNames, id: \.0) { tool, label in
                 let locked = model.state?.locked.contains(tool) ?? false
-                HStack {
-                    verbatim(label).frame(width: 180, alignment: .leading)
-                    // Il selettore mostra ciò che dice il servizio, mai ciò che si è appena cliccato.
-                    Picker("", selection: Binding(
+                ToolModeRow(
+                    label: label,
+                    modes: modeNames,
+                    selection: Binding(
                         get: { model.state?.modes[tool] ?? "off" },
-                        set: { if $0 != model.state?.modes[tool] { model.setMode(tool, $0) } })) {
-                        ForEach(modeNames, id: \.0) { verbatim($0.1).tag($0.0) }
-                    }
-                    .pickerStyle(.segmented).labelsHidden().frame(width: 260)
-                    .disabled(model.state == nil || model.busy || locked)
-                    if locked { verbatim("bloccato dalla configurazione di sistema").font(.caption) }
-                }
+                        set: { if $0 != model.state?.modes[tool] { model.setMode(tool, $0) } }),
+                    disabled: model.state == nil || model.busy || locked,
+                    locked: locked)
             }
             Spacer()
         }.padding(8)
     }
 }
 
-private func oauthProvider(for type: String?) -> String? {
-    switch type {
-    case "gmail": return "google"
-    case "outlook": return "microsoft"
-    default: return nil
+private let shortNameFormatHint = "Lettere minuscole a-z, cifre 0-9, _ o -, max 20 caratteri"
+
+private struct LabeledInputRow<Content: View>: View {
+    let label: String
+    let caption: String?
+    let content: () -> Content
+
+    init(_ label: String, caption: String? = nil, @ViewBuilder content: @escaping () -> Content) {
+        self.label = label
+        self.caption = caption
+        self.content = content
+    }
+
+    var body: some View {
+        LabeledContent {
+            VStack(alignment: .leading, spacing: 2) {
+                content()
+                if let caption {
+                    verbatim(caption)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        } label: {
+            verbatim(label)
+                .frame(width: 180, alignment: .leading)
+        }
     }
 }
 
 private func accountStatusColor(for status: String) -> Color {
     switch status {
-    case "needs_reauth": return .orange
+    case "needs_reauth": return StatusColor.warning
     case "ready": return .green
     default: return .secondary
     }
@@ -211,6 +282,8 @@ private struct AccountsTab: View {
     @State private var replace = false
     @State private var name = ""
     @State private var address = ""
+    @State private var msTenantMode = "consumers"
+    @State private var msCustomTenant = ""
     @State private var pecName = ""
     @State private var pecAddress = ""
     @State private var host = ""
@@ -222,73 +295,47 @@ private struct AccountsTab: View {
             VStack(alignment: .leading, spacing: 10) {
                 ForEach(model.accounts, id: \.self) { account in
                     let accountName = account["name"] ?? ""
-                    let accountAddress = account["address"] ?? ""
-                    let accountStatus = account["status"] ?? "—"
-                    VStack(alignment: .leading, spacing: 6) {
-                        HStack {
-                            verbatim(["name", "type", "address"].map { visible(account[$0] ?? "—") }
-                                .joined(separator: " · ")).textSelection(.enabled)
-                            verbatim(visible(accountStatus))
-                                .font(.caption.weight(.medium))
-                                .foregroundStyle(accountStatusColor(for: accountStatus))
-                                .textSelection(.enabled)
-                            Spacer()
-                            if account["managed"] == "yes" {
-                                if let provider = oauthProvider(for: account["type"]),
-                                   !accountName.isEmpty, !accountAddress.isEmpty {
-                                    Button("Ricollega (Touch ID)") {
-                                        model.connect(provider, name: accountName, address: accountAddress)
-                                    }.disabled(model.busy)
-                                } else if account["type"] == "pec",
-                                          !accountName.isEmpty, !accountAddress.isEmpty,
-                                          let pecHost = account["host"], !pecHost.isEmpty,
-                                          let pecFolder = account["drafts_folder"], !pecFolder.isEmpty {
-                                    Button(updatingPEC == accountName ? "Annulla" : "Aggiorna password") {
-                                        if updatingPEC == accountName {
-                                            updatingPEC = nil
-                                            reconnectPassword = ""
-                                        } else {
-                                            updatingPEC = accountName
-                                            reconnectPassword = ""
-                                        }
-                                    }.disabled(model.busy)
-                                }
-                                Button("Scollega") { removing = account["name"] }.disabled(model.busy)
+                    AccountRow(
+                        account: account,
+                        busy: model.busy,
+                        statusColor: accountStatusColor(for: account["status"] ?? ""),
+                        isUpdatingPEC: updatingPEC == accountName,
+                        reconnectPassword: $reconnectPassword,
+                        onReconnect: { provider, name, address, tenant in
+                            model.connect(provider, name: name, address: address, tenant: tenant)
+                        },
+                        onTogglePECUpdate: { name in
+                            if updatingPEC == name {
+                                updatingPEC = nil
+                                reconnectPassword = ""
+                            } else {
+                                updatingPEC = name
+                                reconnectPassword = ""
                             }
-                        }
-                        if account["managed"] == "yes",
-                           account["type"] == "pec",
-                           updatingPEC == accountName,
-                           let pecHost = account["host"], !pecHost.isEmpty,
-                           let pecFolder = account["drafts_folder"], !pecFolder.isEmpty {
-                            HStack {
-                                verbatim("\(visible(pecHost)) · \(visible(pecFolder))")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                SecureField("Nuova password PEC", text: $reconnectPassword)
-                                Button("Salva password (Touch ID)") {
-                                    let pwd = reconnectPassword
-                                    reconnectPassword = ""
-                                    updatingPEC = nil
-                                    model.updatePECPassword(name: accountName, address: accountAddress,
-                                                            host: pecHost, folder: pecFolder, password: pwd)
-                                }.disabled(model.busy || reconnectPassword.isEmpty)
-                            }
-                            .padding(.leading, 8)
-                        }
-                    }
+                        },
+                        onSavePECPassword: { name, address, host, folder, pwd in
+                            reconnectPassword = ""
+                            updatingPEC = nil
+                            model.updatePECPassword(name: name, address: address,
+                                                    host: host, folder: folder, password: pwd)
+                        },
+                        onDisconnect: { removing = $0 })
                 }
                 if model.accounts.isEmpty { verbatim("Nessuna casella.") }
-                if let results = model.state?.accountResult, !results.isEmpty {
-                    verbatim("Ultimo esito: " + results.map { visible($0) }.joined(separator: " ")).font(.caption)
+                let accountResultText = accountResultAnnouncement(model.state?.accountResult)
+                if !accountResultText.isEmpty {
+                    verbatim(accountResultText).font(.caption)
                 }
-                GroupBox("Gmail / Outlook (solo conti Microsoft personali)") { oauth }
+                GroupBox("Gmail / Outlook (Microsoft 365)") { oauth }
                 GroupBox("PEC") { pec }
                 Button("Aggiorna elenco") { model.loadAccounts() }
             }.padding(8)
         }
         .onAppear { model.loadAccounts() }
         .onChange(of: model.state?.version) { model.loadAccounts() }
+        .announceOnChange(of: model.state?.accountResult ?? [], sanitized: true) {
+            accountResultAnnouncement($0)
+        }
         .confirmationDialog("Scollegare la casella \(visible(removing ?? ""))?", isPresented: Binding(
             get: { removing != nil }, set: { if !$0 { removing = nil } })) {
             Button("Scollega", role: .destructive) {
@@ -303,55 +350,116 @@ private struct AccountsTab: View {
         }
     }
 
+    private var resolvedMicrosoftTenant: String {
+        msTenantMode == "custom"
+            ? msCustomTenant.trimmingCharacters(in: .whitespacesAndNewlines)
+            : msTenantMode
+    }
+
     private var oauth: some View {
         let current = model.providers.first { $0.name == provider }
+        let missingTenant = provider == "microsoft" && resolvedMicrosoftTenant.isEmpty
         return VStack(alignment: .leading, spacing: 6) {
-            Picker("Fornitore", selection: $provider) {
-                verbatim("Google").tag("google")
-                verbatim("Microsoft").tag("microsoft")
-            }.pickerStyle(.segmented)
+            LabeledInputRow("Fornitore") {
+                Picker("Fornitore", selection: $provider) {
+                    verbatim("Google").tag("google")
+                    verbatim("Microsoft").tag("microsoft")
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+            }
             if provider == "google" {
                 verbatim("Requisiti app Google: client OAuth «App desktop» con Gmail API e stato "
                     + "«In production» (in Test i token scadono dopo 7 giorni).")
                     .font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
                     .fixedSize(horizontal: false, vertical: true)
             } else {
-                verbatim("Requisiti app Microsoft: solo conti personali, client pubblico, redirect "
-                    + "http://localhost/oauth/callback, permessi Mail.ReadWrite e offline_access "
-                    + "(senza Mail.Send).")
+                verbatim("Requisiti app Microsoft: conti personali (consumers) o aziendali/scolastici "
+                    + "Microsoft 365 / Entra ID (organizations, common o tenant personalizzato), "
+                    + "client pubblico, redirect http://localhost/oauth/callback, permessi "
+                    + "Mail.ReadWrite e offline_access (senza Mail.Send).")
                     .font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
                     .fixedSize(horizontal: false, vertical: true)
             }
             if current?.configured == true { verbatim("App già configurata.").font(.caption) }
-            TextField("Client ID dell'app", text: $clientID)
-            if current?.needsSecret == true { SecureField("Client secret", text: $clientSecret) }
+            LabeledInputRow("Client ID dell'app") {
+                TextField("Client ID dell'app", text: $clientID)
+                    .labelsHidden()
+            }
+            if current?.needsSecret == true {
+                LabeledInputRow("Client secret") {
+                    SecureField("Client secret", text: $clientSecret)
+                        .labelsHidden()
+                }
+            }
             if current?.configured == true { Toggle("Sostituisci quella salvata", isOn: $replace) }
             Button("Salva l'app (Touch ID)") {
                 model.saveProvider(provider, clientID: clientID, secret: clientSecret, replace: replace)
                 clientSecret = ""
             }.disabled(model.busy || clientID.isEmpty)
             Divider()
-            TextField("Nome breve (es. gmail1)", text: $name)
-            TextField("Indirizzo", text: $address)
+            LabeledInputRow("Nome breve", caption: shortNameFormatHint) {
+                TextField("Nome breve", text: $name, prompt: verbatim("es. gmail1"))
+                    .labelsHidden()
+                    .accessibilityHint(verbatim(shortNameFormatHint))
+            }
+            LabeledInputRow("Indirizzo") {
+                TextField("Indirizzo", text: $address)
+                    .labelsHidden()
+            }
+            if provider == "microsoft" {
+                LabeledInputRow("Tipo di account Microsoft") {
+                    Picker("Tipo di account Microsoft", selection: $msTenantMode) {
+                        verbatim("Personale (consumers)").tag("consumers")
+                        verbatim("Aziendale o scolastico (organizations)").tag("organizations")
+                        verbatim("Qualsiasi account Microsoft (common)").tag("common")
+                        verbatim("Tenant personalizzato (Entra ID)").tag("custom")
+                    }
+                    .labelsHidden()
+                }
+                if msTenantMode == "custom" {
+                    LabeledInputRow("Tenant ID o dominio") {
+                        TextField("Tenant ID o dominio", text: $msCustomTenant, prompt: verbatim("es. contoso.onmicrosoft.com"))
+                            .labelsHidden()
+                    }
+                }
+            }
             Button("Collega (Touch ID, poi login nel browser)") {
-                model.connect(provider, name: name, address: address)
-            }.disabled(model.busy || name.isEmpty || address.isEmpty)
+                model.connect(provider, name: name, address: address,
+                              tenant: provider == "microsoft" ? resolvedMicrosoftTenant : nil)
+            }.disabled(model.busy || name.isEmpty || address.isEmpty || missingTenant)
         }.padding(6)
     }
 
     private var pec: some View {
         VStack(alignment: .leading, spacing: 6) {
-            TextField("Nome breve (es. pec)", text: $pecName)
-            TextField("Indirizzo PEC", text: $pecAddress)
-            Picker("Server", selection: $host) {
-                verbatim("—").tag("")
-                ForEach(model.pecHosts, id: \.self) { verbatim($0).tag($0) }
+            LabeledInputRow("Nome breve", caption: shortNameFormatHint) {
+                TextField("Nome breve", text: $pecName, prompt: verbatim("es. pec"))
+                    .labelsHidden()
+                    .accessibilityHint(verbatim(shortNameFormatHint))
             }
-            Picker("Cartella bozze", selection: $folder) {
-                verbatim("—").tag("")
-                ForEach(model.draftFolders, id: \.self) { verbatim($0).tag($0) }
+            LabeledInputRow("Indirizzo PEC") {
+                TextField("Indirizzo PEC", text: $pecAddress)
+                    .labelsHidden()
             }
-            SecureField("Password della casella", text: $password)
+            LabeledInputRow("Server") {
+                Picker("Server", selection: $host) {
+                    verbatim("—").tag("")
+                    ForEach(model.pecHosts, id: \.self) { verbatim($0).tag($0) }
+                }
+                .labelsHidden()
+            }
+            LabeledInputRow("Cartella bozze") {
+                Picker("Cartella bozze", selection: $folder) {
+                    verbatim("—").tag("")
+                    ForEach(model.draftFolders, id: \.self) { verbatim($0).tag($0) }
+                }
+                .labelsHidden()
+            }
+            LabeledInputRow("Password della casella") {
+                SecureField("Password della casella", text: $password)
+                    .labelsHidden()
+            }
             Button("Aggiungi la PEC (Touch ID)") {
                 model.addPEC(name: pecName, address: pecAddress, host: host, folder: folder, password: password)
                 password = ""
@@ -425,7 +533,7 @@ private struct KeyTab: View {
             }
             // Profilo gratuito: ogni 7 giorni. Lo script è di root e si apre in Terminale.
             Button("Rinnova la firma (chiude l'app)") {
-                let renew = URL(fileURLWithPath: "/Library/Application Support/mailgw-app/Rinnova.command")
+                let renew = URL(filePath: "/Library/Application Support/mailgw-app/Rinnova.command", directoryHint: .notDirectory)
                 if NSWorkspace.shared.open(renew) { NSApplication.shared.terminate(nil) }
             }
             Spacer()
