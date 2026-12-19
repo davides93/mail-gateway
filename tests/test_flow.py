@@ -73,8 +73,8 @@ def test_handshake_and_only_six_tools(world):
             assert isinstance(desc, str) and desc.strip(), (name, prop_name)
             seen_properties[prop_name] = desc
 
-    assert len(seen_properties) == 19
-    assert len(set(seen_properties.values())) == 19
+    assert len(seen_properties) == 22
+    assert len(set(seen_properties.values())) == 22
     assert "YYYY-MM-DD" in seen_properties["after"] and "YYYY-MM-DD" in seen_properties["before"]
     assert "=?" in seen_properties["subject"]
     assert "Outlook" in seen_properties["reply_to_message_id"]
@@ -84,6 +84,9 @@ def test_handshake_and_only_six_tools(world):
     assert by_name["create_draft"]["inputSchema"]["properties"]["quote_original"]["type"] == "boolean"
     assert by_name["create_draft"]["inputSchema"]["properties"]["reply_all"]["type"] == "boolean"
     assert "ASCII" in seen_properties["to"] and "ASCII" in seen_properties["cc"]
+    assert by_name["search_messages"]["inputSchema"]["properties"]["to"]["type"] == "string"
+    assert by_name["create_draft"]["inputSchema"]["properties"]["to"]["type"] == "array"
+    assert by_name["search_messages"]["inputSchema"]["properties"]["order"]["enum"] == ["desc", "asc"]
 
     for name in ("send_message", "delete_message", "fetch_attachment"):
         assert "error" in world.proxy.rpc("tools/call", {"name": name, "arguments": {}})

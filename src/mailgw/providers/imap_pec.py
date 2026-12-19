@@ -17,7 +17,8 @@ from collections.abc import Callable
 from .. import mime
 from ..errors import ConfigError, GatewayError
 from ..sanitize import one_line
-from .base import (MAX_MESSAGE_BYTES, Criteria, Draft, Fetched, Summary, build_rfc822, iso)
+from .base import (MAX_MESSAGE_BYTES, Criteria, Draft, Fetched, Summary, as_utc,
+                   build_rfc822, in_range, is_subday, iso)
 
 # Registro curato: host TLS:993 -> (cartella bozze predefinita, cartella inviata predefinita)
 CURATED_IMAP_PROVIDERS: dict[str, tuple[str, str]] = {
@@ -56,7 +57,7 @@ _LITERAL_LEN = re.compile(rb"\{\d+\}\s*$")
 _MONTHS = "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split()
 _DATE = r"\d{2}-[A-Z][a-z]{2}-\d{4}"
 _SEARCH = re.compile(
-    rf"ALL|UNSEEN|SINCE {_DATE}(?: BEFORE {_DATE})?|BEFORE {_DATE}|CHARSET UTF-8 (?:TEXT|FROM|SUBJECT)")
+    rf"ALL|UNSEEN|SINCE {_DATE}(?: BEFORE {_DATE})?|BEFORE {_DATE}|CHARSET UTF-8 (?:TEXT|FROM|TO|SUBJECT)")
 
 
 def _plain(arg) -> str:
@@ -481,11 +482,18 @@ class ImapPecProvider:
                 raise GatewayError("PROVIDER_UNAVAILABLE")
             return {int(u) for u in (data[0] or b"").split()}
 
+        subday = is_subday(criteria.after) or is_subday(criteria.before)
         dates = []
         if criteria.after:
-            dates += ["SINCE", _imap_date(criteria.after)]
+            after_day = as_utc(criteria.after).date()
+            if subday:
+                after_day -= datetime.timedelta(days=1)
+            dates += ["SINCE", _imap_date(after_day)]
         if criteria.before:
-            dates += ["BEFORE", _imap_date(criteria.before)]
+            before_day = as_utc(criteria.before).date()
+            if subday:
+                before_day += datetime.timedelta(days=2)
+            dates += ["BEFORE", _imap_date(before_day)]
         if dates:
             found = run(*dates)
             if criteria.unread_only:
@@ -496,14 +504,15 @@ class ImapPecProvider:
             found = run("ALL")
         # imaplib ammette un letterale per comando: una ricerca per filtro, poi intersezione.
         for key, value in (("TEXT", criteria.text), ("FROM", criteria.sender),
-                           ("SUBJECT", criteria.subject)):
+                           ("TO", criteria.recipient), ("SUBJECT", criteria.subject)):
             if value and found:
                 found &= run("CHARSET", "UTF-8", key, literal=value)
-        return sorted(found, reverse=True)
+        return sorted(found, reverse=criteria.order != "asc")
 
     def _build_summary(self, conn, folder: str, validity: str, uid: str,
-                       known_has_attachments: bool | None = None) -> Summary:
-        size, received, is_unread = self._meta(conn, uid)
+                       known_has_attachments: bool | None = None,
+                       meta: tuple[int | None, str | None, bool | None] | None = None) -> Summary:
+        size, received, is_unread = meta if meta is not None else self._meta(conn, uid)
         small = size is not None and size <= SNIPPET_MAX_BYTES
         # In elenco mittente e oggetto sono sempre quelli della busta ricevuta.
         parsed = mime.parse(self._literal(conn, uid, FETCH_FULL if small else FETCH_HEADERS))
@@ -527,12 +536,35 @@ class ImapPecProvider:
                 previous, _, last = cursor.partition(":")
                 if previous != validity:
                     raise GatewayError("CURSOR_EXPIRED")
-                uids = [u for u in uids if u < int(last)]
+                last_uid = int(last)
+                if criteria.order == "asc":
+                    uids = [u for u in uids if u > last_uid]
+                else:
+                    uids = [u for u in uids if u < last_uid]
+            has_date_bounds = criteria.after is not None or criteria.before is not None
             if not criteria.has_attachments:
-                page = uids[:limit]
-                results = [self._build_summary(conn, criteria.folder, validity, str(uid))
-                           for uid in page]
-                more = f"{validity}:{page[-1]}" if len(uids) > limit else None
+                if not has_date_bounds:
+                    page = uids[:limit]
+                    results = [self._build_summary(conn, criteria.folder, validity, str(uid))
+                               for uid in page]
+                    more = f"{validity}:{page[-1]}" if len(uids) > limit else None
+                    return results, more
+                metas = []
+                has_more = False
+                for uid in uids:
+                    meta = self._meta(conn, str(uid))
+                    if not in_range(meta[1], criteria.after, criteria.before):
+                        continue
+                    if len(metas) < limit:
+                        metas.append((uid, meta))
+                    else:
+                        has_more = True
+                        break
+                results = [
+                    self._build_summary(conn, criteria.folder, validity, str(uid), meta=meta)
+                    for uid, meta in metas
+                ]
+                more = f"{validity}:{metas[-1][0]}" if has_more and metas else None
                 return results, more
 
             results = []
@@ -546,9 +578,15 @@ class ImapPecProvider:
                     break
                 scanned += 1
                 last_scanned = uid
+                meta = None
+                if has_date_bounds:
+                    meta = self._meta(conn, str(uid))
+                    if not in_range(meta[1], criteria.after, criteria.before):
+                        continue
                 if self._has_attachments(conn, str(uid)) is True:
                     results.append(self._build_summary(
-                        conn, criteria.folder, validity, str(uid), known_has_attachments=True))
+                        conn, criteria.folder, validity, str(uid),
+                        known_has_attachments=True, meta=meta))
             return results, more
 
     def fetch(self, native_id: str) -> Fetched:

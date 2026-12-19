@@ -9,6 +9,7 @@ from ..sanitize import clean_text, one_line
 MAX_MESSAGE_BYTES = 25 * 1024 * 1024
 MAX_QUOTED_DRAFT_CHARS = 50_000
 FOLDERS = ("inbox", "sent", "drafts")
+ORDERS = ("desc", "asc")
 
 
 @dataclass
@@ -16,9 +17,11 @@ class Criteria:
     folder: str = "inbox"
     text: str = ""
     sender: str = ""
+    recipient: str = ""
     subject: str = ""
-    after: datetime.date | None = None
-    before: datetime.date | None = None
+    after: datetime.datetime | None = None
+    before: datetime.datetime | None = None
+    order: str = "desc"
     unread_only: bool = False
     has_attachments: bool = False
 
@@ -69,8 +72,55 @@ class Provider(Protocol):
     def create_draft(self, draft: Draft) -> None: ...
 
 
-def iso(moment: datetime.datetime) -> str:
-    return moment.astimezone(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+def as_utc(moment: datetime.datetime | datetime.date) -> datetime.datetime:
+    if isinstance(moment, datetime.datetime):
+        return moment.astimezone(datetime.timezone.utc)
+    return datetime.datetime(moment.year, moment.month, moment.day, tzinfo=datetime.timezone.utc)
+
+
+def iso(moment: datetime.datetime | datetime.date) -> str:
+    return as_utc(moment).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def iso_utc(moment: datetime.datetime | datetime.date) -> str:
+    utc = as_utc(moment)
+    if utc.microsecond:
+        return utc.isoformat().replace("+00:00", "Z")
+    return utc.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def is_subday(moment: datetime.datetime | datetime.date | None) -> bool:
+    if not isinstance(moment, datetime.datetime):
+        return False
+    utc = moment.astimezone(datetime.timezone.utc)
+    return (utc.hour, utc.minute, utc.second, utc.microsecond) != (0, 0, 0, 0)
+
+
+def parse_utc(value: str | None) -> datetime.datetime | None:
+    if not value:
+        return None
+    try:
+        parsed = datetime.datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return None
+    return parsed.astimezone(datetime.timezone.utc)
+
+
+def in_range(received_at: str | None,
+             after: datetime.datetime | datetime.date | None,
+             before: datetime.datetime | datetime.date | None) -> bool:
+    if after is None and before is None:
+        return True
+    moment = parse_utc(received_at)
+    if moment is None:
+        return False
+    if after is not None and moment < as_utc(after):
+        return False
+    if before is not None and moment >= as_utc(before):
+        return False
+    return True
 
 
 def build_quoted_body(reply_body: str, sender: str, date: str, original_body: str,
