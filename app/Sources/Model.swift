@@ -20,9 +20,20 @@ func toolName(_ id: String) -> String {
 
 private func quoted(_ text: String) -> String { "'" + text.replacingOccurrences(of: "'", with: "'\\''") + "'" }
 
+enum AppTab: Hashable {
+    case requests, tools, accounts, history, key
+}
+
+enum ConnectionProblem: Equatable {
+    case unregisteredKey
+    case serviceUnavailable
+}
+
 @MainActor
 final class Model: ObservableObject {
     @Published var status = "Avvio…"
+    @Published var activeTab: AppTab = .requests
+    @Published var connectionProblem: ConnectionProblem?
     @Published var state: ServiceState?
     @Published var selected: String?
     @Published var message = ""            // esito dell'ultima azione
@@ -81,13 +92,24 @@ final class Model: ObservableObject {
             case .failure(let error):
                 version = nil
                 state = nil
-                status = "Servizio: \(error.localizedDescription)"
-                try? await Task.sleep(nanoseconds: 3_000_000_000)
+                switch (error as? ServiceError)?.errorCode {
+                case "APPROVAL_UNAVAILABLE":
+                    connectionProblem = .unregisteredKey
+                    status = "Chiave dell'app non ancora registrata nel servizio."
+                case "SERVICE_UNAVAILABLE":
+                    connectionProblem = .serviceUnavailable
+                    status = "Servizio _mailgw non raggiungibile."
+                default:
+                    connectionProblem = nil
+                    status = "Servizio: \(error.localizedDescription)"
+                }
+                try? await Task.sleep(for: .seconds(3))
             }
         }
     }
 
     private func apply(_ fresh: ServiceState) {
+        connectionProblem = nil
         let arrived = fresh.pending.contains { item in !(state?.pending.contains { $0.nonce == item.nonce } ?? false) }
         state = fresh
         // La richiesta mostrata resta ferma finché è in attesa: nessuno scambio sotto il dito.
@@ -199,6 +221,13 @@ final class Model: ObservableObject {
                 message = "Cronologia non leggibile: \(error.localizedDescription)"
             }
         }
+    }
+
+    func copyRegisterCommand() {
+        guard !registerCommand.isEmpty else { return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(registerCommand, forType: .string)
+        message = "Comando copiato negli appunti. Incollalo in Terminale per registrare la chiave."
     }
 
     func testKey() {

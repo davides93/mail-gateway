@@ -6,7 +6,7 @@ import socketserver
 import threading
 from email.message import EmailMessage
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import unquote, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
 
 def hostile_email(canary: str) -> bytes:
@@ -31,9 +31,24 @@ def _serve(server):
     return server
 
 
+def _default_bodystructure(raw: bytes) -> str:
+    if b"Content-Disposition: attachment" in raw or b"filename=" in raw:
+        return ('(("TEXT" "HTML" ("CHARSET" "UTF-8") NIL NIL "7BIT" 100 5)'
+                '("APPLICATION" "OCTET-STREAM" ("NAME" "evil.sh") NIL NIL "BASE64" 30 NIL '
+                '("ATTACHMENT" ("FILENAME" "evil.sh"))) "MIXED")')
+    return '("TEXT" "PLAIN" ("CHARSET" "UTF-8") NIL NIL "7BIT" 10 1 NIL NIL NIL)'
+
+
 class _ImapHandler(socketserver.StreamRequestHandler):
     def send(self, line):
         self.wfile.write(line.encode() + b"\r\n")
+
+    def _messages(self) -> dict[int, dict]:
+        if self.server.messages is not None:
+            return self.server.messages
+        raw = self.server.raw
+        return {5: {"raw": raw, "size": len(raw), "flags": (),
+                    "bodystructure": _default_bodystructure(raw)}}
 
     def handle(self):
         self.send("* OK finto")
@@ -49,21 +64,42 @@ class _ImapHandler(socketserver.StreamRequestHandler):
             self.server.commands.append(command)
             self.server.literals.append(literal)
             verb = command.split()[0]
+            messages = self._messages()
             if verb == "CAPABILITY":
                 self.send("* CAPABILITY IMAP4rev1")
             elif verb == "EXAMINE":
-                self.send("* 1 EXISTS")
+                self.send(f"* {len(messages)} EXISTS")
                 self.send("* OK [UIDVALIDITY 77] ok")
             elif command.startswith("UID SEARCH"):
-                self.send("* SEARCH 5")
-            elif command.startswith("UID FETCH"):
-                raw = self.server.raw
-                if "RFC822.SIZE" in command:
-                    self.send(f'* 1 FETCH (UID 5 RFC822.SIZE {len(raw)} '
-                              'INTERNALDATE " 7-Dec-2026 10:00:00 +0100")')
+                if "UNSEEN" in command.split()[2:]:
+                    matched = [uid for uid, m in sorted(messages.items())
+                               if not any(f.lower() == "\\seen" for f in m.get("flags", ()))]
                 else:
-                    data = raw if "BODY.PEEK[]" in command else raw.split(b"\n\n")[0] + b"\n\n"
-                    self.wfile.write(b"* 1 FETCH (UID 5 BODY[] {%d}\r\n" % len(data) + data + b")\r\n")
+                    matched = sorted(messages)
+                self.send("* SEARCH " + " ".join(map(str, matched)) if matched else "* SEARCH")
+            elif command.startswith("UID FETCH"):
+                parts = command.split()
+                uid = int(parts[2])
+                msg = messages.get(uid)
+                if msg is None:
+                    self.send(f"{tag} OK fatto")
+                    continue
+                raw = msg["raw"]
+                if "RFC822.SIZE" in command:
+                    size = msg.get("size", len(raw))
+                    date = msg.get("date", " 7-Dec-2026 10:00:00 +0100")
+                    flags = " ".join(msg.get("flags", ()))
+                    self.send(f'* 1 FETCH (UID {uid} RFC822.SIZE {size} '
+                              f'INTERNALDATE "{date}" FLAGS ({flags}))')
+                elif "BODYSTRUCTURE" in command:
+                    bs = msg.get("bodystructure") or _default_bodystructure(raw)
+                    self.send(f"* 1 FETCH (UID {uid} BODYSTRUCTURE {bs})")
+                else:
+                    data = (raw if "BODY.PEEK[]" in command
+                            else raw.replace(b"\r\n", b"\n").split(b"\n\n", 1)[0] + b"\n\n")
+                    self.wfile.write(
+                        f"* 1 FETCH (UID {uid} BODY[] {{{len(data)}}}\r\n".encode()
+                        + data + b")\r\n")
             elif verb == "LOGOUT":
                 self.send("* BYE")
                 self.send(f"{tag} OK")
@@ -71,10 +107,10 @@ class _ImapHandler(socketserver.StreamRequestHandler):
             self.send(f"{tag} OK fatto")
 
 
-def fake_imap(raw: bytes):
+def fake_imap(raw: bytes = b"", messages: dict[int, dict] | None = None):
     server = socketserver.ThreadingTCPServer(("127.0.0.1", 0), _ImapHandler)
     server.daemon_threads = True
-    server.raw, server.commands, server.literals = raw, [], []
+    server.raw, server.messages, server.commands, server.literals = raw, messages, [], []
     return _serve(server)
 
 
@@ -91,29 +127,106 @@ class _HttpHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    @staticmethod
+    def _gmail_has_att(msg: dict) -> bool:
+        def walk(part):
+            if not isinstance(part, dict):
+                return False
+            body = part.get("body")
+            if part.get("filename") or (isinstance(body, dict) and body.get("attachmentId")):
+                return True
+            return any(walk(c) for c in (part.get("parts") or ()))
+        return walk(msg.get("payload") or {})
+
     def _handle(self):
-        path = unquote(urlsplit(self.path).path)
+        split = urlsplit(self.path)
+        path = unquote(split.path)
+        query = parse_qs(split.query)
         length = int(self.headers.get("Content-Length") or 0)
         body = self.rfile.read(length)
         self.server.requests.append((self.command, path, self.path, body))
         raw = self.server.raw
         if self.command == "POST":
+            if self.server.post_status != 201:
+                return self._reply(self.server.post_status, b"{}")
+            if path in ("/v1.0/me/messages/AAMk=1/createReply", "/v1.0/me/messages/AAMk=1/createReplyAll"):
+                payload = json.loads(body or b"{}")
+                if "comment" in payload and "body" in (payload.get("message") or {}):
+                    return self._reply(400, b'{"error":{"code":"ErrorInvalidParameter"}}')
+                return self._reply(201, b'{"id":"AAMk=reply"}')
+            if path.startswith("/v1.0/me/messages/") and path.endswith(("/createReply", "/createReplyAll")):
+                return self._reply(404, b"{}")
             return self._reply(201, b"{}")
         if path.endswith("/redirect-me"):
             return self._reply(302, b"")
         if path == "/gmail/v1/users/me/messages":
-            data = {"messages": [{"id": "abc123"}]}
-        elif path == "/gmail/v1/users/me/messages/abc123" and "format=raw" in self.path:
+            if self.server.gmail_messages is not None:
+                q = query.get("q", [""])[0]
+                msgs = list(self.server.gmail_messages)
+                if "is:unread" in q:
+                    msgs = [m for m in msgs if "UNREAD" in (m.get("labelIds") or ())]
+                if "has:attachment" in q:
+                    msgs = [m for m in msgs if self._gmail_has_att(m)]
+                limit = int(query.get("maxResults", [len(msgs) or 20])[0])
+                offset = int(query.get("pageToken", ["0"])[0])
+                page = msgs[offset:offset + limit]
+                data = {"messages": [{"id": m["id"]} for m in page]}
+                if offset + limit < len(msgs):
+                    data["nextPageToken"] = str(offset + limit)
+            else:
+                data = {"messages": [{"id": "abc123"}]}
+        elif path.startswith("/gmail/v1/users/me/messages/") and "format=raw" in self.path:
             data = {"raw": base64.urlsafe_b64encode(raw).decode().rstrip("="),
                     "internalDate": "1796634000000", "threadId": "t1"}
-        elif path == "/gmail/v1/users/me/messages/abc123":
-            data = {"payload": {"headers": [{"name": "Subject", "value": "Oggetto"},
-                                            {"name": "From", "value": "a@example.test"}]}}
+        elif path.startswith("/gmail/v1/users/me/messages/"):
+            msg_id = path.rsplit("/", 1)[-1]
+            if self.server.gmail_messages is not None:
+                match = next((m for m in self.server.gmail_messages if m["id"] == msg_id), None)
+                if match is None:
+                    return self._reply(404, b"{}")
+                data = match
+            elif msg_id == "abc123":
+                data = {"id": "abc123", "labelIds": ["INBOX", "UNREAD"],
+                        "payload": {"headers": [{"name": "Subject", "value": "Oggetto"},
+                                                {"name": "From", "value": "a@example.test"}],
+                                    "parts": [{"filename": "evil.sh",
+                                               "body": {"attachmentId": "att1"}}]}}
+            else:
+                return self._reply(404, b"{}")
         elif path == "/v1.0/me/messages/AAMk=1":
             data = {"receivedDateTime": "2026-12-07T09:00:00Z"}
-        elif path == "/v1.0/me/mailFolders/inbox/messages":
-            data = {"value": [{"id": "AAMk=1", "subject": "Oggetto",
-                               "from": {"emailAddress": {"address": "a@example.test"}}}]}
+        elif path.startswith("/v1.0/me/mailFolders/") and path.endswith("/messages"):
+            if "$search" in query and "$filter" in query:
+                return self._reply(400, json.dumps({
+                    "error": {"code": "SearchWithFilter",
+                              "message": "Cannot use $search and $filter together"}}).encode())
+            if self.server.outlook_messages is not None:
+                msgs = list(self.server.outlook_messages)
+                flt = query.get("$filter", [""])[0]
+                srch = query.get("$search", [""])[0]
+                if "isRead eq false" in flt or "isRead:false" in srch:
+                    msgs = [m for m in msgs if m.get("isRead") is False]
+                if "hasAttachments eq true" in flt or "hasAttachments:true" in srch:
+                    msgs = [m for m in msgs if m.get("hasAttachments") is True]
+                if srch:
+                    # Estrai eventuali termini testuali tra virgolette con escape (non from:/subject:)
+                    for term in re.findall(r'(?<!:)\"([^"]+)\"', srch.replace('\\"', '"')):
+                        if term in ("isRead:false", "hasAttachments:true"):
+                            continue
+                        low = term.lower()
+                        msgs = [m for m in msgs if low in (m.get("subject", "") + " " + m.get("bodyPreview", "")).lower()]
+                top = int(query.get("$top", [len(msgs) or 20])[0])
+                skip = int(query.get("$skip", ["0"])[0])
+                page = msgs[skip:skip + top]
+                data = {"value": page}
+                if skip + top < len(msgs):
+                    data["@odata.nextLink"] = f"https://graph.microsoft.com{path}?$skip={skip + top}"
+            elif path == "/v1.0/me/mailFolders/inbox/messages":
+                data = {"value": [{"id": "AAMk=1", "subject": "Oggetto",
+                                   "from": {"emailAddress": {"address": "a@example.test"}},
+                                   "isRead": False, "hasAttachments": True}]}
+            else:
+                return self._reply(404, b"{}")
         elif path == "/v1.0/me/messages/AAMk=1/$value":
             return self._reply(200, raw, "message/rfc822")
         else:
@@ -123,8 +236,12 @@ class _HttpHandler(BaseHTTPRequestHandler):
     do_GET = do_POST = do_DELETE = do_PATCH = _handle
 
 
-def fake_http(raw: bytes = b""):
+def fake_http(raw: bytes = b"", gmail_messages: list[dict] | None = None,
+              outlook_messages: list[dict] | None = None):
     server = ThreadingHTTPServer(("127.0.0.1", 0), _HttpHandler)
     server.daemon_threads = True
     server.raw, server.requests = raw, []
+    server.gmail_messages = gmail_messages
+    server.outlook_messages = outlook_messages
+    server.post_status = 201
     return _serve(server)

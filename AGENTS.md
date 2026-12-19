@@ -16,7 +16,7 @@ Run the exact commands used in `.github/workflows/ci.yml` before opening a pull 
   uv run --locked --python 3.12 pytest -q -m "not macos"
   ```
 
-- **Shell script linting (all 17 scripts in `app/` and `deploy/`, matching `.github/workflows/shellcheck.yml` and `.github/workflows/release.yml`)**:
+- **Shell script linting (all scripts in `app/` and `deploy/`, matching `.github/workflows/shellcheck.yml` and `.github/workflows/release.yml`)**:
 
   ```bash
   shellcheck app/*.sh deploy/*.sh
@@ -26,6 +26,12 @@ Run the exact commands used in `.github/workflows/ci.yml` before opening a pull 
 
   ```bash
   pre-commit run shellcheck --all-files
+  ```
+
+- **Workflow linting (`actionlint` + `shellcheck` on `.github/workflows/*.yml`)**:
+
+  ```bash
+  uv run --locked --python 3.12 actionlint
   ```
 
 ## Test markers
@@ -39,6 +45,7 @@ Tests that depend on macOS-only APIs or tools (`LOCAL_PEERCRED` in `src/mailgw/p
 
 `.github/workflows/ci.yml` runs on pull requests targeting `main` and pushes to `main`:
 
+- `lint-workflows` runs on `ubuntu-latest` for every pull request and `main` push, validating `.github/workflows/*.yml` with `actionlint` and `shellcheck`.
 - `test-linux` runs on `ubuntu-latest` for every pull request and `main` push.
 - `test-macos` runs on `macos-15` for every `main` push and for pull requests modifying `src/**`, `app/**`, `tests/**`, `deploy/**`, `pyproject.toml`, `uv.lock`, or `.github/workflows/ci.yml`.
 - `ci-gate` aggregates job results and is the required status check for branch protection so documentation-only pull requests pass cleanly when `test-macos` is skipped.
@@ -59,7 +66,13 @@ Istruzioni e controlli locali per chi lavora su `mail-gateway`.
 
    Nota: i test dell'app SwiftUI, del controllo peer Unix e della quarantena allegati richiedono macOS.
 
-2. **Costruzione locale degli archivi di release (macOS):**
+2. **Lint dei workflow GitHub Actions (`actionlint` + `shellcheck`, ambiente bloccato):**
+
+   ```sh
+   uv run --locked --python 3.12 actionlint
+   ```
+
+3. **Costruzione locale degli archivi di release (macOS):**
 
    ```sh
    app/release.sh /tmp/mailgw-release [app-vX.Y.Z]
@@ -68,13 +81,13 @@ Istruzioni e controlli locali per chi lavora su `mail-gateway`.
    Produce `MailGateway-<version>-non-firmata.zip`, `mail-gateway-<version>-sorgenti.tar.gz`,
    `IMPRONTE.txt` e `SHA256SUMS`. L'app prodotta non è firmata: la firma con Personal Team resta sul Mac.
 
-3. **Verifica dei checksum SHA-256:**
+4. **Verifica dei checksum SHA-256:**
 
    ```sh
    cd /tmp/mailgw-release && sha256sum -c SHA256SUMS
    ```
 
-4. **Verifica delle attestazioni di provenienza GitHub (sugli archivi scaricati da una release):**
+5. **Verifica delle attestazioni di provenienza GitHub (sugli archivi scaricati da una release):**
 
    ```sh
    gh attestation verify MailGateway-X.Y.Z-non-firmata.zip --repo davides93/mail-gateway
