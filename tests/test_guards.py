@@ -659,7 +659,7 @@ def test_read_message_inline_attachments_parity_handoff_and_isolation():
     fake = fake_imap(raw)
     try:
         provider = imap_provider(fake)
-        service = MailService({"pec": provider})
+        service = MailService({"pec": provider}, cache_max_bytes=0)  # Fixture replaces content under the same UID.
         message_id = service.dispatch("search_messages", {"account_id": "pec"})["messages"][0]["message_id"]
 
         msg = service.dispatch("read_message", {"account_id": "pec", "message_id": message_id})
@@ -755,7 +755,7 @@ def test_read_message_unreadable_mime_and_pec_inner_attachments(monkeypatch):
     fake = fake_imap(outer.as_bytes())
     try:
         provider = imap_provider(fake)
-        service = MailService({"pec": provider})
+        service = MailService({"pec": provider}, cache_max_bytes=0)  # Exercise the MIME parser on each read.
         message_id = service.dispatch("search_messages", {"account_id": "pec"})["messages"][0]["message_id"]
 
         pec_msg = service.dispatch("read_message", {"account_id": "pec", "message_id": message_id})
