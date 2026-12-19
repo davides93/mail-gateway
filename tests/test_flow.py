@@ -2,6 +2,7 @@
 import base64
 import json
 import os
+import re
 import socket
 import stat
 
@@ -9,11 +10,75 @@ import pytest
 
 from conftest import Proxy
 from mailgw import frames
+from mailgw.providers.gmail import GmailProvider
+from mailgw.providers.imap_pec import ImapPecProvider
+from mailgw.providers.outlook import OutlookProvider
+from mailgw_proxy import mcp
 
 ACCOUNTS = ["pec", "gmail", "outlook"]
 SIX = ["list_accounts", "search_messages", "read_message", "list_attachments",
        "save_attachment", "create_draft"]
 DRAFT = {"account_id": "pec", "to": ["a@example.test"], "subject": "s", "body_text": "t"}
+REPLY_CAPABILITY_PROVIDERS = (
+    ("Gmail", GmailProvider),
+    ("Outlook", OutlookProvider),
+    ("PEC", ImapPecProvider),
+)
+
+
+def assert_reply_schema_matches_providers(description: str, providers=REPLY_CAPABILITY_PROVIDERS):
+    supported = {label for label, cls in providers if cls.supports_reply}
+    unsupported = {label for label, cls in providers if not cls.supports_reply}
+    match = re.search(r"supported on ([^.;]+)", description, re.IGNORECASE)
+    assert match, f"reply_to_message_id description must list supported providers: {description!r}"
+    supported_clause = match.group(1)
+    documented_supported = {
+        label for label, _ in providers
+        if re.search(rf"\b{re.escape(label)}\b", supported_clause)
+    }
+    assert documented_supported == supported, (
+        f"MCP reply_to_message_id supported providers {documented_supported} "
+        f"do not match provider classes {supported}: {description!r}"
+    )
+    if not unsupported:
+        for forbidden in ("rejected", "rifiut", "INVALID_ARGUMENT", "unsupported", "not supported"):
+            assert forbidden.lower() not in description.lower(), (
+                f"Unexpected rejection text {forbidden!r} when all providers support reply: {description!r}"
+            )
+
+
+def test_mcp_schema_english_and_reply_capability_contract():
+    assert list(mcp._DESCRIPTIONS) == SIX
+    assert len(mcp._PROPERTIES) == 21
+    assert len(set(prop["description"] for prop in mcp._PROPERTIES.values())) == 21
+    for required_hint in ("list_accounts", "untrusted_content", "APPROVAL_PENDING"):
+        assert required_hint in mcp._INSTRUCTIONS
+
+    all_prose = [
+        mcp._INSTRUCTIONS,
+        *mcp._DESCRIPTIONS.values(),
+        *(prop["description"] for prop in mcp._PROPERTIES.values()),
+    ]
+    italian_markers = (
+        "Elenca", "casella", "bozza", "caratteri", "opaco", "vietati",
+        "Chiama sempre", "rifiutato", "Cartella", "Numero massimo",
+    )
+    for text in all_prose:
+        assert isinstance(text, str) and text.strip()
+        for marker in italian_markers:
+            assert marker.lower() not in text.lower(), f"Found Italian marker {marker!r} in {text!r}"
+
+    reply_desc = mcp._PROPERTIES["reply_to_message_id"]["description"]
+    assert_reply_schema_matches_providers(reply_desc)
+
+    class _NoReplyOutlook(OutlookProvider):
+        supports_reply = False
+
+    with pytest.raises(AssertionError):
+        assert_reply_schema_matches_providers(
+            reply_desc,
+            (("Gmail", GmailProvider), ("Outlook", _NoReplyOutlook), ("PEC", ImapPecProvider)),
+        )
 
 
 def first_message(w, account):
@@ -76,14 +141,11 @@ def test_handshake_and_only_six_tools(world):
     assert len(set(seen_properties.values())) == 21
     assert "YYYY-MM-DD" in seen_properties["after"] and "YYYY-MM-DD" in seen_properties["before"]
     assert "=?" in seen_properties["subject"]
-    assert "Outlook" in seen_properties["reply_to_message_id"]
-    assert "Gmail" in seen_properties["reply_to_message_id"]
-    assert "PEC" in seen_properties["reply_to_message_id"]
-    assert "rifiutato" not in seen_properties["reply_to_message_id"].lower()
+    assert_reply_schema_matches_providers(seen_properties["reply_to_message_id"])
     assert by_name["create_draft"]["inputSchema"]["properties"]["quote_original"]["type"] == "boolean"
     assert by_name["create_draft"]["inputSchema"]["properties"]["reply_all"]["type"] == "boolean"
     assert "ASCII" in seen_properties["to"] and "ASCII" in seen_properties["cc"]
-    assert "allegati" in by_name["read_message"]["description"].lower()
+    assert "attachment" in by_name["read_message"]["description"].lower()
     assert "read_message" in seen_properties["attachment_id"]
 
     for name in ("send_message", "delete_message", "fetch_attachment"):

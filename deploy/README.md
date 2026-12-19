@@ -14,10 +14,12 @@ Mai `sudo` su un file dentro il progetto: si copia in un'area di root e si verif
 
 Le impronte da annotare alla review (non dal progetto non verificato):
 - Servizio (codice, plist, launcher e `register-key.sh`): `bash deploy/manifest.sh | shasum -a 256`
-- Sorgente di `MailGateway.app`: `bash deploy/one-user.sh impronta-app .`
+- Sorgente di `MailGateway.app`: `bash deploy/one-user.sh app-hash .` (alias italiano: `impronta-app`)
 
 ## 2. Prima installazione del servizio
-    sudo /var/root/mailgw-deploy/install.sh --esegui PROGETTO MANIFEST_SHA256 PYTHON_TAR_GZ PYTHON_SHA256 UID_CLIENT
+    sudo /var/root/mailgw-deploy/install.sh --execute PROJECT MANIFEST_SHA256 PYTHON_TAR_GZ PYTHON_SHA256 CLIENT_UID
+
+Alias italiano compatibile: `--esegui`.
 
 `PYTHON_TAR_GZ` è una build "install_only" di python-build-standalone (>= 3.12), con l'hash
 pubblicato dall'editore. Poi esci e rientra nella sessione (gruppo `mailgwclients`).
@@ -31,8 +33,9 @@ Serve un certificato Apple Development (anche Personal Team gratuito) nel portac
 
 1. **Una volta** (e ogni volta che cambia il sorgente dell'app):
    ```
-   sudo /var/root/mailgw-deploy/one-user.sh prepara PROGETTO IMPRONTA_APP TEAM_ID SHA1_CERTIFICATO
+   sudo /var/root/mailgw-deploy/one-user.sh prepare PROJECT APP_HASH TEAM_ID CERT_SHA1
    ```
+   (Alias italiano: `prepara`.)
 2. **Installare o rinnovare:** doppio clic su `/Library/Application Support/mailgw-app/Rinnova.command`
    (o il pulsante «Rinnova la firma» nell'app finché non è scaduta). Chiede la password di
    amministratore. Il profilo gratuito dura 7 giorni.
@@ -63,9 +66,9 @@ Apri `MailGateway.app`: ogni modifica a caselle o modi richiede **Touch ID**.
 - **Richieste e Cronologia:** approva o rifiuta le chiamate in modo `Chiedi` e consulta lo storico.
 
 ## 6. Aggiornare un'installazione esistente
-    sudo /var/root/mailgw-deploy/one-user.sh aggiorna /PERCORSO/mail-gateway MANIFEST_SHA256
+    sudo /var/root/mailgw-deploy/one-user.sh upgrade /PERCORSO/mail-gateway MANIFEST_SHA256
 
-Salva il servizio attuale in `/var/root/mailgw-backup` ed esegue `upgrade.sh --esegui`:
+Salva il servizio attuale in `/var/root/mailgw-backup` ed esegue `upgrade.sh --execute` (alias italiani: `aggiorna`, `--esegui`):
 - aggiorna codice e configurazione (`accounts_file`, `providers`), riusa eventuali `gmail1-id` /
   `gmail1-secret` in `google-client-id` / `google-client-secret`;
 - migra eventuali strumenti spenti da `state/settings.json` in `state/modes.json` prima di
@@ -73,7 +76,7 @@ Salva il servizio attuale in `/var/root/mailgw-backup` ed esegue `upgrade.sh --e
 - rimuove eventuali copie residue della vecchia `Configura Mail Gateway.app`;
 - riavvia il servizio e ripristina automaticamente codice e configurazione precedenti se non parte.
 
-Per tornare al salvataggio precedente: `sudo /var/root/mailgw-deploy/one-user.sh ripristina`.
+Per tornare al salvataggio precedente: `sudo /var/root/mailgw-deploy/one-user.sh restore` (alias italiano: `ripristina`).
 
 ## 7. Tetto agli strumenti (solo root, emergenza)
 `sudo /var/root/mailgw-deploy/set-tools.sh show|all|set ELENCO|set none` scrive `enabled_tools`
@@ -83,8 +86,11 @@ Spegnere `create_draft` e `save_attachment` impone sola lettura; il servizio ris
 anche a chi parla direttamente al socket.
 
 ## 8. Rimozione
-- Servizio: `sudo /var/root/mailgw-deploy/uninstall.sh --esegui`
-- App e chiavi: `sudo /var/root/mailgw-deploy/one-user.sh rimuovi-app`
+- Servizio: `sudo /var/root/mailgw-deploy/uninstall.sh --execute` (alias italiano: `--esegui`)
+- App e chiavi: `sudo /var/root/mailgw-deploy/one-user.sh remove-app` (alias italiano: `rimuovi-app`)
+
+Comandi canonici di `one-user.sh`: `app-hash`, `prepare`, `upgrade`, `restore`, `remove-app`
+(alias italiani compatibili: `impronta-app`, `prepara`, `aggiorna`, `ripristina`, `rimuovi-app`).
 
 ## Limiti noti
 - **Un solo utente macOS:** un bot dello stesso utente può firmare un'app gemella e ingannare

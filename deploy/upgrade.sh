@@ -2,14 +2,15 @@
 # Aggiorna un'installazione v2 esistente: codice, cartella di stato, app per provider, migrazione modi.
 # Rimuove la vecchia mini-app browser. Non cancella account né segreti. Si può rieseguire.
 #
-#   sudo ./upgrade.sh --esegui PROGETTO MANIFEST_SHA256
+#   sudo ./upgrade.sh --execute PROJECT MANIFEST_SHA256
+#   (alias italiano: --esegui)
 #
 # Eseguire la COPIA di root verificata (deploy/README.md), mai il file nel progetto.
 set -euo pipefail
 export PATH=/usr/bin:/bin:/usr/sbin:/sbin
 umask 022
 
-[ "${1:-}" = "--esegui" ] && [ $# -eq 3 ] || { sed -n '2,7p' "$0"; exit 2; }
+{ [ "${1:-}" = "--execute" ] || [ "${1:-}" = "--esegui" ]; } && [ $# -eq 3 ] || { sed -n '2,8p' "$0"; exit 2; }
 [ "$(id -u)" -eq 0 ] || { echo "serve root" >&2; exit 1; }
 [ "$(stat -f '%u' "$0")" = 0 ] && [ "$(stat -f '%u' "$(dirname "$0")")" = 0 ] \
   || { echo "esegui la copia di root verificata (deploy/README.md)" >&2; exit 1; }

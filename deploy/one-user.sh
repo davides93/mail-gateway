@@ -1,11 +1,12 @@
 #!/bin/bash
 # Installazione con un solo utente macOS. Eseguire la COPIA di root verificata, insieme alle copie di
 # upgrade.sh e uninstall.sh (come in deploy/README.md), mai il file nel progetto.
-#   sudo one-user.sh prepara PROGETTO IMPRONTA_APP TEAM_ID SHA1_CERTIFICATO
-#   sudo one-user.sh aggiorna PROGETTO MANIFEST_SHA256     (salva il servizio, poi upgrade.sh)
-#   sudo one-user.sh ripristina                            (torna al servizio salvato)
-#   sudo one-user.sh rimuovi-app
-#   one-user.sh impronta-app PROGETTO                      (senza privilegi, per la review)
+#   sudo one-user.sh prepare PROJECT APP_HASH TEAM_ID CERT_SHA1
+#   sudo one-user.sh upgrade PROJECT MANIFEST_SHA256       (salva il servizio, poi upgrade.sh)
+#   sudo one-user.sh restore                               (torna al servizio salvato)
+#   sudo one-user.sh remove-app
+#   one-user.sh app-hash PROJECT                           (senza privilegi, per la review)
+# Alias italiani: prepara, aggiorna, ripristina, rimuovi-app, impronta-app.
 set -euo pipefail
 export PATH=/usr/bin:/bin:/usr/sbin:/sbin
 umask 022
@@ -30,7 +31,7 @@ app_hash() {
     shasum -a 256 | cut -d' ' -f1
 }
 
-if [ "${1:-}" = impronta-app ] && [ $# -eq 2 ]; then
+if { [ "${1:-}" = app-hash ] || [ "${1:-}" = impronta-app ]; } && [ $# -eq 2 ]; then
   STAGE=$(mktemp -d)
   copy_app "$(cd "$2" && pwd)" "$STAGE/app"
   app_hash "$STAGE/app"
@@ -41,8 +42,8 @@ fi
 HERE=$(cd "$(dirname "$0")" && pwd)
 
 case "${1:-}" in
-  prepara)
-    [ $# -eq 5 ] || fail "prepara PROGETTO IMPRONTA_APP TEAM_ID SHA1_CERTIFICATO"
+  prepare|prepara)
+    [ $# -eq 5 ] || fail "prepare PROJECT APP_HASH TEAM_ID CERT_SHA1"
     [[ "$4" =~ ^[A-Z0-9]{10}$ ]] || fail "TEAM_ID non valido"
     [[ "$5" =~ ^[0-9A-F]{40}$ ]] || fail "SHA-1 del certificato non valido"
     SRC=$(cd "$2" && pwd); cd /
@@ -63,8 +64,8 @@ case "${1:-}" in
     install -o root -g wheel -m 0755 "$APPDIR/src/app/renew.sh" "$APPDIR/Rinnova.command"
     install -o root -g wheel -m 0755 "$APPDIR/src/app/install-app.sh" "$APPDIR/installa.sh"
     echo "PRONTO: $APPDIR/Rinnova.command" ;;
-  aggiorna)
-    [ $# -eq 3 ] || fail "aggiorna PROGETTO MANIFEST_SHA256"
+  upgrade|aggiorna)
+    [ $# -eq 3 ] || fail "upgrade PROJECT MANIFEST_SHA256"
     if [ ! -e "$BACKUP" ]; then
       STAGE=$(mktemp -d /var/root/mailgw-backup-new.XXXXXX)
       cp -Rp "$BASE/app" "$STAGE/app"
@@ -74,8 +75,8 @@ case "${1:-}" in
     else
       echo "Salvataggio già presente in $BACKUP: lo tengo."
     fi
-    "$HERE/upgrade.sh" --esegui "$2" "$3" ;;
-  ripristina)
+    "$HERE/upgrade.sh" --execute "$2" "$3" ;;
+  restore|ripristina)
     [ -d "$BACKUP/app" ] && [ -f "$BACKUP/config.json" ] || fail "salvataggio mancante"
     rm -rf "$BASE/app"
     cp -Rp "$BACKUP/app" "$BASE/app"
@@ -85,7 +86,7 @@ case "${1:-}" in
     launchctl kickstart -k system/it.mailgw
     sleep 2
     launchctl print system/it.mailgw | grep "state =" ;;
-  rimuovi-app)
+  remove-app|rimuovi-app)
     rm -rf "$APPDIR"
     rm -f "$BASE/etc/keys.json"
     echo "App e registrazione della chiave rimosse." ;;
