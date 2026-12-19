@@ -36,10 +36,30 @@ def apptool(tmp_path_factory):
     return str(binary)
 
 
+@pytest.fixture(scope="module")
+def asynctool(tmp_path_factory):
+    folder = tmp_path_factory.mktemp("asynctool")
+    binary = folder / "asynctool"
+    sources = [APP / "Sources" / f"{name}.swift" for name in ("Messages", "Request", "Client", "Service")]
+    subprocess.run(["xcrun", "swiftc", "-parse-as-library", "-module-cache-path", str(folder / "modules"),
+                    *map(str, sources), str(APP / "tests" / "asynctool.swift"), "-o", str(binary)], check=True)
+    return str(binary)
+
+
 @pytest.fixture
 def tool(apptool, w):
     def run(*command, uid=None):
         out = subprocess.run([apptool, w.server.path, str(os.getuid() if uid is None else uid),
+                              w.approval.private, w.channel.private, *command],
+                             check=True, capture_output=True, timeout=60)
+        return json.loads(out.stdout)
+    return run
+
+
+@pytest.fixture
+def async_tool(asynctool, w):
+    def run(*command, uid=None):
+        out = subprocess.run([asynctool, w.server.path, str(os.getuid() if uid is None else uid),
                               w.approval.private, w.channel.private, *command],
                              check=True, capture_output=True, timeout=60)
         return json.loads(out.stdout)
@@ -116,6 +136,18 @@ def test_app_reports_expired_approvals(make, apptool):
     run("approve", item["nonce"])
     subprocess.run(["sleep", "4.5"], check=True)
     assert run("state")["expired"] == [[item["nonce"], "approvata"]]
+
+
+def test_app_cancels_in_flight_events_under_100ms(w, async_tool):
+    result = async_tool("cancel-events")
+    assert result["cancelled"] is True, result
+    assert result["elapsed_ms"] < 100.0, result
+
+
+def test_app_single_flight_accounts_cancels_prior_loads(w, async_tool):
+    result = async_tool("single-flight-accounts")
+    assert result["ok"] is True, result
+    assert result["latest_generation"] == 5, result
 
 
 @pytest.mark.parametrize("url,ok", [
