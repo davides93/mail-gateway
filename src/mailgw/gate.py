@@ -171,9 +171,9 @@ class Gate:
         return {**DEFAULT_MODES, **raw["modes"]}
 
     def modes(self) -> dict:
-        """Modi effettivi: ciò che è spento in `enabled_tools` (root o Setup UI) resta spento."""
-        stored, enabled = self._stored_modes(), self.service.enabled
-        return {t: stored[t] if t in enabled else OFF for t in ALL_TOOLS}
+        """Modi effettivi: ciò che è escluso dal tetto di root (`tools_ceiling`) resta spento."""
+        stored, ceiling = self._stored_modes(), self._ceiling()
+        return {t: stored[t] if t in ceiling else OFF for t in ALL_TOOLS}
 
     def locked(self) -> list:
         ceiling = self._ceiling()
@@ -190,27 +190,13 @@ class Gate:
             raise GatewayError("INTERNAL", "nessuna cartella di stato: i modi non si possono salvare")
         with self.changed:
             modes = {**self._stored_modes(), tool: mode}
-            enabled = set(self.service.enabled) - {tool}
-            if mode != OFF:
-                enabled.add(tool)
-            names = [t for t in ALL_TOOLS if t in enabled and t in ceiling]
-
-            def save_enabled():
-                config.write_json_atomic(os.path.join(self._state_dir, config.SETTINGS_NAME),
-                                         {"enabled_tools": names})
-                self.service.set_enabled_tools(names)
-
-            def save_modes():
+            try:
                 config.write_json_atomic(os.path.join(self._state_dir, MODES_NAME), {"modes": modes})
-
-            try:  # ordine tale che un guasto a metà lasci la situazione più chiusa
-                for save in ((save_enabled, save_modes) if mode == OFF else (save_modes, save_enabled)):
-                    save()
             except OSError:
                 raise GatewayError("INTERNAL", "modo non salvato") from None
             self._drop(lambda r: r["tool"] == tool)
-            self.history.add("-", tool, APP_REQUESTER, "MODE_" + mode.upper(), DECISION)
             self.bump()
+        self.history.add("-", tool, APP_REQUESTER, "MODE_" + mode.upper(), DECISION)
 
     # ---- lato bot ---------------------------------------------------------------------------
 
@@ -223,7 +209,9 @@ class Gate:
             raise GatewayError("INVALID_ARGUMENT", "operazione non supportata")
         if op == "get_capabilities":
             check_keys(SCHEMA[op], params)
-            return {"enabled_tools": [t for t, m in self.modes().items() if m != OFF]}
+            has_keys = self._has_keys()
+            return {"enabled_tools": [t for t, m in self.modes().items()
+                                      if m == FREE or (m == ASK and has_keys)]}
         try:
             frozen = canonical(params)  # copia: ciò che si approva è ciò che si esegue
         except (TypeError, ValueError, RecursionError):  # include surrogati isolati
@@ -270,54 +258,58 @@ class Gate:
         until = self._monotonic() + self._wait
         checked_keys = False
         while True:
-            with self.changed:
-                self._purge()
-                record = self._jobs.get(identity)
-                if record is None:
-                    if not checked_keys:
-                        pass  # verifica le chiavi fuori dal lock
-                    else:
-                        record = self._open(identity, tool, account)
-                if record is not None:
-                    waiting = (self._waiters.get(requester, 0) < MAX_WAITERS
-                               and sum(self._waiters.values()) < MAX_WAITERS_TOTAL)
-                    if waiting:
-                        self._waiters[requester] = self._waiters.get(requester, 0) + 1
-                    else:
-                        until = self._monotonic()
-                    try:
-                        while True:
-                            self._purge()
-                            if self._jobs.get(identity) is not record:  # scaduta, annullata o ritirata
-                                raise GatewayError("APPROVAL_PENDING")
-                            state = record["state"]
-                            if state == "approved":
-                                if self.modes()[tool] == OFF:
-                                    del self._jobs[identity]
-                                    raise GatewayError("TOOL_DISABLED")
-                                record["state"] = "running"  # una sola esecuzione
-                                threading.Thread(target=self._run, args=(identity, record), daemon=True).start()
-                            elif state in ("done", "failed"):
-                                # resta fino alla scadenza: una risposta persa non rifà la bozza
-                                context = record.get("context", {})
-                                if "account_address" in context and self.service.address_of(
-                                        record["account"]) != context["account_address"]:
-                                    del self._jobs[identity]
-                                    raise GatewayError("CONTENT_CHANGED")
-                                if state == "failed":
-                                    raise record["error"]
-                                return record["result"]
-                            elif state == "denied":
-                                raise GatewayError("APPROVAL_DENIED")
-                            left = until - self._monotonic()
-                            if left <= 0:
-                                raise GatewayError("APPROVAL_PENDING")
-                            self.changed.wait(min(left, 0.2))
-                    finally:
+            expired = []
+            try:
+                with self.changed:
+                    expired.extend(self._purge())
+                    record = self._jobs.get(identity)
+                    if record is None:
+                        if not checked_keys:
+                            pass  # verifica le chiavi fuori dal lock
+                        else:
+                            record = self._open(identity, tool, account)
+                    if record is not None:
+                        waiting = (self._waiters.get(requester, 0) < MAX_WAITERS
+                                   and sum(self._waiters.values()) < MAX_WAITERS_TOTAL)
                         if waiting:
-                            self._waiters[requester] -= 1
-                            if not self._waiters[requester]:
-                                del self._waiters[requester]
+                            self._waiters[requester] = self._waiters.get(requester, 0) + 1
+                        else:
+                            until = self._monotonic()
+                        try:
+                            while True:
+                                expired.extend(self._purge())
+                                if self._jobs.get(identity) is not record:  # scaduta, annullata o ritirata
+                                    raise GatewayError("APPROVAL_PENDING")
+                                state = record["state"]
+                                if state == "approved":
+                                    if self.modes()[tool] == OFF:
+                                        del self._jobs[identity]
+                                        raise GatewayError("TOOL_DISABLED")
+                                    record["state"] = "running"  # una sola esecuzione
+                                    threading.Thread(target=self._run, args=(identity, record), daemon=True).start()
+                                elif state in ("done", "failed"):
+                                    # resta fino alla scadenza: una risposta persa non rifà la bozza
+                                    context = record.get("context", {})
+                                    if "account_address" in context and self.service.address_of(
+                                            record["account"]) != context["account_address"]:
+                                        del self._jobs[identity]
+                                        raise GatewayError("CONTENT_CHANGED")
+                                    if state == "failed":
+                                        raise record["error"]
+                                    return record["result"]
+                                elif state == "denied":
+                                    raise GatewayError("APPROVAL_DENIED")
+                                left = until - self._monotonic()
+                                if left <= 0:
+                                    raise GatewayError("APPROVAL_PENDING")
+                                self.changed.wait(min(left, 0.2))
+                        finally:
+                            if waiting:
+                                self._waiters[requester] -= 1
+                                if not self._waiters[requester]:
+                                    del self._waiters[requester]
+            finally:
+                self._flush_history(expired)
             self._keys()  # fuori dal lock: senza chiavi registrate nessuno può approvare
             checked_keys = True
 
@@ -357,9 +349,10 @@ class Gate:
                 return
             record.update(state="pending", context=context, details=details)
             self._renew(record)
-            self.history.add(record["account"], record["tool"], record["requester"],
-                             "APPROVAL_PENDING", REQUEST)
+            entry = (record["account"], record["tool"], record["requester"],
+                     "APPROVAL_PENDING", REQUEST)
             self.bump()
+        self.history.add(*entry)
 
     def _run(self, identity, record) -> None:
         _, op, frozen = identity
@@ -377,29 +370,35 @@ class Gate:
         self._finish(identity, record, "running", result=result)
 
     def _finish(self, identity, record, expected, result=None, error=None) -> None:
+        # "preparing" = mai arrivata all'utente (richiesta non valida): riga ordinaria
+        self.history.add(record["account"], record["tool"], record["requester"],
+                         error.code if error else "ok",
+                         DECISION if expected == "running" else ROUTINE)
         with self.changed:
-            # "preparing" = mai arrivata all'utente (richiesta non valida): riga ordinaria
-            self.history.add(record["account"], record["tool"], record["requester"],
-                             error.code if error else "ok",
-                             DECISION if expected == "running" else ROUTINE)
             if self._jobs.get(identity) is record and record["state"] == expected:
                 record.update(state="failed" if error else "done", result=result, error=error)
                 self._renew(record)
                 self.bump()
 
-    def _purge(self) -> None:
+    def _flush_history(self, entries: list[tuple]) -> None:
+        for entry in entries:
+            self.history.add(*entry)
+
+    def _purge(self) -> list[tuple]:
+        entries = []
         for identity, record in list(self._jobs.items()):
             if record["state"] == "running":
                 continue
             if self._clock() >= record["expires"] or self._monotonic() >= record["deadline"]:
                 approved = record["state"] == "approved"
                 if approved or record["state"] == "pending":
-                    self.history.add(record["account"], record["tool"], record["requester"],
-                                     "APPROVAL_UNUSED" if approved else "APPROVAL_EXPIRED",
-                                     DECISION if approved else REQUEST)
+                    entries.append((record["account"], record["tool"], record["requester"],
+                                    "APPROVAL_UNUSED" if approved else "APPROVAL_EXPIRED",
+                                    DECISION if approved else REQUEST))
                     self._expired.append({**_summary(record), "approved": approved})
                 del self._jobs[identity]
                 self.bump()
+        return entries
 
     def _drop(self, matches) -> None:
         """Annulla le richieste non ancora eseguite. Quelle in corso o concluse restano: scordarle
@@ -423,35 +422,45 @@ class Gate:
     def wait_version(self, since: int, timeout: float) -> int:
         """Long-poll: torna appena la versione è diversa da `since`, o allo scadere."""
         until = self._monotonic() + timeout
+        expired = []
         with self.changed:
             while self._version == since:
-                self._purge()
+                expired.extend(self._purge())
+                if self._version != since:
+                    break
                 left = until - self._monotonic()
                 if left <= 0:
                     break
                 self.changed.wait(min(left, 0.5))
-            return self._version
+            version = self._version
+        self._flush_history(expired)
+        return version
 
     def pending(self) -> list:
         with self.changed:
-            self._purge()
-            return [{"nonce": r["nonce"], "op": r["op"], "requester": r["requester"],
-                     "expires": r["expires"], "details": r["details"].decode("utf-8")}
-                    for r in self._jobs.values() if r["state"] == "pending"]
+            expired = self._purge()
+            items = [{"nonce": r["nonce"], "op": r["op"], "requester": r["requester"],
+                      "expires": r["expires"], "details": r["details"].decode("utf-8")}
+                     for r in self._jobs.values() if r["state"] == "pending"]
+        self._flush_history(expired)
+        return items
 
     def approved(self) -> list:
         """Approvate e non ancora ripetute dal bot: si eseguono solo quando lo fa, entro `expires`."""
         with self.changed:
-            self._purge()
-            return [_summary(r) for r in self._jobs.values() if r["state"] == "approved"]
+            expired = self._purge()
+            items = [_summary(r) for r in self._jobs.values() if r["state"] == "approved"]
+        self._flush_history(expired)
+        return items
 
     def expired(self) -> list:
         with self.changed:
-            self._purge()
-            return list(self._expired)
+            expired = self._purge()
+            items = list(self._expired)
+        self._flush_history(expired)
+        return items
 
     def _find(self, nonce) -> dict:
-        self._purge()
         for record in self._jobs.values():
             if record["nonce"] == nonce:
                 if record["state"] != "pending":
@@ -460,29 +469,51 @@ class Gate:
         raise GatewayError("UNKNOWN_REQUEST")
 
     def approve(self, nonce, signature: bytes) -> None:
-        with self.changed:
-            record = self._find(nonce)
-            message = approval_message(record["requester"], record["op"], record["details"],
-                                       record["nonce"], record["expires"])
+        expired = []
+        try:
+            with self.changed:
+                expired.extend(self._purge())
+                record = self._find(nonce)
+                message = approval_message(record["requester"], record["op"], record["details"],
+                                           record["nonce"], record["expires"])
+        finally:
+            self._flush_history(expired)
         valid = verify(self._keys()[0], message, signature)  # fuori dal lock
-        with self.changed:
-            if not valid:
-                raise GatewayError("BAD_SIGNATURE")
-            if self._find(nonce) is not record:
-                raise GatewayError("UNKNOWN_REQUEST")
-            record["state"] = "approved"
-            self.bump()
+        expired = []
+        try:
+            with self.changed:
+                if not valid:
+                    raise GatewayError("BAD_SIGNATURE")
+                expired.extend(self._purge())
+                if self._find(nonce) is not record:
+                    raise GatewayError("UNKNOWN_REQUEST")
+                record["state"] = "approved"
+                self.bump()
+        finally:
+            self._flush_history(expired)
 
     def deny(self, nonce) -> None:
         """Solo da AppApi, dopo la prova della chiave di canale."""
         if not isinstance(nonce, str) or not _HEX32.fullmatch(nonce):
             raise GatewayError("INVALID_ARGUMENT")
-        with self.changed:
-            record = self._find(nonce)
-            record["state"] = "denied"
-            self.history.add(record["account"], record["tool"], record["requester"],
-                             "APPROVAL_DENIED", DECISION)
-            self.bump()
+        entries = []
+        try:
+            with self.changed:
+                entries.extend(self._purge())
+                record = self._find(nonce)
+                record["state"] = "denied"
+                entries.append((record["account"], record["tool"], record["requester"],
+                                "APPROVAL_DENIED", DECISION))
+                self.bump()
+        finally:
+            self._flush_history(entries)
+
+    def _has_keys(self) -> bool:
+        try:
+            self._load_keys()
+            return True
+        except (KeyError_, OSError):
+            return False
 
     def _keys(self):
         try:

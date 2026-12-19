@@ -4,7 +4,10 @@ from email.message import EmailMessage
 from email.policy import SMTP
 from typing import Protocol
 
+from ..sanitize import clean_text, one_line
+
 MAX_MESSAGE_BYTES = 25 * 1024 * 1024
+MAX_QUOTED_DRAFT_CHARS = 50_000
 FOLDERS = ("inbox", "sent", "drafts")
 
 
@@ -16,6 +19,8 @@ class Criteria:
     subject: str = ""
     after: datetime.date | None = None
     before: datetime.date | None = None
+    unread_only: bool = False
+    has_attachments: bool = False
 
 
 @dataclass
@@ -28,6 +33,7 @@ class Summary:
     sender: str = ""
     to: list[str] = field(default_factory=list)
     snippet: str = ""
+    is_unread: bool | None = None
 
 
 @dataclass
@@ -45,6 +51,9 @@ class Draft:
     body: str
     in_reply_to: str = ""
     thread_id: str | None = None
+    reply_to_native_id: str | None = None
+    quote_original: bool = False
+    reply_all: bool = False
 
 
 class Provider(Protocol):
@@ -62,6 +71,32 @@ class Provider(Protocol):
 
 def iso(moment: datetime.datetime) -> str:
     return moment.astimezone(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def build_quoted_body(reply_body: str, sender: str, date: str, original_body: str,
+                      limit: int = MAX_QUOTED_DRAFT_CHARS) -> str:
+    """Costruisce un blocco citato in testo semplice sanificato con prefisso '> ' e lunghezza limitata."""
+    clean_sender = one_line(sender, 320)
+    clean_date = one_line(date, 120)
+    if clean_date and clean_sender:
+        header = f"On {clean_date}, {clean_sender} wrote:"
+    elif clean_sender:
+        header = f"{clean_sender} wrote:"
+    elif clean_date:
+        header = f"On {clean_date}:"
+    else:
+        header = "Original message:"
+    sanitized = clean_text(original_body.replace("\u2028", "\n").replace("\u2029", "\n"))
+    quoted = "\n".join(f"> {line}" for line in sanitized.split("\n"))
+    prefix = f"{reply_body}\n\n{header}\n"
+    combined = prefix + quoted
+    if len(combined) <= limit:
+        return combined
+    marker = "\n> [...]"
+    budget = limit - len(prefix) - len(marker)
+    if budget <= 0:
+        return (prefix + "> [...]")[:limit]
+    return prefix + quoted[:budget] + marker
 
 
 def build_rfc822(sender: str, draft: Draft) -> bytes:

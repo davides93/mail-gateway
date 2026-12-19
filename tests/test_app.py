@@ -11,7 +11,7 @@ import pytest
 
 from test_gate import DRAFT, call, channel, keys, make, w  # noqa: F401
 from test_flow import attachment_args
-from test_setup_ui import token_server  # noqa: F401
+from test_accounts import token_server  # noqa: F401
 
 APP = Path(__file__).resolve().parent.parent / "app"
 PARAMS = {"BUNDLE_ID": "example.mailgw.app", "ACCESS_GROUP": "example.mailgw.approver",
@@ -68,6 +68,22 @@ def test_app_shows_and_signs_exactly_what_the_service_asks(w, tool):
     assert tool("state")["approved"] == [item["nonce"]]
     assert call(w, "create_draft", draft, requester="bot-a")["ok"]
 
+    # bozza di risposta citata con reply_all: mostra destinatari risolti e flag
+    failed, found = w.proxy.tool("search_messages", account_id="pec")
+    assert not failed, found
+    msg_id = found["messages"][0]["message_id"]
+    reply_draft = {**DRAFT, "reply_to_message_id": msg_id, "quote_original": True, "reply_all": True}
+    reply2 = call(w, "create_draft", reply_draft, requester="bot-a")
+    assert reply2["error"]["code"] == "APPROVAL_PENDING", reply2
+    [item2] = tool("state")["pending"]
+    shown2 = values(item2["screen"])
+    assert item2["problem"] == ""
+    assert shown2["A (3)"] == ["a@example.test", "evil@example.test", "vittima@example.test"]
+    assert shown2["Rispondi a tutti"] == ["Sì"]
+    assert shown2["Cita originale"] == ["Sì"]
+    assert tool("approve", item2["nonce"]) == {}
+    assert call(w, "create_draft", reply_draft, requester="bot-a")["ok"]
+
 
 def test_app_deny_modes_accounts_and_wrong_peer(w, tool):
     w.proxy.tool("save_attachment", **attachment_args(w, "pec"))
@@ -105,7 +121,8 @@ def test_app_reports_expired_approvals(make, apptool):
     ("https://accounts.google.com/o/oauth2/v2/auth?x=1", True),
     ("https://login.microsoftonline.com/consumers/oauth2/v2.0/authorize", True),
     ("http://accounts.google.com/", False), ("https://accounts.google.com.evil.test/", False),
-    ("https://a@accounts.google.com/", False), ("file:///etc/passwd", False),
+    ("https://a@accounts.google.com/", False), ("https://%61@accounts.google.com/", False),
+    ("file:///etc/passwd", False),
 ])
 def test_app_opens_only_the_two_login_pages(apptool, url, ok):
     out = subprocess.run([apptool, "login-url", url], check=True, capture_output=True)

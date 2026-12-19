@@ -6,13 +6,13 @@ import signal
 import sys
 
 from . import config
+from .accounts import AccountStore
 from .appapi import AppApi
 from .errors import ConfigError, GatewayError
 from .gate import Gate
 from .history import History
 from .server import UnixServer
 from .service import MailService
-from .setup_ui import SetupApp
 from .verify import KeyCache
 
 HISTORY_NAME = "history.sqlite3"
@@ -35,15 +35,15 @@ def build_app(config_path: str, cfg, service, load=None, setup_kwargs=None, **ga
     history = History(os.path.join(state_dir, HISTORY_NAME) if state_dir else None)
     gate = Gate(service, gate_kwargs.pop("load_keys", key_cache), history,
                 state_dir=state_dir, ceiling=lambda: current["cfg"].tools_ceiling, **gate_kwargs)
-    accounts = SetupApp(config_path, reload_service=reload,
-                        **(setup_kwargs or {})) if state_dir else None
+    accounts = AccountStore(config_path, reload_service=reload,
+                            **(setup_kwargs or {})) if state_dir else None
     app = AppApi(gate, accounts)
     app.reload = reload
     return app
 
 
 def reload_all(service, load) -> bool:
-    """SIGHUP: rilegge config.json, accounts.json e settings.json e sostituisce account e strumenti.
+    """SIGHUP: rilegge config.json e accounts.json e sostituisce account e tetto strumenti.
     Se qualcosa non è valido resta tutto com'era: il servizio non resta mai a metà."""
     log = logging.getLogger("mailgw")
     try:
