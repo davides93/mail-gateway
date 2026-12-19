@@ -19,6 +19,11 @@ ROUTES = (
 )
 _LABELS = {"inbox": "INBOX", "sent": "SENT", "drafts": "DRAFT"}
 MAX_METADATA_WORKERS = 8
+_GMAIL_FIELDS = (
+    "id,internalDate,sizeEstimate,labelIds,snippet,"
+    "payload(headers,parts(filename,body/attachmentId,parts))"
+)
+_MAX_PART_DEPTH = 20
 
 
 def _literal(value: str) -> str:
@@ -38,7 +43,20 @@ def build_query(criteria: Criteria) -> str:
         terms.append(f"after:{criteria.after:%Y/%m/%d}")
     if criteria.before:
         terms.append(f"before:{criteria.before:%Y/%m/%d}")
+    if criteria.unread_only:
+        terms.append("is:unread")
+    if criteria.has_attachments:
+        terms.append("has:attachment")
     return " ".join(terms)
+
+
+def _has_attachments(part, depth: int = 0) -> bool:
+    if not isinstance(part, dict) or depth > _MAX_PART_DEPTH:
+        return False
+    body = part.get("body")
+    if part.get("filename") or (isinstance(body, dict) and body.get("attachmentId")):
+        return True
+    return any(_has_attachments(child, depth + 1) for child in (part.get("parts") or ()))
 
 
 def _when(milliseconds) -> str | None:
@@ -58,15 +76,18 @@ class GmailProvider:
     def _fetch_summary(self, message_id: str) -> Summary:
         meta = self._http.json(
             "GET", f"{_ROOT}/messages/{quote(message_id, safe='')}",
-            params={"format": "metadata",
-                    "metadataHeaders": ["From", "To", "Subject", "Date"]})
+            params={"format": "full", "fields": _GMAIL_FIELDS})
+        payload = meta.get("payload") or {}
         headers = {h["name"].lower(): h["value"]
-                   for h in meta.get("payload", {}).get("headers", [])}
+                   for h in payload.get("headers", [])}
+        is_unread = "UNREAD" in (meta.get("labelIds") or ())
         return Summary(
-            message_id, _when(meta.get("internalDate")), meta.get("sizeEstimate"), None,
+            message_id, _when(meta.get("internalDate")), meta.get("sizeEstimate"),
+            _has_attachments(payload),
             decode_words(headers.get("subject", "")),
             one_line(decode_words(headers.get("from", "")), 320),
-            addresses(headers.get("to", "")), one_line(meta.get("snippet", ""), 300))
+            addresses(headers.get("to", "")), one_line(meta.get("snippet", ""), 300),
+            is_unread=is_unread)
 
     def search(self, criteria: Criteria, limit: int, cursor: str | None):
         params = {"maxResults": limit, "labelIds": _LABELS[criteria.folder]}

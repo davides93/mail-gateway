@@ -170,13 +170,15 @@ def test_preserves_exact_order_when_responses_arrive_out_of_order(gmail_stub):
         mid: {
             "internalDate": str(1796634000000 + idx * 1000),
             "sizeEstimate": 500 + idx,
+            "labelIds": ["INBOX", "UNREAD"] if idx % 2 == 0 else ["INBOX"],
             "snippet": f"Anteprima {idx}\ncon a capo",
             "payload": {
                 "headers": [
                     {"name": "Subject", "value": f"=?utf-8?q?Oggetto_{idx}?="},
                     {"name": "From", "value": f"Mittente {idx} <s{idx}@example.test>"},
                     {"name": "To", "value": f"a{idx}@example.test, b{idx}@example.test"},
-                ]
+                ],
+                "parts": [{"filename": f"doc_{idx}.pdf"}] if idx % 3 == 0 else [],
             },
         }
         for idx, mid in enumerate(ids)
@@ -189,7 +191,8 @@ def test_preserves_exact_order_when_responses_arrive_out_of_order(gmail_stub):
     assert [r.native_id for r in results] == ids
     for idx, summary in enumerate(results):
         assert summary.size_bytes == 500 + idx
-        assert summary.has_attachments is None
+        assert summary.has_attachments is (idx % 3 == 0)
+        assert summary.is_unread is (idx % 2 == 0)
         assert summary.subject == f"Oggetto {idx}"
         assert summary.sender == f"Mittente {idx} <s{idx}@example.test>"
         assert summary.to == [f"a{idx}@example.test", f"b{idx}@example.test"]
