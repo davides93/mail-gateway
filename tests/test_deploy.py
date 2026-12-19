@@ -13,11 +13,21 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 DEPLOY = ROOT / "deploy"
+APP = ROOT / "app"
 
 
 def test_scripts_pass_bash_syntax_check():
-    for script in DEPLOY.glob("*.sh"):
+    scripts = sorted(DEPLOY.glob("*.sh"))
+    assert scripts
+    for script in scripts:
         subprocess.run(["/bin/bash", "-n", str(script)], check=True)
+
+
+def test_app_scripts_pass_posix_sh_syntax_check():
+    scripts = sorted(APP.glob("*.sh"))
+    assert scripts
+    for script in scripts:
+        subprocess.run(["/bin/sh", "-n", str(script)], check=True)
 
 
 def _prepare_installer(box: Path, script: str, *, manifest_uid: int = 0):
