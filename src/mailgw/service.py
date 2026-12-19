@@ -2,12 +2,20 @@
 import base64
 import hashlib
 import secrets
+import time
+from email.utils import getaddresses
 
 from . import mime, validate
+from .cache import (
+    DEFAULT_CACHE_MAX_BYTES,
+    DEFAULT_CACHE_TTL_SECONDS,
+    MessageCache,
+    MessageMeta,
+)
 from .errors import GatewayError
 from .handles import Handles
 from .limits import Window
-from .providers.base import FOLDERS, MAX_MESSAGE_BYTES, Criteria, Draft
+from .providers.base import FOLDERS, MAX_MESSAGE_BYTES, Criteria, Draft, build_quoted_body
 from .sanitize import MAX_BODY_CHARS, one_line, untrusted_content
 
 DEFAULT_MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024
@@ -18,11 +26,13 @@ MAX_SHOWN = 300     # campi del contesto mostrato dall'app
 SCHEMA = {
     "list_accounts": ((), ()),
     "search_messages": (("account_id",),
-                        ("folder", "text", "from", "subject", "after", "before", "limit", "cursor")),
+                        ("folder", "text", "from", "subject", "after", "before",
+                         "unread_only", "has_attachments", "limit", "cursor")),
     "read_message": (("account_id", "message_id"), ("offset", "max_chars")),
     "list_attachments": (("account_id", "message_id"), ()),
     "fetch_attachment": (("account_id", "message_id", "attachment_id"), ()),
-    "create_draft": (("account_id", "to", "subject", "body_text"), ("cc", "reply_to_message_id")),
+    "create_draft": (("account_id", "to", "subject", "body_text"),
+                     ("cc", "reply_to_message_id", "quote_original", "reply_all")),
     # Interna, di sola lettura: NON è uno strumento MCP (il proxy la usa per tools/list).
     "get_capabilities": ((), ()),
 }
@@ -57,13 +67,20 @@ def check_keys(schema: tuple, params) -> None:
 class MailService:
     def __init__(self, accounts: dict, max_attachment_bytes: int = DEFAULT_MAX_ATTACHMENT_BYTES,
                  requests: Window | None = None, drafts: Window | None = None,
-                 enabled_tools=None):
+                 enabled_tools=None, cache_max_bytes: int = DEFAULT_CACHE_MAX_BYTES,
+                 cache_ttl_seconds: float = DEFAULT_CACHE_TTL_SECONDS,
+                 clock=time.monotonic):
         self._accounts = accounts
         self._enabled = parse_enabled_tools(enabled_tools)
         self._max_attachment = max_attachment_bytes
         self._requests = requests or Window(60, 60)
         self._drafts = drafts or Window(10, 3600)
         self._handles = Handles()
+        self._cache = MessageCache(
+            max_bytes=cache_max_bytes,
+            ttl_seconds=cache_ttl_seconds,
+            clock=clock,
+        )
         self._status: dict[str, str] = {}
 
     def set_enabled_tools(self, value) -> None:
@@ -108,11 +125,17 @@ class MailService:
                            mime_type=found["mime_type"][:MAX_SHOWN],
                            size_bytes=found["size_bytes"], sha256=found["sha256"])
         else:
-            self._draft(params)
+            draft = self._draft(params)
+            resolved_to, resolved_cc = list(draft.to), list(draft.cc)
             if "reply_to_message_id" in params:
                 _, original = self._load(account, provider, params["reply_to_message_id"])
+                if draft.reply_all:
+                    resolved_to, resolved_cc = _resolve_reply_all(
+                        provider.address, original, draft.to, draft.cc)
                 context.update(reply_from=one_line(original.sender)[:MAX_SHOWN],
                                reply_subject=one_line(original.subject)[:MAX_SHOWN])
+            context.update(quote_original=draft.quote_original, reply_all=draft.reply_all,
+                           resolved_to=resolved_to, resolved_cc=resolved_cc)
         return context
 
     def reload(self, accounts: dict, enabled_tools, max_attachment_bytes: int) -> None:
@@ -124,6 +147,9 @@ class MailService:
         self._max_attachment = max_attachment_bytes
         self._accounts = accounts
         self._enabled = enabled
+        changed = {name for name, old in old_accounts.items() if accounts.get(name) is not old}
+        if changed:
+            self._cache.invalidate_accounts(changed)
         kept = {id(p) for p in accounts.values()}
         seen: set[int] = set()
         for provider in old_accounts.values():
@@ -181,6 +207,9 @@ class MailService:
         for name in ("after", "before"):
             if name in params:
                 setattr(criteria, name, validate.date(params[name], name))
+        for name in ("unread_only", "has_attachments"):
+            if name in params:
+                setattr(criteria, name, validate.boolean(params[name], name))
         limit = validate.integer(params.get("limit", 20), "limit", 1, 50)
         signature = repr(criteria)
         cursor = None
@@ -197,7 +226,7 @@ class MailService:
         return {"messages": [
             {"message_id": self._handles.issue("m", account, s.native_id),
              "received_at": s.received_at, "size_bytes": s.size_bytes,
-             "has_attachments": s.has_attachments,
+             "has_attachments": s.has_attachments, "is_unread": s.is_unread,
              "untrusted_content": untrusted_content(
                  subject=s.subject, **{"from": s.sender}, to=s.to, snippet=s.snippet)}
             for s in found],
@@ -211,15 +240,30 @@ class MailService:
 
     def _load(self, account, provider, message_id):
         native_id = self._resolve_message(account, message_id)
-        fetched = provider.fetch(native_id)
-        if len(fetched.raw) > MAX_MESSAGE_BYTES:
-            raise GatewayError("LIMIT_EXCEEDED")
-        return fetched, mime.parse(fetched.raw, pec=provider.kind == "pec")
+
+        def fetch_and_parse():
+            fetched = provider.fetch(native_id)
+            if len(fetched.raw) > MAX_MESSAGE_BYTES:
+                raise GatewayError("LIMIT_EXCEEDED")
+            meta = MessageMeta(received_at=fetched.received_at, thread_id=fetched.thread_id)
+            parsed = mime.parse(fetched.raw, pec=provider.kind == "pec")
+            return meta, parsed
+
+        return self._cache.get_or_load((account, native_id), fetch_and_parse)
 
     @staticmethod
     def _page_of(params):
         return (validate.integer(params.get("offset", 0), "offset", 0, MAX_BODY_CHARS),
                 validate.integer(params.get("max_chars", 20_000), "max_chars", 1, 20_000))
+
+    def _format_attachments(self, account, message_id, attachments):
+        items = [
+            {"attachment_id": self._handles.issue("a", account, message_id, index),
+             "size_bytes": len(a.data), "downloadable": len(a.data) <= self._max_attachment,
+             "untrusted_content": untrusted_content(
+                 filename=one_line(a.name), mime_type=a.content_type)}
+            for index, a in enumerate(attachments[:MAX_LISTED_ATTACHMENTS])]
+        return items, len(attachments) > MAX_LISTED_ATTACHMENTS
 
     def _read_message(self, account, provider, params):
         offset, size = self._page_of(params)
@@ -227,21 +271,22 @@ class MailService:
         end = offset + size
         more = end < len(msg.body)
         envelope = {"envelope_from": msg.envelope_from} if msg.envelope_from else {}
+        attachments, attachments_truncated = self._format_attachments(
+            account, params["message_id"], msg.attachments)
         return {"message_id": params["message_id"], "received_at": fetched.received_at,
                 "total_chars": len(msg.body), "truncated": more,
                 "next_offset": end if more else None, "body_source": msg.body_source,
+                "attachments": attachments, "attachments_truncated": attachments_truncated,
                 "untrusted_content": untrusted_content(
                     subject=msg.subject, **{"from": msg.sender}, to=msg.to, cc=msg.cc,
-                    date_header=msg.date, body_text=msg.body[offset:end], **envelope)}
+                    reply_to=msg.reply_to, date_header=msg.date,
+                    body_text=msg.body[offset:end], links=msg.links, **envelope)}
 
     def _list_attachments(self, account, provider, params):
         _, msg = self._load(account, provider, params["message_id"])
-        return {"truncated": len(msg.attachments) > MAX_LISTED_ATTACHMENTS, "attachments": [
-            {"attachment_id": self._handles.issue("a", account, params["message_id"], index),
-             "size_bytes": len(a.data), "downloadable": len(a.data) <= self._max_attachment,
-             "untrusted_content": untrusted_content(
-                 filename=one_line(a.name), mime_type=a.content_type)}
-            for index, a in enumerate(msg.attachments[:MAX_LISTED_ATTACHMENTS])]}
+        attachments, truncated = self._format_attachments(
+            account, params["message_id"], msg.attachments)
+        return {"truncated": truncated, "attachments": attachments}
 
     def _fetch_attachment(self, account, provider, params):
         """Interna (usata da save_attachment): restituisce byte, non scrive file."""
@@ -262,11 +307,21 @@ class MailService:
 
     @staticmethod
     def _draft(params) -> Draft:
+        quote_original = validate.boolean(params.get("quote_original", False), "quote_original")
+        reply_all = validate.boolean(params.get("reply_all", False), "reply_all")
+        has_reply = "reply_to_message_id" in params
+        if not has_reply and (quote_original or reply_all):
+            raise GatewayError("INVALID_ARGUMENT",
+                               "quote_original e reply_all richiedono reply_to_message_id")
+        if has_reply:
+            validate.opaque(params["reply_to_message_id"], "reply_to_message_id")
         return Draft(
-            to=validate.recipients(params["to"], "to", 1),
+            to=validate.recipients(params["to"], "to", 0 if reply_all else 1),
             cc=validate.recipients(params.get("cc", []), "cc", 0),
             subject=validate.draft_subject(params["subject"]),
             body=validate.draft_body(params["body_text"]),
+            quote_original=quote_original,
+            reply_all=reply_all,
         )
 
     def _create_draft(self, account, provider, params):
@@ -276,8 +331,55 @@ class MailService:
             draft.reply_to_native_id = self._resolve_message(account, reply_id)
             fetched, original = self._load(account, provider, reply_id)
             draft.in_reply_to, draft.thread_id = original.message_id, fetched.thread_id
+            if draft.reply_all:
+                draft.to, draft.cc = _resolve_reply_all(
+                    provider.address, original, draft.to, draft.cc)
+            if draft.quote_original and provider.kind != "outlook":
+                draft.body = build_quoted_body(
+                    draft.body, original.sender, original.date, original.body)
         self._drafts.take()
         provider.create_draft(draft)
         return {"draft_id": "d_" + secrets.token_hex(12), "account_id": account,
                 "to": draft.to, "cc": draft.cc,
                 "note": "Bozza non inviata. Controlla destinatari e testo prima di inviarla a mano."}
+
+
+def _extract_valid_addresses(raw_values: list[str], self_lower: str) -> list[str]:
+    """Estrae indirizzi nudi ASCII validi, scartando malformati e il proprio indirizzo."""
+    extracted: list[str] = []
+    for _, addr in getaddresses(raw_values):
+        addr = addr.strip()
+        if not addr or len(addr) > 254 or not validate.ADDRESS.fullmatch(addr):
+            continue
+        if addr.lower() == self_lower:
+            continue
+        extracted.append(addr)
+    return extracted
+
+
+def _resolve_reply_all(self_address: str, original: mime.ParsedMessage,
+                       caller_to: list[str], caller_cc: list[str]) -> tuple[list[str], list[str]]:
+    """Deriva e fonde i destinatari reply-all, escludendo se stessi e deduplicando."""
+    self_lower = self_address.strip().lower()
+    derived_to = _extract_valid_addresses(
+        ([original.sender] if original.sender else []) + list(original.to), self_lower)
+    derived_cc = _extract_valid_addresses(list(original.cc), self_lower)
+
+    seen: set[str] = set()
+    resolved_to: list[str] = []
+    for addr in list(caller_to) + derived_to:
+        key = addr.lower()
+        if key not in seen:
+            seen.add(key)
+            resolved_to.append(addr)
+
+    resolved_cc: list[str] = []
+    for addr in list(caller_cc) + derived_cc:
+        key = addr.lower()
+        if key not in seen:
+            seen.add(key)
+            resolved_cc.append(addr)
+
+    validate.recipients(resolved_to, "to", 1)
+    validate.recipients(resolved_cc, "cc", 0)
+    return resolved_to, resolved_cc
