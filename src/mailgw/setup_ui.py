@@ -207,6 +207,16 @@ class SetupApp:
         return (raw, raw["secrets_dir"], accounts_file, os.path.dirname(accounts_file),
                 config.check_providers(raw.get("providers")))
 
+    @staticmethod
+    def allowed_imap_endpoints(raw: dict) -> frozenset:
+        return config.parse_allowed_imap_hosts(raw.get("allowed_imap_hosts"))
+
+    @staticmethod
+    def _load_accounts(accounts_file: str, allowed_endpoints=ALLOWED_ENDPOINTS) -> dict:
+        if allowed_endpoints == ALLOWED_ENDPOINTS:
+            return config.load_accounts_file(accounts_file)
+        return config.load_accounts_file(accounts_file, allowed_endpoints=allowed_endpoints)
+
     def reload(self, state_dir) -> str:
         return ("Servizio aggiornato." if self.reload_service(state_dir)
                 else "Salvato, ma il servizio non ha risposto: riavvialo (launchctl kickstart -k system/it.mailgw).")
@@ -248,7 +258,8 @@ class SetupApp:
         address = form.get("address", "").strip().lower()
         if address and not validate.ADDRESS.fullmatch(address):
             return self.say("Indirizzo non valido.", "err")
-        existing = config.load_accounts_file(accounts_file)
+        allowed_endpoints = self.allowed_imap_endpoints(raw)
+        existing = self._load_accounts(accounts_file, allowed_endpoints)
         kind = "gmail" if key == "google" else "outlook"
         if name in raw.get("accounts", {}) or (name in existing and existing[name]["type"] != kind):
             return self.say("Nome già usato da un'altra casella.", "err")
@@ -320,14 +331,17 @@ class SetupApp:
         item = {"type": kind, "address": address, "refresh_token_name": f"{flow.name}-refresh"}
         if kind == "outlook":
             item["tenant"] = flow.tenant
-        return self.commit_account(flow.name, item, token, secrets_dir, accounts_file, state_dir)
+        allowed_endpoints = self.allowed_imap_endpoints(raw)
+        return self.commit_account(flow.name, item, token, secrets_dir, accounts_file, state_dir,
+                                   allowed_endpoints=allowed_endpoints)
 
-    def commit_account(self, name, item, secret_value, secrets_dir, accounts_file, state_dir) -> bool:
+    def commit_account(self, name, item, secret_value, secrets_dir, accounts_file, state_dir,
+                       allowed_endpoints=ALLOWED_ENDPOINTS) -> bool:
         with config.secrets_lock(secrets_dir):
             secret_name = item.get("refresh_token_name") or item["secret_name"]
             had_secret = secret_exists(secrets_dir, secret_name)
             old_secret = None
-            accounts = config.load_accounts_file(accounts_file)
+            accounts = self._load_accounts(accounts_file, allowed_endpoints)
             previous = dict(accounts)
             try:
                 if had_secret:
@@ -336,7 +350,7 @@ class SetupApp:
                 accounts[name] = item
                 config.check_account_item(name, item, strict=True)
                 write_json_atomic(accounts_file, {"accounts": accounts})
-                config.load_accounts_file(accounts_file)
+                self._load_accounts(accounts_file, allowed_endpoints)
             except (OSError, ConfigError, GatewayError):
                 try:     # niente a metà: si torna a com'era
                     write_json_atomic(accounts_file, {"accounts": previous})
@@ -353,6 +367,7 @@ class SetupApp:
 
     def add_pec(self, form):
         raw, secrets_dir, accounts_file, state_dir, providers = self.ctx()
+        allowed_endpoints = self.allowed_imap_endpoints(raw)
         name, address = form.get("name", ""), form.get("address", "").strip()
         host, drafts = form.get("host", ""), form.get("drafts_folder", "")
         password = form.get("password", "")
@@ -360,11 +375,11 @@ class SetupApp:
             return self.say("Nome non valido o già usato (a-z 0-9 _ -, max 20).", "err")
         if not validate.ADDRESS.fullmatch(address):
             return self.say("Indirizzo PEC non valido.", "err")
-        if (host, 993) not in ALLOWED_ENDPOINTS or drafts not in ALLOWED_DRAFTS:
+        if (host, 993) not in allowed_endpoints or drafts not in ALLOWED_DRAFTS:
             return self.say("Server o cartella bozze non ammessi.", "err")
         if not password or len(password) > MAX_FIELD or not password.isprintable():
             return self.say("Password non valida.", "err")
-        existing = config.load_accounts_file(accounts_file)
+        existing = self._load_accounts(accounts_file, allowed_endpoints)
         if name in existing and existing[name]["type"] != "pec":
             return self.say("Nome già usato da un'altra casella.", "err")
         item = {"type": "pec", "address": address, "host": host, "port": 993,
@@ -374,7 +389,10 @@ class SetupApp:
         err_code = None
         try:
             write_secret(secrets_dir, probe, password)
-            result = self.pec_check(item, secrets_dir, probe)
+            if self.pec_check is self._pec_check:
+                result = self._pec_check(item, secrets_dir, probe, allowed_endpoints=allowed_endpoints)
+            else:
+                result = self.pec_check(item, secrets_dir, probe)
         except GatewayError as exc:
             err_code = exc.code
             result = False
@@ -391,13 +409,20 @@ class SetupApp:
             if err_code == "PROVIDER_UNAVAILABLE":
                 return self.say("PEC: server IMAP non raggiungibile o connessione TLS fallita. Riprova tra poco. Nulla salvato.", "err")
             return self.say("PEC: login non riuscito o server non raggiungibile. Nulla salvato.", "err")
-        self.commit_account(name, item, password, secrets_dir, accounts_file, state_dir)
+        self.commit_account(name, item, password, secrets_dir, accounts_file, state_dir,
+                            allowed_endpoints=allowed_endpoints)
 
     @staticmethod
-    def _pec_check(item, secrets_dir, probe) -> bool | str:
+    def _pec_check(item, secrets_dir, probe, allowed_endpoints=None) -> bool | str:
         provider = None
         try:
-            provider = config.build_account("probe", {**item, "secret_name": probe}, secrets_dir)
+            if allowed_endpoints is None:
+                provider = config.build_account("probe", {**item, "secret_name": probe}, secrets_dir)
+            else:
+                provider = config.build_account(
+                    "probe", {**item, "secret_name": probe}, secrets_dir,
+                    allowed_endpoints=allowed_endpoints,
+                )
             provider.search(Criteria(folder="inbox"), 1, None)
             return True
         except GatewayError as exc:
@@ -410,8 +435,9 @@ class SetupApp:
 
     def remove_account(self, form):
         raw, secrets_dir, accounts_file, state_dir, providers = self.ctx()
+        allowed_endpoints = self.allowed_imap_endpoints(raw)
         name = form.get("name", "")
-        accounts = config.load_accounts_file(accounts_file)
+        accounts = self._load_accounts(accounts_file, allowed_endpoints)
         item = accounts.get(name)
         if item is None or form.get("confirm") != "yes":
             return self.say("Spunta la conferma per scollegare (solo caselle di questa app).", "err")
@@ -427,7 +453,7 @@ class SetupApp:
         elif item["type"] == "outlook":
             note = " Revoca l'app anche da account.microsoft.com/privacy/app-access."
         with config.secrets_lock(secrets_dir):
-            accounts = config.load_accounts_file(accounts_file)
+            accounts = self._load_accounts(accounts_file, allowed_endpoints)
             accounts.pop(name, None)
             write_json_atomic(accounts_file, {"accounts": accounts})
             remove_secret(secrets_dir, secret_name)
@@ -489,7 +515,8 @@ class SetupApp:
             out.append(f"<div class='flash {'err' if kind == 'err' else ''}'>{e(text)}</div>")
 
         # Caselle
-        accounts = config.load_accounts_file(accounts_file)
+        allowed_endpoints = self.allowed_imap_endpoints(raw)
+        accounts = self._load_accounts(accounts_file, allowed_endpoints)
         if not accounts and not raw.get("accounts"):
             any_provider = any(secret_exists(secrets_dir, app["client_id_name"]) for app in providers.values())
             s1_cls = " muted" if any_provider else ""
@@ -612,7 +639,7 @@ class SetupApp:
                        + "</details></section>")
 
         # PEC
-        hosts = "".join(f"<option>{e(h)}</option>" for h, _ in sorted(ALLOWED_ENDPOINTS))
+        hosts = "".join(f"<option>{e(h)}</option>" for h, _ in sorted(allowed_endpoints))
         folders = "".join(f"<option>{e(f)}</option>" for f in sorted(ALLOWED_DRAFTS))
         out.append("<section><h2>PEC (IMAP)</h2>" + form(
             "/account/pec",

@@ -16,7 +16,7 @@ from . import config, consent
 from .errors import ConfigError, GatewayError
 from .gate import APP_REQUESTER
 from .history import DECISION
-from .providers.imap_pec import ALLOWED_DRAFTS, ALLOWED_ENDPOINTS
+from .providers.imap_pec import ALLOWED_DRAFTS
 from .setup_ui import CSS, FLOW_SECONDS, _status_page, secret_exists
 
 EVENT_SECONDS = 25
@@ -132,7 +132,8 @@ class AppApi:
     def _account_list(self):
         app = self._setup()
         raw, secrets_dir, accounts_file, _, providers = app.ctx()
-        managed = config.load_accounts_file(accounts_file)
+        allowed_endpoints = app.allowed_imap_endpoints(raw)
+        managed = app._load_accounts(accounts_file, allowed_endpoints)
         status = {a["account_id"]: a["status"] for a in self.gate.service.list_accounts()["accounts"]}
         return {
             "accounts": [{"name": n, "type": i.get("type"), "address": i.get("address"),
@@ -140,7 +141,7 @@ class AppApi:
                          for n, i in sorted({**raw.get("accounts", {}), **managed}.items())],
             "providers": [{"provider": key, "configured": secret_exists(secrets_dir, p["client_id_name"]),
                            "needs_secret": "client_secret_name" in p} for key, p in providers.items()],
-            "pec": {"hosts": sorted(h for h, _ in ALLOWED_ENDPOINTS),
+            "pec": {"hosts": sorted(h for h, _ in allowed_endpoints),
                     "drafts_folders": sorted(ALLOWED_DRAFTS)},
         }
 
