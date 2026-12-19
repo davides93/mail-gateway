@@ -15,7 +15,7 @@ Sequenza unica dal deploy del demone `_mailgw` fino alla verifica MCP:
 3. **Esci e rientra nella sessione macOS**: obbligatorio affinché il tuo utente acquisisca l'appartenenza al gruppo `mailgwclients` per parlare al socket `/var/db/mailgw-run/mailgw.sock`.
 4. **Installazione e firma di `MailGateway.app`**: prepara e installa l'app SwiftUI di approvazione seguendo [`app/README.md` — Un solo utente macOS](app/README.md#un-solo-utente-macos).
 5. **Registrazione delle chiavi dell'app**: apri `MailGateway.app`, copia il comando `register-key.sh` dalla schermata iniziale (o dalla scheda `Chiave`) ed eseguilo in Terminale con `sudo`; l'app si connette automaticamente entro pochi secondi.
-6. **App OAuth e prima casella**: apri `/Applications/Configura Mail Gateway` ([`deploy/README.md` — Collegare le caselle](deploy/README.md#collegare-le-caselle-senza-terminale)) oppure usa la scheda `Caselle` di `MailGateway.app` per configurare il provider (una sola volta) e collegare Gmail, Outlook o PEC.
+6. **App OAuth e prima casella**: usa la scheda `Caselle` di `MailGateway.app` ([`deploy/README.md`](deploy/README.md)) per configurare il provider (una sola volta) e collegare Gmail, Outlook o PEC.
 7. **Registrazione in OpenMausBot**: configura il server MCP `mailgw_proxy` con i parametri nella sezione [Registrazione in OpenMausBot](#registrazione-in-openmausbot-server-mcp) qui sotto.
 8. **Verifica end-to-end (senza `sudo`)**: controlla che proxy, socket e caselle rispondano con `.venv/bin/python tools/live_check.py`.
 
@@ -40,7 +40,7 @@ Il proxy accetta il servizio solo se gira come `_mailgw`.
 
 ## Account e app OAuth
 
-Le caselle si collegano dalla mini-app «Configura Mail Gateway» (`deploy/README.md`). L'app OAuth si
+Le caselle e i modi degli strumenti si gestiscono da `MailGateway.app` (`deploy/README.md`). L'app OAuth si
 salva una volta per provider (`providers` in `config.json`, di root: solo i nomi dei file segreti);
 le caselle stanno in `state/accounts.json` (di `_mailgw`). Gli endpoint sono fissi nel codice.
 
@@ -66,8 +66,9 @@ Permessi minimi da concedere al consenso (da ricontrollare sulla documentazione 
 - `size_bytes` e `has_attachments` possono essere `null` nella ricerca (il provider non li dà,
   oppure messaggio PEC oltre 256 KiB, che non viene scaricato per l'anteprima).
 - Outlook: `reply_to_message_id` crea una bozza di risposta nel thread tramite singola chiamata
-  Graph `POST /v1.0/me/messages/{id}/createReply` con `message` (`Text`, senza `comment` né `PATCH`),
-  sostituendo corpo e destinatari senza citare il messaggio originale.
+  Graph `POST /v1.0/me/messages/{id}/createReply` (o `/createReplyAll` con `reply_all: true`)
+  senza `PATCH`, usando `message.body` (`Text`) quando `quote_original: false` oppure `comment`
+  senza `message.body` quando `quote_original: true` per mantenere la citazione del messaggio originale.
 - Allegati con estensione eseguibile salvati con suffisso `.bloccato`; tutti in quarantena macOS.
 - PEC: in ricerca mittente e oggetto sono quelli della busta; in lettura il contenuto interno
   è usato solo con `X-Trasporto: posta-certificata` e porta anche `envelope_from`.

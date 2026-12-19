@@ -10,7 +10,7 @@ import re
 import ssl
 import threading
 import time
-from typing import Callable
+from collections.abc import Callable
 
 from .. import mime
 from ..errors import ConfigError, GatewayError
@@ -21,14 +21,19 @@ ALLOWED_ENDPOINTS = frozenset({("mail.postecert.it", 993), ("mail.postecertifica
 ALLOWED_DRAFTS = frozenset({"Drafts", "Bozze", "INBOX.Drafts", "INBOX.Bozze"})
 ALLOWED_SENT = frozenset({"Sent", "Inviata", "Posta inviata", "INBOX.Sent", "INBOX.Inviata"})
 
-FETCH_META = "(RFC822.SIZE INTERNALDATE)"
+FETCH_META = "(RFC822.SIZE INTERNALDATE FLAGS)"
+FETCH_BODYSTRUCTURE = "(BODYSTRUCTURE)"
 FETCH_HEADERS = "(BODY.PEEK[HEADER])"
 FETCH_FULL = "(BODY.PEEK[])"
 SNIPPET_MAX_BYTES = 256 * 1024
+MAX_BODYSTRUCTURE_SCAN = 200
+_MAX_BS_DEPTH = 32
+_MAX_BS_PARTS = 200
+_LITERAL_LEN = re.compile(rb"\{\d+\}\s*$")
 _MONTHS = "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split()
 _DATE = r"\d{2}-[A-Z][a-z]{2}-\d{4}"
 _SEARCH = re.compile(
-    rf"ALL|SINCE {_DATE}(?: BEFORE {_DATE})?|BEFORE {_DATE}|CHARSET UTF-8 (?:TEXT|FROM|SUBJECT)")
+    rf"ALL|UNSEEN|SINCE {_DATE}(?: BEFORE {_DATE})?|BEFORE {_DATE}|CHARSET UTF-8 (?:TEXT|FROM|SUBJECT)")
 _UID_SET = re.compile(r"[0-9]+(?:,[0-9]+){0,49}")
 _UID_RE = re.compile(rb"\bUID (\d+)\b")
 
@@ -57,7 +62,7 @@ class _CommandGuard:
                 allowed = bool(_SEARCH.fullmatch(" ".join(plain[1:])))
             elif plain[0] == "FETCH":
                 allowed = (len(plain) == 3 and bool(_UID_SET.fullmatch(plain[1]))
-                           and plain[2] in (FETCH_META, FETCH_HEADERS, FETCH_FULL))
+                           and plain[2] in (FETCH_META, FETCH_BODYSTRUCTURE, FETCH_HEADERS, FETCH_FULL))
         if not allowed:
             raise GatewayError("INTERNAL", "comando IMAP non consentito")
         return super()._command(name, *args)
@@ -96,6 +101,135 @@ def _imap_date(day: datetime.date) -> str:
     return f"{day.day:02d}-{_MONTHS[day.month - 1]}-{day.year:04d}"
 
 
+def _tokenize_imap_bytes(chunk: bytes):
+    text = chunk.decode("latin-1")
+    i, n = 0, len(text)
+    while i < n:
+        ch = text[i]
+        if ch in " \t\r\n":
+            i += 1
+        elif ch in "()":
+            yield ch
+            i += 1
+        elif ch == '"':
+            i += 1
+            buf = []
+            while i < n:
+                c = text[i]
+                if c == "\\" and i + 1 < n:
+                    buf.append(text[i + 1])
+                    i += 2
+                elif c == '"':
+                    i += 1
+                    break
+                else:
+                    buf.append(c)
+                    i += 1
+            yield ("STR", "".join(buf))
+        else:
+            start = i
+            while i < n and text[i] not in ' \t\r\n()"':
+                i += 1
+            atom = text[start:i]
+            yield ("NIL", None) if atom.upper() == "NIL" else ("ATOM", atom)
+
+
+def _parse_imap_sexp(data) -> list | None:
+    tokens = []
+    for part in data:
+        if isinstance(part, tuple):
+            head = _LITERAL_LEN.sub(b"", part[0])
+            tokens.extend(_tokenize_imap_bytes(head))
+            tokens.append(("STR", part[1].decode("latin-1")))
+        elif isinstance(part, bytes):
+            tokens.extend(_tokenize_imap_bytes(part))
+    root: list = []
+    stack = [root]
+    for tok in tokens:
+        if tok == "(":
+            if len(stack) > _MAX_BS_DEPTH:
+                return None
+            child: list = []
+            stack[-1].append(child)
+            stack.append(child)
+        elif tok == ")":
+            if len(stack) <= 1:
+                return None
+            stack.pop()
+        else:
+            stack[-1].append(tok)
+    return root if len(stack) == 1 else None
+
+
+def _find_bodystructure(nodes) -> list | None:
+    for i, item in enumerate(nodes):
+        if (isinstance(item, tuple) and item[0] == "ATOM"
+                and item[1].upper() == "BODYSTRUCTURE"
+                and i + 1 < len(nodes) and isinstance(nodes[i + 1], list)):
+            return nodes[i + 1]
+        if isinstance(item, list):
+            found = _find_bodystructure(item)
+            if found is not None:
+                return found
+    return None
+
+
+def _token_str(tok) -> str | None:
+    return tok[1] if isinstance(tok, tuple) and tok[0] in ("STR", "ATOM") else None
+
+
+def _has_param(params, key: str) -> bool:
+    if not isinstance(params, list):
+        return False
+    for i in range(0, len(params) - 1, 2):
+        name = _token_str(params[i])
+        val = _token_str(params[i + 1])
+        if name and val and (name.lower() == key or name.lower().startswith(key + "*")):
+            return True
+    return False
+
+
+def _bodystructure_has_attachments(data) -> bool | None:
+    parsed = _parse_imap_sexp(data)
+    if parsed is None:
+        return None
+    bs = _find_bodystructure(parsed)
+    if bs is None:
+        return None
+    stack = [bs]
+    seen = 0
+    while stack:
+        node = stack.pop()
+        if not isinstance(node, list) or not node:
+            continue
+        if isinstance(node[0], list):
+            children = []
+            for item in node:
+                if isinstance(item, list):
+                    children.append(item)
+                else:
+                    break
+            stack.extend(reversed(children))
+            continue
+        seen += 1
+        if seen > _MAX_BS_PARTS:
+            break
+        maintype = (_token_str(node[0]) or "").lower()
+        subtype = (_token_str(node[1]) or "").lower() if len(node) > 1 else ""
+        kind = f"{maintype}/{subtype}" if maintype and subtype else ""
+        if kind not in ("text/plain", "text/html"):
+            return True
+        if len(node) > 2 and _has_param(node[2], "name"):
+            return True
+        if len(node) > 9 and isinstance(node[9], list) and node[9]:
+            disp = (_token_str(node[9][0]) or "").lower()
+            if disp == "attachment":
+                return True
+            if len(node[9]) > 1 and _has_param(node[9][1], "filename"):
+                return True
+    return False
+
+
 class ImapPecProvider:
     kind = "pec"
     supports_reply = True
@@ -105,7 +239,8 @@ class ImapPecProvider:
                  allowed_endpoints=ALLOWED_ENDPOINTS,
                  connect: Callable[[str, int], imaplib.IMAP4] = tls_connect,
                  max_idle: int = 4, idle_ttl: float = 60.0,
-                 clock: Callable[[], float] = time.monotonic):
+                 clock: Callable[[], float] = time.monotonic,
+                 max_bodystructure_scan: int = MAX_BODYSTRUCTURE_SCAN):
         if (host, port) not in allowed_endpoints:
             raise ConfigError("host IMAP non in allowlist")
         if drafts_folder not in ALLOWED_DRAFTS or sent_folder not in ALLOWED_SENT:
@@ -118,6 +253,7 @@ class ImapPecProvider:
         self._max_idle = max_idle
         self._idle_ttl = idle_ttl
         self._clock = clock
+        self._max_bodystructure_scan = max_bodystructure_scan
         self._idle: collections.deque[tuple[imaplib.IMAP4, float]] = collections.deque()
         self._pool_lock = threading.Lock()
         self._closed = False
@@ -235,22 +371,58 @@ class ImapPecProvider:
         raise GatewayError("NOT_FOUND")
 
     @staticmethod
-    def _parse_meta(line: bytes) -> tuple[int | None, str | None]:
+    def _parse_meta(line: bytes) -> tuple[int | None, str | None, bool | None]:
         size = re.search(rb"RFC822\.SIZE (\d+)", line)
         date = re.search(rb'INTERNALDATE "([^"]{1,40})"', line)
+        flags = re.search(rb"FLAGS\s*\(([^)]*)\)", line, re.IGNORECASE)
         received = None
         if date:
             with contextlib.suppress(ValueError):
                 received = iso(datetime.datetime.strptime(
                     date[1].decode("ascii").strip(), "%d-%b-%Y %H:%M:%S %z"))
-        return (int(size[1]) if size else None), received
+        is_unread = None
+        if flags:
+            tokens = {t.lower() for t in flags[1].split()}
+            is_unread = b"\\seen" not in tokens
+        return (int(size[1]) if size else None), received, is_unread
 
-    def _meta(self, conn, uid: str) -> tuple[int | None, str | None]:
+    def _has_attachments(self, conn, uid: str) -> bool | None:
+        return _bodystructure_has_attachments(self._fetch(conn, uid, FETCH_BODYSTRUCTURE))
+
+    def _has_attachments_batch(self, conn, uids: list[str]) -> dict[str, bool | None]:
+        result: dict[str, bool | None] = {}
+        data = self._fetch(conn, ",".join(uids), FETCH_BODYSTRUCTURE)
+        i = 0
+        while i < len(data):
+            part = data[i]
+            if isinstance(part, tuple):
+                chunk: list = []
+                while i < len(data) and isinstance(data[i], tuple):
+                    chunk.append(data[i])
+                    i += 1
+                if i < len(data) and isinstance(data[i], bytes):
+                    chunk.append(data[i])
+                    i += 1
+            elif isinstance(part, bytes):
+                chunk = [part]
+                i += 1
+            else:
+                i += 1
+                continue
+            header = b" ".join(p[0] if isinstance(p, tuple) else p for p in chunk)
+            match = _UID_RE.search(header)
+            if match:
+                result[match[1].decode("ascii")] = _bodystructure_has_attachments(chunk)
+        if any(uid not in result for uid in uids):
+            raise GatewayError("NOT_FOUND")
+        return result
+
+    def _meta(self, conn, uid: str) -> tuple[int | None, str | None, bool | None]:
         line = b" ".join(p[0] if isinstance(p, tuple) else p for p in self._fetch(conn, uid, FETCH_META))
         return self._parse_meta(line)
 
-    def _metas(self, conn, uids: list[str]) -> dict[str, tuple[int | None, str | None]]:
-        result: dict[str, tuple[int | None, str | None]] = {}
+    def _metas(self, conn, uids: list[str]) -> dict[str, tuple[int | None, str | None, bool | None]]:
+        result: dict[str, tuple[int | None, str | None, bool | None]] = {}
         data = self._fetch(conn, ",".join(uids), FETCH_META)
         i = 0
         while i < len(data):
@@ -306,13 +478,56 @@ class ImapPecProvider:
             dates += ["SINCE", _imap_date(criteria.after)]
         if criteria.before:
             dates += ["BEFORE", _imap_date(criteria.before)]
-        found = run(*(dates or ["ALL"]))
+        if dates:
+            found = run(*dates)
+            if criteria.unread_only:
+                found &= run("UNSEEN")
+        elif criteria.unread_only:
+            found = run("UNSEEN")
+        else:
+            found = run("ALL")
         # imaplib ammette un letterale per comando: una ricerca per filtro, poi intersezione.
         for key, value in (("TEXT", criteria.text), ("FROM", criteria.sender),
                            ("SUBJECT", criteria.subject)):
-            if value:
+            if value and found:
                 found &= run("CHARSET", "UTF-8", key, literal=value)
         return sorted(found, reverse=True)
+
+    def _build_summaries(self, conn, folder: str, validity: str, page_uids: list[str],
+                         known_has_attachments: bool | None = None) -> list[Summary]:
+        if not page_uids:
+            return []
+        metas = self._metas(conn, page_uids)
+        small_uids = [u for u in page_uids
+                      if metas[u][0] is not None and metas[u][0] <= SNIPPET_MAX_BYTES]
+        large_uids = [u for u in page_uids
+                      if metas[u][0] is None or metas[u][0] > SNIPPET_MAX_BYTES]
+        raws: dict[str, bytes] = {}
+        if small_uids:
+            raws.update(self._literals(conn, small_uids, FETCH_FULL))
+        large_has_att: dict[str, bool | None] = {}
+        if large_uids:
+            raws.update(self._literals(conn, large_uids, FETCH_HEADERS))
+            if known_has_attachments is None:
+                large_has_att = self._has_attachments_batch(conn, large_uids)
+        results = []
+        for uid in page_uids:
+            size, received, is_unread = metas[uid]
+            small = size is not None and size <= SNIPPET_MAX_BYTES
+            # In elenco mittente e oggetto sono sempre quelli della busta ricevuta.
+            parsed = mime.parse(raws[uid])
+            if known_has_attachments is not None:
+                has_att: bool | None = known_has_attachments
+            elif small:
+                has_att = bool(parsed.attachments)
+            else:
+                has_att = large_has_att[uid]
+            results.append(Summary(
+                f"{folder}:{validity}:{uid}", received, size, has_att,
+                parsed.subject, parsed.sender, parsed.to,
+                one_line(parsed.body, 300) if small else "",
+                is_unread=is_unread))
+        return results
 
     def search(self, criteria: Criteria, limit: int, cursor: str | None):
         with self._session() as conn:
@@ -323,31 +538,30 @@ class ImapPecProvider:
                 if previous != validity:
                     raise GatewayError("CURSOR_EXPIRED")
                 uids = [u for u in uids if u < int(last)]
-            page = uids[:limit]
-            if not page:
-                return [], None
-            page_uids = [str(u) for u in page]
-            metas = self._metas(conn, page_uids)
-            small_uids = [u for u in page_uids
-                          if metas[u][0] is not None and metas[u][0] <= SNIPPET_MAX_BYTES]
-            large_uids = [u for u in page_uids
-                          if metas[u][0] is None or metas[u][0] > SNIPPET_MAX_BYTES]
-            raws: dict[str, bytes] = {}
-            if small_uids:
-                raws.update(self._literals(conn, small_uids, FETCH_FULL))
-            if large_uids:
-                raws.update(self._literals(conn, large_uids, FETCH_HEADERS))
-            results = []
-            for uid in page_uids:
-                size, received = metas[uid]
-                small = size is not None and size <= SNIPPET_MAX_BYTES
-                # In elenco mittente e oggetto sono sempre quelli della busta ricevuta.
-                parsed = mime.parse(raws[uid])
-                results.append(Summary(
-                    f"{criteria.folder}:{validity}:{uid}", received, size,
-                    bool(parsed.attachments) if small else None, parsed.subject, parsed.sender,
-                    parsed.to, one_line(parsed.body, 300) if small else ""))
-            more = f"{validity}:{page[-1]}" if len(uids) > limit else None
+            if not criteria.has_attachments:
+                page = uids[:limit]
+                if not page:
+                    return [], None
+                results = self._build_summaries(
+                    conn, criteria.folder, validity, [str(u) for u in page])
+                more = f"{validity}:{page[-1]}" if len(uids) > limit else None
+                return results, more
+
+            matched_uids: list[str] = []
+            scanned = 0
+            last_scanned = None
+            more = None
+            for uid in uids:
+                if len(matched_uids) >= limit or scanned >= self._max_bodystructure_scan:
+                    if last_scanned is not None:
+                        more = f"{validity}:{last_scanned}"
+                    break
+                scanned += 1
+                last_scanned = uid
+                if self._has_attachments(conn, str(uid)) is True:
+                    matched_uids.append(str(uid))
+            results = self._build_summaries(
+                conn, criteria.folder, validity, matched_uids, known_has_attachments=True)
             return results, more
 
     def fetch(self, native_id: str) -> Fetched:
@@ -355,7 +569,7 @@ class ImapPecProvider:
         with self._session() as conn:
             if self._examine(conn, folder) != validity:
                 raise GatewayError("NOT_FOUND")
-            size, received = self._meta(conn, uid)
+            size, received, _ = self._meta(conn, uid)
             if size is not None and size > MAX_MESSAGE_BYTES:
                 raise GatewayError("LIMIT_EXCEEDED")
             raw = self._literal(conn, uid, FETCH_FULL)
