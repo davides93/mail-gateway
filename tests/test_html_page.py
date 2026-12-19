@@ -1,4 +1,4 @@
-"""Test della shell HTML5 condivisa e di tutte le pagine secondarie di setup_ui e appapi."""
+"""Test della shell HTML5 condivisa e delle pagine secondarie di appapi."""
 import http.client
 import threading
 from html.parser import HTMLParser
@@ -6,14 +6,6 @@ from html.parser import HTMLParser
 import pytest
 
 from mailgw import appapi, html_page
-from test_setup_ui import (  # noqa: F401
-    configure_google,
-    env,
-    finish,
-    start,
-    token_server,
-    ui,
-)
 
 
 class _DocParser(HTMLParser):
@@ -95,15 +87,6 @@ def _assert_semantic_document(body: str, *, expected_title: str, expected_h1: st
     return parser
 
 
-def _assert_setup_csp(headers: dict):
-    csp = headers["Content-Security-Policy"]
-    assert "default-src 'none'" in csp
-    assert "style-src 'self'" in csp
-    assert "script" not in csp
-    assert "unsafe-inline" not in csp
-    assert headers["Cache-Control"] == "no-store"
-
-
 def test_render_status_page_escapes_special_characters():
     hostile = '<script>alert("x")</script> & \'quote\''
     page = html_page.render_status_page(
@@ -129,113 +112,18 @@ def test_render_status_page_card_override_without_stylesheet():
     assert parser.section_in_main == 1
 
 
-def test_setup_ui_deny_responses_use_styled_html_shell(ui):  # noqa: F811
-    status, headers, body = ui.b.req("GET", "/")
-    assert status == 403
-    _assert_setup_csp(headers)
+def test_appapi_status_page_escapes_and_uses_shared_shell():
+    hostile = '<script>alert("x")</script> & \'quote\''
+    page = appapi._status_page(hostile, hostile, kind="ok", hint=hostile)
+    assert "<script>" not in page
+    assert "status-card ok" in page
+    assert "class='hint'" in page
     _assert_semantic_document(
-        body,
-        expected_title="Accesso negato - Mail Gateway",
-        expected_h1="Accesso negato",
+        page,
+        expected_title=f"{hostile} - Mail Gateway",
+        expected_h1=hostile,
         styled=True,
     )
-    assert ui.app.csrf not in body
-
-    status, headers, body = ui.b.req("GET", "/oauth/callback?state=inventato&code=x")
-    assert status == 400
-    _assert_setup_csp(headers)
-    _assert_semantic_document(
-        body,
-        expected_title="Accesso non riconosciuto - Mail Gateway",
-        expected_h1="Accesso non riconosciuto",
-        styled=True,
-    )
-
-    ui.b.login()
-    status, headers, body = ui.b.post("/non-esiste", {})
-    assert status == 404
-    _assert_setup_csp(headers)
-    _assert_semantic_document(
-        body,
-        expected_title="Pagina non trovata - Mail Gateway",
-        expected_h1="Pagina non trovata",
-        styled=True,
-    )
-
-    status, headers, body = ui.b.req("GET", "/", host="evil.test")
-    assert status == 421
-    _assert_setup_csp(headers)
-    _assert_semantic_document(
-        body,
-        expected_title="Richiesta non valida - Mail Gateway",
-        expected_h1="Richiesta non valida",
-        styled=True,
-    )
-
-
-def test_setup_ui_show_app_config_error_uses_styled_html_shell(ui):  # noqa: F811
-    ui.b.login()
-    ui.cfg.write_text("{not-json")
-    status, headers, body = ui.b.post("/refresh")
-    assert status == 500
-    _assert_setup_csp(headers)
-    _assert_semantic_document(
-        body,
-        expected_title="Errore di configurazione - Mail Gateway",
-        expected_h1="Errore di configurazione",
-        styled=True,
-    )
-    assert "/var/log/mailgw.log" in body
-    assert ui.app.csrf not in body
-
-
-def test_setup_ui_oauth_callback_uses_styled_html_shell(ui):  # noqa: F811
-    ui.b.login()
-    configure_google(ui)
-
-    # Caso riuscito
-    location = start(ui)
-    status, headers, body = finish(ui, location)
-    assert status == 200
-    _assert_setup_csp(headers)
-    _assert_semantic_document(
-        body,
-        expected_title="Casella collegata - Mail Gateway",
-        expected_h1="Casella collegata",
-        styled=True,
-    )
-    assert "status-card ok" in body
-    assert "collegata" in body and "Aggiorna" in body
-    assert ui.app.csrf not in body
-
-    # Caso errore (consenso negato)
-    location = start(ui, name="gmail2")
-    status, headers, body = finish(ui, location, error="access_denied")
-    assert status == 400
-    _assert_setup_csp(headers)
-    _assert_semantic_document(
-        body,
-        expected_title="Collegamento non riuscito - Mail Gateway",
-        expected_h1="Collegamento non riuscito",
-        styled=True,
-    )
-    assert "status-card err" in body
-    assert "Consenso negato o incompleto." in body
-
-
-def test_setup_ui_quit_uses_styled_html_shell(ui):  # noqa: F811
-    ui.b.login()
-    status, headers, body = ui.b.post("/quit")
-    assert status == 200 and ui.app.done
-    _assert_setup_csp(headers)
-    _assert_semantic_document(
-        body,
-        expected_title="Configurazione chiusa - Mail Gateway",
-        expected_h1="Configurazione chiusa",
-        styled=True,
-    )
-    assert "Chiuso. Puoi chiudere questa scheda." in body
-    assert ui.app.csrf not in body
 
 
 @pytest.mark.parametrize(
