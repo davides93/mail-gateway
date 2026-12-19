@@ -7,7 +7,7 @@ Stato (2026-12-08): scheletro implementato e provato solo contro server finti; n
 Il **servizio** è il confine di sicurezza: rivalida tutto. Il proxy gira con l'utente del bot e va considerato non fidato.
 
 ## 1. Esclusioni rigide
-- Esistono solo i 6 tool della sezione 4. Nessun invio, risposta, inoltro, cancellazione, cestino, spostamento, etichette, flag, modifica o invio di bozze.
+- Esistono solo i 7 tool della sezione 4. Nessun invio, risposta, inoltro, cancellazione, cestino, spostamento, etichette, flag, modifica o invio di bozze.
 - Nessuna API generica: niente comandi IMAP, query native del provider, URL, intestazioni, path, SQL, shell.
 - `save_attachment`: nessun path, cartella, nome file o flag di sovrascrittura negli argomenti.
 - `create_draft`: solo `text/plain`. Niente HTML, MIME grezzo, allegati, file locali, intestazioni libere, `from`, `bcc`; niente CR/LF/NUL in destinatari e oggetto.
@@ -21,12 +21,12 @@ Il **servizio** è il confine di sicurezza: rivalida tutto. Il proxy gira con l'
 - Una richiesta per connessione. Frame: lunghezza 4 byte big-endian + JSON UTF-8. Richiesta massimo 256 KiB, risposta massimo 15 MiB.
 - Richiesta: `{"v":1,"id":"<uuid>","op":"<nome>","params":{}}`
 - Risposta: `{"v":1,"id":"<uuid>","ok":true,"result":{}}` oppure `{"v":1,"id":"<uuid>","ok":false,"error":{"code":"...","message":"...","retryable":false}}`
-- `op` ammesse: `list_accounts`, `search_messages`, `read_message`, `list_attachments`, `fetch_attachment`, `create_draft`. `fetch_attachment` è interna (usata da `save_attachment`) e non è un tool MCP.
+- `op` ammesse: `list_accounts`, `search_messages`, `read_message`, `read_thread`, `list_attachments`, `fetch_attachment`, `create_draft`. `fetch_attachment` è interna (usata da `save_attachment`) e non è un tool MCP.
 - Timeout: 60 s per richiesta.
 
 ## 3. Tipi comuni e dati non fidati
 - `account_id`: `^[a-z0-9_-]{1,32}$` (es. `gmail1`, `gmail2`, `outlook1`, `pec1`).
-- `message_id`, `attachment_id`, `cursor`: opachi, `^[A-Za-z0-9_-]{1,512}$`, emessi dal servizio e legati ad account (e messaggio). Mai costruiti dal modello; non contengono path. Se il provider usa ID più lunghi, il servizio li mappa.
+- `message_id`, `thread_id`, `attachment_id`, `cursor`: opachi, `^[A-Za-z0-9_-]{1,512}$`, emessi dal servizio e legati ad account (e messaggio). Mai costruiti dal modello; non contengono path. Se il provider usa ID più lunghi, il servizio li mappa.
 
 Tutto ciò che è scelto da un mittente (oggetto, indirizzi, nomi, data dichiarata, corpo, nome e tipo allegato) sta **solo** dentro `untrusted_content`:
 
@@ -56,21 +56,27 @@ Tutto ciò che è scelto da un mittente (oggetto, indirizzi, nomi, data dichiara
 ### 4.2 `search_messages`
 - Input: `account_id`*; `folder` = `inbox` (default) | `sent` | `drafts`; `text` (≤200); `from` (≤320); `subject` (≤200); `after`, `before` (`YYYY-MM-DD`); `unread_only` (booleano, default `false`); `has_attachments` (booleano, default `false`); `limit` 1-50 (default 20); `cursor`.
 - I filtri sono testo letterale: il servizio fa l'escape degli operatori Gmail/Graph e usa stringhe letterali IMAP; CR/LF/NUL rifiutati. I filtri booleani `unread_only` e `has_attachments` sono tradotti dal servizio con predicati fissi del provider.
-- Output: `{"messages":[{"message_id","received_at","size_bytes","has_attachments","is_unread","untrusted_content":{source,notice,subject,from,to,snippet}}],"next_cursor":null}`
+- Output: `{"messages":[{"message_id","thread_id","received_at","size_bytes","has_attachments","is_unread","untrusted_content":{source,notice,subject,from,to,snippet}}],"next_cursor":null}`
+- `thread_id` è un handle opaco (`t_<hex>`) legato all'account, oppure `null` se il provider/messaggio non dispone di identificativi di conversazione (es. messaggio IMAP/PEC senza `Message-ID`, `In-Reply-To` e `References`).
 - `size_bytes` (intero), `has_attachments` (booleano) e `is_unread` (booleano) possono essere `null` se il provider non li fornisce (`null` significa «sconosciuto», non `0` né `false`). Per i messaggi PEC oltre 256 KiB, `has_attachments` è ricavato da `BODYSTRUCTURE` senza scaricare il corpo (anteprima vuota).
 - PEC: in ricerca mittente e oggetto sono quelli della busta.
 
 ### 4.3 `read_message`
 - Input: `account_id`*, `message_id`*; `offset` 0-200000 (default 0); `max_chars` 1-20000 (default 20000).
-- Output: `{"message_id","received_at","total_chars","truncated","next_offset","body_source":"message|pec_inner","attachments":[{"attachment_id","size_bytes","downloadable","untrusted_content":{source,notice,filename,mime_type}}],"attachments_truncated":false,"untrusted_content":{source,notice,subject,from,to,cc,reply_to,date_header,body_text,links}}`
+- Output: `{"message_id","thread_id","received_at","total_chars","truncated","next_offset","body_source":"message|pec_inner","attachments":[{"attachment_id","size_bytes","downloadable","untrusted_content":{source,notice,filename,mime_type}}],"attachments_truncated":false,"untrusted_content":{source,notice,subject,from,to,cc,reply_to,date_header,body_text,links}}`
 - `attachments` elenca fino a 50 allegati con gli stessi campi e handle di `list_attachments`; `attachments_truncated` indica se ce ne sono altri (indipendente da `truncated`, che riguarda il corpo).
 - Non cambia lo stato di lettura. PEC: il messaggio interno `postacert.eml` è usato (`body_source: pec_inner`) solo se la busta ha `X-Trasporto: posta-certificata`; in quel caso `untrusted_content` porta anche `envelope_from`, il mittente della busta, distinto dal `from` interno. Firma e validità legale **non** vengono verificate: intestazione e busta sono falsificabili, `pec_inner` non prova l'autenticità.
 
-### 4.4 `list_attachments`
+### 4.4 `read_thread`
+- Input: `account_id`*, `thread_id`*; `max_messages` 1-20 (default 10); `max_chars` 1-20000 (default 20000); `cursor`.
+- Output: `{"thread_id","total_messages","returned_messages","truncated","next_cursor","messages":[{"message_id","received_at","body_source":"message|pec_inner","untrusted_content":{source,notice,subject,from,to,cc,date_header,body_text}}]}`
+- Restituisce i messaggi della conversazione in ordine cronologico (Inbox e Posta inviata su IMAP/PEC; `threads.get` su Gmail; `$filter=conversationId eq '...'` su Outlook). Ogni messaggio isola i campi controllati dal mittente nel proprio oggetto `untrusted_content`; il budget `max_chars` è cumulativo sul corpo dei messaggi restituiti nella pagina.
+
+### 4.5 `list_attachments`
 - Input: `account_id`*, `message_id`*.
 - Output: `{"attachments":[{"attachment_id","size_bytes","downloadable","untrusted_content":{source,notice,filename,mime_type}}]}` (massimo 50, più `truncated`).
 
-### 4.5 `save_attachment`
+### 4.6 `save_attachment`
 - Input: `account_id`*, `message_id`*, `attachment_id`*. Nient'altro.
 - `fetch_attachment` (interna) risponde `{filename, mime_type, size_bytes, sha256, data_base64}`. Massimo 10 MiB decodificati. I byte non arrivano mai al modello.
 - Radice: argomento `--attachments-root` fissato all'avvio del proxy, dentro la cartella del task. Se manca o non è valida: `ATTACHMENTS_DISABLED` (nessun ripiego su cwd, home o /tmp). Sottocartella `mail-attachments/` (0700).
@@ -80,7 +86,7 @@ Tutto ciò che è scelto da un mittente (oggetto, indirizzi, nomi, data dichiara
 - Scrittura: `openat` relativo alla cartella aperta con `O_NOFOLLOW`; file con `O_CREAT|O_EXCL|O_NOFOLLOW`, 0600. Non sovrascrive, non apre, non estrae archivi, non esegue.
 - Output: `{"relative_path":"mail-attachments/…","size_bytes","sha256","untrusted_content":{source,notice,filename,mime_type}}`. Anche il contenuto del file è non fidato.
 
-### 4.6 `create_draft`
+### 4.7 `create_draft`
 - Input: `account_id`*; `to`* (1-20; può essere `[]` solo se `reply_all: true` e i destinatari derivati sono 1-20); `cc` (0-20); `subject`* (≤200); `body_text`* (≤20000 caratteri); `reply_to_message_id`; `quote_original` (booleano, default `false`, richiede `reply_to_message_id`); `reply_all` (booleano, default `false`, richiede `reply_to_message_id`).
 - Destinatari: solo indirizzo semplice ASCII (`utente@dominio.tld`), senza nome visualizzato, virgole o `<>`.
 - `reply_all: true` (Gmail, Outlook, PEC): il servizio ricava i partecipanti da `From`, `To` e `Cc` del messaggio originale, estrae gli indirizzi nudi ASCII validi (scartando eventuali indirizzi malformati), esclude l'indirizzo della casella (senza distinzione tra maiuscole e minuscole), fonde gli eventuali `to` e `cc` del chiamante senza doppioni e applica i limiti 1-20 su `to` e 0-20 su `cc`. I destinatari risolti e i flag compaiono nella schermata di approvazione prima della firma Touch ID.
@@ -137,7 +143,7 @@ Analisi su OpenMausBot 0.1.199 (documentazione e codice del server), 2026-12-08.
 5. Il bot Posta non sta in stanze con bot che hanno shell o invio: le sue risposte contengono testo non fidato.
 6. `features.claudeUserMcp` resta `false` (con `true` la Tool selection su Claude si rifiuta di avviare il turno).
 
-**Cartella allegati:** il proxy accetta `--attachments-root` (o `MAILGW_ATTACHMENTS_ROOT`) e un server stdio di OpenMausBot ha argomenti fissi, quindi si può passare **una cartella fissa**, non quella del singolo task: `~/.openmausbot/workspaces/<id-bot-posta>` (proprietario l'utente, non scrivibile da gruppo o altri). Questo sostituisce «dentro la cartella del task» in 4.5. Gli allegati li apre Davide: il bot, senza `Read`, non li legge.
+**Cartella allegati:** il proxy accetta `--attachments-root` (o `MAILGW_ATTACHMENTS_ROOT`) e un server stdio di OpenMausBot ha argomenti fissi, quindi si può passare **una cartella fissa**, non quella del singolo task: `~/.openmausbot/workspaces/<id-bot-posta>` (proprietario l'utente, non scrivibile da gruppo o altri). Questo sostituisce «dentro la cartella del task» in 4.6. Gli allegati li apre Davide: il bot, senza `Read`, non li legge.
 
 **C1 per gli altri bot Claude** (sulle istanze esistenti):
 - `RemoteTrigger`, `Skill(schedule)`: `disallowedTools: ["RemoteTrigger","Skill(schedule)"]` nella configurazione di ogni istanza Claude, poi riavvio.
@@ -145,20 +151,20 @@ Analisi su OpenMausBot 0.1.199 (documentazione e codice del server), 2026-12-08.
 - Limite: `config.json` è scrivibile da un bot con shell. Un blocco non riattivabile richiede `managed-settings.json` di proprietà di root con `permissions.deny` (vale anche per il Claude Code personale di Davide).
 - Istanze non Claude: non coperte da queste voci, da verificare a parte.
 
-**Criterio di accettazione (Rigel), prima di collegare caselle reali:** in una sessione nuova il bot Posta vede esattamente i 6 tool `mailgw` e nient'altro; nessun altro bot li vede. Se compare altro, o se `tools: []` non viene applicato, si ripiega su un motore con selezione nativa (Pi o API), che va installato e può avere costi.
+**Criterio di accettazione (Rigel), prima di collegare caselle reali:** in una sessione nuova il bot Posta vede esattamente i 7 tool `mailgw` e nient'altro; nessun altro bot li vede. Se compare altro, o se `tools: []` non viene applicato, si ripiega su un motore con selezione nativa (Pi o API), che va installato e può avere costi.
 
 ## 8. Non coperto
 - Il servizio non distingue un bot dall'altro (il richiedente di §9 è dichiarato, non provato): un bot con shell e lo stesso utente parla al socket senza proxy (restano le sole operazioni della sezione 2, ma `fetch_attachment` gli dà i byte).
-- OpenMausBot taglia o riassume i risultati dei server stdio oltre 8000 caratteri (`OMB_MCP_RESULT_BUDGET`), meno del `max_chars` di 20000: da provare con `read_message`; se disturba, abbassare `max_chars`. Il bot vedrebbe anche lo strumento di sola interrogazione `query_result`, da ammettere nel criterio sopra.
+- OpenMausBot taglia o riassume i risultati dei server stdio oltre 8000 caratteri (`OMB_MCP_RESULT_BUDGET`), meno del `max_chars` predefinito di 20000 di `read_message` e `read_thread`: da provare con entrambi; se disturba, abbassare `max_chars`. Il bot vedrebbe anche lo strumento di sola interrogazione `query_result`, da ammettere nel criterio sopra.
 
 ## Strumenti attivi (`enabled_tools`)
-`config.json` (root, 0644) può contenere `"enabled_tools": [...]`, lista senza doppioni di nomi tra i sei strumenti; assente = tutti. Qualunque altro nome fa rifiutare la configurazione. È il tetto massimo (`tools_ceiling`) imposto da root. Il servizio rifiuta con `TOOL_DISABLED` l'operazione di uno strumento spento (per `save_attachment` l'operazione socket è `fetch_attachment`). L'operazione interna di sola lettura `get_capabilities` restituisce `{"enabled_tools": [...]}`: non è uno strumento MCP, e il proxy la usa per mostrare in `tools/list` solo gli strumenti utilizzabili (omette anche gli strumenti `ask` finché `keys.json` non è registrato). `SIGHUP` al servizio rilegge `config.json` e `accounts.json`. I modi di §9 si combinano con questo tetto: ciò che qui è escluso resta spento.
+`config.json` (root, 0644) può contenere `"enabled_tools": [...]`, lista senza doppioni di nomi tra i sette strumenti; assente = tutti. Qualunque altro nome fa rifiutare la configurazione. È il tetto massimo (`tools_ceiling`) imposto da root. Il servizio rifiuta con `TOOL_DISABLED` l'operazione di uno strumento spento (per `save_attachment` l'operazione socket è `fetch_attachment`). L'operazione interna di sola lettura `get_capabilities` restituisce `{"enabled_tools": [...]}`: non è uno strumento MCP, e il proxy la usa per mostrare in `tools/list` solo gli strumenti utilizzabili (omette anche gli strumenti `ask` finché `keys.json` non è registrato). `SIGHUP` al servizio rilegge `config.json` e `accounts.json`. I modi di §9 si combinano con questo tetto: ciò che qui è escluso resta spento.
 
 ## 9. Gate: modi, approvazioni, cronologia
 Il gate sta davanti a `MailService.dispatch`: dal socket non c'è un'altra strada.
 
 ### 9.1 Modi
-Per ognuno dei sei strumenti: `off` (Spento), `free` (Libero), `ask` (Chiedi). Predefiniti: `ask` per `create_draft` e `save_attachment` (operazione `fetch_attachment`), `free` per gli altri.
+Per ognuno dei sette strumenti: `off` (Spento), `free` (Libero), `ask` (Chiedi). Predefiniti: `ask` per `create_draft` e `save_attachment` (operazione `fetch_attachment`), `free` per gli altri.
 - Stato in `modes.json`, nella cartella di stato di `_mailgw` (0700; file 0600). Assente = predefiniti. Illeggibile, con permessi larghi, link o forma sbagliata = **tutto spento**.
 - Modo effettivo = `off` se lo strumento non è nel tetto `enabled_tools` di `config.json` (di root), altrimenti quello salvato in `state/modes.json`. Uno strumento escluso dal `config.json` di root è bloccato (`locked`) senza modificare `modes.json`.
 - Cambia solo dall'app con firma dell'approvatore (§10).

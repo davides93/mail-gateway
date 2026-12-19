@@ -15,12 +15,13 @@ _ROOT = "/gmail/v1/users/me"
 ROUTES = (
     ("GET", _ROOT + r"/messages"),
     ("GET", _ROOT + r"/messages/[A-Za-z0-9_-]+"),
+    ("GET", _ROOT + r"/threads/[A-Za-z0-9_-]+"),
     ("POST", _ROOT + r"/drafts"),
 )
 _LABELS = {"inbox": "INBOX", "sent": "SENT", "drafts": "DRAFT"}
 MAX_METADATA_WORKERS = 8
 _GMAIL_FIELDS = (
-    "id,internalDate,sizeEstimate,labelIds,snippet,"
+    "id,threadId,internalDate,sizeEstimate,labelIds,snippet,"
     "payload(headers,parts(filename,body/attachmentId,parts))"
 )
 _MAX_PART_DEPTH = 20
@@ -73,7 +74,7 @@ class GmailProvider:
         self.address = address
         self._http = transport
 
-    def _fetch_summary(self, message_id: str) -> Summary:
+    def _fetch_summary(self, message_id: str, thread_id: str | None = None) -> Summary:
         meta = self._http.json(
             "GET", f"{_ROOT}/messages/{quote(message_id, safe='')}",
             params={"format": "full", "fields": _GMAIL_FIELDS})
@@ -87,6 +88,7 @@ class GmailProvider:
             decode_words(headers.get("subject", "")),
             one_line(decode_words(headers.get("from", "")), 320),
             addresses(headers.get("to", "")), one_line(meta.get("snippet", ""), 300),
+            thread_id=meta.get("threadId") or thread_id,
             is_unread=is_unread)
 
     def close(self) -> None:
@@ -101,7 +103,7 @@ class GmailProvider:
         found = self._http.json("GET", _ROOT + "/messages", params=params)
         items = found.get("messages", [])[:limit]
         if len(items) <= 1:
-            results = [self._fetch_summary(item["id"]) for item in items]
+            results = [self._fetch_summary(item["id"], item.get("threadId")) for item in items]
         else:
             executor = ThreadPoolExecutor(
                 max_workers=min(MAX_METADATA_WORKERS, len(items)),
@@ -109,7 +111,7 @@ class GmailProvider:
             )
             try:
                 future_to_index = {
-                    executor.submit(self._fetch_summary, item["id"]): idx
+                    executor.submit(self._fetch_summary, item["id"], item.get("threadId")): idx
                     for idx, item in enumerate(items)
                 }
                 results = [None] * len(items)
@@ -124,7 +126,26 @@ class GmailProvider:
                                params={"format": "raw"})
         raw = data["raw"]
         return Fetched(base64.urlsafe_b64decode(raw + "=" * (-len(raw) % 4)),
-                       _when(data.get("internalDate")), data.get("threadId"))
+                       _when(data.get("internalDate")), data.get("threadId"),
+                       native_id=native_id)
+
+    def fetch_thread(self, native_thread_id: str, limit: int) -> list[Fetched]:
+        data = self._http.json("GET", f"{_ROOT}/threads/{quote(native_thread_id, safe='')}",
+                               params={"format": "minimal"})
+        items = sorted(data.get("messages", []),
+                       key=lambda m: int(m.get("internalDate") or 0))
+        results: list[Fetched] = []
+        for item in items[:limit]:
+            if "raw" in item:
+                raw = item["raw"]
+                results.append(Fetched(
+                    base64.urlsafe_b64decode(raw + "=" * (-len(raw) % 4)),
+                    _when(item.get("internalDate")),
+                    item.get("threadId") or native_thread_id,
+                    native_id=item.get("id")))
+            else:
+                results.append(self.fetch(item["id"]))
+        return results
 
     def create_draft(self, draft: Draft) -> None:
         message = {"raw": base64.urlsafe_b64encode(build_rfc822(self.address, draft)).decode()}

@@ -398,7 +398,7 @@ def test_unreadable_modes_close_everything(w, damage):
 
 def test_without_registered_keys_ask_and_app_are_closed(make):
     w = make(registered=False)
-    free_tools = ["list_accounts", "search_messages", "read_message", "list_attachments"]
+    free_tools = ["list_accounts", "search_messages", "read_message", "read_thread", "list_attachments"]
     assert [t["name"] for t in w.proxy.rpc("tools/list")["result"]["tools"]] == free_tools
     assert call(w, "get_capabilities", {})["result"] == {"enabled_tools": free_tools}
     first_message(w, "pec")

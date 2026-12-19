@@ -836,8 +836,8 @@ def test_mcp_schema_advertises_outlook_reply_quote_original_and_reply_all():
         for t in TOOLS
         for k, v in t["inputSchema"]["properties"].items()
     }
-    assert len(all_descs) == 21
-    assert len(set(all_descs.values())) == 21
+    assert len(all_descs) == 23
+    assert len(set(all_descs.values())) == 23
 
 
 def test_quote_original_and_reply_all_validation_rejects_bad_inputs_before_provider():

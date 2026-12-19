@@ -10,6 +10,7 @@ BASE_URL = "https://graph.microsoft.com"
 _FOLDERS = {"inbox": "inbox", "sent": "sentitems", "drafts": "drafts"}
 ROUTES = (
     ("GET", r"/v1\.0/me/mailFolders/(?:inbox|sentitems|drafts)/messages"),
+    ("GET", r"/v1\.0/me/messages"),
     ("GET", r"/v1\.0/me/messages/[A-Za-z0-9_%=-]+"),
     ("GET", r"/v1\.0/me/messages/[A-Za-z0-9_%=-]+/\$value"),
     ("POST", r"/v1\.0/me/messages"),  # POST sulla collezione = nuova bozza
@@ -72,7 +73,7 @@ class OutlookProvider:
 
     def search(self, criteria: Criteria, limit: int, cursor: str | None):
         params = {"$top": limit, "$select":
-                  "id,subject,from,toRecipients,receivedDateTime,hasAttachments,isRead,bodyPreview"}
+                  "id,conversationId,subject,from,toRecipients,receivedDateTime,hasAttachments,isRead,bodyPreview"}
         if criteria.text or criteria.sender or criteria.subject:
             params["$search"] = build_search(criteria)
         elif odata_filter := build_filter(criteria):
@@ -87,6 +88,7 @@ class OutlookProvider:
             one_line(item.get("subject") or ""), _address(item.get("from")),
             [_address(r) for r in (item.get("toRecipients") or [])[:50]],
             one_line(item.get("bodyPreview") or "", 300),
+            thread_id=item.get("conversationId"),
             is_unread=None if item.get("isRead") is None else not bool(item["isRead"]))
             for item in found.get("value", [])[:limit]]
         # Dal nextLink si prende solo il token di pagina, mai l'URL.
@@ -96,8 +98,27 @@ class OutlookProvider:
 
     def fetch(self, native_id: str) -> Fetched:
         path = f"/v1.0/me/messages/{quote(native_id, safe='=')}"
-        meta = self._http.json("GET", path, params={"$select": "receivedDateTime"})
-        return Fetched(self._http.request("GET", path + "/$value"), meta.get("receivedDateTime"))
+        meta = self._http.json("GET", path, params={"$select": "receivedDateTime,conversationId"})
+        return Fetched(self._http.request("GET", path + "/$value"), meta.get("receivedDateTime"),
+                       meta.get("conversationId"), native_id=native_id)
+
+    def fetch_thread(self, native_thread_id: str, limit: int) -> list[Fetched]:
+        escaped = native_thread_id.replace("'", "''")
+        found = self._http.json("GET", "/v1.0/me/messages", params={
+            "$filter": f"conversationId eq '{escaped}'",
+            "$select": "id,receivedDateTime,conversationId",
+            "$top": limit,
+        })
+        items = sorted(found.get("value", []), key=lambda m: m.get("receivedDateTime") or "")
+        results: list[Fetched] = []
+        for item in items[:limit]:
+            path = f"/v1.0/me/messages/{quote(item['id'], safe='=')}"
+            results.append(Fetched(
+                self._http.request("GET", path + "/$value"),
+                item.get("receivedDateTime"),
+                item.get("conversationId") or native_thread_id,
+                native_id=item["id"]))
+        return results
 
     def create_draft(self, draft: Draft) -> None:
         def recipients(values):
