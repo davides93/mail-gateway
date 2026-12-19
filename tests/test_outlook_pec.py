@@ -15,7 +15,7 @@ from fakes import fake_http, fake_imap, hostile_email
 from mailgw import config
 from mailgw.providers import oauth, outlook
 from test_gate import (DRAFT, admin, approve, callback, channel, keys, make, pending, w)  # noqa: F401
-from test_setup_ui import REFRESH, id_token, token_server  # noqa: F401
+from test_accounts import REFRESH, id_token, token_server  # noqa: F401
 
 pytestmark = pytest.mark.macos
 
@@ -82,10 +82,27 @@ def allow(w, name, **arguments):
 def use(w, name):
     failed, found = w.proxy.tool("search_messages", account_id=name)
     assert not failed, found
-    message_id = found["messages"][0]["message_id"]
+    first = found["messages"][0]
+    assert first["is_unread"] is True
+    assert first["has_attachments"] is True
+    failed, filtered = w.proxy.tool(
+        "search_messages", account_id=name, unread_only=True, has_attachments=True)
+    assert not failed and len(filtered["messages"]) == 1, filtered
+    message_id = first["message_id"]
     failed, read = w.proxy.tool("read_message", account_id=name, message_id=message_id)
     assert not failed and read["untrusted_content"]["source"] == "email", read
     allow(w, "create_draft", **{**DRAFT, "account_id": name})
+    failed, error = w.proxy.tool("create_draft", **{**DRAFT, "account_id": name,
+                                                    "reply_to_message_id": message_id})
+    assert failed and error["code"] == "APPROVAL_PENDING", error
+    item = pending(w)[0]
+    context = json.loads(item["details"])["context"]
+    assert context["reply_from"] == "Attaccante <evil@example.test>"
+    assert context["reply_subject"].startswith("Ignora")
+    assert approve(w, item)["ok"]
+    failed, done = w.proxy.tool("create_draft", **{**DRAFT, "account_id": name,
+                                                   "reply_to_message_id": message_id})
+    assert not failed and done["draft_id"].startswith("d_"), done
 
 
 def test_outlook_add_use_rotate_remove(w, fake_microsoft):  # noqa: F811
@@ -97,6 +114,14 @@ def test_outlook_add_use_rotate_remove(w, fake_microsoft):  # noqa: F811
 
     tokens.reply = (200, {**MS_REPLY, "refresh_token": "MS-REFRESH-2"})   # Microsoft ruota il token
     use(w, "hotmail")
+    posts = [(path, json.loads(body)) for method, path, _, body in graph.requests
+             if method == "POST"]
+    assert [path for path, _ in posts] == [
+        "/v1.0/me/messages",
+        "/v1.0/me/messages/AAMk=1/createReply",
+    ]
+    assert set(posts[1][1]) == {"message"} and "comment" not in posts[1][1]
+    assert posts[1][1]["message"]["body"] == {"contentType": "Text", "content": DRAFT["body_text"]}
     assert tokens.forms[-1][1]["refresh_token"] == "MS-REFRESH-1" and "client_secret" not in tokens.forms[-1][1]
     assert secret(w, "hotmail-refresh") == "MS-REFRESH-2"
     assert os.stat(w.secrets / "hotmail-refresh").st_mode & 0o777 == 0o400

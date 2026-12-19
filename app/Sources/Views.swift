@@ -17,12 +17,12 @@ struct ContentView: View {
             verbatim(model.status).font(.headline)
             verbatim("Versione \(appVersion)").font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
             if !model.message.isEmpty { verbatim(model.message).foregroundStyle(.orange).textSelection(.enabled) }
-            TabView {
-                RequestsTab(model: model).tabItem { verbatim("Richieste") }
-                ToolsTab(model: model).tabItem { verbatim("Strumenti") }
-                AccountsTab(model: model).tabItem { verbatim("Caselle") }
-                HistoryTab(model: model).tabItem { verbatim("Cronologia") }
-                KeyTab(model: model).tabItem { verbatim("Chiave") }
+            TabView(selection: $model.activeTab) {
+                RequestsTab(model: model).tabItem { verbatim("Richieste") }.tag(AppTab.requests)
+                ToolsTab(model: model).tabItem { verbatim("Strumenti") }.tag(AppTab.tools)
+                AccountsTab(model: model).tabItem { verbatim("Caselle") }.tag(AppTab.accounts)
+                HistoryTab(model: model).tabItem { verbatim("Cronologia") }.tag(AppTab.history)
+                KeyTab(model: model).tabItem { verbatim("Chiave") }.tag(AppTab.key)
             }
         }
         .padding(16)
@@ -37,10 +37,40 @@ private struct RequestsTab: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
+            if model.connectionProblem == .unregisteredKey {
+                GroupBox("Registrazione della chiave richiesta") {
+                    VStack(alignment: .leading, spacing: 8) {
+                        verbatim("Questa app ha generato le sue chiavi locali, ma non è ancora autorizzata dal servizio _mailgw.")
+                            .fixedSize(horizontal: false, vertical: true)
+                        verbatim("1. Copia il comando di registrazione qui sotto.\n2. Incollalo in Terminale e conferma con la password di amministratore.\n3. Attendi pochi secondi: questa schermata si aggiorna da sola appena la registrazione termina.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        HStack {
+                            Button("Copia comando di registrazione") { model.copyRegisterCommand() }
+                                .disabled(model.registerCommand.isEmpty)
+                            Button("Apri scheda Chiave") { model.activeTab = .key }
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(6)
+                }
+            } else if model.connectionProblem == .serviceUnavailable {
+                GroupBox("Servizio non raggiungibile") {
+                    VStack(alignment: .leading, spacing: 6) {
+                        verbatim("Il servizio _mailgw non risponde sul socket locale. Verifica che sia installato e avviato; l'app riprova automaticamente ogni 3 secondi.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(6)
+                }
+            }
             let pending = model.state?.pending ?? []
             let approved = model.state?.approved ?? []
             let expired = model.state?.expired ?? []
-            if pending.isEmpty && approved.isEmpty && expired.isEmpty {
+            if model.connectionProblem == nil && pending.isEmpty && approved.isEmpty && expired.isEmpty {
                 verbatim("Nessuna richiesta in attesa. Quando un bot chiede un'operazione in modalità «Chiedi», "
                     + "la richiesta comparirà qui per l'approvazione con Touch ID. Usa «Caselle» per collegare "
                     + "gli account e «Strumenti» per scegliere le operazioni consentite.")
@@ -68,7 +98,7 @@ private struct RequestsTab: View {
                 }
                 .task(id: item.nonce) {
                     armed = nil
-                    try? await Task.sleep(nanoseconds: 1_000_000_000)
+                    try? await Task.sleep(for: .seconds(1))
                     if !Task.isCancelled { armed = item.nonce }
                 }
             }
@@ -309,20 +339,35 @@ private struct KeyTab: View {
     @State private var confirmDelete = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Circle()
+                    .fill(connectionColor)
+                    .frame(width: 9, height: 9)
+                verbatim(connectionLabel).font(.subheadline.weight(.medium))
+            }
+            GroupBox("Come registrare la chiave (una sola volta)") {
+                VStack(alignment: .leading, spacing: 4) {
+                    verbatim("1. Copia il comando di registrazione con il pulsante qui sotto.")
+                    verbatim("2. Incollalo in Terminale ed eseguilo con la password di amministratore.")
+                    verbatim("3. Torna qui: l'app verifica la connessione ogni 3 secondi e si attiva automaticamente.")
+                }
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(6)
+            }
             verbatim("Impronta: \(model.fingerprintText)")
                 .font(.system(.body, design: .monospaced)).textSelection(.enabled)
             HStack {
-                Button("Copia comando di registrazione") {
-                    NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString(model.registerCommand, forType: .string)
-                }.disabled(model.registerCommand.isEmpty)
+                Button("Copia comando di registrazione") { model.copyRegisterCommand() }
+                    .disabled(model.registerCommand.isEmpty)
                 Button("Prova la chiave") { model.testKey() }.disabled(model.busy)
                 Button("Elimina le chiavi") { confirmDelete = true }
             }
             // Profilo gratuito: ogni 7 giorni. Lo script è di root e si apre in Terminale.
             Button("Rinnova la firma (chiude l'app)") {
-                let renew = URL(fileURLWithPath: "/Library/Application Support/mailgw-app/Rinnova.command")
+                let renew = URL(filePath: "/Library/Application Support/mailgw-app/Rinnova.command", directoryHint: .notDirectory)
                 if NSWorkspace.shared.open(renew) { NSApplication.shared.terminate(nil) }
             }
             Spacer()
@@ -331,5 +376,21 @@ private struct KeyTab: View {
         .confirmationDialog("Eliminare le chiavi?", isPresented: $confirmDelete) {
             Button("Elimina", role: .destructive) { model.deleteKeys() }
         }
+    }
+
+    private var connectionColor: Color {
+        if model.state != nil { return .green }
+        if model.connectionProblem == .unregisteredKey { return .orange }
+        if model.connectionProblem == .serviceUnavailable { return .red }
+        return .secondary
+    }
+
+    private var connectionLabel: String {
+        if model.state != nil { return "Connesso al servizio _mailgw" }
+        if model.connectionProblem == .unregisteredKey {
+            return "In attesa di registrazione nel servizio _mailgw (controllo ogni 3 s)"
+        }
+        if model.connectionProblem == .serviceUnavailable { return "Servizio _mailgw non raggiungibile" }
+        return model.status
     }
 }

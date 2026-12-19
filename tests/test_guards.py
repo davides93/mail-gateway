@@ -33,6 +33,9 @@ from mailgw_proxy.attachments import AttachmentStore, safe_name
     lambda c: c.uid("MOVE", "5", "Trash"),
     lambda c: c.uid("FETCH", "5", "(BODY[])"),
     lambda c: c.uid("FETCH", "5", "(RFC822)"),
+    lambda c: c.uid("SEARCH", "SEEN"),
+    lambda c: c.uid("SEARCH", "UNSEEN", "DELETED"),
+    lambda c: c.uid("SEARCH", "ALL", "OR", "UNSEEN", "SEEN"),
 ])
 def test_imap_guard_blocks_before_sending(action):
     fake = fake_imap(b"")
@@ -61,6 +64,8 @@ def test_imap_guard_blocks_before_sending(action):
     (outlook, "POST", "/v1.0/me/sendMail"),
     (outlook, "POST", "/v1.0/me/messages/1/send"),
     (outlook, "POST", "/v1.0/me/messages/1/move"),
+    (outlook, "POST", "/v1.0/me/messages/1/createReplyAll"),
+    (outlook, "POST", "/v1.0/me/messages/1/forward"),
     (outlook, "PATCH", "/v1.0/me/messages/1"),
     (outlook, "DELETE", "/v1.0/me/messages/1"),
 ])
@@ -133,6 +138,12 @@ def test_bad_parameters_never_reach_the_provider():
             ({"account_id": "pec", "folder": "Trash"}, "INVALID_ARGUMENT"),
             ({"account_id": "pec", "after": "ieri"}, "INVALID_ARGUMENT"),
             ({"account_id": "pec", "query": "x"}, "INVALID_ARGUMENT"),
+            ({"account_id": "pec", "unread_only": "true"}, "INVALID_ARGUMENT"),
+            ({"account_id": "pec", "unread_only": 1}, "INVALID_ARGUMENT"),
+            ({"account_id": "pec", "unread_only": None}, "INVALID_ARGUMENT"),
+            ({"account_id": "pec", "has_attachments": "false"}, "INVALID_ARGUMENT"),
+            ({"account_id": "pec", "has_attachments": 1}, "INVALID_ARGUMENT"),
+            ({"account_id": "pec", "has_attachments": 0}, "INVALID_ARGUMENT"),
             ({"account_id": "pec", "cursor": "c_inventato"}, "CURSOR_EXPIRED"),
             ({"account_id": "altro"}, "UNKNOWN_ACCOUNT"),
             ({"account_id": "../x"}, "INVALID_ARGUMENT"),
@@ -253,6 +264,117 @@ def test_malformed_mail_does_not_crash():
     parsed = mime.parse(b"Subject: =?bogus?q?x\r\nFrom: <<<\r\nContent-Type: text/html; "
                         b"charset=inesistente\r\n\r\n<head><p>x<body><script>no</p>")
     assert "no" not in parsed.body
+
+
+def test_outlook_reply_draft_precheck_payload_and_account_binding():
+    import json
+    raw = hostile_email("http://127.0.0.1:9")
+    out_srv, gm_srv = fake_http(raw), fake_http(raw)
+    try:
+        drafts = Window(2, 3600, clock=lambda: 0)
+        service = MailService({
+            "outlook": http_provider(outlook, outlook.OutlookProvider, out_srv),
+            "gmail": http_provider(gmail, gmail.GmailProvider, gm_srv),
+        }, drafts=drafts)
+        out_id = service.dispatch("search_messages", {"account_id": "outlook"})["messages"][0]["message_id"]
+        gm_id = service.dispatch("search_messages", {"account_id": "gmail"})["messages"][0]["message_id"]
+
+        # Cross-account and nonexistent reply targets fail before Graph writes or quota consumption
+        for bad_id in ("m_inesistente", gm_id):
+            before = list(out_srv.requests)
+            with pytest.raises(GatewayError) as caught:
+                service.precheck("create_draft", {
+                    "account_id": "outlook", "to": ["a@example.test"],
+                    "subject": "Re: s", "body_text": "t", "reply_to_message_id": bad_id,
+                })
+            assert caught.value.code == "NOT_FOUND"
+            with pytest.raises(GatewayError) as caught:
+                service.dispatch("create_draft", {
+                    "account_id": "outlook", "to": ["a@example.test"],
+                    "subject": "Re: s", "body_text": "t", "reply_to_message_id": bad_id,
+                })
+            assert caught.value.code == "NOT_FOUND"
+            assert out_srv.requests == before
+
+        # Precheck surfaces reply_from and reply_subject
+        reply_params = {
+            "account_id": "outlook", "to": ["a@example.test"], "cc": ["b@example.test"],
+            "subject": "Re: Oggetto", "body_text": "Risposta", "reply_to_message_id": out_id,
+        }
+        ctx = service.precheck("create_draft", reply_params)
+        assert ctx["reply_from"] == "Attaccante <evil@example.test>"
+        assert ctx["reply_subject"].startswith("Ignora")
+
+        # Reply draft uses single-call createReply with message and no comment
+        out_srv.requests.clear()
+        done = service.dispatch("create_draft", reply_params)
+        assert done["draft_id"].startswith("d_")
+        posts = [(m, p, json.loads(b)) for m, p, _, b in out_srv.requests if m == "POST"]
+        assert len(posts) == 1
+        assert posts[0][1] == "/v1.0/me/messages/AAMk=1/createReply"
+        assert set(posts[0][2]) == {"message"} and "comment" not in posts[0][2]
+        assert posts[0][2]["message"] == {
+            "subject": "Re: Oggetto",
+            "body": {"contentType": "Text", "content": "Risposta"},
+            "toRecipients": [{"emailAddress": {"address": "a@example.test"}}],
+            "ccRecipients": [{"emailAddress": {"address": "b@example.test"}}],
+        }
+
+        # Standalone draft still calls POST /v1.0/me/messages with unchanged payload
+        out_srv.requests.clear()
+        done_standalone = service.dispatch("create_draft", {
+            "account_id": "outlook", "to": ["a@example.test"],
+            "subject": "Nuova", "body_text": "Testo",
+        })
+        assert done_standalone["draft_id"].startswith("d_")
+        posts = [(m, p, json.loads(b)) for m, p, _, b in out_srv.requests if m == "POST"]
+        assert len(posts) == 1 and posts[0][1] == "/v1.0/me/messages"
+        assert posts[0][2] == {
+            "subject": "Nuova",
+            "body": {"contentType": "Text", "content": "Testo"},
+            "toRecipients": [{"emailAddress": {"address": "a@example.test"}}],
+            "ccRecipients": [],
+        }
+    finally:
+        out_srv.shutdown()
+        out_srv.server_close()
+        gm_srv.shutdown()
+        gm_srv.server_close()
+
+
+def test_outlook_create_reply_errors_map_to_draft_state_unknown():
+    raw = hostile_email("http://127.0.0.1:9")
+    out_srv = fake_http(raw)
+    try:
+        provider = http_provider(outlook, outlook.OutlookProvider, out_srv)
+        service = MailService({"outlook": provider})
+        out_id = service.dispatch("search_messages", {"account_id": "outlook"})["messages"][0]["message_id"]
+
+        # HTTP 5xx -> DRAFT_STATE_UNKNOWN without retry
+        out_srv.requests.clear()
+        out_srv.post_status = 502
+        with pytest.raises(GatewayError) as caught:
+            service.dispatch("create_draft", {
+                "account_id": "outlook", "to": ["a@example.test"],
+                "subject": "Re: s", "body_text": "t", "reply_to_message_id": out_id,
+            })
+        assert caught.value.code == "DRAFT_STATE_UNKNOWN"
+        posts = [r for r in out_srv.requests if r[0] == "POST"]
+        assert len(posts) == 1 and posts[0][1] == "/v1.0/me/messages/AAMk=1/createReply"
+
+        # Network drop on createReply -> DRAFT_STATE_UNKNOWN without retry
+        from mailgw.providers.base import Draft
+        out_srv.shutdown()
+        out_srv.server_close()
+        with pytest.raises(GatewayError) as caught:
+            provider.create_draft(Draft(
+                to=["a@example.test"], cc=[], subject="Re: s", body="t",
+                reply_to_native_id="AAMk=1",
+            ))
+        assert caught.value.code == "DRAFT_STATE_UNKNOWN"
+    finally:
+        out_srv.shutdown()
+        out_srv.server_close()
 
 
 def test_tls_connect_caches_ssl_context(monkeypatch):
@@ -479,7 +601,7 @@ def test_imap_pool_thread_safety():
 
 
 def test_service_reload_and_pec_check_close_providers(tmp_path, monkeypatch):
-    from mailgw.setup_ui import SetupApp
+    from mailgw.accounts import AccountStore
 
     fake = fake_imap(hostile_email("http://127.0.0.1:9"))
     try:
@@ -498,7 +620,7 @@ def test_service_reload_and_pec_check_close_providers(tmp_path, monkeypatch):
         assert len(p1._idle) == 0
         assert sum(1 for c in fake.commands if c == "LOGOUT") == 1
 
-        # SetupApp._pec_check must close its probe provider
+        # AccountStore._pec_check must close its probe provider
         built = []
 
         def fake_build_account(name, item, secrets_dir):
@@ -507,7 +629,7 @@ def test_service_reload_and_pec_check_close_providers(tmp_path, monkeypatch):
             return prov
 
         monkeypatch.setattr(config, "build_account", fake_build_account)
-        assert SetupApp._pec_check({"type": "pec"}, str(tmp_path), "probe") is True
+        assert AccountStore._pec_check({"type": "pec"}, str(tmp_path), "probe") is True
         assert len(built) == 1
         assert len(built[0]._idle) == 0
         assert sum(1 for c in fake.commands if c == "LOGOUT") == 2

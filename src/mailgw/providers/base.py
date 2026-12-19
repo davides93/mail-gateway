@@ -16,6 +16,8 @@ class Criteria:
     subject: str = ""
     after: datetime.date | None = None
     before: datetime.date | None = None
+    unread_only: bool = False
+    has_attachments: bool = False
 
 
 @dataclass
@@ -28,6 +30,7 @@ class Summary:
     sender: str = ""
     to: list[str] = field(default_factory=list)
     snippet: str = ""
+    is_unread: bool | None = None
 
 
 @dataclass
@@ -45,6 +48,7 @@ class Draft:
     body: str
     in_reply_to: str = ""
     thread_id: str | None = None
+    reply_to_native_id: str | None = None
 
 
 class Provider(Protocol):
