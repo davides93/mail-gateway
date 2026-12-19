@@ -24,6 +24,16 @@ enum AppTab: Hashable {
     case requests, tools, accounts, history, key
 }
 
+enum FeedbackSeverity: Equatable {
+    case success, warning, error
+}
+
+struct FeedbackBanner: Equatable {
+    let severity: FeedbackSeverity
+    let text: String
+    let tab: AppTab
+}
+
 enum ConnectionProblem: Equatable {
     case unregisteredKey
     case serviceUnavailable
@@ -36,7 +46,7 @@ final class Model: ObservableObject {
     @Published var connectionProblem: ConnectionProblem?
     @Published var state: ServiceState?
     @Published var selected: String?
-    @Published var message = ""            // esito dell'ultima azione
+    @Published var banner: FeedbackBanner? // esito dell'ultima azione, legato alla scheda
     @Published var busy = false
     @Published var accounts: [[String: String]] = []
     @Published var providers: [(name: String, configured: Bool, needsSecret: Bool)] = []
@@ -153,12 +163,25 @@ final class Model: ObservableObject {
         if arrived { NSApplication.shared.requestUserAttention(.informationalRequest) }
     }
 
+    func dismissBanner() {
+        banner = nil
+    }
+
+    private func showBanner(_ text: String, severity: FeedbackSeverity, tab: AppTab) {
+        guard !text.isEmpty else {
+            banner = nil
+            return
+        }
+        banner = FeedbackBanner(severity: severity, text: text, tab: tab)
+    }
+
     /// Esegue fuori dal thread principale (Touch ID e rete bloccano) e riporta l'esito.
-    private func run<T: Sendable>(_ work: @escaping @Sendable (Api) async throws -> T,
+    private func run<T: Sendable>(tab: AppTab,
+                                  _ work: @escaping @Sendable (Api) async throws -> T,
                                   then: @escaping @MainActor (T) -> Void = { (_: T) in }) {
         guard let api, !busy else { return }
         busy = true
-        message = ""
+        banner = nil
         Task {
             defer { busy = false }
             do {
@@ -167,25 +190,31 @@ final class Model: ObservableObject {
             } catch is CancellationError {
                 return
             } catch {
-                message = "Non fatto: \(error.localizedDescription)"
+                showBanner("Non fatto: \(error.localizedDescription)", severity: .error, tab: tab)
             }
         }
     }
 
     func approve(_ item: PendingItem) {
-        run({ try await $0.approveAsync(item) }) { self.message = "Approvata. Si esegue quando il bot ripete la richiesta." }
+        run(tab: .requests, { try await $0.approveAsync(item) }) {
+            self.showBanner("Approvata. Si esegue quando il bot ripete la richiesta.", severity: .success, tab: .requests)
+        }
     }
 
     func deny(_ item: PendingItem) {
-        run({ api -> Void in try await api.channelAsync("app_deny", ["nonce": item.nonce]) }) { self.message = "Rifiutata." }
+        run(tab: .requests, { api -> Void in try await api.channelAsync("app_deny", ["nonce": item.nonce]) }) {
+            self.showBanner("Rifiutata.", severity: .success, tab: .requests)
+        }
     }
 
     func setMode(_ tool: String, _ mode: String) {
         let label = modeNames.first { $0.0 == mode }?.1 ?? mode
-        run({ api -> Void in
+        run(tab: .tools, { api -> Void in
             try await api.adminAsync("app_set_mode", ["tool": tool, "mode": mode],
                                      reason: "impostare «\(toolName(tool))» su \(label)")
-        })
+        }) {
+            self.showBanner("«\(toolName(tool))» impostato su \(label).", severity: .success, tab: .tools)
+        }
     }
 
     func loadAccounts() {
@@ -205,17 +234,25 @@ final class Model: ObservableObject {
                 return
             } catch {
                 guard !Task.isCancelled, generation == accountsGeneration else { return }
-                message = "Caselle non leggibili: \(error.localizedDescription)"
+                showBanner("Caselle non leggibili: \(error.localizedDescription)", severity: .error, tab: .accounts)
             }
         }
     }
 
     private func accountAction(_ op: String, _ args: [String: String], reason: String) {
-        run({ api -> AccountOutcome in AccountOutcome(try await api.adminAsync(op, args, reason: reason)) }) { outcome in
-            self.message = outcome.messages.map { visible($0) }.joined(separator: " ")
+        run(tab: .accounts, { api -> AccountOutcome in AccountOutcome(try await api.adminAsync(op, args, reason: reason)) }) { outcome in
+            let text = outcome.messages.map { visible($0) }.joined(separator: " ")
+            let severity: FeedbackSeverity = !outcome.ok ? .error
+                : (text.contains("il servizio non ha risposto") ? .warning : .success)
             if let address = outcome.authURL {
-                if let url = loginURL(address) { NSWorkspace.shared.open(url) }
-                else { self.message = "Indirizzo di login inatteso: non lo apro." }
+                if let url = loginURL(address) {
+                    NSWorkspace.shared.open(url)
+                    if !text.isEmpty { self.showBanner(text, severity: severity, tab: .accounts) }
+                } else {
+                    self.showBanner("Indirizzo di login inatteso: non lo apro.", severity: .error, tab: .accounts)
+                }
+            } else if !text.isEmpty {
+                self.showBanner(text, severity: severity, tab: .accounts)
             }
             self.loadAccounts()
         }
@@ -267,7 +304,7 @@ final class Model: ObservableObject {
                 return
             } catch {
                 guard !Task.isCancelled, generation == historyGeneration else { return }
-                message = "Cronologia non leggibile: \(error.localizedDescription)"
+                showBanner("Cronologia non leggibile: \(error.localizedDescription)", severity: .error, tab: .history)
             }
         }
     }
@@ -276,12 +313,13 @@ final class Model: ObservableObject {
         guard !registerCommand.isEmpty else { return }
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(registerCommand, forType: .string)
-        message = "Comando copiato negli appunti. Incollalo in Terminale per registrare la chiave."
+        showBanner("Comando copiato negli appunti. Incollalo in Terminale per registrare la chiave.",
+                   severity: .success, tab: activeTab)
     }
 
     func testKey() {
-        run({ api -> Void in _ = try await api.approvalSignAsync(Data("prova".utf8), "provare la chiave di approvazione") }) {
-            self.message = "La chiave firma con il Touch ID."
+        run(tab: .key, { api -> Void in _ = try await api.approvalSignAsync(Data("prova".utf8), "provare la chiave di approvazione") }) {
+            self.showBanner("La chiave firma con il Touch ID.", severity: .success, tab: .key)
         }
     }
 
@@ -290,9 +328,9 @@ final class Model: ObservableObject {
             try keys.deleteAll()
             fingerprintText = ""
             registerCommand = ""
-            message = "Chiavi eliminate. Chiudi l'app."
+            showBanner("Chiavi eliminate. Chiudi l'app.", severity: .warning, tab: .key)
         } catch {
-            message = error.localizedDescription
+            showBanner(error.localizedDescription, severity: .error, tab: .key)
         }
     }
 }
@@ -321,9 +359,11 @@ private struct AccountList: Sendable {
 }
 
 private struct AccountOutcome: Sendable {
+    let ok: Bool
     let messages: [String], authURL: String?
 
     init(_ reply: [String: Any]) {
+        ok = reply["ok"] as? Bool ?? false
         messages = reply["messages"] as? [String] ?? []
         authURL = reply["auth_url"] as? String
     }
