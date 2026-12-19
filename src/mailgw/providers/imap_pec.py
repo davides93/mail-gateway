@@ -321,7 +321,6 @@ def _bodystructure_has_attachments(data) -> bool | None:
 
 class ImapPecProvider:
     kind = "pec"
-    supports_reply = True
 
     def __init__(self, address: str, host: str, port: int, drafts_folder: str,
                  password: Callable[[], str], sent_folder: str | None = None,
