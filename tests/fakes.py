@@ -149,9 +149,12 @@ class _HttpHandler(BaseHTTPRequestHandler):
         if self.command == "POST":
             if self.server.post_status != 201:
                 return self._reply(self.server.post_status, b"{}")
-            if path == "/v1.0/me/messages/AAMk=1/createReply":
+            if path in ("/v1.0/me/messages/AAMk=1/createReply", "/v1.0/me/messages/AAMk=1/createReplyAll"):
+                payload = json.loads(body or b"{}")
+                if "comment" in payload and "body" in (payload.get("message") or {}):
+                    return self._reply(400, b'{"error":{"code":"ErrorInvalidParameter"}}')
                 return self._reply(201, b'{"id":"AAMk=reply"}')
-            if path.startswith("/v1.0/me/messages/") and path.endswith("/createReply"):
+            if path.startswith("/v1.0/me/messages/") and path.endswith(("/createReply", "/createReplyAll")):
                 return self._reply(404, b"{}")
             return self._reply(201, b"{}")
         if path.endswith("/redirect-me"):
