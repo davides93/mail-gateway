@@ -187,9 +187,15 @@ final class Model: ObservableObject {
         accountAction("app_provider_save", args, reason: "salvare la configurazione dell'app \(provider)")
     }
 
-    func connect(_ provider: String, name: String, address: String) {
-        accountAction("app_oauth_start", ["provider": provider, "name": name, "address": address],
-                      reason: "collegare la casella «\(shortened(name, 20))» (\(shortened(address, 60)))")
+    func connect(_ provider: String, name: String, address: String, tenant: String? = nil) {
+        var args = ["provider": provider, "name": name, "address": address]
+        let cleanTenant = tenant?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        var reason = "collegare la casella «\(shortened(name, 20))» (\(shortened(address, 60)))"
+        if provider == "microsoft", !cleanTenant.isEmpty {
+            args["tenant"] = cleanTenant
+            reason += " [tenant: \(shortened(cleanTenant, 64))]"
+        }
+        accountAction("app_oauth_start", args, reason: reason)
     }
 
     func addPEC(name: String, address: String, host: String, folder: String, password: String) {

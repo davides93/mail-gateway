@@ -251,6 +251,8 @@ private struct AccountsTab: View {
     @State private var replace = false
     @State private var name = ""
     @State private var address = ""
+    @State private var msTenantMode = "consumers"
+    @State private var msCustomTenant = ""
     @State private var pecName = ""
     @State private var pecAddress = ""
     @State private var host = ""
@@ -262,7 +264,10 @@ private struct AccountsTab: View {
             VStack(alignment: .leading, spacing: 10) {
                 ForEach(model.accounts, id: \.self) { account in
                     HStack {
-                        verbatim(["name", "type", "address", "status"].map { visible(account[$0] ?? "—") }
+                        let fields = ["name", "type", "address"]
+                            + (account["type"] == "outlook" && !(account["tenant"] ?? "").isEmpty ? ["tenant"] : [])
+                            + ["status"]
+                        verbatim(fields.map { visible(account[$0] ?? "—") }
                             .joined(separator: " · ")).textSelection(.enabled)
                         Spacer()
                         if account["managed"] == "yes" {
@@ -271,7 +276,8 @@ private struct AccountsTab: View {
                                let name = account["name"], !name.isEmpty,
                                let address = account["address"], !address.isEmpty {
                                 Button("Ricollega (Touch ID)") {
-                                    model.connect(provider, name: name, address: address)
+                                    model.connect(provider, name: name, address: address,
+                                                  tenant: account["tenant"])
                                 }.disabled(model.busy)
                             }
                             Button("Scollega") { removing = account["name"] }.disabled(model.busy)
@@ -282,7 +288,7 @@ private struct AccountsTab: View {
                 if let results = model.state?.accountResult, !results.isEmpty {
                     verbatim("Ultimo esito: " + results.map { visible($0) }.joined(separator: " ")).font(.caption)
                 }
-                GroupBox("Gmail / Outlook (solo conti Microsoft personali)") { oauth }
+                GroupBox("Gmail / Outlook (Microsoft 365)") { oauth }
                 GroupBox("PEC") { pec }
                 Button("Aggiorna elenco") { model.loadAccounts() }
             }.padding(8)
@@ -295,8 +301,15 @@ private struct AccountsTab: View {
         }
     }
 
+    private var resolvedMicrosoftTenant: String {
+        msTenantMode == "custom"
+            ? msCustomTenant.trimmingCharacters(in: .whitespacesAndNewlines)
+            : msTenantMode
+    }
+
     private var oauth: some View {
         let current = model.providers.first { $0.name == provider }
+        let missingTenant = provider == "microsoft" && resolvedMicrosoftTenant.isEmpty
         return VStack(alignment: .leading, spacing: 6) {
             Picker("Fornitore", selection: $provider) {
                 verbatim("Google").tag("google")
@@ -308,9 +321,10 @@ private struct AccountsTab: View {
                     .font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
                     .fixedSize(horizontal: false, vertical: true)
             } else {
-                verbatim("Requisiti app Microsoft: solo conti personali, client pubblico, redirect "
-                    + "http://localhost/oauth/callback, permessi Mail.ReadWrite e offline_access "
-                    + "(senza Mail.Send).")
+                verbatim("Requisiti app Microsoft: conti personali (consumers) o aziendali/scolastici "
+                    + "Microsoft 365 / Entra ID (organizations, common o tenant personalizzato), "
+                    + "client pubblico, redirect http://localhost/oauth/callback, permessi "
+                    + "Mail.ReadWrite e offline_access (senza Mail.Send).")
                     .font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -325,9 +339,21 @@ private struct AccountsTab: View {
             Divider()
             TextField("Nome breve (es. gmail1)", text: $name)
             TextField("Indirizzo", text: $address)
+            if provider == "microsoft" {
+                Picker("Tipo di account Microsoft", selection: $msTenantMode) {
+                    verbatim("Personale (consumers)").tag("consumers")
+                    verbatim("Aziendale o scolastico (organizations)").tag("organizations")
+                    verbatim("Qualsiasi account Microsoft (common)").tag("common")
+                    verbatim("Tenant personalizzato (Entra ID)").tag("custom")
+                }
+                if msTenantMode == "custom" {
+                    TextField("Tenant ID o dominio (es. contoso.onmicrosoft.com)", text: $msCustomTenant)
+                }
+            }
             Button("Collega (Touch ID, poi login nel browser)") {
-                model.connect(provider, name: name, address: address)
-            }.disabled(model.busy || name.isEmpty || address.isEmpty)
+                model.connect(provider, name: name, address: address,
+                              tenant: provider == "microsoft" ? resolvedMicrosoftTenant : nil)
+            }.disabled(model.busy || name.isEmpty || address.isEmpty || missingTenant)
         }.padding(6)
     }
 

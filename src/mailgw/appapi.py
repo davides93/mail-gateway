@@ -62,7 +62,7 @@ CHANNEL_OPS = {
 ADMIN_OPS = {
     "app_set_mode": (("tool", "mode"), ()),
     "app_provider_save": (("provider", "client_id"), ("client_secret", "replace")),
-    "app_oauth_start": (("provider", "name", "address"), ()),
+    "app_oauth_start": (("provider", "name", "address"), ("tenant",)),
     "app_pec_add": (("name", "address", "host", "drafts_folder", "password"), ()),
     "app_account_remove": (("name",), ()),
 }
@@ -162,10 +162,16 @@ class AppApi:
         raw, secrets_dir, accounts_file, _, providers = app.ctx()
         managed = config.load_accounts_file(accounts_file)
         status = {a["account_id"]: a["status"] for a in self.gate.service.list_accounts()["accounts"]}
+        ms_default = providers.get("microsoft", {}).get("tenant") or "consumers"
+        accounts = []
+        for n, i in sorted({**raw.get("accounts", {}), **managed}.items()):
+            entry = {"name": n, "type": i.get("type"), "address": i.get("address"),
+                     "managed": n in managed, "status": status.get(n, "unavailable")}
+            if i.get("type") == "outlook":
+                entry["tenant"] = i.get("tenant") or ms_default
+            accounts.append(entry)
         return {
-            "accounts": [{"name": n, "type": i.get("type"), "address": i.get("address"),
-                          "managed": n in managed, "status": status.get(n, "unavailable")}
-                         for n, i in sorted({**raw.get("accounts", {}), **managed}.items())],
+            "accounts": accounts,
             "providers": [{"provider": key, "configured": secret_exists(secrets_dir, p["client_id_name"]),
                            "needs_secret": "client_secret_name" in p} for key, p in providers.items()],
             "pec": {"hosts": sorted(h for h, _ in ALLOWED_ENDPOINTS),

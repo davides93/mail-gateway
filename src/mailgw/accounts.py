@@ -16,6 +16,7 @@ import time
 from . import config, consent, validate
 from .config import write_json_atomic, write_secret
 from .errors import ConfigError, GatewayError
+from .providers import oauth
 from .providers.base import Criteria
 from .providers.imap_pec import ALLOWED_DRAFTS, ALLOWED_ENDPOINTS
 
@@ -131,11 +132,24 @@ class AccountStore:
             client_id = config.file_secret(secrets_dir, app["client_id_name"])()
         except GatewayError:
             return self.say(f"Prima configura l'app {PROVIDER_LABEL[key]} (una sola volta).", "err")
-        tenant = form.get("tenant") or app.get("tenant") or "consumers"
-        # Solo conti personali: per quelli aziendali il campo email del login non è garantito.
-        if key == "microsoft" and tenant != "consumers":
-            return self.say("Sono ammessi solo i conti Microsoft personali (Hotmail / Outlook.com).",
-                            "err")
+        if key == "microsoft":
+            custom_tenant = form.get("custom_tenant", "").strip()
+            if custom_tenant:
+                tenant = custom_tenant
+            elif "tenant" in form and form["tenant"] != "":
+                tenant = form["tenant"].strip()
+            else:
+                tenant = app.get("tenant") or "consumers"
+            try:
+                oauth.microsoft_token_url(tenant)
+            except ConfigError:
+                return self.say(
+                    "Tenant Microsoft non valido: usa consumers, organizations, common, "
+                    "oppure un ID tenant Entra ID o dominio valido.",
+                    "err",
+                )
+        else:
+            tenant = ""
         now = self.clock()
         self.flows = {s: f for s, f in self.flows.items() if now - f.created < FLOW_SECONDS}
         if len(self.flows) >= MAX_FLOWS:
@@ -299,7 +313,8 @@ class AccountStore:
             except GatewayError:
                 pass
         elif item["type"] == "outlook":
-            note = " Revoca l'app anche da account.microsoft.com/privacy/app-access."
+            note = (" Revoca l'app anche da account.microsoft.com/privacy/app-access "
+                    "(conti personali) o myapplications.microsoft.com (conti aziendali/scolastici Entra ID).")
         with config.secrets_lock(secrets_dir):
             accounts = config.load_accounts_file(accounts_file)
             accounts.pop(name, None)
