@@ -149,9 +149,6 @@ class Gate:
         self._expired: deque = deque(maxlen=MAX_EXPIRED)  # per l'app: scadute di recente
         self.changed = threading.Condition(threading.RLock())
 
-    def has_account(self, name) -> bool:
-        return self.service.has_account(name)
-
     # ---- modi -------------------------------------------------------------------------------
 
     def _stored_modes(self) -> dict:
