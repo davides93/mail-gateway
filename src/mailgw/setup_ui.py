@@ -185,6 +185,7 @@ class SetupApp:
         self.csrf = secrets.token_urlsafe(32)  # chiave di sessione: mai in URL o cookie
         self.flows: dict[str, Flow] = {}
         self.flash: list[tuple[str, str]] = []
+        self._pending_form: dict = {}
         self.last_activity = clock()
         self.done = False
         self.port = 0
@@ -221,15 +222,28 @@ class SetupApp:
         if key not in providers:
             return self.say("Provider non abilitato in config.json.", "err")
         client_id = form.get("client_id", "")
+        replace = form.get("replace") == "yes"
+
+        def remember():
+            self._pending_form = {
+                "kind": "provider",
+                "provider": key,
+                "client_id": client_id[:MAX_FIELD],
+                "replace": replace,
+            }
+
         if not _SECRET_VALUE.fullmatch(client_id):
+            remember()
             return self.say("ID client non valido.", "err")
         app = providers[key]
         needs_secret = "client_secret_name" in app
         client_secret = form.get("client_secret", "")
         if needs_secret and not _SECRET_VALUE.fullmatch(client_secret):
+            remember()
             return self.say("Client secret non valido.", "err")
         configured = secret_exists(secrets_dir, app["client_id_name"])
-        if configured and form.get("replace") != "yes":
+        if configured and not replace:
+            remember()
             return self.say("App già configurata: spunta «sostituisci» (i token già emessi con la "
                             "vecchia app smettono di funzionare).", "err")
         write_secret(secrets_dir, app["client_id_name"], client_id)
@@ -356,16 +370,35 @@ class SetupApp:
         name, address = form.get("name", ""), form.get("address", "").strip()
         host, drafts = form.get("host", ""), form.get("drafts_folder", "")
         password = form.get("password", "")
+        reconnect = form.get("reconnect") == "yes"
+
+        def remember():
+            if reconnect:
+                self._pending_form = {"kind": "pec_reconnect", "name": name[:MAX_FIELD]}
+            else:
+                self._pending_form = {
+                    "kind": "pec",
+                    "name": name[:MAX_FIELD],
+                    "address": address[:MAX_FIELD],
+                    "host": host[:MAX_FIELD],
+                    "drafts_folder": drafts[:MAX_FIELD],
+                }
+
         if not consent.NAME.fullmatch(name) or name in raw.get("accounts", {}):
+            remember()
             return self.say("Nome non valido o già usato (a-z 0-9 _ -, max 20).", "err")
         if not validate.ADDRESS.fullmatch(address):
+            remember()
             return self.say("Indirizzo PEC non valido.", "err")
         if (host, 993) not in ALLOWED_ENDPOINTS or drafts not in ALLOWED_DRAFTS:
+            remember()
             return self.say("Server o cartella bozze non ammessi.", "err")
         if not password or len(password) > MAX_FIELD or not password.isprintable():
+            remember()
             return self.say("Password non valida.", "err")
         existing = config.load_accounts_file(accounts_file)
         if name in existing and existing[name]["type"] != "pec":
+            remember()
             return self.say("Nome già usato da un'altra casella.", "err")
         item = {"type": "pec", "address": address, "host": host, "port": 993,
                 "drafts_folder": drafts, "secret_name": f"{name}-pec"}
@@ -386,12 +419,14 @@ class SetupApp:
         if err_code is None and result is not True:
             err_code = result if isinstance(result, str) else "UNKNOWN"
         if err_code is not None:
+            remember()
             if err_code == "AUTH_REQUIRED":
                 return self.say("PEC: credenziali non valide. Controlla indirizzo e password. Nulla salvato.", "err")
             if err_code == "PROVIDER_UNAVAILABLE":
                 return self.say("PEC: server IMAP non raggiungibile o connessione TLS fallita. Riprova tra poco. Nulla salvato.", "err")
             return self.say("PEC: login non riuscito o server non raggiungibile. Nulla salvato.", "err")
-        self.commit_account(name, item, password, secrets_dir, accounts_file, state_dir)
+        if not self.commit_account(name, item, password, secrets_dir, accounts_file, state_dir):
+            remember()
 
     @staticmethod
     def _pec_check(item, secrets_dir, probe) -> bool | str:
@@ -445,21 +480,28 @@ class SetupApp:
         raw, secrets_dir, accounts_file, state_dir, providers = self.ctx()
         e = html.escape
         flashes, self.flash = self.flash, []
+        pending, self._pending_form = self._pending_form, {}
+        pending_reconnect = pending.get("name") if pending.get("kind") == "pec_reconnect" else None
         def form(action, body, button, cls="", attrs="", autocomplete="off"):
             ac = f" autocomplete='{e(autocomplete)}'" if autocomplete else ""
             return (f"<form method='post' action='{action}'{ac}{attrs}>"
                     f"<input type='hidden' name='csrf' value='{e(self.csrf)}'>{body}"
                     f"<button class='{cls}'>{e(button)}</button></form>")
 
-        def field(field_id, label_text, name, kind="text", attrs=""):
+        def field(field_id, label_text, name, kind="text", attrs="", value=""):
             fid = e(field_id)
+            val = f" value='{e(value)}'" if value and kind != "password" else ""
             return (f"<label for='{fid}'>{e(label_text)}</label>"
-                    f"<input id='{fid}' type='{e(kind)}' name='{e(name)}'{attrs}>")
+                    f"<input id='{fid}' type='{e(kind)}' name='{e(name)}'{val}{attrs}>")
 
-        def select_field(field_id, label_text, name, options):
+        def select_field(field_id, label_text, name, options, selected=""):
             fid = e(field_id)
+            opts = "".join(
+                f"<option{' selected' if opt == selected else ''}>{e(opt)}</option>"
+                for opt in options
+            )
             return (f"<label for='{fid}'>{e(label_text)}</label>"
-                    f"<select id='{fid}' name='{e(name)}'>{options}</select>")
+                    f"<select id='{fid}' name='{e(name)}'>{opts}</select>")
 
         def checkbox_field(field_id, label_text, name, value="yes", cls="check", attrs="", suffix=""):
             fid = e(field_id)
@@ -536,9 +578,11 @@ class SetupApp:
                                           f"<input type='hidden' name='address' value='{e(str(item.get('address', '')))}'>"
                                           f"<input type='hidden' name='host' value='{e(str(item.get('host', '')))}'>"
                                           f"<input type='hidden' name='drafts_folder' value='{e(str(item.get('drafts_folder', '')))}'>"
+                                          "<input type='hidden' name='reconnect' value='yes'>"
                                           "<input type='password' name='password' placeholder='Password PEC' "
                                           "aria-label='Password PEC' maxlength='512' required>")
-                            actions.append("<details class='reconnect-pec'><summary>Ricollega</summary>"
+                            reconnect_open = " open" if pending_reconnect == name else ""
+                            actions.append(f"<details class='reconnect-pec'{reconnect_open}><summary>Ricollega</summary>"
                                            + form("/account/pec", pec_hidden, "Prova e ricollega")
                                            + "</details>")
                     actions.append(remove_form(name))
@@ -594,34 +638,46 @@ class SetupApp:
                     autocomplete="on"))
             else:
                 out.append("<p class='warn'>Da configurare una prima volta (poi non serve più).</p>")
+            provider_pending = (pending if pending.get("kind") == "provider"
+                                and pending.get("provider") == key else {})
             extra = "" if "client_secret_name" not in app else field(
                 f"provider-{key}-client-secret", "Client secret", "client_secret",
                 kind="password", attrs=" maxlength='512' required")
+            replace_attrs = " checked" if provider_pending.get("replace") else ""
             replace = (checkbox_field(
-                f"provider-{key}-replace", f"Sostituisci l'app esistente ({label})", "replace")
+                f"provider-{key}-replace", f"Sostituisci l'app esistente ({label})", "replace",
+                attrs=replace_attrs)
                 if configured else "")
             summary = "Sostituisci app" if configured else "Configura app"
             hint = "" if configured else provider_hints.get(key, "")
             placeholder = e(provider_placeholders.get(key, ""))
-            out.append(f"<details {'' if configured else 'open'}><summary>{summary}</summary>" + hint +
+            details_open = "open" if (not configured or provider_pending) else ""
+            out.append(f"<details {details_open}><summary>{summary}</summary>" + hint +
                        form("/provider/save",
                             f"<input type='hidden' name='provider' value='{e(key)}'>"
                             + field(f"provider-{key}-client-id", "ID client / ID applicazione",
-                                    "client_id", attrs=f" maxlength='512' spellcheck='false' placeholder='{placeholder}' required")
+                                    "client_id",
+                                    attrs=f" maxlength='512' spellcheck='false' placeholder='{placeholder}' required",
+                                    value=provider_pending.get("client_id", ""))
                             + extra + replace, "Salva app")
                        + "</details></section>")
 
         # PEC
-        hosts = "".join(f"<option>{e(h)}</option>" for h, _ in sorted(ALLOWED_ENDPOINTS))
-        folders = "".join(f"<option>{e(f)}</option>" for f in sorted(ALLOWED_DRAFTS))
+        pec_pending = pending if pending.get("kind") == "pec" else {}
+        hosts = [h for h, _ in sorted(ALLOWED_ENDPOINTS)]
+        folders = sorted(ALLOWED_DRAFTS)
         out.append("<section><h2>PEC (IMAP)</h2>" + form(
             "/account/pec",
             field("pec-name", "Nome breve (es. pec1)", "name",
-                  attrs=" maxlength='20' pattern='[a-z0-9_-]{1,20}' required")
+                  attrs=" maxlength='20' pattern='[a-z0-9_-]{1,20}' required",
+                  value=pec_pending.get("name", ""))
             + field("pec-address", "Indirizzo PEC", "address", kind="email",
-                    attrs=" autocomplete='email' maxlength='254' required")
-            + select_field("pec-host", "Server", "host", hosts)
-            + select_field("pec-drafts-folder", "Cartella bozze", "drafts_folder", folders)
+                    attrs=" autocomplete='email' maxlength='254' required",
+                    value=pec_pending.get("address", ""))
+            + select_field("pec-host", "Server", "host", hosts,
+                           selected=pec_pending.get("host", ""))
+            + select_field("pec-drafts-folder", "Cartella bozze", "drafts_folder", folders,
+                           selected=pec_pending.get("drafts_folder", ""))
             + field("pec-password", "Password", "password", kind="password",
                     attrs=" autocomplete='current-password' maxlength='512' required"),
             "Prova e collega", autocomplete="on") + "</section>")

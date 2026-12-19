@@ -1278,3 +1278,221 @@ def test_appapi_callback_truthful_status_codes_and_stylesheet(env, token_server)
     assert "Casella collegata: torna all&#x27;app." in body
     assert (root / "secrets" / "g_ok-refresh").read_text() == REFRESH
 
+
+# ------------------------------------------------------------------ preservazione campi su errore
+def test_pec_validation_and_probe_errors_preserve_non_secret_fields(ui):
+    ui.b.login()
+    pec_data = {
+        "name": "pec_work",
+        "address": "studio@pec.it",
+        "host": "mail.postecert.it",
+        "drafts_folder": "Bozze",
+        "password": "SUPER-SECRET-PEC-PASSWORD",
+    }
+
+    # 1. Validation error (empty password) preserves all non-secret fields
+    status, _, body = ui.b.post("/account/pec", {**pec_data, "password": ""})
+    assert status == 200
+    assert "Password non valida." in body
+    assert "id='pec-name' type='text' name='name' value='pec_work'" in body
+    assert "id='pec-address' type='email' name='address' value='studio@pec.it'" in body
+    assert "<option selected>mail.postecert.it</option>" in body
+    assert "<option selected>Bozze</option>" in body
+    assert "id='pec-password' type='password' name='password' value=" not in body
+
+    # 2. IMAP probe error (AUTH_REQUIRED) preserves non-secret fields and never echoes password
+    ui.app.pec_check = lambda *a: "AUTH_REQUIRED"
+    status, _, body = ui.b.post("/account/pec", pec_data)
+    assert status == 200
+    assert "credenziali non valide" in body
+    assert "id='pec-name' type='text' name='name' value='pec_work'" in body
+    assert "id='pec-address' type='email' name='address' value='studio@pec.it'" in body
+    assert "<option selected>mail.postecert.it</option>" in body
+    assert "<option selected>Bozze</option>" in body
+    assert "SUPER-SECRET-PEC-PASSWORD" not in body
+
+    # 3. Allowlist integrity: invalid host/drafts_folder are ignored while valid text fields stay
+    status, _, body = ui.b.post("/account/pec", {
+        **pec_data, "host": "evil.test", "drafts_folder": "../bad",
+    })
+    assert status == 200
+    assert "Server o cartella bozze non ammessi." in body
+    assert "id='pec-name' type='text' name='name' value='pec_work'" in body
+    assert "id='pec-address' type='email' name='address' value='studio@pec.it'" in body
+    assert "evil.test" not in body and "../bad" not in body
+    assert "<option selected>" not in body
+    assert "SUPER-SECRET-PEC-PASSWORD" not in body
+
+    # 4. Subsequent /refresh clears one-shot pending state
+    refreshed = ui.b.page()
+    assert "value='pec_work'" not in refreshed
+    assert "value='studio@pec.it'" not in refreshed
+    assert "<option selected>" not in refreshed
+
+
+def test_pec_commit_rollback_preserves_non_secret_fields_and_success_clears_form(ui, monkeypatch):
+    ui.b.login()
+    ui.app.pec_check = lambda *a: True
+    pec_data = {
+        "name": "pec_rb",
+        "address": "rb@pec.it",
+        "host": "mail.postecert.it",
+        "drafts_folder": "Bozze",
+        "password": "ROLLBACK-SECRET-PASSWORD",
+    }
+    real_write = setup_ui.write_json_atomic
+
+    def boom(path, data):
+        if path.endswith("accounts.json"):
+            raise OSError("disk full")
+        return real_write(path, data)
+
+    monkeypatch.setattr(setup_ui, "write_json_atomic", boom)
+    status, _, body = ui.b.post("/account/pec", pec_data)
+    assert status == 200
+    assert "Salvataggio non riuscito" in body
+    assert "id='pec-name' type='text' name='name' value='pec_rb'" in body
+    assert "id='pec-address' type='email' name='address' value='rb@pec.it'" in body
+    assert "<option selected>mail.postecert.it</option>" in body
+    assert "<option selected>Bozze</option>" in body
+    assert "ROLLBACK-SECRET-PASSWORD" not in body
+
+    # Successful submission renders clean empty PEC inputs
+    monkeypatch.setattr(setup_ui, "write_json_atomic", real_write)
+    status, _, ok_body = ui.b.post("/account/pec", pec_data)
+    assert status == 200
+    assert "id='pec-name' type='text' name='name' value=" not in ok_body
+    assert "id='pec-address' type='email' name='address' value=" not in ok_body
+    assert "<option selected>" not in ok_body
+    assert "ROLLBACK-SECRET-PASSWORD" not in ok_body
+
+
+def test_provider_save_errors_preserve_client_id_replace_and_open_details(ui):
+    ui.b.login()
+    configure_google(ui)
+    ui.b.post("/provider/save", {"provider": "microsoft", "client_id": "MS-APP-ID"})
+
+    # 1. Missing replace on configured Google provider keeps Google <details open> and client_id
+    status, _, body = ui.b.post("/provider/save", {
+        "provider": "google",
+        "client_id": "NEW-GOOGLE-CLIENT-ID",
+        "client_secret": "TOP-SECRET-VALUE",
+    })
+    assert status == 200
+    assert "già configurata" in body
+    sections = dict(re.findall(r"<section><h2>([^<]+)</h2>(.*?)</section>", body, flags=re.S))
+    google = sections["Gmail (Google)"]
+    microsoft = sections["Outlook / Hotmail (Microsoft)"]
+    assert "<details open><summary>Sostituisci app</summary>" in google
+    assert "id='provider-google-client-id' type='text' name='client_id' value='NEW-GOOGLE-CLIENT-ID'" in google
+    assert "TOP-SECRET-VALUE" not in body
+    assert "id='provider-google-replace' type='checkbox' name='replace' value='yes' checked" not in google
+    assert "<details ><summary>Sostituisci app</summary>" in microsoft
+
+    # 2. Invalid client_secret with replace checked keeps replace checked and <details open>
+    status, _, body = ui.b.post("/provider/save", {
+        "provider": "google",
+        "client_id": "NEW-GOOGLE-CLIENT-ID-2",
+        "client_secret": "bad secret with space",
+        "replace": "yes",
+    })
+    assert status == 200
+    assert "Client secret non valido." in body
+    sections = dict(re.findall(r"<section><h2>([^<]+)</h2>(.*?)</section>", body, flags=re.S))
+    google = sections["Gmail (Google)"]
+    assert "<details open><summary>Sostituisci app</summary>" in google
+    assert "id='provider-google-client-id' type='text' name='client_id' value='NEW-GOOGLE-CLIENT-ID-2'" in google
+    assert "id='provider-google-replace' type='checkbox' name='replace' value='yes' checked" in google
+    assert "bad secret with space" not in body
+
+    # 3. Subsequent /refresh clears pending state and collapses configured <details>
+    refreshed = ui.b.page()
+    sections = dict(re.findall(r"<section><h2>([^<]+)</h2>(.*?)</section>", refreshed, flags=re.S))
+    google_ref = sections["Gmail (Google)"]
+    assert "<details ><summary>Sostituisci app</summary>" in google_ref
+    assert "NEW-GOOGLE-CLIENT-ID-2" not in refreshed
+    assert "id='provider-google-replace' type='checkbox' name='replace' value='yes' checked" not in google_ref
+
+
+def test_preserved_values_escape_hostile_html_and_cap_length(ui):
+    ui.b.login()
+    hostile_id = "id '\"<script>alert(1)</script>"
+    status, _, body = ui.b.post("/provider/save", {
+        "provider": "google",
+        "client_id": hostile_id,
+        "client_secret": "SECRET-NOT-ECHOED",
+    })
+    assert status == 200
+    assert "<script>" not in body
+    assert "value='id &#x27;&quot;&lt;script&gt;alert(1)&lt;/script&gt;'" in body
+    assert "SECRET-NOT-ECHOED" not in body
+
+    # Oversized client_id is capped at MAX_FIELD
+    long_id = "x" * (setup_ui.MAX_FIELD + 50)
+    status, _, body = ui.b.post("/provider/save", {
+        "provider": "google",
+        "client_id": long_id,
+        "client_secret": "SECRET",
+    })
+    assert status == 200
+    assert f"value='{'x' * setup_ui.MAX_FIELD}'" in body
+    assert "x" * (setup_ui.MAX_FIELD + 1) not in body
+
+    # Hostile PEC name and address are escaped
+    status, _, body = ui.b.post("/account/pec", {
+        "name": "bad'\"<img src=x>",
+        "address": "u'\"<b>@pec.it",
+        "host": "mail.postecert.it",
+        "drafts_folder": "Bozze",
+        "password": "PEC-SECRET-PASSWORD",
+    })
+    assert status == 200
+    assert "<img" not in body and "<b>@pec.it" not in body
+    assert "value='bad&#x27;&quot;&lt;img src=x&gt;'" in body
+    assert "value='u&#x27;&quot;&lt;b&gt;@pec.it'" in body
+    assert "PEC-SECRET-PASSWORD" not in body
+
+
+def test_inline_pec_reconnect_error_opens_only_that_account_and_leaves_main_form_empty(ui):
+    ui.b.login()
+    write_accounts(ui.root, {"accounts": {
+        "p_lost1": {"type": "pec", "address": "one@pec.it", "host": "mail.postecert.it",
+                    "port": 993, "drafts_folder": "Bozze", "secret_name": "p_lost1-pec"},
+        "p_lost2": {"type": "pec", "address": "two@pec.it", "host": "mail.postecert.it",
+                    "port": 993, "drafts_folder": "Bozze", "secret_name": "p_lost2-pec"},
+    }})
+    initial = ui.b.page()
+    assert initial.count("<input type='hidden' name='reconnect' value='yes'>") == 2
+    assert initial.count("<details class='reconnect-pec'><summary>Ricollega</summary>") == 2
+
+    ui.app.pec_check = lambda *a: "AUTH_REQUIRED"
+    status, _, body = ui.b.post("/account/pec", {
+        "name": "p_lost1",
+        "address": "one@pec.it",
+        "host": "mail.postecert.it",
+        "drafts_folder": "Bozze",
+        "reconnect": "yes",
+        "password": "WRONG-RECONNECT-PASSWORD",
+    })
+    assert status == 200
+    assert "credenziali non valide" in body
+    assert "WRONG-RECONNECT-PASSWORD" not in body
+
+    # Only p_lost1's reconnect <details> is open; p_lost2 stays closed
+    rows = re.findall(r"<div class='row'>.*?</div></div>", body, flags=re.S)
+    row_by_name = {re.search(r"<b>([^<]+)</b>", r).group(1): r for r in rows}
+    assert "<details class='reconnect-pec' open><summary>Ricollega</summary>" in row_by_name["p_lost1"]
+    assert "<details class='reconnect-pec'><summary>Ricollega</summary>" in row_by_name["p_lost2"]
+
+    # Main PEC form stays clean and empty
+    pec_section = re.search(r"<section><h2>PEC \(IMAP\)</h2>(.*?)</section>", body, flags=re.S).group(1)
+    assert "id='pec-name' type='text' name='name' value=" not in pec_section
+    assert "id='pec-address' type='email' name='address' value=" not in pec_section
+    assert "<option selected>" not in pec_section
+
+    # Subsequent /refresh closes p_lost1's disclosure
+    refreshed = ui.b.page()
+    assert "<details class='reconnect-pec' open>" not in refreshed
+    assert refreshed.count("<details class='reconnect-pec'><summary>Ricollega</summary>") == 2
+
+
