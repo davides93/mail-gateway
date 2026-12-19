@@ -657,14 +657,15 @@ def test_legacy_six_tool_modes_json_loads_cleanly_and_respects_ceiling(tmp_path)
 
     service = MailService({})
     history = History(str(state / "history.sqlite3"))
+    ceiling = [frozenset(ALL_TOOLS)]
     gate = Gate(service, lambda: (_ for _ in ()).throw(OSError("no keys")), history,
-                state_dir=str(state))
+                state_dir=str(state), ceiling=lambda: ceiling[0])
     assert gate.modes() == DEFAULT_MODES
     assert gate.modes()["list_folders"] == "free"
     assert "list_folders" in gate.dispatch("get_capabilities", {})["enabled_tools"]
 
     # Respects enabled_tools ceiling
-    service.set_enabled_tools(["list_accounts", "search_messages"])
+    ceiling[0] = frozenset({"list_accounts", "search_messages"})
     assert gate.modes()["list_folders"] == "off"
     assert "list_folders" not in gate.dispatch("get_capabilities", {})["enabled_tools"]
 

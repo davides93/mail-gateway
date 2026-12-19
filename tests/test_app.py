@@ -11,7 +11,7 @@ import pytest
 
 from test_gate import DRAFT, call, channel, keys, make, w  # noqa: F401
 from test_flow import attachment_args
-from test_setup_ui import token_server  # noqa: F401
+from test_accounts import token_server  # noqa: F401
 
 APP = Path(__file__).resolve().parent.parent / "app"
 PARAMS = {"BUNDLE_ID": "example.mailgw.app", "ACCESS_GROUP": "example.mailgw.approver",
