@@ -72,6 +72,13 @@ private func integer(_ object: [String: Any], _ key: String) throws -> Int {
     return value.intValue
 }
 
+private func boolean(_ object: [String: Any], _ key: String) throws -> Bool {
+    guard let value = object[key] as? NSNumber, CFGetTypeID(value) == CFBooleanGetTypeID() else {
+        throw Refused(reason: "\(key) non è un booleano")
+    }
+    return value.boolValue
+}
+
 /// Come compare chi chiede: il nome è scelto dal chiamante, nessuno lo ha verificato.
 func requesterLabel(_ requester: String) -> String { "\(requester) — nome dichiarato, non verificato" }
 
@@ -93,11 +100,26 @@ func mailScreen(op: String, requester: String, details: String) throws -> Screen
     switch op {
     case "create_draft":
         let params = try object(root["params"], required: ["account_id", "to", "subject", "body_text"],
-                                optional: ["cc", "reply_to_message_id"])
+                                optional: ["cc", "reply_to_message_id", "quote_original", "reply_all"])
         let reply = params["reply_to_message_id"] != nil
+        let paramQuote = params["quote_original"] != nil ? try boolean(params, "quote_original") : false
+        let paramReplyAll = params["reply_all"] != nil ? try boolean(params, "reply_all") : false
+        if !reply && (paramQuote || paramReplyAll) {
+            throw Refused(reason: "opzioni di risposta senza reply_to_message_id")
+        }
         let context = try object(root["context"], required: reply
-            ? ["account_address", "reply_from", "reply_subject"] : ["account_address"])
-        let to = try strings(params, "to"), cc = try strings(params, "cc")
+            ? ["account_address", "quote_original", "reply_all", "resolved_to", "resolved_cc", "reply_from", "reply_subject"]
+            : ["account_address", "quote_original", "reply_all", "resolved_to", "resolved_cc"])
+        let quoteOriginal = try boolean(context, "quote_original")
+        let replyAll = try boolean(context, "reply_all")
+        guard quoteOriginal == paramQuote && replyAll == paramReplyAll else {
+            throw Refused(reason: "opzioni di risposta incoerenti")
+        }
+        let paramTo = try strings(params, "to"), paramCc = try strings(params, "cc")
+        let to = try strings(context, "resolved_to"), cc = try strings(context, "resolved_cc")
+        if !replyAll && (to != paramTo || cc != paramCc) {
+            throw Refused(reason: "destinatari incoerenti")
+        }
         guard let first = to.first else { throw Refused(reason: "nessun destinatario") }
         var fields = [try accountField(params, context),
                       Field(label: "A (\(to.count))", values: to.map { visible($0) }),
@@ -107,6 +129,10 @@ func mailScreen(op: String, requester: String, details: String) throws -> Screen
             fields.append(Field(label: "In risposta a", values: [
                 visible(try string(context, "reply_from")), visible(try string(context, "reply_subject")),
                 visible(try string(params, "reply_to_message_id"))]))
+        }
+        if reply || params["quote_original"] != nil || params["reply_all"] != nil {
+            fields.append(Field(label: "Rispondi a tutti", values: [replyAll ? "Sì" : "No"]))
+            fields.append(Field(label: "Cita originale", values: [quoteOriginal ? "Sì" : "No"]))
         }
         let others = to.count + cc.count - 1
         return Screen(
