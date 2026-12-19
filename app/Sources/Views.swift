@@ -60,7 +60,7 @@ private func clock(_ epoch: Int) -> String {
 private let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "sconosciuta"
 
 struct ContentView: View {
-    @StateObject private var model = Model()
+    @ObservedObject var model: Model
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -78,6 +78,7 @@ struct ContentView: View {
         .padding(16)
         .frame(minWidth: 760, minHeight: 760)
         .task { await model.start() }
+        .announceOnChange(of: model.message) { $0 }
     }
 }
 
@@ -216,29 +217,49 @@ private struct ToolsTab: View {
             verbatim("Ogni cambio richiede il Touch ID.").font(.caption)
             ForEach(toolNames, id: \.0) { tool, label in
                 let locked = model.state?.locked.contains(tool) ?? false
-                HStack {
-                    verbatim(label).frame(width: 180, alignment: .leading)
-                    // Il selettore mostra ciò che dice il servizio, mai ciò che si è appena cliccato.
-                    Picker("", selection: Binding(
+                ToolModeRow(
+                    label: label,
+                    modes: modeNames,
+                    selection: Binding(
                         get: { model.state?.modes[tool] ?? "off" },
-                        set: { if $0 != model.state?.modes[tool] { model.setMode(tool, $0) } })) {
-                        ForEach(modeNames, id: \.0) { verbatim($0.1).tag($0.0) }
-                    }
-                    .pickerStyle(.segmented).labelsHidden().frame(width: 260)
-                    .disabled(model.state == nil || model.busy || locked)
-                    if locked { verbatim("bloccato dalla configurazione di sistema").font(.caption) }
-                }
+                        set: { if $0 != model.state?.modes[tool] { model.setMode(tool, $0) } }),
+                    disabled: model.state == nil || model.busy || locked,
+                    locked: locked)
             }
             Spacer()
         }.padding(8)
     }
 }
 
-private func oauthProvider(for type: String?) -> String? {
-    switch type {
-    case "gmail": return "google"
-    case "outlook": return "microsoft"
-    default: return nil
+private let shortNameFormatHint = "Lettere minuscole a-z, cifre 0-9, _ o -, max 20 caratteri"
+
+private struct LabeledInputRow<Content: View>: View {
+    let label: String
+    let caption: String?
+    let content: () -> Content
+
+    init(_ label: String, caption: String? = nil, @ViewBuilder content: @escaping () -> Content) {
+        self.label = label
+        self.caption = caption
+        self.content = content
+    }
+
+    var body: some View {
+        LabeledContent {
+            VStack(alignment: .leading, spacing: 2) {
+                content()
+                if let caption {
+                    verbatim(caption)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        } label: {
+            verbatim(label)
+                .frame(width: 180, alignment: .leading)
+        }
     }
 }
 
@@ -274,26 +295,13 @@ private struct AccountsTab: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 10) {
                 ForEach(model.accounts, id: \.self) { account in
-                    HStack {
-                        let fields = ["name", "type", "address"]
-                            + (account["type"] == "outlook" && !(account["tenant"] ?? "").isEmpty ? ["tenant"] : [])
-                            + ["status"]
-                        verbatim(fields.map { visible(account[$0] ?? "—") }
-                            .joined(separator: " · ")).textSelection(.enabled)
-                        Spacer()
-                        if account["managed"] == "yes" {
-                            if account["status"] == "needs_reauth",
-                               let provider = oauthProvider(for: account["type"]),
-                               let name = account["name"], !name.isEmpty,
-                               let address = account["address"], !address.isEmpty {
-                                Button("Ricollega (Touch ID)") {
-                                    model.connect(provider, name: name, address: address,
-                                                  tenant: account["tenant"])
-                                }.disabled(model.busy)
-                            }
-                            Button("Scollega") { removing = account["name"] }.disabled(model.busy)
-                        }
-                    }
+                    AccountRow(
+                        account: account,
+                        busy: model.busy,
+                        onReconnect: { provider, name, address, tenant in
+                            model.connect(provider, name: name, address: address, tenant: tenant)
+                        },
+                        onDisconnect: { removing = $0 })
                 }
                 if model.accounts.isEmpty { verbatim("Nessuna casella.") }
                 DisclosureGroup("Collega una casella", isExpanded: $showConnectAccount) {
@@ -324,6 +332,9 @@ private struct AccountsTab: View {
             msTenantMode = "consumers"
             msCustomTenant = ""
         }
+        .announceOnChange(of: model.state?.accountResult ?? [], sanitized: true) {
+            accountResultAnnouncement($0)
+        }
         .confirmationDialog("Scollegare la casella \(visible(removing ?? ""))?", isPresented: Binding(
             get: { removing != nil }, set: { if !$0 { removing = nil } })) {
             Button("Scollega", role: .destructive) { if let removing { model.remove(removing) } }
@@ -342,26 +353,43 @@ private struct AccountsTab: View {
         let nameValid = isValidAccountName(name)
         let missingTenant = provider == "microsoft" && resolvedMicrosoftTenant.isEmpty
         return VStack(alignment: .leading, spacing: 6) {
-            Picker("Fornitore", selection: $provider) {
-                verbatim("Google").tag("google")
-                verbatim("Microsoft").tag("microsoft")
-            }.pickerStyle(.segmented)
-            TextField("Nome breve (es. gmail1)", text: $name)
+            LabeledInputRow("Fornitore") {
+                Picker("Fornitore", selection: $provider) {
+                    verbatim("Google").tag("google")
+                    verbatim("Microsoft").tag("microsoft")
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+            }
+            LabeledInputRow("Nome breve", caption: shortNameFormatHint) {
+                TextField("Nome breve", text: $name, prompt: verbatim("es. gmail1"))
+                    .labelsHidden()
+                    .accessibilityHint(verbatim(shortNameFormatHint))
+            }
             if !name.isEmpty && !nameValid {
                 verbatim("Nome non valido: usa solo a-z, 0-9, _ o - (max 20 caratteri).")
                     .font(.caption).foregroundStyle(StatusColor.warning)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            TextField("Indirizzo", text: $address)
+            LabeledInputRow("Indirizzo") {
+                TextField("Indirizzo", text: $address)
+                    .labelsHidden()
+            }
             if provider == "microsoft" {
-                Picker("Tipo di account Microsoft", selection: $msTenantMode) {
-                    verbatim("Personale (consumers)").tag("consumers")
-                    verbatim("Aziendale o scolastico (organizations)").tag("organizations")
-                    verbatim("Qualsiasi account Microsoft (common)").tag("common")
-                    verbatim("Tenant personalizzato (Entra ID)").tag("custom")
+                LabeledInputRow("Tipo di account Microsoft") {
+                    Picker("Tipo di account Microsoft", selection: $msTenantMode) {
+                        verbatim("Personale (consumers)").tag("consumers")
+                        verbatim("Aziendale o scolastico (organizations)").tag("organizations")
+                        verbatim("Qualsiasi account Microsoft (common)").tag("common")
+                        verbatim("Tenant personalizzato (Entra ID)").tag("custom")
+                    }
+                    .labelsHidden()
                 }
                 if msTenantMode == "custom" {
-                    TextField("Tenant ID o dominio (es. contoso.onmicrosoft.com)", text: $msCustomTenant)
+                    LabeledInputRow("Tenant ID o dominio") {
+                        TextField("Tenant ID o dominio", text: $msCustomTenant, prompt: verbatim("es. contoso.onmicrosoft.com"))
+                            .labelsHidden()
+                    }
                 }
             }
             if !providerConfigured {
@@ -383,10 +411,14 @@ private struct AccountsTab: View {
     private var oauthConfig: some View {
         let current = model.providers.first { $0.name == provider }
         return VStack(alignment: .leading, spacing: 6) {
-            Picker("Fornitore", selection: $provider) {
-                verbatim("Google").tag("google")
-                verbatim("Microsoft").tag("microsoft")
-            }.pickerStyle(.segmented)
+            LabeledInputRow("Fornitore") {
+                Picker("Fornitore", selection: $provider) {
+                    verbatim("Google").tag("google")
+                    verbatim("Microsoft").tag("microsoft")
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+            }
             if provider == "google" {
                 verbatim("Requisiti app Google: client OAuth «App desktop» con Gmail API e stato "
                     + "«In production» (in Test i token scadono dopo 7 giorni).")
@@ -401,8 +433,16 @@ private struct AccountsTab: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
             if current?.configured == true { verbatim("App già configurata.").font(.caption) }
-            TextField("Client ID dell'app", text: $clientID)
-            if current?.needsSecret == true { SecureField("Client secret", text: $clientSecret) }
+            LabeledInputRow("Client ID dell'app") {
+                TextField("Client ID dell'app", text: $clientID)
+                    .labelsHidden()
+            }
+            if current?.needsSecret == true {
+                LabeledInputRow("Client secret") {
+                    SecureField("Client secret", text: $clientSecret)
+                        .labelsHidden()
+                }
+            }
             if current?.configured == true { Toggle("Sostituisci quella salvata", isOn: $replace) }
             Button("Salva l'app (Touch ID)") {
                 model.saveProvider(provider, clientID: clientID, secret: clientSecret, replace: replace) {
@@ -417,22 +457,38 @@ private struct AccountsTab: View {
     private var pec: some View {
         let nameValid = isValidAccountName(pecName)
         return VStack(alignment: .leading, spacing: 6) {
-            TextField("Nome breve (es. pec)", text: $pecName)
+            LabeledInputRow("Nome breve", caption: shortNameFormatHint) {
+                TextField("Nome breve", text: $pecName, prompt: verbatim("es. pec"))
+                    .labelsHidden()
+                    .accessibilityHint(verbatim(shortNameFormatHint))
+            }
             if !pecName.isEmpty && !nameValid {
                 verbatim("Nome non valido: usa solo a-z, 0-9, _ o - (max 20 caratteri).")
                     .font(.caption).foregroundStyle(StatusColor.warning)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            TextField("Indirizzo PEC", text: $pecAddress)
-            Picker("Server", selection: $host) {
-                verbatim("—").tag("")
-                ForEach(model.pecHosts, id: \.self) { verbatim($0).tag($0) }
+            LabeledInputRow("Indirizzo PEC") {
+                TextField("Indirizzo PEC", text: $pecAddress)
+                    .labelsHidden()
             }
-            Picker("Cartella bozze", selection: $folder) {
-                verbatim("—").tag("")
-                ForEach(model.draftFolders, id: \.self) { verbatim($0).tag($0) }
+            LabeledInputRow("Server") {
+                Picker("Server", selection: $host) {
+                    verbatim("—").tag("")
+                    ForEach(model.pecHosts, id: \.self) { verbatim($0).tag($0) }
+                }
+                .labelsHidden()
             }
-            SecureField("Password della casella", text: $password)
+            LabeledInputRow("Cartella bozze") {
+                Picker("Cartella bozze", selection: $folder) {
+                    verbatim("—").tag("")
+                    ForEach(model.draftFolders, id: \.self) { verbatim($0).tag($0) }
+                }
+                .labelsHidden()
+            }
+            LabeledInputRow("Password della casella") {
+                SecureField("Password della casella", text: $password)
+                    .labelsHidden()
+            }
             Button("Aggiungi la PEC (Touch ID)") {
                 model.addPEC(name: pecName, address: pecAddress, host: host, folder: folder, password: password) {
                     pecName = ""

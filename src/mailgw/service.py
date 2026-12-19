@@ -2,9 +2,16 @@
 import base64
 import hashlib
 import secrets
+import time
 from email.utils import getaddresses
 
 from . import mime, validate
+from .cache import (
+    DEFAULT_CACHE_MAX_BYTES,
+    DEFAULT_CACHE_TTL_SECONDS,
+    MessageCache,
+    MessageMeta,
+)
 from .errors import GatewayError
 from .handles import Handles
 from .limits import Window
@@ -60,13 +67,20 @@ def check_keys(schema: tuple, params) -> None:
 class MailService:
     def __init__(self, accounts: dict, max_attachment_bytes: int = DEFAULT_MAX_ATTACHMENT_BYTES,
                  requests: Window | None = None, drafts: Window | None = None,
-                 enabled_tools=None):
+                 enabled_tools=None, cache_max_bytes: int = DEFAULT_CACHE_MAX_BYTES,
+                 cache_ttl_seconds: float = DEFAULT_CACHE_TTL_SECONDS,
+                 clock=time.monotonic):
         self._accounts = accounts
         self._enabled = parse_enabled_tools(enabled_tools)
         self._max_attachment = max_attachment_bytes
         self._requests = requests or Window(60, 60)
         self._drafts = drafts or Window(10, 3600)
         self._handles = Handles()
+        self._cache = MessageCache(
+            max_bytes=cache_max_bytes,
+            ttl_seconds=cache_ttl_seconds,
+            clock=clock,
+        )
         self._status: dict[str, str] = {}
 
     def set_enabled_tools(self, value) -> None:
@@ -133,6 +147,9 @@ class MailService:
         self._max_attachment = max_attachment_bytes
         self._accounts = accounts
         self._enabled = enabled
+        changed = {name for name, old in old_accounts.items() if accounts.get(name) is not old}
+        if changed:
+            self._cache.invalidate_accounts(changed)
         kept = {id(p) for p in accounts.values()}
         seen: set[int] = set()
         for provider in old_accounts.values():
@@ -223,15 +240,30 @@ class MailService:
 
     def _load(self, account, provider, message_id):
         native_id = self._resolve_message(account, message_id)
-        fetched = provider.fetch(native_id)
-        if len(fetched.raw) > MAX_MESSAGE_BYTES:
-            raise GatewayError("LIMIT_EXCEEDED")
-        return fetched, mime.parse(fetched.raw, pec=provider.kind == "pec")
+
+        def fetch_and_parse():
+            fetched = provider.fetch(native_id)
+            if len(fetched.raw) > MAX_MESSAGE_BYTES:
+                raise GatewayError("LIMIT_EXCEEDED")
+            meta = MessageMeta(received_at=fetched.received_at, thread_id=fetched.thread_id)
+            parsed = mime.parse(fetched.raw, pec=provider.kind == "pec")
+            return meta, parsed
+
+        return self._cache.get_or_load((account, native_id), fetch_and_parse)
 
     @staticmethod
     def _page_of(params):
         return (validate.integer(params.get("offset", 0), "offset", 0, MAX_BODY_CHARS),
                 validate.integer(params.get("max_chars", 20_000), "max_chars", 1, 20_000))
+
+    def _format_attachments(self, account, message_id, attachments):
+        items = [
+            {"attachment_id": self._handles.issue("a", account, message_id, index),
+             "size_bytes": len(a.data), "downloadable": len(a.data) <= self._max_attachment,
+             "untrusted_content": untrusted_content(
+                 filename=one_line(a.name), mime_type=a.content_type)}
+            for index, a in enumerate(attachments[:MAX_LISTED_ATTACHMENTS])]
+        return items, len(attachments) > MAX_LISTED_ATTACHMENTS
 
     def _read_message(self, account, provider, params):
         offset, size = self._page_of(params)
@@ -239,21 +271,22 @@ class MailService:
         end = offset + size
         more = end < len(msg.body)
         envelope = {"envelope_from": msg.envelope_from} if msg.envelope_from else {}
+        attachments, attachments_truncated = self._format_attachments(
+            account, params["message_id"], msg.attachments)
         return {"message_id": params["message_id"], "received_at": fetched.received_at,
                 "total_chars": len(msg.body), "truncated": more,
                 "next_offset": end if more else None, "body_source": msg.body_source,
+                "attachments": attachments, "attachments_truncated": attachments_truncated,
                 "untrusted_content": untrusted_content(
                     subject=msg.subject, **{"from": msg.sender}, to=msg.to, cc=msg.cc,
-                    date_header=msg.date, body_text=msg.body[offset:end], **envelope)}
+                    reply_to=msg.reply_to, date_header=msg.date,
+                    body_text=msg.body[offset:end], links=msg.links, **envelope)}
 
     def _list_attachments(self, account, provider, params):
         _, msg = self._load(account, provider, params["message_id"])
-        return {"truncated": len(msg.attachments) > MAX_LISTED_ATTACHMENTS, "attachments": [
-            {"attachment_id": self._handles.issue("a", account, params["message_id"], index),
-             "size_bytes": len(a.data), "downloadable": len(a.data) <= self._max_attachment,
-             "untrusted_content": untrusted_content(
-                 filename=one_line(a.name), mime_type=a.content_type)}
-            for index, a in enumerate(msg.attachments[:MAX_LISTED_ATTACHMENTS])]}
+        attachments, truncated = self._format_attachments(
+            account, params["message_id"], msg.attachments)
+        return {"truncated": truncated, "attachments": attachments}
 
     def _fetch_attachment(self, account, provider, params):
         """Interna (usata da save_attachment): restituisce byte, non scrive file."""

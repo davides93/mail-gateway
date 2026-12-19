@@ -7,7 +7,14 @@ import pytest
 
 from mailgw import mime, validate
 from mailgw.errors import GatewayError
-from mailgw.sanitize import MAX_BODY_CHARS, clean_text, html_to_text, one_line
+from mailgw.sanitize import (
+    MAX_BODY_CHARS,
+    MAX_LINKS,
+    clean_text,
+    html_to_text,
+    html_to_text_and_links,
+    one_line,
+)
 from mailgw_proxy.attachments import AttachmentStore, safe_name
 
 
@@ -28,11 +35,21 @@ def test_hostile_structure_never_raises(raw):
 @pytest.mark.parametrize("html", [
     "<svg>" * 50_000 + "</math>" * 50_000,
     "<svg>" * 100_000 + "</p>" * 100_000,
+    '<a href="https://example.test/x">t' * 50_000,
+    '<a href="javascript:alert(1)">x</a>' * 50_000,
 ])
 def test_hostile_html_is_linear(html):
     start = time.monotonic()
     html_to_text(html)
     assert time.monotonic() - start < 5
+
+
+def test_hostile_newsletter_links_stay_linear_and_capped():
+    html = "".join(f'<a href="https://track.example.test/{i}">link {i}</a>' for i in range(5000))
+    start = time.monotonic()
+    _, links = html_to_text_and_links(html)
+    assert time.monotonic() - start < 5
+    assert len(links) == MAX_LINKS
 
 
 def test_skipping_still_works():
