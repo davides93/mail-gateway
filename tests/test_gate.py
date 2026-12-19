@@ -19,7 +19,7 @@ import pytest
 
 from conftest import FAKE_SECRET, Proxy, http_provider, imap_provider
 from fakes import fake_http, fake_imap, hostile_email
-from mailgw import config, frames, gate as gatemod
+from mailgw import config, frames, gate as gatemod, migrate
 from mailgw import history as history_mod
 from mailgw.__main__ import HISTORY_NAME, build_app
 from mailgw.errors import GatewayError
@@ -29,7 +29,7 @@ from mailgw.server import UnixServer
 from mailgw.service import ALL_TOOLS, MailService
 from mailgw.verify import KeyError_
 from test_flow import DRAFT, SIX, attachment_args, first_message, raw_call
-from test_setup_ui import CLIENT_ID, CLIENT_SECRET, REFRESH, put, token_server  # noqa: F401
+from test_accounts import CLIENT_ID, CLIENT_SECRET, REFRESH, put, token_server  # noqa: F401
 
 
 class SoftKey:
@@ -56,7 +56,7 @@ def make(short_dir, keys, token_server):  # noqa: F811
     """Costruisce il servizio come fa `main`: build_app + UnixServer(app_api=...)."""
     opened = []
 
-    def factory(*, registered=True, ceiling=None, settings=None, modes=None, **gate_kwargs):
+    def factory(*, registered=True, ceiling=None, modes=None, **gate_kwargs):
         approval, channel = keys
         root = short_dir / str(len(opened))
         for name in ("", "secrets", "state", "etc", "task"):
@@ -72,11 +72,10 @@ def make(short_dir, keys, token_server):  # noqa: F811
             raw["enabled_tools"] = ceiling
         cfg_path = root / "etc" / "config.json"
         cfg_path.write_text(json.dumps(raw))
-        for name, data in (("settings.json", settings), ("modes.json", modes)):
-            if data is not None:
-                path = root / "state" / name
-                path.write_text(data if isinstance(data, str) else json.dumps(data))
-                os.chmod(path, 0o600)
+        if modes is not None:
+            path = root / "state" / "modes.json"
+            path.write_text(modes if isinstance(modes, str) else json.dumps(modes))
+            os.chmod(path, 0o600)
 
         mail = hostile_email("http://127.0.0.1:9")
         imap, gm, out = fake_imap(mail), fake_http(mail), fake_http(mail)
@@ -85,13 +84,11 @@ def make(short_dir, keys, token_server):  # noqa: F811
                      "outlook": http_provider(outlook, outlook.OutlookProvider, out)}
 
         def load():  # le caselle finte più quelle collegate dall'app
-            def reload_cfg():
-                accounts_file = raw["accounts_file"]
-                cfg = config.build(raw, config.load_accounts_file(accounts_file),
-                                   config.load_settings(accounts_file))
-                cfg.accounts = {**providers, **cfg.accounts}
-                return cfg
-            return reload_cfg()
+            current_raw = json.loads(cfg_path.read_text())
+            accounts_file = current_raw["accounts_file"]
+            cfg = config.build(current_raw, config.load_accounts_file(accounts_file))
+            cfg.accounts = {**providers, **cfg.accounts}
+            return cfg
 
         cfg = load()
         service = MailService(cfg.accounts, enabled_tools=sorted(cfg.enabled_tools))
@@ -362,8 +359,30 @@ def test_root_ceiling_locks_tool(make):
     assert "create_draft" in channel(w, "app_status")["result"]["locked"]
 
 
+@pytest.mark.macos
+def test_set_mode_writes_only_modes_and_ceiling_reload_preserves_modes(w):
+    assert admin(w, "app_set_mode", {"tool": "create_draft", "mode": "free"})["ok"]
+    assert not (w.state / "settings.json").exists()
+    modes_before = (w.state / "modes.json").read_text()
+    cfg_path = w.root / "etc" / "config.json"
+    raw = json.loads(cfg_path.read_text())
+    raw["enabled_tools"] = ["read_message"]
+    cfg_path.write_text(json.dumps(raw))
+    assert w.app.reload() is True
+    w.gate.bump()
+    status = channel(w, "app_status")["result"]
+    assert status["modes"] == {**dict.fromkeys(ALL_TOOLS, "off"), "read_message": "free"}
+    assert set(status["locked"]) == set(ALL_TOOLS) - {"read_message"}
+    assert (w.state / "modes.json").read_text() == modes_before
+
+
 def test_migration_keeps_disabled_tools_off(make):
-    w = make(settings={"enabled_tools": ["list_accounts", "create_draft"]})
+    w = make()
+    settings = w.state / "settings.json"
+    settings.write_text(json.dumps({"enabled_tools": ["list_accounts", "create_draft"]}))
+    os.chmod(settings, 0o600)
+    assert migrate.migrate_settings(str(w.state)) is True
+    assert not settings.exists()
     assert w.gate.modes() == {**dict.fromkeys(ALL_TOOLS, "off"),
                               "list_accounts": "free", "create_draft": "ask"}
 
@@ -393,8 +412,14 @@ def test_unreadable_modes_close_everything(w, damage):
 @pytest.mark.macos
 def test_without_registered_keys_ask_and_app_are_closed(make):
     w = make(registered=False)
+    free_tools = ["list_accounts", "search_messages", "read_message", "list_attachments"]
+    assert [t["name"] for t in w.proxy.rpc("tools/list")["result"]["tools"]] == free_tools
+    assert call(w, "get_capabilities", {})["result"] == {"enabled_tools": free_tools}
     first_message(w, "pec")
+    args = attachment_args(w, "pec")
     failed, error = w.proxy.tool("create_draft", **DRAFT)
+    assert failed and error["code"] == "APPROVAL_UNAVAILABLE"
+    failed, error = w.proxy.tool("save_attachment", **args)
     assert failed and error["code"] == "APPROVAL_UNAVAILABLE"
     assert channel(w, "app_status")["error"]["code"] == "APPROVAL_UNAVAILABLE"
     assert writes(w) == []
