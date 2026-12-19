@@ -89,6 +89,29 @@ def test_app_deny_modes_accounts_and_wrong_peer(w, tool):
     assert "non è il servizio" in tool("state", uid=os.getuid() + 1)["error"]
 
 
+def test_app_shows_and_approves_read_messages_batch(w, tool):
+    assert tool("mode", "read_messages", "ask") == {}
+    assert tool("state")["modes"]["read_messages"] == "ask"
+    failed, found = w.proxy.tool("search_messages", account_id="pec")
+    assert not failed and found["messages"]
+    mid = found["messages"][0]["message_id"]
+    params = {"account_id": "pec", "message_ids": [mid], "max_chars": 500, "max_total_chars": 1000}
+    reply = call(w, "read_messages", params, requester="bot-a")
+    assert reply["error"]["code"] == "APPROVAL_PENDING", reply
+    [item] = tool("state")["pending"]
+    screen = item["screen"]
+    assert item["problem"] == ""
+    assert screen["operation"] == "LEGGERE PIÙ MESSAGGI"
+    shown = values(screen)
+    assert "Account" in shown and "pec" in shown["Account"][0]
+    assert "Messaggi (1)" in shown and mid in shown["Messaggi (1)"][0]
+    assert shown["Caratteri/msg"] == ["500"]
+    assert shown["Caratteri totali"] == ["1000"]
+    assert tool("approve", item["nonce"]) == {}
+    approved = call(w, "read_messages", params, requester="bot-a")
+    assert approved["ok"] and approved["result"]["retrieved_count"] == 1
+
+
 def test_app_reports_expired_approvals(make, apptool):
     w = make(ttl=4)
     call(w, "create_draft", DRAFT, requester="bot-a")
