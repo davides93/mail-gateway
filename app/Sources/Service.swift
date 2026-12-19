@@ -48,7 +48,7 @@ struct Api: Sendable {
 }
 
 struct PendingItem: Identifiable, Sendable {
-    let nonce: String, op: String, requester: String, details: String, expires: Int
+    let nonce: String, op: String, requester: String, details: String, expires: Int, extensionsLeft: Int
     let screen: Screen?
     let problem: String?
     var id: String { nonce }
@@ -59,6 +59,7 @@ struct PendingItem: Identifiable, Sendable {
               let expires = item["expires"] as? Int else { return nil }
         self.nonce = nonce; self.op = op; self.requester = requester
         self.details = details; self.expires = expires
+        self.extensionsLeft = item["extensions_left"] as? Int ?? 0
         do {
             screen = try mailScreen(op: op, requester: requester, details: details)
             problem = nil

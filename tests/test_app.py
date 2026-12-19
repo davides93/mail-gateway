@@ -5,6 +5,7 @@ import os
 import plistlib
 import shutil
 import subprocess
+import time
 from pathlib import Path
 
 import pytest
@@ -99,6 +100,26 @@ def test_app_reports_expired_approvals(make, apptool):
     run("approve", item["nonce"])
     subprocess.run(["sleep", "4.5"], check=True)
     assert run("state")["expired"] == [[item["nonce"], "approvata"]]
+
+
+def test_app_extend_updates_expiry_and_allows_approval(make, apptool):
+    offset = [0.0]
+    w = make(clock=lambda: time.time() + offset[0], monotonic=lambda: time.monotonic() + offset[0])
+    reply = call(w, "create_draft", DRAFT, requester="bot-a")
+    assert reply["error"]["code"] == "APPROVAL_PENDING", reply
+    run = lambda *c: json.loads(subprocess.run(
+        [apptool, w.server.path, str(os.getuid()), w.approval.private, w.channel.private, *c],
+        check=True, capture_output=True, timeout=60).stdout)
+    [item] = run("state")["pending"]
+    assert item["extensions_left"] == 10
+    offset[0] = 5.0
+    extended = run("extend", item["nonce"])
+    assert extended["expires"] > item["expires"]
+    assert extended["extensions_left"] == 9
+    [after] = run("state")["pending"]
+    assert after["expires"] == extended["expires"] and after["extensions_left"] == 9
+    assert run("approve", item["nonce"]) == {}
+    assert call(w, "create_draft", DRAFT, requester="bot-a")["ok"]
 
 
 @pytest.mark.parametrize("url,ok", [

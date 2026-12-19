@@ -89,12 +89,14 @@ private struct RequestsTab: View {
                 if let shown = item.screen { RequestView(shown: shown).id(item.nonce) } else {
                     verbatim(item.problem ?? "Richiesta non leggibile").foregroundStyle(.red)
                 }
-                verbatim("Scade alle \(clock(item.expires)).").font(.caption)
+                ExpiryCountdownView(item: item)
                 HStack {
                     // Nessun tasto predefinito: Invio non approva. Nessun «consenti sempre».
                     Button("Approva con Touch ID") { model.approve(item) }
                         .disabled(item.screen == nil || model.busy || armed != item.nonce)
                     Button("Rifiuta") { model.deny(item) }.disabled(model.busy)
+                    Button("Estendi (+5 min)") { model.extend(item) }
+                        .disabled(model.busy || item.extensionsLeft <= 0)
                 }
                 .task(id: item.nonce) {
                     armed = nil
@@ -121,6 +123,47 @@ private struct RequestsTab: View {
                     .font(.caption).foregroundStyle(item.approved ? .orange : .secondary)
             }
         }
+    }
+}
+
+private struct ExpiryCountdownView: View {
+    let item: PendingItem
+    @State private var announced: Set<String> = []
+
+    var body: some View {
+        TimelineView(.periodic(from: .now, by: 1)) { context in
+            let remaining = Int(ceil(TimeInterval(item.expires) - context.date.timeIntervalSince1970))
+            let warningActive = (1...60).contains(remaining)
+            let cycleKey = "\(item.nonce):\(item.expires)"
+            VStack(alignment: .leading, spacing: 4) {
+                verbatim("Scade alle \(clock(item.expires)).").font(.caption)
+                if warningActive {
+                    let suffix = item.extensionsLeft > 0
+                        ? "Usa «Estendi (+5 min)» per avere più tempo (estensioni rimaste: \(item.extensionsLeft))."
+                        : "Nessuna ulteriore estensione disponibile."
+                    verbatim("⚠️ La richiesta scade tra \(remaining) s. \(suffix)")
+                        .foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .onAppear {
+                announceIfNeeded(warningActive: warningActive, remaining: remaining, cycleKey: cycleKey)
+            }
+            .onChange(of: warningActive) { _, active in
+                announceIfNeeded(warningActive: active, remaining: remaining, cycleKey: cycleKey)
+            }
+            .onChange(of: cycleKey) { _, key in
+                announceIfNeeded(warningActive: warningActive, remaining: remaining, cycleKey: key)
+            }
+        }
+    }
+
+    private func announceIfNeeded(warningActive: Bool, remaining: Int, cycleKey: String) {
+        guard warningActive, announced.insert(cycleKey).inserted else { return }
+        let text = item.extensionsLeft > 0
+            ? "Attenzione: la richiesta di approvazione scade tra \(remaining) secondi. Puoi usare Estendi per aggiungere 5 minuti."
+            : "Attenzione: la richiesta di approvazione scade tra \(remaining) secondi. Nessuna ulteriore estensione disponibile."
+        AccessibilityNotification.Announcement(text).post()
     }
 }
 

@@ -727,3 +727,183 @@ def test_windows_evicts_expired_and_caps_keys():
     now[0] += 10.0
     assert not win.full("k6")
     assert len(win._times) == 0
+
+
+class _StubService:
+    enabled = frozenset(ALL_TOOLS)
+
+    def has_account(self, name):
+        return name == "pec"
+
+    def address_of(self, name):
+        return "me@pec.example.test"
+
+    def precheck(self, op, params):
+        return {"account_address": "me@pec.example.test"}
+
+    def dispatch(self, op, params, *, approved=False):
+        return {"draft_id": "d_test", "account_id": params["account_id"],
+                "to": params["to"], "cc": params.get("cc", []), "note": "ok"}
+
+
+def _unit_gate(tmp_path, keys, *, ttl=gatemod.TTL_SECONDS):
+    from mailgw.appapi import AppApi
+
+    approval, channel_key = keys
+    wall = [1_700_000_000.0]
+    mono = [100.0]
+    history_log = History(str(tmp_path / "history.sqlite3"), clock=lambda: wall[0])
+    gate = gatemod.Gate(
+        _StubService(),
+        lambda: (approval.pem, channel_key.pem),
+        history_log,
+        state_dir=None,
+        wait=0,
+        ttl=ttl,
+        clock=lambda: wall[0],
+        monotonic=lambda: mono[0],
+    )
+    app_api = AppApi(gate)
+    return gate, app_api, wall, mono, approval, channel_key
+
+
+def _open_pending(gate, params=DRAFT, requester="bot-a"):
+    with pytest.raises(GatewayError) as exc:
+        gate.dispatch("create_draft", params, requester=requester)
+    assert exc.value.code == "APPROVAL_PENDING"
+    deadline = time.monotonic() + 2.0
+    while not gate.pending() and time.monotonic() < deadline:
+        time.sleep(0.01)
+    items = gate.pending()
+    assert len(items) == 1
+    return items[0]
+
+
+def test_gate_extend_renews_dual_clocks_and_invalidates_stale_signature(tmp_path, keys):
+    gate, _, wall, mono, approval, _ = _unit_gate(tmp_path, keys, ttl=300)
+    item = _open_pending(gate)
+    assert item["extensions_left"] == gatemod.MAX_EXTENSIONS
+    orig_expires = item["expires"]
+    stale_sig = base64.b64decode(approval.sign(
+        gatemod.approval_message(item["requester"], item["op"], item["details"].encode(),
+                                 item["nonce"], orig_expires)
+    ))
+
+    # Avanza di 250s (oltre metà TTL) ed estende
+    wall[0] += 250
+    mono[0] += 250
+    version_before = gate._version
+    res = gate.extend(item["nonce"])
+    assert res == {"expires": int(wall[0]) + 300, "extensions_left": gatemod.MAX_EXTENSIONS - 1}
+    assert gate._version > version_before
+    [updated] = gate.pending()
+    assert updated["expires"] == res["expires"]
+    assert updated["extensions_left"] == gatemod.MAX_EXTENSIONS - 1
+
+    # Oltre la scadenza originale (350s totali), ma entro la nuova: ancora pendente
+    wall[0] += 100
+    mono[0] += 100
+    assert len(gate.pending()) == 1
+
+    # Firma calcolata sul vecchio expires: rifiutata con BAD_SIGNATURE
+    with pytest.raises(GatewayError) as exc:
+        gate.approve(item["nonce"], stale_sig)
+    assert exc.value.code == "BAD_SIGNATURE"
+
+    # Firma calcolata sul nuovo expires: accettata
+    fresh_sig = base64.b64decode(approval.sign(
+        gatemod.approval_message(updated["requester"], updated["op"], updated["details"].encode(),
+                                 updated["nonce"], updated["expires"])
+    ))
+    gate.approve(updated["nonce"], fresh_sig)
+    assert gate.pending() == []
+    assert [a["nonce"] for a in gate.approved()] == [updated["nonce"]]
+
+
+def test_gate_extend_enforces_monotonic_clock_on_wall_rollback(tmp_path, keys):
+    gate, _, wall, mono, _, _ = _unit_gate(tmp_path, keys, ttl=300)
+    item = _open_pending(gate)
+    wall[0] += 100
+    mono[0] += 100
+    gate.extend(item["nonce"])
+    # Orologio di sistema fermo, ma il monotono supera il TTL esteso -> scade
+    mono[0] += 300
+    with pytest.raises(GatewayError) as exc:
+        gate.extend(item["nonce"])
+    assert exc.value.code == "UNKNOWN_REQUEST"
+    assert gate.pending() == []
+
+
+def test_gate_extend_cap_and_non_pending_errors(tmp_path, keys):
+    gate, _, wall, mono, approval, _ = _unit_gate(tmp_path, keys, ttl=300)
+    item = _open_pending(gate)
+
+    for i in range(1, gatemod.MAX_EXTENSIONS + 1):
+        wall[0] += 10
+        mono[0] += 10
+        res = gate.extend(item["nonce"])
+        assert res["extensions_left"] == gatemod.MAX_EXTENSIONS - i
+        assert res["expires"] == int(wall[0]) + 300
+
+    with pytest.raises(GatewayError) as exc:
+        gate.extend(item["nonce"])
+    assert exc.value.code == "LIMIT_EXCEEDED"
+    assert gate.pending()[0]["extensions_left"] == 0
+
+    # Nonce malformati o sconosciuti
+    for bad in ("not-hex", "a" * 31, "A" * 32, 123, None):
+        with pytest.raises(GatewayError) as exc:
+            gate.extend(bad)
+        assert exc.value.code == "INVALID_ARGUMENT"
+    with pytest.raises(GatewayError) as exc:
+        gate.extend("0" * 32)
+    assert exc.value.code == "UNKNOWN_REQUEST"
+
+    # Richiesta già rifiutata -> ALREADY_DECIDED
+    gate.deny(item["nonce"])
+    with pytest.raises(GatewayError) as exc:
+        gate.extend(item["nonce"])
+    assert exc.value.code == "ALREADY_DECIDED"
+
+    # Richiesta già approvata -> ALREADY_DECIDED
+    item2 = _open_pending(gate, params={**DRAFT, "subject": "seconda"})
+    sig2 = base64.b64decode(approval.sign(
+        gatemod.approval_message(item2["requester"], item2["op"], item2["details"].encode(),
+                                 item2["nonce"], item2["expires"])
+    ))
+    gate.approve(item2["nonce"], sig2)
+    with pytest.raises(GatewayError) as exc:
+        gate.extend(item2["nonce"])
+    assert exc.value.code == "ALREADY_DECIDED"
+
+
+def test_appapi_extend_uses_channel_key(tmp_path, keys):
+    gate, app_api, wall, mono, approval, channel_key = _unit_gate(tmp_path, keys, ttl=300)
+    item = _open_pending(gate)
+
+    def send_channel(args, *, key=channel_key):
+        raw = json.dumps(args)
+        ts = int(wall[0])
+        salt = secrets.token_hex(16)
+        sig = key.sign(gatemod.channel_message("app_extend", raw.encode(), ts, salt))
+        return app_api.handle("app_extend", {"args": raw, "ts": ts, "salt": salt, "signature": sig})
+
+    # Chiave di approvazione rifiutata sul canale
+    with pytest.raises(GatewayError) as exc:
+        send_channel({"nonce": item["nonce"]}, key=approval)
+    assert exc.value.code == "UNAUTHORIZED"
+
+    # Argomenti extra o mancanti rifiutati
+    with pytest.raises(GatewayError) as exc:
+        send_channel({"nonce": item["nonce"], "extra": 1})
+    assert exc.value.code == "INVALID_ARGUMENT"
+    with pytest.raises(GatewayError) as exc:
+        send_channel({})
+    assert exc.value.code == "INVALID_ARGUMENT"
+
+    # Estensione valida con chiave di canale
+    wall[0] += 5
+    mono[0] += 5
+    res = send_channel({"nonce": item["nonce"]})
+    assert res == {"expires": int(wall[0]) + 300, "extensions_left": gatemod.MAX_EXTENSIONS - 1}
+
