@@ -44,7 +44,16 @@ xcrun swiftc -typecheck -warnings-as-errors -module-cache-path "$TMP/modules" \
   "$HERE/Sources/Request.swift" \
   "$HERE/Sources/Client.swift" \
   "$HERE/Sources/Service.swift" \
+  "$HERE/Sources/Accessibility.swift" \
   "$HERE/tests/apptool.swift"
+
+xcrun swiftc -typecheck -warnings-as-errors -module-cache-path "$TMP/modules" \
+  -parse-as-library \
+  "$HERE/Sources/Messages.swift" \
+  "$HERE/Sources/Request.swift" \
+  "$HERE/Sources/Client.swift" \
+  "$HERE/Sources/Service.swift" \
+  "$HERE/tests/asynctool.swift"
 
 xcrun swiftc -typecheck -warnings-as-errors -module-cache-path "$TMP/modules" \
   "$HERE/profile/main.swift"

@@ -68,19 +68,6 @@ def write_pidfile(accounts_file) -> None:
         logging.getLogger("mailgw").warning("pid file non scritto (%s)", type(exc).__name__)
 
 
-def reload_enabled_tools(service, load) -> bool:
-    """SIGHUP rilegge SOLO enabled_tools (account e segreti: riavvio). Se il file non è valido
-    resta in vigore l'elenco precedente."""
-    log = logging.getLogger("mailgw")
-    try:
-        service.set_enabled_tools(sorted(load().enabled_tools))
-    except Exception as exc:
-        log.error("ricarico strumenti fallito (%s): resta l'elenco precedente", type(exc).__name__)
-        return False
-    log.info("strumenti attivi aggiornati")
-    return True
-
-
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(prog="mailgw")
     parser.add_argument("--config", required=True)

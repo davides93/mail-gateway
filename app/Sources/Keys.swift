@@ -1,11 +1,31 @@
 import CryptoKit
+import Dispatch
 import Foundation
-import LocalAuthentication
+@preconcurrency import LocalAuthentication
 import Security
+
+private let keyQueue = DispatchQueue(label: "mailgw.keys", qos: .userInitiated, attributes: .concurrent)
+
+private final class KeyCancelFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var cancelled = false
+
+    func cancel() {
+        lock.lock()
+        cancelled = true
+        lock.unlock()
+    }
+
+    var isCancelled: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return cancelled
+    }
+}
 
 /// Due chiavi nel Secure Enclave: `approval` chiede il Touch ID a ogni firma; `channel` è silenziosa
 /// e serve solo a elencare e rifiutare (il servizio non risponde a chi non la possiede).
-enum KeyRole: String { case approval, channel }
+enum KeyRole: String, Sendable { case approval, channel }
 
 struct KeyFailure: LocalizedError {
     let text: String
@@ -33,6 +53,40 @@ protocol KeyStore: Sendable {
     func publicDER(_ role: KeyRole) throws -> Data
     func sign(_ role: KeyRole, _ message: Data, context: LAContext) throws -> Data
     func deleteAll() throws
+}
+
+extension KeyStore {
+    /// Esegue la firma (inclusa l'attesa Touch ID) su una coda dedicata fuori dal pool cooperativo.
+    func signAsync(_ role: KeyRole, _ message: Data, context: LAContext) async throws -> Data {
+        let flag = KeyCancelFlag()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Data, Error>) in
+                keyQueue.async {
+                    if flag.isCancelled {
+                        continuation.resume(throwing: CancellationError())
+                        return
+                    }
+                    do {
+                        let signature = try self.sign(role, message, context: context)
+                        if flag.isCancelled {
+                            continuation.resume(throwing: CancellationError())
+                        } else {
+                            continuation.resume(returning: signature)
+                        }
+                    } catch {
+                        if flag.isCancelled {
+                            continuation.resume(throwing: CancellationError())
+                        } else {
+                            continuation.resume(throwing: error)
+                        }
+                    }
+                }
+            }
+        } onCancel: {
+            flag.cancel()
+            context.invalidate()
+        }
+    }
 }
 
 /// Prodotto: chiavi permanenti nel portachiavi data-protection, in un access group che solo un'app

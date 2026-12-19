@@ -7,6 +7,22 @@ struct Api: Sendable {
     let channelSign: @Sendable (Data) throws -> Data
     /// (messaggio, motivo mostrato nella finestra Touch ID)
     let approvalSign: @Sendable (Data, String) throws -> Data
+    let channelSignAsync: @Sendable (Data) async throws -> Data
+    let approvalSignAsync: @Sendable (Data, String) async throws -> Data
+
+    init(
+        server: Server,
+        channelSign: @escaping @Sendable (Data) throws -> Data,
+        approvalSign: @escaping @Sendable (Data, String) throws -> Data,
+        channelSignAsync: (@Sendable (Data) async throws -> Data)? = nil,
+        approvalSignAsync: (@Sendable (Data, String) async throws -> Data)? = nil
+    ) {
+        self.server = server
+        self.channelSign = channelSign
+        self.approvalSign = approvalSign
+        self.channelSignAsync = channelSignAsync ?? { data in try channelSign(data) }
+        self.approvalSignAsync = approvalSignAsync ?? { data, reason in try approvalSign(data, reason) }
+    }
 
     private func encoded(_ args: [String: Any]) throws -> Data {
         try JSONSerialization.data(withJSONObject: args, options: [.sortedKeys])
@@ -16,11 +32,27 @@ struct Api: Sendable {
         try call(server, ["op": op, "params": params], seconds: seconds)
     }
 
+    private func sendAsync(_ op: String, _ params: [String: Any], seconds: Int = 15) async throws -> [String: Any] {
+        try await callAsync(server, ["op": op, "params": params], seconds: seconds)
+    }
+
     @discardableResult
     func channel(_ op: String, _ args: [String: Any] = [:], seconds: Int = 15) throws -> [String: Any] {
         let raw = try encoded(args), ts = Int(Date().timeIntervalSince1970), salt = randomSalt()
         let signature = try channelSign(channelMessage(op: op, args: raw, ts: ts, salt: salt))
         return try send(
+            op,
+            [
+                "args": String(decoding: raw, as: UTF8.self), "ts": ts, "salt": salt,
+                "signature": signature.base64EncodedString(),
+            ], seconds: seconds)
+    }
+
+    @discardableResult
+    func channelAsync(_ op: String, _ args: [String: Any] = [:], seconds: Int = 15) async throws -> [String: Any] {
+        let raw = try encoded(args), ts = Int(Date().timeIntervalSince1970), salt = randomSalt()
+        let signature = try await channelSignAsync(channelMessage(op: op, args: raw, ts: ts, salt: salt))
+        return try await sendAsync(
             op,
             [
                 "args": String(decoding: raw, as: UTF8.self), "ts": ts, "salt": salt,
@@ -47,6 +79,24 @@ struct Api: Sendable {
             ], seconds: 90)
     }
 
+    @discardableResult
+    func adminAsync(_ op: String, _ args: [String: Any], reason: String) async throws -> [String: Any] {
+        let raw = try encoded(args)
+        guard let challenge = try await channelAsync("app_challenge")["challenge"] as? String,
+            challenge.range(of: "^[0-9a-f]{32}$", options: .regularExpression) != nil
+        else {
+            throw ServiceError(code: "sfida non valida")
+        }
+        let signature = try await approvalSignAsync(adminMessage(op: op, args: raw, challenge: challenge), reason)
+        // Aprire il login o salvare una PEC può parlare con la rete: attesa più lunga.
+        return try await sendAsync(
+            op,
+            [
+                "args": String(decoding: raw, as: UTF8.self), "challenge": challenge,
+                "signature": signature.base64EncodedString(),
+            ], seconds: 90)
+    }
+
     func approve(_ item: PendingItem) throws {
         guard let shown = item.screen else { throw ServiceError(code: "richiesta non leggibile: non si firma") }
         let message = approvalMessage(
@@ -54,6 +104,15 @@ struct Api: Sendable {
             nonce: item.nonce, expires: item.expires)
         let signature = try approvalSign(message, shown.touchID)
         _ = try send("app_approve", ["nonce": item.nonce, "signature": signature.base64EncodedString()])
+    }
+
+    func approveAsync(_ item: PendingItem) async throws {
+        guard let shown = item.screen else { throw ServiceError(code: "richiesta non leggibile: non si firma") }
+        let message = approvalMessage(
+            requester: item.requester, op: item.op, details: item.details,
+            nonce: item.nonce, expires: item.expires)
+        let signature = try await approvalSignAsync(message, shown.touchID)
+        _ = try await sendAsync("app_approve", ["nonce": item.nonce, "signature": signature.base64EncodedString()])
     }
 }
 
