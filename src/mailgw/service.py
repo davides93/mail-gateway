@@ -1,6 +1,7 @@
-"""Le sole sette operazioni (CONTRACT.md §4). Chiavi sconosciute = rifiuto."""
+"""Gli otto strumenti MCP (CONTRACT.md §4). Chiavi sconosciute = rifiuto."""
 import base64
 import hashlib
+import re
 import secrets
 import time
 from email.utils import getaddresses
@@ -15,7 +16,7 @@ from .cache import (
 from .errors import GatewayError
 from .handles import Handles
 from .limits import Window
-from .providers.base import FOLDERS, MAX_MESSAGE_BYTES, Criteria, Draft, build_quoted_body
+from .providers.base import FOLDERS, MAX_FOLDERS, MAX_MESSAGE_BYTES, Criteria, Draft, build_quoted_body
 from .sanitize import MAX_BODY_CHARS, one_line, untrusted_content
 
 DEFAULT_MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024
@@ -23,10 +24,12 @@ MAX_LISTED_ATTACHMENTS = 50
 MAX_SHOWN = 300     # campi del contesto mostrato dall'app
 MAX_THREAD_PAGE = 20
 MAX_THREAD_MESSAGES = 100
+_FOLDER_HANDLE = re.compile(r"f_[0-9a-f]{32}")
 
 # operazione -> (obbligatori, facoltativi)
 SCHEMA = {
     "list_accounts": ((), ()),
+    "list_folders": (("account_id",), ()),
     "search_messages": (("account_id",),
                         ("folder", "text", "from", "subject", "after", "before",
                          "unread_only", "has_attachments", "limit", "cursor")),
@@ -40,21 +43,21 @@ SCHEMA = {
     "get_capabilities": ((), ()),
 }
 
-# I sette strumenti MCP di CONTRACT.md. `save_attachment` è servito dall'operazione `fetch_attachment`.
-TOOL_OF_OP = {"list_accounts": "list_accounts", "search_messages": "search_messages",
-              "read_message": "read_message", "read_thread": "read_thread",
-              "list_attachments": "list_attachments",
+# Gli otto strumenti MCP di CONTRACT.md. `save_attachment` è servito dall'operazione `fetch_attachment`.
+TOOL_OF_OP = {"list_accounts": "list_accounts", "list_folders": "list_folders",
+              "search_messages": "search_messages", "read_message": "read_message",
+              "read_thread": "read_thread", "list_attachments": "list_attachments",
               "fetch_attachment": "save_attachment", "create_draft": "create_draft"}
 ALL_TOOLS = tuple(TOOL_OF_OP.values())
 
 
 def parse_enabled_tools(value) -> frozenset:
-    """None = tutti. Altrimenti una lista senza doppioni di soli nomi tra i sette: il resto è rifiuto."""
+    """None = tutti. Altrimenti una lista senza doppioni di soli nomi tra gli strumenti di CONTRACT.md."""
     if value is None:
         return frozenset(ALL_TOOLS)
     if (not isinstance(value, list) or len(set(map(str, value))) != len(value)
             or any(not isinstance(n, str) or n not in ALL_TOOLS for n in value)):
-        raise ValueError("enabled_tools: solo nomi (senza doppioni) tra i sette strumenti di CONTRACT.md")
+        raise ValueError("enabled_tools: solo nomi (senza doppioni) tra gli strumenti di CONTRACT.md")
     return frozenset(value)
 
 
@@ -115,6 +118,8 @@ class MailService:
         if provider is None:
             raise GatewayError("UNKNOWN_ACCOUNT")
         context = {"account_address": provider.address}
+        if operation == "list_folders":
+            return context
         if operation == "search_messages":
             self._criteria(account, params)
         elif operation in ("read_message", "list_attachments"):
@@ -138,7 +143,7 @@ class MailService:
                            mime_type=found["mime_type"][:MAX_SHOWN],
                            size_bytes=found["size_bytes"], sha256=found["sha256"])
         else:
-            draft = self._draft(provider, params)
+            draft = self._draft(params)
             resolved_to, resolved_cc = list(draft.to), list(draft.cc)
             if "reply_to_message_id" in params:
                 _, original = self._load(account, provider, params["reply_to_message_id"])
@@ -210,9 +215,39 @@ class MailService:
              "status": self._status.get(name, "ready")}
             for name, p in sorted(self._accounts.items())]}
 
+    def _list_folders(self, account, provider, params):
+        found, truncated = provider.list_folders()
+        if len(found) > MAX_FOLDERS:
+            found = found[:MAX_FOLDERS]
+            truncated = True
+        handles = {
+            folder.native_id: self._handles.issue("f", account, folder.native_id)
+            for folder in found
+        }
+        items = []
+        for folder in found:
+            entry = {
+                "folder_id": handles[folder.native_id],
+                "role": folder.role,
+                "untrusted_content": untrusted_content(display_name=one_line(folder.display_name)),
+            }
+            if folder.parent_native_id and folder.parent_native_id in handles:
+                entry["parent_folder_id"] = handles[folder.parent_native_id]
+            items.append(entry)
+        return {"folders": items, "truncated": truncated}
+
     def _criteria(self, account, params):
-        criteria = Criteria(folder=params.get("folder", "inbox"))
-        if criteria.folder not in FOLDERS:
+        folder = params.get("folder", "inbox")
+        if not isinstance(folder, str):
+            raise GatewayError("INVALID_ARGUMENT", "folder non valida")
+        if folder in FOLDERS:
+            criteria = Criteria(folder=folder)
+        elif _FOLDER_HANDLE.fullmatch(folder):
+            stored = self._handles.resolve("f", folder)
+            if stored is None or stored[0] != account:
+                raise GatewayError("NOT_FOUND")
+            criteria = Criteria(folder="custom", folder_native_id=stored[1])
+        else:
             raise GatewayError("INVALID_ARGUMENT", "folder non valida")
         criteria.text = validate.single_line(params.get("text", ""), "text", 200)
         criteria.sender = validate.single_line(params.get("from", ""), "from", 320)
@@ -396,7 +431,7 @@ class MailService:
                 "data_base64": base64.b64encode(attachment.data).decode("ascii")}
 
     @staticmethod
-    def _draft(provider, params) -> Draft:
+    def _draft(params) -> Draft:
         quote_original = validate.boolean(params.get("quote_original", False), "quote_original")
         reply_all = validate.boolean(params.get("reply_all", False), "reply_all")
         has_reply = "reply_to_message_id" in params
@@ -405,10 +440,7 @@ class MailService:
                                "quote_original e reply_all richiedono reply_to_message_id")
         if has_reply:
             validate.opaque(params["reply_to_message_id"], "reply_to_message_id")
-            if not provider.supports_reply:
-                raise GatewayError("INVALID_ARGUMENT",
-                                   "reply_to_message_id non supportato per questo account")
-        draft = Draft(
+        return Draft(
             to=validate.recipients(params["to"], "to", 0 if reply_all else 1),
             cc=validate.recipients(params.get("cc", []), "cc", 0),
             subject=validate.draft_subject(params["subject"]),
@@ -416,10 +448,9 @@ class MailService:
             quote_original=quote_original,
             reply_all=reply_all,
         )
-        return draft
 
     def _create_draft(self, account, provider, params):
-        draft = self._draft(provider, params)
+        draft = self._draft(params)
         if "reply_to_message_id" in params:
             reply_id = params["reply_to_message_id"]
             draft.reply_to_native_id = self._resolve_message(account, reply_id)

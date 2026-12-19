@@ -8,9 +8,9 @@ func installedServer() -> Server? {
 }
 
 let toolNames = [
-    ("list_accounts", "Elenco caselle"), ("search_messages", "Cerca messaggi"),
-    ("read_message", "Leggi messaggio"), ("read_thread", "Leggi conversazione"),
-    ("list_attachments", "Elenco allegati"),
+    ("list_accounts", "Elenco caselle"), ("list_folders", "Elenco cartelle"),
+    ("search_messages", "Cerca messaggi"), ("read_message", "Leggi messaggio"),
+    ("read_thread", "Leggi conversazione"), ("list_attachments", "Elenco allegati"),
     ("save_attachment", "Salva allegato"), ("create_draft", "Crea bozza"),
 ]
 let modeNames = [("off", "Spento"), ("free", "Libero"), ("ask", "Chiedi")]

@@ -506,7 +506,7 @@ def test_read_thread_gate_modes_and_enabled_tools(tmp_path):
         history = History(str(tmp_path / "h.sqlite3"))
 
         assert "read_thread" in ALL_TOOLS
-        assert len(ALL_TOOLS) == 7
+        assert len(ALL_TOOLS) == 8
         assert gatemod.DEFAULT_MODES["read_thread"] == gatemod.FREE
 
         state_dir = tmp_path / "state"
