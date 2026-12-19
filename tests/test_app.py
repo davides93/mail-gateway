@@ -29,7 +29,8 @@ pytestmark = [
 def apptool(tmp_path_factory):
     folder = tmp_path_factory.mktemp("apptool")
     binary = folder / "apptool"
-    sources = [APP / "Sources" / f"{name}.swift" for name in ("Messages", "Request", "Client", "Service")]
+    sources = [APP / "Sources" / f"{name}.swift"
+               for name in ("Messages", "Request", "Client", "Service", "Keys", "Model")]
     subprocess.run(["xcrun", "swiftc", "-parse-as-library", "-module-cache-path", str(folder / "modules"),
                     *map(str, sources), str(APP / "tests" / "apptool.swift"), "-o", str(binary)], check=True)
     return str(binary)
@@ -177,3 +178,31 @@ def test_build_rejects_unsafe_parameters(tmp_path, name, value):
     done = subprocess.run([str(APP / "build-app.sh"), str(tmp_path / "x.app")], capture_output=True,
                           env=environment(**{name: value}))
     assert done.returncode != 0 and not (tmp_path / "x.app").exists()
+
+
+def test_poll_result_ignores_unchanged_without_mail_screen_and_rows_pre_sanitize(apptool, w, tool):
+    out = subprocess.run([apptool, "poll-unchanged"], check=True, capture_output=True)
+    assert json.loads(out.stdout) == {"unchanged_flag": 7, "same_version": 7, "bumped_version": 8}
+
+    w.app._event_seconds = 0.05
+    version = tool("state")["version"]
+    assert tool("poll", str(version)) == {"unchanged": True, "version": version}
+    w.gate.bump()
+    assert tool("poll", str(version)) == {"unchanged": False, "version": version + 1, "pending_count": 0}
+
+    rows = json.loads(subprocess.run([apptool, "rows"], check=True, capture_output=True).stdout)
+    assert rows["account_id"] == "pec\u200d1"
+    assert "\u200d" not in rows["account_display"] and "‹U+200D›" in rows["account_display"]
+    assert "\u200d" not in rows["account_summary"] and "‹U+200D›" in rows["account_summary"]
+    assert rows["history_id"] == 42
+    assert "\u200d" not in rows["history_summary"] and "‹U+200D›" in rows["history_summary"]
+    assert "Crea bozza" in rows["history_summary"] and "eseguita" in rows["history_summary"]
+
+    views_src = (APP / "Sources" / "Views.swift").read_text()
+    accounts_section = views_src.split("private struct AccountsTab: View")[1].split("private struct HistoryTab: View")[0]
+    history_section = views_src.split("private struct HistoryTab: View")[1].split("private struct KeyTab: View")[0]
+    assert "visible(" not in accounts_section
+    assert "visible(" not in history_section
+    assert "ForEach(model.accounts)" in accounts_section
+    assert "List(model.history)" in history_section
+

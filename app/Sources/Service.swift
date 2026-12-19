@@ -99,7 +99,22 @@ struct ServiceState: Sendable {
         approved = (reply["approved"] as? [[String: Any]] ?? []).compactMap(Summary.init)
         expired = (reply["expired"] as? [[String: Any]] ?? []).compactMap(Summary.init)
         locked = reply["locked"] as? [String] ?? []
-        accountResult = (reply["last_account_result"] as? [String: Any])?["messages"] as? [String] ?? []
+        accountResult = ((reply["last_account_result"] as? [String: Any])?["messages"] as? [String] ?? [])
+            .map { visible($0) }
+    }
+}
+
+enum PollResult: Sendable {
+    case unchanged(version: Int)
+    case state(ServiceState)
+
+    init(_ reply: [String: Any], since: Int? = nil) throws {
+        guard let version = reply["version"] as? Int else { throw ServiceError(code: "stato non valido") }
+        if reply["unchanged"] as? Bool == true || version == since {
+            self = .unchanged(version: version)
+            return
+        }
+        self = .state(try ServiceState(reply))
     }
 }
 

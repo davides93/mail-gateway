@@ -131,7 +131,10 @@ class AppApi:
         if not self._pollers.acquire(blocking=False):
             raise GatewayError("RATE_LIMITED")
         try:
-            return self._state(self.gate.wait_version(since, self._event_seconds))
+            version = self.gate.wait_version(since, self._event_seconds)
+            if version == since:
+                return {"version": version, "unchanged": True}
+            return self._state(version)
         finally:
             self._pollers.release()
 

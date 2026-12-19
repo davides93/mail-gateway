@@ -23,6 +23,39 @@ enum AppTool {
 
     private static func run(_ argv: [String]) throws -> [String: Any] {
         if argv[0] == "login-url" { return ["ok": loginURL(argv[1]) != nil] }
+        if argv[0] == "poll-unchanged" {
+            let poisoned: [[String: Any]] = [[
+                "nonce": "n", "op": "INVALID", "requester": "BAD!", "details": "not-json", "expires": 1,
+            ]]
+            let r1 = try PollResult(["version": 7, "unchanged": true, "pending": poisoned])
+            let r2 = try PollResult(["version": 7, "pending": poisoned], since: 7)
+            let r3 = try PollResult(["version": 8, "pending": [], "modes": ["create_draft": "ask"]], since: 7)
+            guard case .unchanged(let v1) = r1, case .unchanged(let v2) = r2, case .state(let s3) = r3 else {
+                throw ServiceError(code: "poll-result-mismatch")
+            }
+            return ["unchanged_flag": v1, "same_version": v2, "bumped_version": s3.version]
+        }
+        if argv[0] == "rows" {
+            let accounts = AccountList([
+                "accounts": [[
+                    "name": "pec\u{200D}1", "type": "pec", "address": "a@b.test",
+                    "status": "ready", "managed": true,
+                ]],
+            ])
+            let history = HistoryPage([
+                "entries": [[
+                    "id": 42, "ts": 1_700_000_000, "requester": "bot\u{200D}a",
+                    "tool": "create_draft", "account": "pec\u{200D}1", "outcome": "ok",
+                ]],
+            ])
+            guard let acc = accounts.accounts.first, let row = history.rows.first else {
+                throw ServiceError(code: "rows-empty")
+            }
+            return [
+                "account_id": acc.id, "account_display": acc.displayName, "account_summary": acc.summary,
+                "history_id": row.id, "history_summary": row.summary,
+            ]
+        }
         let approval = try key(argv[2]), channel = try key(argv[3])
         let api = Api(server: Server(socket: argv[0], uid: uid_t(argv[1])!),
                       channelSign: { try channel.signature(for: $0).derRepresentation },
@@ -38,12 +71,21 @@ enum AppTool {
         switch argv[4] {
         case "state":
             let now = try state()
-            return ["modes": now.modes, "approved": now.approved.map(\.nonce),
+            return ["version": now.version, "modes": now.modes, "approved": now.approved.map(\.nonce),
                     "expired": now.expired.map { [$0.nonce, $0.approved ? "approvata" : "in attesa"] },
                     "pending": try now.pending.map { item -> [String: Any] in
                         ["nonce": item.nonce, "problem": item.problem ?? "",
                          "screen": try item.screen.map(json) ?? NSNull()]
                     }]
+        case "poll":
+            let since = Int(rest[0])!
+            let polled = try PollResult(api.channel("app_events", ["since": since], seconds: 45), since: since)
+            switch polled {
+            case .unchanged(let version):
+                return ["unchanged": true, "version": version]
+            case .state(let fresh):
+                return ["unchanged": false, "version": fresh.version, "pending_count": fresh.pending.count]
+            }
         case "approve": try api.approve(item(rest[0]))
         case "deny": try api.channel("app_deny", ["nonce": rest[0]])
         case "mode": try api.admin("app_set_mode", ["tool": rest[0], "mode": rest[1]], reason: "prova")

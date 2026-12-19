@@ -192,7 +192,7 @@ L'app deve verificare, prima di scrivere sul socket, che l'altro capo sia `_mail
 | Op | Firma | `args` → risultato |
 |---|---|---|
 | `app_status` | canale | `{}` → stato |
-| `app_events` | canale | `{since}` → stato, appena `version != since` o dopo 25 s. Massimo 2 insieme. Il timeout di lettura dell'app deve superare 25 s |
+| `app_events` | canale | `{since}` → stato appena `version != since`, oppure `{version, unchanged: true}` se allo scadere dei 25 s la versione è invariata. Massimo 2 insieme. Il timeout di lettura dell'app deve superare 25 s |
 | `app_deny` | canale | `{nonce}` |
 | `app_history` | canale | `{limit?≤200, before_id?}` → `{entries}`, dalla più recente |
 | `app_accounts` | canale | `{}` → `{accounts:[{name,type,address,managed,status}], providers:[{provider,configured,needs_secret}], pec:{hosts,drafts_folders}}` |
