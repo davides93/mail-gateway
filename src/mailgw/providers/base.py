@@ -5,12 +5,22 @@ from email.policy import SMTP
 from typing import Protocol
 
 MAX_MESSAGE_BYTES = 25 * 1024 * 1024
-FOLDERS = ("inbox", "sent", "drafts")
+MAX_FOLDERS = 200
+FOLDERS = ("inbox", "sent", "drafts", "all")
+
+
+@dataclass
+class Folder:
+    native_id: str
+    display_name: str
+    role: str
+    parent_native_id: str | None = None
 
 
 @dataclass
 class Criteria:
     folder: str = "inbox"
+    folder_native_id: str | None = None
     text: str = ""
     sender: str = ""
     subject: str = ""
@@ -55,6 +65,7 @@ class Provider(Protocol):
     address: str
     supports_reply: bool
 
+    def list_folders(self) -> tuple[list[Folder], bool]: ...
     def search(self, criteria: Criteria, limit: int, cursor: str | None
                ) -> tuple[list[Summary], str | None]: ...
     def fetch(self, native_id: str) -> Fetched: ...

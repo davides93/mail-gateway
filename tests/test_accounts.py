@@ -346,7 +346,7 @@ def test_gate_modes_and_get_capabilities_without_keys(env):
     gate = gatemod.Gate(service, load_keys, History(None), state_dir=str(state),
                         ceiling=lambda: ceiling[0])
     # Senza keys.json: get_capabilities e tools/list omettono gli strumenti in modo ask
-    expected_free = ["list_accounts", "search_messages", "read_message", "list_attachments"]
+    expected_free = ["list_accounts", "list_folders", "search_messages", "read_message", "list_attachments"]
     assert gate.dispatch("get_capabilities", {}) == {"enabled_tools": expected_free}
     from mailgw_proxy.mcp import McpProxy
 
