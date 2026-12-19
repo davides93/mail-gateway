@@ -12,48 +12,37 @@ Permessi richiesti: gmail.readonly e gmail.compose. ATTENZIONE: gmail.compose co
 l'invio; il "mai inviare" resta garantito solo dal codice del servizio (CONTRACT.md).
 Un consenso con permessi diversi o più ampi viene rifiutato.
 """
-import base64
 import getpass
-import hashlib
-import http.client
 import http.server
-import json
 import secrets
 import subprocess
 import sys
 import threading
-from urllib.parse import parse_qs, urlencode, urlsplit
+from urllib.parse import parse_qs, urlsplit
 
+from mailgw.consent import (
+    ConsentError,
+    GOOGLE_AUTH_URL,
+    GOOGLE_HARMLESS,
+    GOOGLE_SCOPES,
+    exchange_google,
+    google_auth_url,
+    pkce_pair,
+)
 from mailgw.providers import oauth
-from mailgw.providers.http import check_endpoint, open_connection
 
-AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
+AUTH_URL = GOOGLE_AUTH_URL
 TOKEN_URL = oauth.GOOGLE_TOKEN_URL
-SCOPES = ("https://www.googleapis.com/auth/gmail.readonly",
-          "https://www.googleapis.com/auth/gmail.compose")
-HARMLESS = frozenset({"openid", "email", "profile"})
+SCOPES = GOOGLE_SCOPES
+HARMLESS = GOOGLE_HARMLESS
 WAIT_SECONDS = 300
 CLIPBOARD_SECONDS = 60
 
 
-class ConsentError(Exception):
-    """Messaggi fissi: nessun valore del provider né segreti."""
-
-
-def pkce_pair() -> tuple[str, str]:
-    verifier = secrets.token_urlsafe(64)
-    digest = hashlib.sha256(verifier.encode("ascii")).digest()
-    return verifier, base64.urlsafe_b64encode(digest).rstrip(b"=").decode("ascii")
-
-
 def auth_url(client_id: str, redirect_uri: str, state: str, challenge: str,
              login_hint: str = "") -> str:
-    query = {"client_id": client_id, "redirect_uri": redirect_uri, "response_type": "code",
-             "scope": " ".join(SCOPES), "state": state, "code_challenge": challenge,
-             "code_challenge_method": "S256", "access_type": "offline", "prompt": "consent"}
-    if login_hint:
-        query["login_hint"] = login_hint
-    return AUTH_URL + "?" + urlencode(query)
+    return google_auth_url(client_id, redirect_uri, state, challenge, login_hint,
+                           include_identity=False)
 
 
 class _Server(http.server.ThreadingHTTPServer):
@@ -141,38 +130,8 @@ def wait_for_redirect(server, state: str, timeout: float) -> str:
 def exchange(code, verifier, redirect_uri, client_id, client_secret,
              url=TOKEN_URL, hosts=oauth.GOOGLE_HOSTS, loopback=False) -> str:
     """Scambia il codice con il token di rinnovo (solo HTTPS verso Google, nessun redirect)."""
-    parts, port = check_endpoint(url, hosts, loopback)
-    body = urlencode({"grant_type": "authorization_code", "code": code,
-                      "code_verifier": verifier, "redirect_uri": redirect_uri,
-                      "client_id": client_id, "client_secret": client_secret}).encode()
-    conn = open_connection(parts.scheme, parts.hostname, port, timeout=20)
-    try:
-        conn.request("POST", parts.path, body=body, headers={
-            "Content-Type": "application/x-www-form-urlencoded", "Accept": "application/json"})
-        response = conn.getresponse()
-        status, data = response.status, response.read(64 * 1024)
-    except (OSError, http.client.HTTPException):
-        raise ConsentError("Google non raggiungibile") from None
-    finally:
-        conn.close()
-    try:
-        reply = json.loads(data)
-    except ValueError:
-        reply = None
-    if status != 200 or not isinstance(reply, dict):
-        raise ConsentError("Google ha rifiutato lo scambio (controlla client id, secret e che "
-                           "l'app sia di tipo Desktop)")
-    granted = set(str(reply.get("scope", "")).split())
-    if not set(SCOPES) <= granted:
-        raise ConsentError("permessi mancanti: servono lettura e bozze")
-    extra = {s for s in granted - set(SCOPES) if s not in HARMLESS
-             and not s.endswith(("/userinfo.email", "/userinfo.profile"))}
-    if extra:
-        raise ConsentError("permessi più ampi del previsto: consenso rifiutato")
-    token = reply.get("refresh_token")
-    if not isinstance(token, str) or not token.isascii() or not token.isprintable() or " " in token:
-        raise ConsentError("Google non ha restituito il token di rinnovo (revoca l'accesso "
-                           "dell'app dal tuo account Google e riprova)")
+    token, _ = exchange_google(code, verifier, redirect_uri, client_id, client_secret,
+                               url=url, hosts=hosts, loopback=loopback)
     return token
 
 
