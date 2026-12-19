@@ -6,7 +6,7 @@ import http.client
 import json
 import re
 import ssl
-from typing import Callable
+from collections.abc import Callable
 from urllib.parse import urlencode, urlsplit
 
 from ..errors import ConfigError, GatewayError
