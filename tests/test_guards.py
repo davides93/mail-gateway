@@ -836,8 +836,8 @@ def test_mcp_schema_advertises_outlook_reply_quote_original_and_reply_all():
         for t in TOOLS
         for k, v in t["inputSchema"]["properties"].items()
     }
-    assert len(all_descs) == 21
-    assert len(set(all_descs.values())) == 21
+    assert len(all_descs) == 23
+    assert len(set(all_descs.values())) == 23
 
 
 def test_quote_original_and_reply_all_validation_rejects_bad_inputs_before_provider():
@@ -1138,7 +1138,7 @@ def test_pec_filtered_search_without_dates_skips_uid_search_all():
             assert search_cmds == [expected_cmd]
             assert "UID SEARCH ALL" not in search_cmds
             assert expected_lit in fake.literals
-            assert [s.native_id for s in summaries] == ["inbox:77:10", "inbox:77:5"]
+            assert [s.native_id for s in summaries] == ["INBOX:77:10", "INBOX:77:5"]
             assert cursor is None
 
         # Unfiltered first page still uses UID SEARCH ALL
@@ -1209,7 +1209,7 @@ def test_pec_multi_filter_selectivity_order_and_empty_short_circuit():
         fake.commands.clear()
         summaries, cursor = provider.search(crit, 20, None)
         search_cmds = [c for c in fake.commands if c.startswith("UID SEARCH")]
-        assert [s.native_id for s in summaries] == ["inbox:77:20"]
+        assert [s.native_id for s in summaries] == ["INBOX:77:20"]
         assert cursor is None
         assert search_cmds == [
             "UID SEARCH CHARSET UTF-8 SINCE 01-Jan-2026 BEFORE 31-Dec-2026 FROM",
@@ -1228,21 +1228,21 @@ def test_pec_cursor_pagination_pushdown_validity_and_last_le_1():
     try:
         # Page 1: descending UID order, lookahead sets cursor to 77:4
         p1, c1 = provider.search(Criteria(folder="inbox"), 2, None)
-        assert [s.native_id for s in p1] == ["inbox:77:5", "inbox:77:4"]
+        assert [s.native_id for s in p1] == ["INBOX:77:5", "INBOX:77:4"]
         assert c1 == "77:4"
         assert [c for c in fake.commands if c.startswith("UID SEARCH")] == ["UID SEARCH ALL"]
 
         # Page 2: pushes UID 1:3 to the server
         fake.commands.clear()
         p2, c2 = provider.search(Criteria(folder="inbox"), 2, c1)
-        assert [s.native_id for s in p2] == ["inbox:77:3", "inbox:77:2"]
+        assert [s.native_id for s in p2] == ["INBOX:77:3", "INBOX:77:2"]
         assert c2 == "77:2"
         assert [c for c in fake.commands if c.startswith("UID SEARCH")] == ["UID SEARCH UID 1:3"]
 
         # Page 3: pushes UID 1:1 to the server, no more pages
         fake.commands.clear()
         p3, c3 = provider.search(Criteria(folder="inbox"), 2, c2)
-        assert [s.native_id for s in p3] == ["inbox:77:1"]
+        assert [s.native_id for s in p3] == ["INBOX:77:1"]
         assert c3 is None
         assert [c for c in fake.commands if c.startswith("UID SEARCH")] == ["UID SEARCH UID 1:1"]
 
@@ -1250,7 +1250,7 @@ def test_pec_cursor_pagination_pushdown_validity_and_last_le_1():
         fake.commands.clear()
         pf, cf = provider.search(
             Criteria(folder="inbox", sender="alice@pec.example.it", subject="fattura"), 2, "77:4")
-        assert [s.native_id for s in pf] == ["inbox:77:3", "inbox:77:2"]
+        assert [s.native_id for s in pf] == ["INBOX:77:3", "INBOX:77:2"]
         assert cf == "77:2"
         assert [c for c in fake.commands if c.startswith("UID SEARCH")] == [
             "UID SEARCH CHARSET UTF-8 UID 1:3 FROM",

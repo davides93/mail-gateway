@@ -6,28 +6,37 @@ I segreti (client secret, password PEC) arrivano solo qui, non finiscono in log,
 """
 import base64
 import html
+import http.client
+import io
 import json
 import logging
 import sys
 import threading
+import time
+from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
 from . import config, consent
+from .accounts import secret_exists
 from .errors import ConfigError, GatewayError
 from .gate import APP_REQUESTER
 from .history import DECISION
 from .providers.imap_pec import ALLOWED_DRAFTS
-from .accounts import secret_exists
+
+MAX_HTTP_WORKERS = 8
+MAX_REQUEST_LINE = 8192
+MAX_HEADER_LINE = 8192
+MAX_HEADERS = 50
 
 CSS = """
 *{box-sizing:border-box}
 body{font:14px/1.45 -apple-system,BlinkMacSystemFont,system-ui,sans-serif;margin:0;background:#f5f5f7;color:#1d1d1f}
-.ok{color:#248a3d;font-weight:500}.err{color:#a80015;font-weight:500}
+.ok{color:#1d7533;font-weight:500}.err{color:#a80015;font-weight:500}
 .status-main{max-width:560px;margin:48px auto;padding:0 16px}
 .status-card{background:#fff;border-radius:12px;padding:24px;box-shadow:0 1px 3px #0001;border:1px solid #e5e5ea}
-.status-card.ok{border-top:4px solid #248a3d}
-.status-card.err{border-top:4px solid #ff3b30}
+.status-card.ok{border-top:4px solid #1d7533}
+.status-card.err{border-top:4px solid #d70015}
 .status-card h1{font-size:20px;margin:0 0 10px}
 .status-card p{margin:0 0 10px}
 .status-card .hint{color:#6e6e73;font-size:13px;margin:14px 0 0}
@@ -39,18 +48,136 @@ def _status_page(title: str, messages, *, kind: str = "err", hint: str | None = 
     e = html.escape
     items = [messages] if isinstance(messages, str) else list(messages)
     cls = "ok" if kind == "ok" else "err"
+    role, live = ("status", "polite") if kind == "ok" else ("alert", "assertive")
     paragraphs = "".join(f"<p class='{cls}'>{e(text)}</p>" for text in items)
     hint_html = f"<p class='hint'>{e(hint)}</p>" if hint else ""
     return (f"<!doctype html><html lang='it'><meta charset='utf-8'><title>{e(title)}</title>"
             "<meta name='viewport' content='width=device-width,initial-scale=1'>"
             "<link rel='stylesheet' href='/style.css'>"
             f"<main class='status-main'><section class='status-card {cls}'>"
-            f"<h1>{e(title)}</h1>{paragraphs}{hint_html}</section></main></html>")
+            f"<h1>{e(title)}</h1><div role='{role}' aria-live='{live}'>{paragraphs}</div>"
+            f"{hint_html}</section></main></html>")
+
+
+class _DeadlineReader(io.RawIOBase):
+    """Wraps a socket with a strict monotonic deadline across all recv calls."""
+
+    def __init__(self, sock, deadline: float):
+        self._sock = sock
+        self._deadline = deadline
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, b):
+        remaining = self._deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("request deadline exceeded")
+        self._sock.settimeout(remaining)
+        return self._sock.recv_into(b)
+
+
+class _HeaderLimitFile:
+    """Bounds header line length and header count during HTTP header parsing."""
+
+    def __init__(self, rfile, max_line: int, max_headers: int):
+        self._rfile = rfile
+        self._max_line = max_line
+        self._max_headers = max_headers
+        self._count = 0
+
+    def readline(self, size=-1):
+        limit = self._max_line + 1 if size < 0 else min(size, self._max_line + 1)
+        line = self._rfile.readline(limit)
+        if len(line) > self._max_line:
+            raise http.client.LineTooLong("header line")
+        if line not in (b"\r\n", b"\n", b""):
+            self._count += 1
+            if self._count > self._max_headers:
+                raise http.client.HTTPException(f"got more than {self._max_headers} headers")
+        return line
+
+
+class _HardenedRequestHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.0"
+    max_request_line = MAX_REQUEST_LINE
+    max_header_line = MAX_HEADER_LINE
+    max_headers = MAX_HEADERS
+
+    def setup(self):
+        super().setup()
+        self.rfile.close()
+        deadline_seconds = self.timeout if self.timeout is not None else 10
+        self._deadline = time.monotonic() + deadline_seconds
+        self.rfile = io.BufferedReader(_DeadlineReader(self.connection, self._deadline))
+
+    def parse_request(self):
+        rfile = self.rfile
+        self.rfile = _HeaderLimitFile(rfile, self.max_header_line, self.max_headers)
+        try:
+            return super().parse_request()
+        finally:
+            self.rfile = rfile
+
+    def handle_one_request(self):
+        try:
+            self.raw_requestline = self.rfile.readline(self.max_request_line + 1)
+            if len(self.raw_requestline) > self.max_request_line:
+                self.requestline = ""
+                self.request_version = ""
+                self.command = ""
+                self.close_connection = True
+                self.send_error(HTTPStatus.REQUEST_URI_TOO_LONG)
+                return
+            if not self.raw_requestline:
+                self.close_connection = True
+                return
+            if not self.parse_request():
+                self.close_connection = True
+                return
+            mname = "do_" + self.command
+            if not hasattr(self, mname):
+                self.close_connection = True
+                self.send_error(HTTPStatus.NOT_IMPLEMENTED, "Unsupported method")
+                return
+            getattr(self, mname)()
+            self.wfile.flush()
+        except TimeoutError:
+            self.close_connection = True
+            return
+        finally:
+            self.close_connection = True
+
+
+class _BoundedThreadingHTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
+    block_on_close = False
+    max_workers = MAX_HTTP_WORKERS
+
+    def __init__(self, server_address, RequestHandlerClass, bind_and_activate=True):
+        self._workers = threading.BoundedSemaphore(self.max_workers)
+        super().__init__(server_address, RequestHandlerClass, bind_and_activate=bind_and_activate)
+
+    def process_request(self, request, client_address):
+        if not self._workers.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self._workers.release()
+            self.shutdown_request(request)
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._workers.release()
 
 EVENT_SECONDS = 25
 MAX_POLLERS = 2
 MAX_ARGS_BYTES = 16 * 1024
-MAX_WORKERS = 16
 
 log = logging.getLogger("mailgw")
 
@@ -263,7 +390,7 @@ class AppApi:
         while True:
             server.handle_request()
             with server._state_lock:
-                if server.in_flight > 0:
+                if server.callbacks_in_flight > 0:
                     continue
             if not self._admin.acquire(blocking=False):
                 continue
@@ -271,7 +398,7 @@ class AppApi:
                 now = app.clock()
                 has_flows = app.prune_flows(now)
                 with server._state_lock:
-                    if server.in_flight > 0:
+                    if server.callbacks_in_flight > 0:
                         continue
                     if not has_flows:
                         if server.handled:
@@ -290,56 +417,43 @@ class AppApi:
     def finish_callback(self, query: dict) -> tuple[bool, bool]:
         """(known, ok): known=False significa richiesta sconosciuta (nessun effetto)."""
         app = self._setup()
-        flow = app.get_flow(query.get("state", ""))
-        if flow is None:
-            return False, False
-        self.gate.drop_account(flow.name)
-        result = self._run(lambda a: (a.finish_oauth(query), None)[1])
+        with self._admin:
+            flow = app.get_flow(query.get("state", ""))
+            if flow is None:
+                return False, False
+            self.gate.drop_account(flow.name)
+            app.clear_flash()
+            try:
+                app.finish_oauth(query)
+            except (ConfigError, OSError, ValueError, KeyError) as exc:
+                log.error("operazione caselle fallita (%s)", type(exc).__name__)
+                app.say("Operazione non riuscita (configurazione non leggibile).", "err")
+            flashes = app.drain_flash()
+            result = {"ok": not any(kind == "err" for kind, _ in flashes),
+                      "messages": [text for _, text in flashes]}
+        self._last_result = result
+        self.gate.bump()
         self._record(flow.name, "ACCOUNT_SAVED", result)
         return True, bool(result["ok"])
 
 
-class _Server(ThreadingHTTPServer):
-    daemon_threads = True
-    block_on_close = False
-
-    def __init__(self, server_address, RequestHandlerClass, *, max_workers: int = MAX_WORKERS):
+class _Server(_BoundedThreadingHTTPServer):
+    def __init__(self, server_address, RequestHandlerClass, bind_and_activate=True, *,
+                 max_workers: int | None = None):
+        if max_workers is not None:
+            self.max_workers = max_workers
         self._state_lock = threading.Lock()
-        self._workers = threading.BoundedSemaphore(max_workers)
         self.handled = False
         self.handled_at = None
         self.css_served = False
-        self.in_flight = 0
-        super().__init__(server_address, RequestHandlerClass)
-
-    def process_request(self, request, client_address):
-        if not self._workers.acquire(blocking=False):
-            self.shutdown_request(request)
-            return
-        with self._state_lock:
-            self.in_flight += 1
-        try:
-            super().process_request(request, client_address)
-        except BaseException:
-            with self._state_lock:
-                self.in_flight -= 1
-            self._workers.release()
-            self.shutdown_request(request)
-            raise
-
-    def process_request_thread(self, request, client_address):
-        try:
-            super().process_request_thread(request, client_address)
-        finally:
-            with self._state_lock:
-                self.in_flight -= 1
-            self._workers.release()
+        self.callbacks_in_flight = 0
+        super().__init__(server_address, RequestHandlerClass, bind_and_activate=bind_and_activate)
 
     def handle_error(self, request, client_address):  # il traceback potrebbe citare dati dell'accesso
         log.error("errore interno nel callback OAuth (%s)", type(sys.exc_info()[1]).__name__)
 
 
-class _Callback(BaseHTTPRequestHandler):
+class _Callback(_HardenedRequestHandler):
     server_version = "mailgw"
     sys_version = ""
     timeout = 5
@@ -358,35 +472,49 @@ class _Callback(BaseHTTPRequestHandler):
         self.send_header("X-Frame-Options", "DENY")
         self.end_headers()
         self.wfile.write(data)
+        self.wfile.flush()
 
     def do_GET(self):
         port = self.server.server_address[1]
         parts = urlsplit(self.path)
         host_ok = self.headers.get("Host") in (f"127.0.0.1:{port}", f"localhost:{port}")
         if host_ok and parts.path == "/style.css":
-            with self.server._state_lock:
-                if self.server.handled:
-                    self.server.css_served = True
-            return self._send(200, CSS, "text/css; charset=utf-8")
-        status, title, kind, text = 404, "Non trovato", "err", "Non trovato."
-        if host_ok and parts.path == "/oauth/callback":
             try:
-                query = {k: v[0] for k, v in parse_qs(parts.query, max_num_fields=20).items()}
-                known, ok = self.server.api.finish_callback(query)
-            except (ValueError, consent.ConsentError, GatewayError):
-                known, ok = False, False
-            if known and ok:
-                status, title, kind = 200, "Casella collegata", "ok"
-                text = "Casella collegata: torna all'app."
-            elif known:
-                status, title, kind = 400, "Collegamento non riuscito", "err"
-                text = "Collegamento non riuscito: torna all'app per i dettagli."
-            else:
-                status, title, kind = 400, "Accesso non riconosciuto", "err"
-                text = "Accesso scaduto o non riconosciuto: ricomincia dall'app."
+                self._send(200, CSS, "text/css; charset=utf-8")
+            finally:
+                with self.server._state_lock:
+                    if self.server.handled:
+                        self.server.css_served = True
+            return
+        status, title, kind, text = 404, "Non trovato", "err", "Non trovato."
+        known = False
+        is_callback = host_ok and parts.path == "/oauth/callback"
+        if is_callback:
             with self.server._state_lock:
-                self.server.handled = self.server.handled or known
-        self._send(status, _status_page(title, text, kind=kind))
+                self.server.callbacks_in_flight += 1
+        try:
+            if is_callback:
+                try:
+                    query = {k: v[0] for k, v in parse_qs(parts.query, max_num_fields=20).items()}
+                    known, ok = self.server.api.finish_callback(query)
+                except (ValueError, consent.ConsentError, GatewayError):
+                    known, ok = False, False
+                if known and ok:
+                    status, title, kind = 200, "Casella collegata", "ok"
+                    text = "Casella collegata: torna all'app."
+                elif known:
+                    status, title, kind = 400, "Collegamento non riuscito", "err"
+                    text = "Collegamento non riuscito: torna all'app per i dettagli."
+                else:
+                    status, title, kind = 400, "Accesso non riconosciuto", "err"
+                    text = "Accesso scaduto o non riconosciuto: ricomincia dall'app."
+            self._send(status, _status_page(title, text, kind=kind))
+        finally:
+            if is_callback:
+                with self.server._state_lock:
+                    if known:
+                        self.server.handled = True
+                    self.server.callbacks_in_flight -= 1
 
 
 def _exact(params: dict, keys) -> None:
