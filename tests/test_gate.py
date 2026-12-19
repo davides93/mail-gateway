@@ -727,3 +727,167 @@ def test_windows_evicts_expired_and_caps_keys():
     now[0] += 10.0
     assert not win.full("k6")
     assert len(win._times) == 0
+
+
+def test_history_wal_pragmas_and_file_mode(short_dir):
+    path = short_dir / "history.sqlite3"
+    disk = History(str(path))
+    assert os.stat(path).st_mode & 0o777 == 0o600
+    assert disk._db.execute("PRAGMA journal_mode").fetchone()[0].lower() == "wal"
+    assert disk._db.execute("PRAGMA synchronous").fetchone()[0] == 1  # NORMAL
+    assert disk._db.execute("PRAGMA busy_timeout").fetchone()[0] == 2000
+    disk._db.close()
+
+    mem = History(None)
+    assert mem._db.execute("PRAGMA journal_mode").fetchone()[0].lower() == "memory"
+    assert mem._db.execute("PRAGMA busy_timeout").fetchone()[0] == 2000
+    mem._db.close()
+
+
+def test_history_page_is_read_only_and_add_uses_indexed_pruning(short_dir, monkeypatch):
+    monkeypatch.setitem(history_mod.MAX_ROWS, history_mod.ROUTINE, 3)
+    monkeypatch.setitem(history_mod.MAX_ROWS, history_mod.REQUEST, 2)
+    now = [1_000_000_000]
+    h = History(str(short_dir / "h.sqlite3"), clock=lambda: now[0], age_purge_interval=60)
+    statements = []
+    h._db.set_trace_callback(statements.append)
+
+    for i in range(5):
+        h.add("pec", "list_accounts", f"r{i}", "ok", history_mod.ROUTINE)
+    for i in range(3):
+        h.add("pec", "create_draft", f"q{i}", "APPROVAL_PENDING", history_mod.REQUEST)
+    for i in range(2):
+        h.add("pec", "create_draft", f"d{i}", "ok", history_mod.DECISION)
+
+    assert not any("OFFSET" in s.upper() for s in statements)
+    deletes = [s for s in statements if s.lstrip().upper().startswith("DELETE")]
+    assert len(deletes) == 3  # 2 excess ROUTINE + 1 excess REQUEST
+    assert all("ORDER BY id ASC LIMIT" in s for s in deletes)
+    assert not any("ts <" in s for s in deletes)  # age purge throttled within interval
+
+    counts = dict(h._db.execute("SELECT class, COUNT(*) FROM history GROUP BY class").fetchall())
+    assert counts == {history_mod.ROUTINE: 3, history_mod.REQUEST: 2, history_mod.DECISION: 2}
+
+    # Advance past 90 days: page() must exclude old rows without mutating the database
+    now[0] += 91 * 86400
+    statements.clear()
+    assert h.page(limit=50) == []
+    assert h.page(limit=50, before_id=999) == []
+    assert statements
+    assert not any(
+        s.lstrip().upper().startswith(("DELETE", "INSERT", "UPDATE", "REPLACE"))
+        for s in statements
+    )
+    assert h._db.execute("SELECT COUNT(*) FROM history").fetchone()[0] == 7
+
+    # Next add() after interval runs age purge and resynchronizes per-class counts
+    statements.clear()
+    h.add("pec", "list_accounts", "fresh", "ok", history_mod.ROUTINE)
+    assert any("DELETE FROM history WHERE ts <" in s for s in statements)
+    assert h._db.execute("SELECT COUNT(*) FROM history").fetchone()[0] == 1
+    assert h._counts == {history_mod.ROUTINE: 1}
+    assert len(h.page(limit=50)) == 1
+    h._db.close()
+
+
+def test_gate_releases_lock_before_history_add(short_dir):
+    class FakeService:
+        def __init__(self):
+            self.enabled = set(ALL_TOOLS)
+
+        def set_enabled_tools(self, names):
+            self.enabled = set(names)
+
+        def has_account(self, name):
+            return name == "pec"
+
+        def precheck(self, op, params):
+            return {"account_address": "a@pec.example.test"}
+
+        def address_of(self, account):
+            return "a@pec.example.test"
+
+    class SpyHistory:
+        def __init__(self):
+            self.gate = None
+            self.calls = []
+
+        def add(self, account, tool, requester, outcome, kind=history_mod.ROUTINE):
+            # Probe Gate.changed from another thread: acquire(blocking=False) fails iff held
+            held = [None]
+
+            def probe():
+                got = self.gate.changed.acquire(blocking=False)
+                if got:
+                    self.gate.changed.release()
+                held[0] = not got
+
+            t = threading.Thread(target=probe)
+            t.start()
+            t.join()
+            self.calls.append((outcome, kind, held[0]))
+
+    now = [1_000_000_000.0]
+    mono = [100.0]
+    spy = SpyHistory()
+    gate = gatemod.Gate(
+        FakeService(),
+        lambda: (b"pub", b"chan"),
+        spy,
+        state_dir=str(short_dir),
+        ttl=10,
+        clock=lambda: now[0],
+        monotonic=lambda: mono[0],
+    )
+    spy.gate = gate
+
+    # 1. set_mode
+    gate.set_mode("read_message", gatemod.ASK)
+
+    # 2. _prepare
+    id1 = ("bot-a", "create_draft", gatemod.canonical({"account_id": "pec"}))
+    rec1 = {"requester": "bot-a", "op": "create_draft", "tool": "create_draft",
+            "account": "pec", "state": "preparing", "nonce": "a" * 32,
+            "expires": int(now[0]) + 10, "deadline": mono[0] + 10}
+    with gate.changed:
+        gate._jobs[id1] = rec1
+    gate._prepare(id1, rec1)
+
+    # 3. deny
+    gate.deny(rec1["nonce"])
+
+    # 4. _finish (running -> DECISION, preparing -> ROUTINE)
+    id2 = ("bot-a", "create_draft", gatemod.canonical({"account_id": "pec", "n": 2}))
+    rec2 = {"requester": "bot-a", "op": "create_draft", "tool": "create_draft",
+            "account": "pec", "state": "running", "nonce": "b" * 32,
+            "expires": int(now[0]) + 10, "deadline": mono[0] + 10}
+    with gate.changed:
+        gate._jobs[id2] = rec2
+    gate._finish(id2, rec2, "running", result={"draft_id": "1"})
+    gate._finish(id2, rec2, "preparing", error=GatewayError("INVALID_ARGUMENT"))
+
+    # 5. _purge (pending -> APPROVAL_EXPIRED, approved -> APPROVAL_UNUSED)
+    id3 = ("bot-a", "create_draft", gatemod.canonical({"account_id": "pec", "n": 3}))
+    rec3 = {"requester": "bot-a", "op": "create_draft", "tool": "create_draft",
+            "account": "pec", "state": "pending", "nonce": "c" * 32,
+            "expires": int(now[0]) + 10, "deadline": mono[0] + 10, "details": b"{}"}
+    id4 = ("bot-a", "create_draft", gatemod.canonical({"account_id": "pec", "n": 4}))
+    rec4 = {"requester": "bot-a", "op": "create_draft", "tool": "create_draft",
+            "account": "pec", "state": "approved", "nonce": "d" * 32,
+            "expires": int(now[0]) + 10, "deadline": mono[0] + 10, "details": b"{}"}
+    with gate.changed:
+        gate._jobs[id3] = rec3
+        gate._jobs[id4] = rec4
+    now[0] += 20
+    mono[0] += 20
+    assert gate.pending() == []
+
+    outcomes = [(outcome, kind) for outcome, kind, _ in spy.calls]
+    assert ("MODE_ASK", history_mod.DECISION) in outcomes
+    assert ("APPROVAL_PENDING", history_mod.REQUEST) in outcomes
+    assert ("APPROVAL_DENIED", history_mod.DECISION) in outcomes
+    assert ("ok", history_mod.DECISION) in outcomes
+    assert ("INVALID_ARGUMENT", history_mod.ROUTINE) in outcomes
+    assert ("APPROVAL_EXPIRED", history_mod.REQUEST) in outcomes
+    assert ("APPROVAL_UNUSED", history_mod.DECISION) in outcomes
+    assert all(lock_held is False for _, _, lock_held in spy.calls), spy.calls
