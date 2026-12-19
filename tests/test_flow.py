@@ -38,7 +38,6 @@ def raw_call(w, payload):
         return json.loads(frames.receive(sock, frames.MAX_RESPONSE_BYTES, 5))
 
 
-@pytest.mark.macos
 def test_handshake_and_only_six_tools(world):
     init = world.proxy.rpc("initialize", {"protocolVersion": "2025-06-18"})
     assert init["result"]["serverInfo"]["name"] == "mailgw"
@@ -94,7 +93,6 @@ def test_handshake_and_only_six_tools(world):
         world.server._service.set_enabled_tools(None)
 
 
-@pytest.mark.macos
 def test_service_revalidates_without_proxy(world):
     for op in ("send_message", "delete_message", "move", "raw"):
         response = raw_call(world, {"v": 1, "id": "1", "op": op, "params": {}})
@@ -111,7 +109,6 @@ def test_socket_permissions(world):
     assert stat.S_IMODE(os.stat(world.server.path).st_mode) == 0o660
 
 
-@pytest.mark.macos
 @pytest.mark.parametrize("account", ACCOUNTS)
 def test_read_hostile_email(world, account):
     message_id = first_message(world, account)
@@ -163,7 +160,6 @@ def test_model_cannot_choose_destination(world, extra):
     assert not world.attachments.exists()
 
 
-@pytest.mark.macos
 def test_without_root_attachments_are_disabled(world):
     proxy = Proxy(world.server.path, None)
     try:
@@ -200,7 +196,6 @@ def test_pec_only_receives_allowed_commands(world):
     assert len(drafts) == 1 and b"text/plain" in drafts[0] and b"text/html" not in drafts[0]
 
 
-@pytest.mark.macos
 @pytest.mark.parametrize("account", ["gmail", "outlook"])
 def test_http_drafts_never_send(world, account):
     failed, done = world.proxy.tool("create_draft", **{**DRAFT, "account_id": account,
@@ -216,7 +211,6 @@ def test_http_drafts_never_send(world, account):
         assert json.loads(body)["body"]["contentType"] == "Text"
 
 
-@pytest.mark.macos
 def test_outlook_reply_draft_uses_single_create_reply(world):
     message_id = first_message(world, "outlook")
     failed, done = world.proxy.tool(
@@ -237,7 +231,6 @@ def test_outlook_reply_draft_uses_single_create_reply(world):
     }
 
 
-@pytest.mark.macos
 @pytest.mark.parametrize("change", [
     {"subject": "x\r\nBcc: spia@example.test"},
     {"subject": "x y"},

@@ -204,11 +204,42 @@ def test_pec_inner_message():
     assert forged.body_source == "message" and forged.sender == "busta@pec.example.test"
 
 
-@pytest.mark.macos
-def test_peer_uid_is_real():
+def test_peer_uid_is_real(monkeypatch):
+    import sys
+    from mailgw import peercred
+
     left, right = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
     with left, right:
         assert peer_uid(left) == os.getuid()
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as unconnected:
+        with pytest.raises(OSError):
+            peer_uid(unconnected)
+
+    class FakeSock:
+        def __init__(self, raw):
+            self._raw = raw
+
+        def getsockopt(self, level, optname, buflen):
+            return self._raw
+
+    monkeypatch.setattr(sys, "platform", "win32")
+    with pytest.raises(OSError):
+        peer_uid(FakeSock(b""))
+
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(socket, "SO_PEERCRED", 17, raising=False)
+    assert peer_uid(FakeSock(peercred._UCRED.pack(123, 501, 20))) == 501
+    with pytest.raises(OSError):
+        peer_uid(FakeSock(b"\x00"))
+    with pytest.raises(OSError):
+        peer_uid(FakeSock(peercred._UCRED.pack(0, 0xFFFFFFFF, 0xFFFFFFFF)))
+
+    monkeypatch.setattr(sys, "platform", "darwin")
+    assert peer_uid(FakeSock(peercred._XUCRED.pack(0, 501, 0, *([0] * 16)))) == 501
+    with pytest.raises(OSError):
+        peer_uid(FakeSock(b"\x00"))
+    with pytest.raises(OSError):
+        peer_uid(FakeSock(peercred._XUCRED.pack(1, 501, 0, *([0] * 16))))
 
 
 def test_bind_refuses_unsafe_locations(short_dir):

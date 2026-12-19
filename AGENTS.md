@@ -4,13 +4,13 @@
 
 Run the exact commands used in `.github/workflows/ci.yml` before opening a pull request:
 
-- **macOS (full test suite, including socket peer credentials, quarantine xattr, osacompile, and Swift app tests)**:
+- **macOS (full test suite, including quarantine xattr, osacompile, and Swift app tests)**:
 
   ```bash
   uv run --locked --python 3.12 pytest -q
   ```
 
-- **Linux (cross-platform test suite, excluding `@pytest.mark.macos` tests)**:
+- **Linux (cross-platform test suite, including Unix socket `SO_PEERCRED` integration tests, excluding `@pytest.mark.macos` tests)**:
 
   ```bash
   uv run --locked --python 3.12 pytest -q -m "not macos"
@@ -18,18 +18,18 @@ Run the exact commands used in `.github/workflows/ci.yml` before opening a pull 
 
 ## Test markers
 
-Tests that depend on macOS-only APIs or tools (`LOCAL_PEERCRED` in `src/mailgw/peercred.py`, `/usr/bin/xattr` quarantine attributes, `/usr/bin/osacompile`, or `xcrun`/`swiftc`) are marked with `@pytest.mark.macos` (registered in `pyproject.toml`).
+Tests that depend on macOS-only APIs or tools (`/usr/bin/xattr` / `fsetxattr` quarantine attributes, `/usr/bin/osacompile`, or `xcrun`/`swiftc`) are marked with `@pytest.mark.macos` (registered in `pyproject.toml`). Unix socket peer credential checks (`src/mailgw/peercred.py`) support both macOS (`LOCAL_PEERCRED`) and Linux (`SO_PEERCRED`), so socket integration tests run on Linux unless they also write quarantined attachments.
 
 - Always keep new macOS-only tests marked with `@pytest.mark.macos` so Linux CI remains green.
-- Never remove or weaken existing tests; all tests run on `macos-15` in CI.
+- Never remove or weaken existing tests; all tests run on `macos-15` on every `main` push.
 
 ## CI workflow overview
 
 `.github/workflows/ci.yml` runs on pull requests targeting `main` and pushes to `main`:
 
 - `test-linux` runs on `ubuntu-latest` for every pull request and `main` push.
-- `test-macos` runs on `macos-15` for every `main` push and for pull requests modifying `src/**`, `app/**`, `tests/**`, `deploy/**`, `pyproject.toml`, `uv.lock`, or `.github/workflows/ci.yml`.
-- `ci-gate` aggregates job results and is the required status check for branch protection so documentation-only pull requests pass cleanly when `test-macos` is skipped.
+- `test-macos` depends on both `changes` and `test-linux` (`needs: [changes, test-linux]`), so it never queues on `macos-15` after a Linux failure. It runs the full `pytest -q` suite on every `main` push, and runs `pytest -q -m macos` on pull requests modifying macOS-relevant paths (`app/`, `deploy/`, `src/mailgw/peercred.py`, `src/mailgw/verify.py`, `src/mailgw_proxy/attachments.py`, `tests/test_app.py`, `tests/test_deploy.py`, `tests/test_guards.py`, `tests/test_review.py`, `tests/test_gate.py`, `tests/test_flow.py`, `pyproject.toml`, `uv.lock`, or `.github/workflows/ci.yml`).
+- `ci-gate` aggregates job results and is the required status check for branch protection so pull requests that skip `test-macos` pass cleanly once `test-linux` succeeds.
 
 # AGENTS.md
 
@@ -43,7 +43,7 @@ Istruzioni e controlli locali per chi lavora su `mail-gateway`.
    uv run --locked --python 3.12 pytest -q
    ```
 
-   Nota: i test dell'app SwiftUI, del controllo peer Unix e della quarantena allegati richiedono macOS.
+   Nota: i test dell'app SwiftUI, di `osacompile` e della quarantena allegati richiedono macOS (il controllo peer Unix funziona anche su Linux tramite `SO_PEERCRED`).
 
 2. **Costruzione locale degli archivi di release (macOS):**
 
