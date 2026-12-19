@@ -8,7 +8,7 @@ export PATH=/usr/bin:/bin:/usr/sbin:/sbin
 umask 022
 HERE=$(cd "$(dirname "$0")" && pwd -P)
 TOP=$(dirname "$HERE")
-: "${TREE:?imposta TREE: l'hash dell'albero annotato fuori dal Mac}"
+: "${TREE:?imposta TREE: hash albero annotato fuori dal Mac}"
 : "${BUNDLE_ID:?imposta BUNDLE_ID}" "${ACCESS_GROUP:?imposta ACCESS_GROUP}" "${TEAM_ID:?imposta TEAM_ID}" "${SIGN_ID:?imposta SIGN_ID}"
 fail() { echo "$1" >&2; exit 1; }
 [ -z "$(find "$TOP" -iname .git)" ] || fail "nella sorgente c'è .git: rifiuto"

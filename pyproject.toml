@@ -5,7 +5,11 @@ requires-python = ">=3.12"
 dependencies = []  # solo libreria standard: nulla di terzi nel servizio privilegiato
 
 [dependency-groups]
-dev = ["pytest>=8"]
+dev = [
+    "actionlint-py",
+    "pytest>=8",
+    "shellcheck-py",
+]
 
 [tool.uv]
 package = false
@@ -15,5 +19,5 @@ testpaths = ["tests"]
 pythonpath = ["src", "tests"]
 addopts = "-p no:cacheprovider"
 markers = [
-    "macos: tests requiring macOS (LOCAL_PEERCRED, xattr quarantine, osacompile, or xcrun/swiftc)",
+    "macos: tests requiring macOS (xattr quarantine, osacompile, or xcrun/swiftc)",
 ]
