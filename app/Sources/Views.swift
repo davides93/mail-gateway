@@ -263,17 +263,19 @@ private struct LabeledInputRow<Content: View>: View {
     }
 }
 
-private func oauthProvider(for type: String?) -> String? {
-    switch type {
-    case "gmail": return "google"
-    case "outlook": return "microsoft"
-    default: return nil
+private func accountStatusColor(for status: String) -> Color {
+    switch status {
+    case "needs_reauth": return StatusColor.warning
+    case "ready": return .green
+    default: return .secondary
     }
 }
 
 private struct AccountsTab: View {
     @ObservedObject var model: Model
     @State private var removing: String?
+    @State private var updatingPEC: String?
+    @State private var reconnectPassword = ""
     @State private var provider = "google"
     @State private var clientID = ""
     @State private var clientSecret = ""
@@ -292,11 +294,30 @@ private struct AccountsTab: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 10) {
                 ForEach(model.accounts, id: \.self) { account in
+                    let accountName = account["name"] ?? ""
                     AccountRow(
                         account: account,
                         busy: model.busy,
+                        statusColor: accountStatusColor(for: account["status"] ?? ""),
+                        isUpdatingPEC: updatingPEC == accountName,
+                        reconnectPassword: $reconnectPassword,
                         onReconnect: { provider, name, address, tenant in
                             model.connect(provider, name: name, address: address, tenant: tenant)
+                        },
+                        onTogglePECUpdate: { name in
+                            if updatingPEC == name {
+                                updatingPEC = nil
+                                reconnectPassword = ""
+                            } else {
+                                updatingPEC = name
+                                reconnectPassword = ""
+                            }
+                        },
+                        onSavePECPassword: { name, address, host, folder, pwd in
+                            reconnectPassword = ""
+                            updatingPEC = nil
+                            model.updatePECPassword(name: name, address: address,
+                                                    host: host, folder: folder, password: pwd)
                         },
                         onDisconnect: { removing = $0 })
                 }
@@ -317,7 +338,15 @@ private struct AccountsTab: View {
         }
         .confirmationDialog("Scollegare la casella \(visible(removing ?? ""))?", isPresented: Binding(
             get: { removing != nil }, set: { if !$0 { removing = nil } })) {
-            Button("Scollega", role: .destructive) { if let removing { model.remove(removing) } }
+            Button("Scollega", role: .destructive) {
+                if let removing {
+                    if updatingPEC == removing {
+                        updatingPEC = nil
+                        reconnectPassword = ""
+                    }
+                    model.remove(removing)
+                }
+            }
         }
     }
 

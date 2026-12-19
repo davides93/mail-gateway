@@ -164,20 +164,28 @@ struct ToolModeRow: View {
     }
 }
 
-/// Riga casella in «Caselle» con pulsante «Scollega» dotato di etichetta univoca per VoiceOver.
+/// Riga casella in «Caselle» con azioni di ripristino e pulsante «Scollega» dotato di etichetta univoca per VoiceOver.
 struct AccountRow: View {
     let account: [String: String]
     let busy: Bool
+    var statusColor: Color = .secondary
+    var isUpdatingPEC: Bool = false
+    var reconnectPassword: Binding<String>? = nil
     let onReconnect: (String, String, String, String?) -> Void
+    var onTogglePECUpdate: ((String) -> Void)? = nil
+    var onSavePECPassword: ((String, String, String, String, String) -> Void)? = nil
     let onDisconnect: (String?) -> Void
 
     private var summaryText: String {
         let fields = ["name", "type", "address"]
             + (account["type"] == "outlook" && !(account["tenant"] ?? "").isEmpty ? ["tenant"] : [])
-            + ["status"]
         return fields
             .map { visible(account[$0] ?? "—") }
             .joined(separator: " · ")
+    }
+
+    private var accountStatus: String {
+        account["status"] ?? "—"
     }
 
     private var oauthProvider: String? {
@@ -189,25 +197,63 @@ struct AccountRow: View {
     }
 
     var body: some View {
-        HStack {
-            verbatim(summaryText).textSelection(.enabled)
-            Spacer()
-            if account["managed"] == "yes" {
-                if account["status"] == "needs_reauth",
-                   let provider = oauthProvider,
-                   let name = account["name"], !name.isEmpty,
-                   let address = account["address"], !address.isEmpty {
-                    Button("Ricollega (Touch ID)") {
-                        onReconnect(provider, name, address, account["tenant"])
+        let accountName = account["name"] ?? ""
+        let accountAddress = account["address"] ?? ""
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                verbatim(summaryText).textSelection(.enabled)
+                verbatim(visible(accountStatus))
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(statusColor)
+                    .textSelection(.enabled)
+                Spacer()
+                if account["managed"] == "yes" {
+                    if let provider = oauthProvider,
+                       !accountName.isEmpty, !accountAddress.isEmpty {
+                        Button("Ricollega (Touch ID)") {
+                            onReconnect(provider, accountName, accountAddress, account["tenant"])
+                        }
+                        .accessibilityLabel(Text(verbatim: "Ricollega \(visible(accountName)) con Touch ID"))
+                        .disabled(busy)
+                    } else if account["type"] == "pec",
+                              !accountName.isEmpty, !accountAddress.isEmpty,
+                              let pecHost = account["host"], !pecHost.isEmpty,
+                              let pecFolder = account["drafts_folder"], !pecFolder.isEmpty,
+                              let onTogglePECUpdate {
+                        Button(isUpdatingPEC ? "Annulla" : "Aggiorna password") {
+                            onTogglePECUpdate(accountName)
+                        }
+                        .accessibilityLabel(Text(verbatim: isUpdatingPEC
+                            ? "Annulla aggiornamento password \(visible(accountName))"
+                            : "Aggiorna password \(visible(accountName))"))
+                        .disabled(busy)
                     }
-                    .accessibilityLabel(Text(verbatim: "Ricollega \(visible(name)) con Touch ID"))
-                    .disabled(busy)
+                    Button("Scollega") { onDisconnect(account["name"]) }
+                        .accessibilityLabel(Text(verbatim: disconnectButtonAccessibilityLabel(
+                            accountName: account["name"],
+                            address: account["address"])))
+                        .disabled(busy)
                 }
-                Button("Scollega") { onDisconnect(account["name"]) }
-                    .accessibilityLabel(Text(verbatim: disconnectButtonAccessibilityLabel(
-                        accountName: account["name"],
-                        address: account["address"])))
-                    .disabled(busy)
+            }
+            if account["managed"] == "yes",
+               account["type"] == "pec",
+               isUpdatingPEC,
+               let pecHost = account["host"], !pecHost.isEmpty,
+               let pecFolder = account["drafts_folder"], !pecFolder.isEmpty,
+               let passwordBinding = reconnectPassword,
+               let onSavePECPassword {
+                HStack {
+                    verbatim("\(visible(pecHost)) · \(visible(pecFolder))")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    SecureField("Nuova password PEC", text: passwordBinding)
+                    Button("Salva password (Touch ID)") {
+                        onSavePECPassword(accountName, accountAddress, pecHost, pecFolder, passwordBinding.wrappedValue)
+                    }
+                    .accessibilityLabel(Text(verbatim: "Salva password \(visible(accountName)) con Touch ID"))
+                    .disabled(busy || passwordBinding.wrappedValue.isEmpty)
+                }
+                .padding(.leading, 8)
             }
         }
     }

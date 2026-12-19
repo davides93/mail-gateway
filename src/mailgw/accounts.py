@@ -14,7 +14,7 @@ import stat
 import time
 
 from . import config, consent, validate
-from .config import write_json_atomic, write_secret
+from .config import secret_exists, write_json_atomic, write_secret
 from .errors import ConfigError, GatewayError
 from .providers import oauth
 from .providers.base import Criteria
@@ -25,14 +25,6 @@ MAX_FLOWS = 8
 MAX_FIELD = 512
 PROVIDER_LABEL = {"google": "Gmail (Google)", "microsoft": "Outlook / Hotmail (Microsoft)"}
 _SECRET_VALUE = re.compile(r"[\x21-\x7e]{1,%d}" % MAX_FIELD)
-
-
-def secret_exists(directory: str, name: str) -> bool:
-    try:
-        info = os.lstat(os.path.join(directory, validate.account_id(name)))
-    except (OSError, GatewayError):
-        return False
-    return stat.S_ISREG(info.st_mode)
 
 
 def remove_secret(directory: str, name: str) -> None:
@@ -239,6 +231,7 @@ class AccountStore:
                 config.check_account_item(name, item, strict=True)
                 write_json_atomic(accounts_file, {"accounts": accounts})
                 self._load_accounts(accounts_file, allowed_endpoints)
+                config.clear_account_health(state_dir, secrets_dir, name, locked=True)
             except (OSError, ConfigError, GatewayError):
                 try:     # niente a metà: si torna a com'era
                     write_json_atomic(accounts_file, {"accounts": previous})
@@ -346,4 +339,5 @@ class AccountStore:
             accounts.pop(name, None)
             write_json_atomic(accounts_file, {"accounts": accounts})
             remove_secret(secrets_dir, secret_name)
+            config.clear_account_health(state_dir, secrets_dir, name, locked=True)
         self.say(f"Casella {name} scollegata." + note + " " + self.reload(state_dir))
