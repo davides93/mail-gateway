@@ -102,12 +102,18 @@ padding:12px 0;border-top:1px solid #e5e5ea} .row:first-of-type{border-top:0} sm
 label.check{display:inline-flex;align-items:center;gap:6px;cursor:pointer}
 fieldset{border:0;margin:0;padding:0} legend{padding:0;margin:0 0 8px} legend h2{margin:0}
 .tools label{display:flex;gap:8px;align-items:center;color:inherit;font-size:15px;margin:6px 0}
-.steps{display:flex;flex-wrap:wrap;gap:12px 24px;margin:12px 0 10px}
-.step{display:flex;align-items:center;gap:8px;font-size:13.5px;font-weight:500;color:#1d1d1f}
+.steps{display:flex;flex-wrap:wrap;gap:10px 14px;margin:12px 0 10px;padding:0;list-style:none;align-items:center}
+.step{display:flex;align-items:center;gap:10px;padding:10px 14px;border:1px solid transparent;border-radius:10px;
+font-size:13.5px;font-weight:500;color:#1d1d1f;flex:1 1 280px}
+.step[aria-current="step"]{background:#f0f7ff;border-color:#4d94ff;font-weight:600;color:#1d1d1f}
 .step.muted{font-weight:400;color:#6e6e73}
+.step-body{display:flex;flex-wrap:wrap;align-items:center;gap:4px 8px;min-width:0}
+.step-status{display:inline-flex;align-items:center;padding:2px 8px;border-radius:999px;font-size:11.5px;
+font-weight:600;line-height:1.35;white-space:nowrap;border:1px solid #b3d4ff;background:#dceaff;color:#004493}
+.step.muted .step-status{background:#e8f5ec;border-color:#a6dab5;color:#1b6e2f}
 .badge{display:inline-flex;align-items:center;justify-content:center;width:24px;height:24px;border-radius:999px;
-font-size:12px;font-weight:600;flex-shrink:0;background:#e5e5ea;color:#48484a}
-.badge.active{background:#006ee6;color:#fff}
+font-size:12px;font-weight:600;flex-shrink:0;background:#e5e5ea;color:#48484a;border:1px dashed #6e6e73}
+.badge.active{background:#006ee6;color:#fff;border:2px solid #004493;box-shadow:0 0 0 3px #d8e2ff}
 .hint{background:#f0f7ff;border-left:4px solid #006ee6;border-radius:8px;padding:10px 14px;margin:10px 0 12px;
 color:#1e3a5f;font-size:13px}
 .hint ul{margin:0;padding-left:18px}.hint li{margin:3px 0}
@@ -493,17 +499,22 @@ class SetupApp:
         if not accounts and not raw.get("accounts"):
             any_provider = any(secret_exists(secrets_dir, app["client_id_name"]) for app in providers.values())
             s1_cls = " muted" if any_provider else ""
+            s1_cur = "" if any_provider else " aria-current='step'"
             b1_cls = "" if any_provider else " active"
+            s1_status = ("<span class='step-status'>Completato</span>" if any_provider
+                         else "<span class='step-status'>Passaggio corrente</span>")
             s2_cls = "" if any_provider else " muted"
+            s2_cur = " aria-current='step'" if any_provider else ""
             b2_cls = " active" if any_provider else ""
+            s2_status = "<span class='step-status'>Passaggio corrente</span>" if any_provider else ""
             out.append(
                 "<section><h2>Primo avvio: collega la tua prima casella</h2>"
-                "<div class='steps'>"
-                f"<div class='step{s1_cls}'><span class='badge{b1_cls}'>1</span>"
-                "<span>1. Configura l'app del provider (una sola volta)</span></div>"
-                f"<div class='step{s2_cls}'><span class='badge{b2_cls}'>2</span>"
-                "<span>2. Accedi per collegare la casella</span></div>"
-                "</div>"
+                "<ol class='steps' role='list'>"
+                f"<li class='step{s1_cls}'{s1_cur}><span class='badge{b1_cls}' aria-hidden='true'>1</span>"
+                f"<span class='step-body'><span>1. Configura l'app del provider (una sola volta)</span>{s1_status}</span></li>"
+                f"<li class='step{s2_cls}'{s2_cur}><span class='badge{b2_cls}' aria-hidden='true'>2</span>"
+                f"<span class='step-body'><span>2. Accedi per collegare la casella</span>{s2_status}</span></li>"
+                "</ol>"
                 "<p><small>Nessuna casella collegata. Inizia da Gmail, Outlook o PEC qui sotto.</small></p>"
                 "</section>"
             )

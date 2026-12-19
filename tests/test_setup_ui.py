@@ -1034,10 +1034,21 @@ def test_tools_form_groups_checkboxes_in_fieldset_with_legend(ui):
 def test_first_run_onboarding_banner_provider_hints_and_visible_client_id(ui):
     ui.b.login()
     text = ui.b.page()
-    # First-run progress banner shown when no accounts exist
+    # First-run progress banner shown when no accounts exist, using semantic ordered list and state cues
     assert "Primo avvio: collega la tua prima casella" in text
-    assert "1. Configura l'app del provider (una sola volta)" in text
-    assert "2. Accedi per collegare la casella" in text
+    assert "<ol class='steps' role='list'>" in text
+    assert (
+        "<li class='step' aria-current='step'>"
+        "<span class='badge active' aria-hidden='true'>1</span>"
+        "<span class='step-body'><span>1. Configura l'app del provider (una sola volta)</span>"
+        "<span class='step-status'>Passaggio corrente</span></span></li>"
+    ) in text
+    assert (
+        "<li class='step muted'>"
+        "<span class='badge' aria-hidden='true'>2</span>"
+        "<span class='step-body'><span>2. Accedi per collegare la casella</span></span></li>"
+    ) in text
+    assert "Completato" not in text
     # Inline provider setup checklists shown before form submission
     assert "App desktop" in text and "In production" in text
     assert "client pubblico" in text and "http&#58;//localhost/oauth/callback" in text
@@ -1047,11 +1058,23 @@ def test_first_run_onboarding_banner_provider_hints_and_visible_client_id(ui):
     assert not re.search(r"<input id='[^']*' type='password' name='client_id'", text)
     assert re.search(r"<input id='[^']*' type='password' name='client_secret'", text)
     assert re.search(r"<input id='[^']*' type='password' name='password'", text)
-    # After configuring a provider, step 2 becomes active while still on first run
+    # After configuring a provider, step 1 is marked completed and step 2 becomes active with aria-current='step'
     configure_google(ui)
     step2 = ui.b.page()
     assert "Primo avvio: collega la tua prima casella" in step2
-    assert "<div class='step'><span class='badge active'>2</span>" in step2
+    assert "<ol class='steps' role='list'>" in step2
+    assert (
+        "<li class='step muted'>"
+        "<span class='badge' aria-hidden='true'>1</span>"
+        "<span class='step-body'><span>1. Configura l'app del provider (una sola volta)</span>"
+        "<span class='step-status'>Completato</span></span></li>"
+    ) in step2
+    assert (
+        "<li class='step' aria-current='step'>"
+        "<span class='badge active' aria-hidden='true'>2</span>"
+        "<span class='step-body'><span>2. Accedi per collegare la casella</span>"
+        "<span class='step-status'>Passaggio corrente</span></span></li>"
+    ) in step2
     # After connecting an account, first-run banner is replaced by Caselle collegate
     finish(ui, start(ui))
     connected = ui.b.page()
