@@ -14,6 +14,7 @@ ROUTES = (
     ("GET", r"/v1\.0/me/messages/[A-Za-z0-9_%=-]+/\$value"),
     ("POST", r"/v1\.0/me/messages"),  # POST sulla collezione = nuova bozza
     ("POST", r"/v1\.0/me/messages/[A-Za-z0-9_%=-]+/createReply"),
+    ("POST", r"/v1\.0/me/messages/[A-Za-z0-9_%=-]+/createReplyAll"),
 )
 
 
@@ -66,6 +67,9 @@ class OutlookProvider:
         self.address = address
         self._http = transport
 
+    def close(self) -> None:
+        self._http.close()
+
     def search(self, criteria: Criteria, limit: int, cursor: str | None):
         params = {"$top": limit, "$select":
                   "id,subject,from,toRecipients,receivedDateTime,hasAttachments,isRead,bodyPreview"}
@@ -101,12 +105,18 @@ class OutlookProvider:
 
         message = {
             "subject": draft.subject,
-            "body": {"contentType": "Text", "content": draft.body},
             "toRecipients": recipients(draft.to),
             "ccRecipients": recipients(draft.cc),
         }
         if draft.reply_to_native_id:
-            path = f"/v1.0/me/messages/{quote(draft.reply_to_native_id, safe='=')}/createReply"
-            self._http.request("POST", path, payload={"message": message})
+            action = "createReplyAll" if draft.reply_all else "createReply"
+            path = f"/v1.0/me/messages/{quote(draft.reply_to_native_id, safe='=')}/{action}"
+            if draft.quote_original:
+                payload = {"comment": draft.body, "message": message}
+            else:
+                message["body"] = {"contentType": "Text", "content": draft.body}
+                payload = {"message": message}
+            self._http.request("POST", path, payload=payload)
             return
+        message["body"] = {"contentType": "Text", "content": draft.body}
         self._http.request("POST", "/v1.0/me/messages", payload=message)

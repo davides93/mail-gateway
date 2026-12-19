@@ -47,8 +47,9 @@ class _ImapHandler(socketserver.StreamRequestHandler):
         if self.server.messages is not None:
             return self.server.messages
         raw = self.server.raw
-        return {5: {"raw": raw, "size": len(raw), "flags": (),
-                    "bodystructure": _default_bodystructure(raw)}}
+        default_msg = {"raw": raw, "size": len(raw), "flags": (),
+                       "bodystructure": _default_bodystructure(raw)}
+        return {uid: default_msg for uid in self.server.uids}
 
     def handle(self):
         self.send("* OK finto")
@@ -69,18 +70,28 @@ class _ImapHandler(socketserver.StreamRequestHandler):
                 self.send("* CAPABILITY IMAP4rev1")
             elif verb == "EXAMINE":
                 self.send(f"* {len(messages)} EXISTS")
-                self.send("* OK [UIDVALIDITY 77] ok")
+                self.send(f"* OK [UIDVALIDITY {self.server.uidvalidity}] ok")
             elif command.startswith("UID SEARCH"):
-                if "UNSEEN" in command.split()[2:]:
-                    matched = [uid for uid, m in sorted(messages.items())
-                               if not any(f.lower() == "\\seen" for f in m.get("flags", ()))]
+                if self.server.search_handler is not None:
+                    matched = list(self.server.search_handler(command, literal))
                 else:
-                    matched = sorted(messages)
+                    if "UNSEEN" in command.split()[2:]:
+                        matched = [uid for uid, m in sorted(messages.items())
+                                   if not any(f.lower() == "\\seen" for f in m.get("flags", ()))]
+                    else:
+                        matched = sorted(messages)
+                    if bound := re.search(r"\bUID 1:(\d+)\b", command):
+                        hi = int(bound[1])
+                        matched = [u for u in matched if u <= hi]
                 self.send("* SEARCH " + " ".join(map(str, matched)) if matched else "* SEARCH")
             elif command.startswith("UID FETCH"):
                 parts = command.split()
                 uid = int(parts[2])
                 msg = messages.get(uid)
+                if msg is None and self.server.messages is None:
+                    raw = self.server.raw
+                    msg = {"raw": raw, "size": len(raw), "flags": (),
+                           "bodystructure": _default_bodystructure(raw)}
                 if msg is None:
                     self.send(f"{tag} OK fatto")
                     continue
@@ -98,7 +109,7 @@ class _ImapHandler(socketserver.StreamRequestHandler):
                     data = (raw if "BODY.PEEK[]" in command
                             else raw.replace(b"\r\n", b"\n").split(b"\n\n", 1)[0] + b"\n\n")
                     self.wfile.write(
-                        f"* 1 FETCH (UID {uid} BODY[] {{{len(data)}}}\r\n".encode()
+                        f"* 1 FETCH (UID {uid} BODY[] {{{len(data)}}}\r\n".encode("ascii")
                         + data + b")\r\n")
             elif verb == "LOGOUT":
                 self.send("* BYE")
@@ -107,10 +118,14 @@ class _ImapHandler(socketserver.StreamRequestHandler):
             self.send(f"{tag} OK fatto")
 
 
-def fake_imap(raw: bytes = b"", messages: dict[int, dict] | None = None):
+def fake_imap(raw: bytes = b"", messages: dict[int, dict] | None = None,
+              uids=(5,), search_handler=None, uidvalidity: int = 77):
     server = socketserver.ThreadingTCPServer(("127.0.0.1", 0), _ImapHandler)
     server.daemon_threads = True
     server.raw, server.messages, server.commands, server.literals = raw, messages, [], []
+    server.uids = tuple(uids)
+    server.search_handler = search_handler
+    server.uidvalidity = uidvalidity
     return _serve(server)
 
 
@@ -149,9 +164,12 @@ class _HttpHandler(BaseHTTPRequestHandler):
         if self.command == "POST":
             if self.server.post_status != 201:
                 return self._reply(self.server.post_status, b"{}")
-            if path == "/v1.0/me/messages/AAMk=1/createReply":
+            if path in ("/v1.0/me/messages/AAMk=1/createReply", "/v1.0/me/messages/AAMk=1/createReplyAll"):
+                payload = json.loads(body or b"{}")
+                if "comment" in payload and "body" in (payload.get("message") or {}):
+                    return self._reply(400, b'{"error":{"code":"ErrorInvalidParameter"}}')
                 return self._reply(201, b'{"id":"AAMk=reply"}')
-            if path.startswith("/v1.0/me/messages/") and path.endswith("/createReply"):
+            if path.startswith("/v1.0/me/messages/") and path.endswith(("/createReply", "/createReplyAll")):
                 return self._reply(404, b"{}")
             return self._reply(201, b"{}")
         if path.endswith("/redirect-me"):
