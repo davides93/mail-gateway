@@ -6,13 +6,13 @@ import signal
 import sys
 
 from . import config
+from .accounts import AccountStore
 from .appapi import AppApi
 from .errors import ConfigError, GatewayError
 from .gate import Gate
 from .history import History
 from .server import UnixServer
 from .service import MailService
-from .setup_ui import SetupApp
 from .verify import KeyCache
 
 HISTORY_NAME = "history.sqlite3"
@@ -46,7 +46,7 @@ def build_app(
         **gate_kwargs,
     )
     accounts = (
-        SetupApp(config_path, reload_service=reload, **(setup_kwargs or {}))
+        AccountStore(config_path, reload_service=reload, **(setup_kwargs or {}))
         if state_dir
         else None
     )
@@ -56,7 +56,7 @@ def build_app(
 
 
 def reload_all(service, load) -> bool:
-    """SIGHUP: rilegge config.json, accounts.json e settings.json e sostituisce account e strumenti.
+    """SIGHUP: rilegge config.json e accounts.json e sostituisce account e tetto strumenti.
     Se qualcosa non è valido resta tutto com'era: il servizio non resta mai a metà."""
     log = logging.getLogger("mailgw")
     try:
@@ -64,7 +64,7 @@ def reload_all(service, load) -> bool:
         service.reload(
             cfg.accounts, sorted(cfg.enabled_tools), cfg.max_attachment_bytes
         )
-    except (ConfigError, GatewayError, OSError, ValueError, KeyError, TypeError) as exc:
+    except (OSError, ConfigError, GatewayError, KeyError, TypeError, ValueError) as exc:
         log.error(
             "ricarico fallito (%s): resta la configurazione precedente",
             type(exc).__name__,
@@ -86,22 +86,6 @@ def write_pidfile(accounts_file) -> None:
         logging.getLogger("mailgw").warning(
             "pid file non scritto (%s)", type(exc).__name__
         )
-
-
-def reload_enabled_tools(service, load) -> bool:
-    """SIGHUP rilegge SOLO enabled_tools (account e segreti: riavvio). Se il file non è valido
-    resta in vigore l'elenco precedente."""
-    log = logging.getLogger("mailgw")
-    try:
-        service.set_enabled_tools(sorted(load().enabled_tools))
-    except (ConfigError, GatewayError, OSError, ValueError, KeyError, TypeError) as exc:
-        log.error(
-            "ricarico strumenti fallito (%s): resta l'elenco precedente",
-            type(exc).__name__,
-        )
-        return False
-    log.info("strumenti attivi aggiornati")
-    return True
 
 
 def main(argv=None) -> int:

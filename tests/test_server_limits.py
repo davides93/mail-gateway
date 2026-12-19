@@ -104,13 +104,24 @@ def _start_server(
     return server, thread, app_api
 
 
-def _open_slow_bots(sock_path: str, count: int) -> list[socket.socket]:
+def _open_slow_bots(
+    sock_path: str, count: int, *, allow_reject: bool = False
+) -> list[socket.socket]:
     conns = []
-    for _ in range(count):
-        c = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        c.connect(sock_path)
-        c.sendall(struct.pack(">I", 16))
-        conns.append(c)
+    try:
+        for _ in range(count):
+            c = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            conns.append(c)
+            c.connect(sock_path)
+            try:
+                c.sendall(struct.pack(">I", 16))
+            except (BrokenPipeError, ConnectionResetError):
+                if not allow_reject:
+                    raise
+    except BaseException:
+        for c in conns:
+            c.close()
+        raise
     return conns
 
 
@@ -229,8 +240,10 @@ def test_multi_uid_bot_flood_cannot_starve_app_uid(
     try:
         # Bot UID 501 opens more connections than bot + app pools combined.
         total_bots = MAX_CONCURRENT_GATE + MAX_CONCURRENT_APP + 4
-        bots = _open_slow_bots(server.path, total_bots)
+        bots = _open_slow_bots(server.path, total_bots, allow_reject=True)
         _wait_active(server, MAX_CONCURRENT_GATE)
+        with server._slot_lock:
+            assert server._bot_active == MAX_CONCURRENT_GATE
         # Wait until the server has accepted and rejected every excess bot socket under UID 501.
         for c in bots[MAX_CONCURRENT_GATE:]:
             c.settimeout(2.0)

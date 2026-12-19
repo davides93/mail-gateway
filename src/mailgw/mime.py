@@ -9,7 +9,7 @@ from email import policy
 from email.header import decode_header, make_header
 from email.utils import getaddresses
 
-from .sanitize import clean_text, html_to_text, one_line
+from .sanitize import clean_text, html_to_text_and_links, one_line
 
 MAX_PARTS = 200
 MAX_DEPTH = 20
@@ -30,11 +30,13 @@ class ParsedMessage:
     sender: str = ""
     to: list[str] = field(default_factory=list)
     cc: list[str] = field(default_factory=list)
+    reply_to: list[str] = field(default_factory=list)
     date: str = ""
     message_id: str = ""
     body: str = ""
     body_source: str = "message"
     envelope_from: str = ""  # PEC: mittente della busta, distinto da quello interno
+    links: list[dict[str, str]] = field(default_factory=list)
     attachments: list[Attachment] = field(default_factory=list)
 
 
@@ -117,14 +119,17 @@ def _walk(msg) -> ParsedMessage:
             )
         )
     message_id = _raw_header(msg, "message-id").strip()
+    html_text, links = html_to_text_and_links("\n".join(html)) if html else ("", [])
     return ParsedMessage(
         subject=decode_words(_raw_header(msg, "subject")),
         sender=one_line(decode_words(_raw_header(msg, "from")), 320),
         to=addresses(_raw_header(msg, "to")),
         cc=addresses(_raw_header(msg, "cc")),
+        reply_to=addresses(_raw_header(msg, "reply-to")),
         date=decode_words(_raw_header(msg, "date")),
         message_id=message_id if _MESSAGE_ID.fullmatch(message_id) else "",
-        body=clean_text("\n".join(plain)) if plain else html_to_text("\n".join(html)),
+        body=clean_text("\n".join(plain)) if plain else html_text,
+        links=links,
         attachments=attachments,
     )
 
@@ -141,6 +146,7 @@ def _unreadable(raw: bytes) -> ParsedMessage:
         parsed.subject = decode_words(_raw_header(msg, "subject"))
         parsed.sender = one_line(decode_words(_raw_header(msg, "from")), 320)
         parsed.to = addresses(_raw_header(msg, "to"))
+        parsed.reply_to = addresses(_raw_header(msg, "reply-to"))
         parsed.date = decode_words(_raw_header(msg, "date"))
     except (
         email.errors.MessageError,

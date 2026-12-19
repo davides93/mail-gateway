@@ -3,33 +3,47 @@
 import hashlib
 import json
 import os
-import re
 import shutil
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
-from urllib.parse import urlencode
-from urllib.request import HTTPCookieProcessor, Request, build_opener
 
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 DEPLOY = ROOT / "deploy"
+APP = ROOT / "app"
 
 
 def test_scripts_pass_bash_syntax_check():
-    for script in DEPLOY.glob("*.sh"):
+    scripts = sorted(DEPLOY.glob("*.sh"))
+    assert scripts
+    for script in scripts:
         subprocess.run(["/bin/bash", "-n", str(script)], check=True)
 
 
-def _prepare_installer(box: Path, script: str, *, manifest_uid: int = 0):
+def test_app_scripts_pass_posix_sh_syntax_check():
+    scripts = sorted(APP.glob("*.sh"))
+    assert scripts
+    for script in scripts:
+        subprocess.run(["/bin/sh", "-n", str(script)], check=True)
+
+
+def _prepare_installer(
+    box: Path,
+    script: str,
+    *,
+    manifest_uid: int = 0,
+    commit_uid: int = 0,
+    copy_commit: bool = True,
+):
     """Prepara install.sh o upgrade.sh in una cartella temporanea con comandi di sistema simulati."""
     stubs = box / "bin"
     stubs.mkdir(parents=True, exist_ok=True)
     stat_body = (
         'case "$2" in '
-        f'%u) case "$3" in *manifest.sh) echo {manifest_uid};; *) echo 0;; esac;; '
+        f'%u) case "$3" in *manifest.sh) echo {manifest_uid};; *commit-config.sh) echo {commit_uid};; *) echo 0;; esac;; '
         '*) case "$3" in *secrets) echo "_mailgw 700";; *) echo "root 644";; esac;; '
         "esac"
     )
@@ -54,7 +68,6 @@ def _prepare_installer(box: Path, script: str, *, manifest_uid: int = 0):
                 "PLIST=/Library/LaunchDaemons/it.mailgw.plist",
                 f"PLIST={box}/it.mailgw.plist",
             ),
-            ('APP="$BASE/Configura Mail Gateway.app"', f'APP="{box}/Configura.app"'),
             ("/var/root/mailgw-stage", f"{box}/stage"),
             ("LOG=/var/log/mailgw.log", f"LOG={box}/log"),
         )
@@ -82,6 +95,11 @@ def _prepare_installer(box: Path, script: str, *, manifest_uid: int = 0):
     target = box / script
     target.write_text(text)
     target.chmod(0o755)
+    if script == "upgrade.sh" and copy_commit:
+        commit_dst = box / "commit-config.sh"
+        if not commit_dst.exists() and not commit_dst.is_symlink():
+            shutil.copy2(DEPLOY / "commit-config.sh", commit_dst)
+            commit_dst.chmod(0o755)
 
     def run(src: Path, digest: str):
         if script == "install.sh":
@@ -98,7 +116,7 @@ def _prepare_installer(box: Path, script: str, *, manifest_uid: int = 0):
         else:
             args = ["/bin/bash", str(target), "--esegui", str(src), digest]
         return subprocess.run(
-            args, capture_output=True, text=True, timeout=30, check=False
+            args, check=False, capture_output=True, text=True, timeout=30
         )
 
     return run
@@ -121,7 +139,8 @@ def test_manifest_digest_parity_and_no_duplicate_pipeline():
     ).stdout
     assert default_out == explicit_out
     listed = {line.split("  ", 1)[1] for line in default_out.decode().splitlines()}
-    assert {"deploy/setup-ui.sh", "deploy/setup-app.applescript"} <= listed
+    assert "deploy/register-key.sh" in listed
+    assert not ({"deploy/setup-ui.sh", "deploy/setup-app.applescript"} & listed)
     for script in ("install.sh", "upgrade.sh"):
         text = (DEPLOY / script).read_text()
         assert "printf '%s\\n' deploy/" not in text
@@ -133,10 +152,10 @@ def test_manifest_rejects_whitespace_filenames(tmp_path):
     (proj / "src/mailgw/nome con spazio.py").write_text("x = 1\n")
     res = subprocess.run(
         ["/bin/bash", str(DEPLOY / "manifest.sh"), str(proj)],
+        check=False,
         capture_output=True,
         text=True,
         timeout=30,
-        check=False,
     )
     assert res.returncode != 0
     assert "nome di file non ammesso" in res.stderr
@@ -215,86 +234,6 @@ def test_installers_reject_whitespace_filenames_via_sibling_manifest(box, script
     assert "il codice non coincide con quello revisionato" not in res.stderr
 
 
-@pytest.mark.skipif(os.geteuid() == 0, reason="il percorso di prova rifiuta root")
-def test_launcher_passes_token_only_on_stdin(tmp_path):
-    """La pagina parte davvero (config non di root: sostituito solo quel controllo), l'indirizzo
-    arriva all'apri-browser su stdin e non compare in argomenti o file."""
-    base = tmp_path / "base"
-    for d in ("etc", "state", "secrets", "app/mailgw"):
-        (base / d).mkdir(parents=True, mode=0o700)
-    for d in (base / "state", base / "secrets"):
-        os.chmod(d, 0o700)
-    # pacchetto-ombra: il codice vero, senza il controllo "config di root"
-    (base / "app/mailgw/__init__.py").write_text(
-        f"__path__ = [{str(ROOT / 'src/mailgw')!r}]\n"
-        "from mailgw import config\n"
-        "config.require_root_owned = lambda path: None\n"
-        # HTTPServer risolve il nome di 127.0.0.1: sui runner macOS supera i 15 s del launcher
-        "import socket\nsocket.getfqdn = lambda name='': 'localhost'\n"
-    )
-    (base / "etc/config.json").write_text(
-        json.dumps(
-            {
-                "socket_path": "/x/s",
-                "allowed_uids": [501],
-                "secrets_dir": str(base / "secrets"),
-                "accounts_file": str(base / "state/accounts.json"),
-                "accounts": {},
-            }
-        )
-    )
-    opener = tmp_path / "open.sh"
-    opener.write_text(
-        f'#!/bin/sh\necho "$#" > {tmp_path}/argc\ncat > {tmp_path}/stdin\n'
-    )
-    opener.chmod(0o755)
-    env = {
-        "MAILGW_TEST_ROOT": str(base),
-        "MAILGW_TEST_PY": sys.executable,
-        "MAILGW_TEST_OPEN": str(opener),
-    }
-    run = subprocess.run(
-        ["/bin/bash", str(DEPLOY / "setup-ui.sh")],
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=30,
-        check=False,
-    )
-    log = base / "setup.log"
-    assert run.returncode == 0, run.stderr + (log.read_text() if log.exists() else "")
-    line = (tmp_path / "stdin").read_text()
-    url = re.fullmatch(
-        r'open location "(http://127\.0\.0\.1:\d+/\?token=([A-Za-z0-9_-]+))"\n', line
-    )
-    assert url and (tmp_path / "argc").read_text() == "0\n"
-    token = url.group(2)
-    assert token not in run.stdout + run.stderr
-    assert not any(
-        token in p.read_text(errors="ignore") for p in base.rglob("*") if p.is_file()
-    )
-    # il server è ancora vivo dopo l'uscita del launcher: si apre la pagina e la si chiude
-    web = build_opener(HTTPCookieProcessor())
-    page = web.open(url.group(1), timeout=5)
-    body = page.read().decode()
-    assert page.headers["Referrer-Policy"] == "same-origin"
-    assert (
-        "https://login.live.com http://localhost:"
-        in page.headers["Content-Security-Policy"]
-    )
-    csrf = re.search(r"name='csrf' value='([^']+)'", body).group(1)
-    origin = url.group(1).split("/?")[0]
-    reply = web.open(
-        Request(
-            origin + "/quit",
-            data=urlencode({"csrf": csrf}).encode(),
-            headers={"Origin": origin},
-        ),
-        timeout=5,
-    )
-    assert "Chiuso" in reply.read().decode()
-
-
 def _fake_v2(box: Path, healthy: bool):
     """Installazione v2 finta e upgrade.sh con percorsi spostati e comandi privilegiati simulati."""
     base, stubs = box / "base", box / "bin"
@@ -348,16 +287,21 @@ def _fake_v2(box: Path, healthy: bool):
         ('APP="$BASE/Configura Mail Gateway.app"', f'APP="{box}/Configura.app"'),
         ("/var/root/mailgw-stage", f"{box}/stage"),
         ("/var/log/mailgw.log", f"{box}/log"),
-        (
-            "from mailgw import config\nconfig.load",
-            "from mailgw import config\nconfig.require_root_owned = lambda p: None\nconfig.load",
-        ),
     ):
         assert old in text, old
         text = text.replace(old, new)
     (box / "upgrade.sh").write_text(text)
     shutil.copy2(DEPLOY / "manifest.sh", box / "manifest.sh")
     (box / "manifest.sh").chmod(0o755)
+    commit_text = (DEPLOY / "commit-config.sh").read_text()
+    old_load = "from mailgw import config\ncfg = config.load"
+    assert old_load in commit_text
+    commit_text = commit_text.replace(
+        old_load,
+        "from mailgw import config\nconfig.require_root_owned = lambda p: None\ncfg = config.load",
+    )
+    (box / "commit-config.sh").write_text(commit_text)
+    (box / "commit-config.sh").chmod(0o755)
     manifest = subprocess.run(
         ["/bin/bash", str(DEPLOY / "manifest.sh")], capture_output=True, check=True
     ).stdout
@@ -366,10 +310,10 @@ def _fake_v2(box: Path, healthy: bool):
     def run():
         return subprocess.run(
             ["/bin/bash", str(box / "upgrade.sh"), "--esegui", str(ROOT), digest],
+            check=False,
             capture_output=True,
             text=True,
             timeout=60,
-            check=False,
         )
 
     return base, cfg, run
@@ -387,6 +331,15 @@ def box():
 @pytest.mark.skipif(os.geteuid() == 0, reason="simulazione senza privilegi")
 def test_upgrade_dry_run_reuses_google_app_and_is_repeatable(box):
     base, _cfg, run = _fake_v2(box, healthy=True)
+    # Simula un'installazione precedente con settings.json e Configura Mail Gateway.app
+    (base / "state").mkdir(mode=0o700)
+    os.chmod(base / "state", 0o700)
+    settings = base / "state/settings.json"
+    settings.write_text(
+        json.dumps({"enabled_tools": ["list_accounts", "create_draft"]})
+    )
+    os.chmod(settings, 0o600)
+    (box / "Configura.app").mkdir()
     for _ in range(2):
         result = run()
         assert result.returncode == 0, result.stderr
@@ -400,13 +353,15 @@ def test_upgrade_dry_run_reuses_google_app_and_is_repeatable(box):
         and "google" in new["providers"]
     )
     assert json.loads((base / "state/accounts.json").read_text()) == {"accounts": {}}
+    assert not settings.exists()
+    modes = json.loads((base / "state/modes.json").read_text())["modes"]
+    assert modes["list_accounts"] == "free" and modes["create_draft"] == "ask"
+    assert modes["read_message"] == "off" and modes["save_attachment"] == "off"
+    assert not (base / "app/setup-ui.sh").exists() and not (base / "app.prev").exists()
     assert (
-        os.access(base / "app/setup-ui.sh", os.X_OK)
-        and not (base / "app.prev").exists()
+        not (box / "Configura.app").exists()
+        and "FINTO" not in result.stdout + result.stderr
     )
-    assert (
-        box / "Configura.app"
-    ).is_dir() and "FINTO" not in result.stdout + result.stderr
 
 
 @pytest.mark.macos
@@ -436,12 +391,12 @@ def test_register_key_wrapper_finds_the_installed_module(tmp_path):
     script.write_text(text.replace(old, f'BASE="{base}"'))
     run = subprocess.run(
         ["/bin/bash", str(script)],
+        check=False,
         capture_output=True,
         text=True,
         env={"PYTHONPATH": "/nonexistent"},
         cwd="/",
         timeout=30,
-        check=False,
     )
     assert run.returncode == 2 and run.stderr.startswith("uso: register-key.sh"), (
         run.stderr
@@ -451,14 +406,229 @@ def test_register_key_wrapper_finds_the_installed_module(tmp_path):
 
 
 @pytest.mark.parametrize("script", ["install.sh", "upgrade.sh"])
-def test_installers_place_setup_app_inside_root_owned_base(script):
+def test_installers_do_not_build_legacy_setup_app(script):
     text = (DEPLOY / script).read_text()
-    assert 'APP="$BASE/Configura Mail Gateway.app"' in text
-    assert not re.search(r'^\s*APP="/Applications/', text, re.MULTILINE)
-    assert not re.search(
-        r"(?:osacompile|cp|mv|install)\b[^\n]*/Applications/[^\n]*\.app", text
+    assert "osacompile" not in text
+    assert "setup-ui.sh" not in text
+    assert "setup-app.applescript" not in text
+
+
+def test_config_commit_delegated_with_no_duplication():
+    for script in ("add-account.sh", "set-tools.sh", "upgrade.sh"):
+        text = (DEPLOY / script).read_text()
+        assert '"$HERE/commit-config.sh"' in text, script
+        assert "config.load(" not in text, script
+        assert 'cp -p "$CFG" "$CFG.prev"' not in text, script
+    manifest_out = subprocess.run(
+        ["/bin/bash", str(DEPLOY / "manifest.sh")],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+    assert "deploy/commit-config.sh" not in manifest_out
+    readme = (DEPLOY / "README.md").read_text()
+    assert "deploy/commit-config.sh" in readme
+
+
+@pytest.mark.parametrize("script", ["add-account.sh", "set-tools.sh", "upgrade.sh"])
+@pytest.mark.parametrize("mode", ["missing", "symlink", "non_root"])
+def test_root_mode_scripts_reject_unverified_sibling_commit_config(box, script, mode):
+    commit_uid = 501 if mode == "non_root" else 0
+    if script == "upgrade.sh":
+        shutil.copy2(DEPLOY / "manifest.sh", box / "manifest.sh")
+        (box / "manifest.sh").chmod(0o755)
+        run = _prepare_installer(box, script, commit_uid=commit_uid, copy_commit=False)
+        if mode == "symlink":
+            (box / "commit-config.sh").symlink_to(DEPLOY / "commit-config.sh")
+        elif mode == "non_root":
+            shutil.copy2(DEPLOY / "commit-config.sh", box / "commit-config.sh")
+            (box / "commit-config.sh").chmod(0o755)
+        before = (box / "base/etc/config.json").read_text()
+        res = run(ROOT, "0" * 64)
+        assert res.returncode != 0
+        assert "commit-config.sh" in res.stderr
+        assert (box / "base/etc/config.json").read_text() == before
+        return
+
+    base, stubs = box / "base", box / "bin"
+    for d in ("etc", "secrets", "python/bin"):
+        (base / d).mkdir(parents=True, exist_ok=True)
+    stubs.mkdir(parents=True, exist_ok=True)
+    (base / "etc/config.json").write_text(
+        '{"socket_path": "/x", "allowed_uids": [501], "accounts": {}}'
     )
-    assert 'osacompile -o "$STAGE/setup.app"' in text
-    assert 'chown -R root:wheel "$STAGE/setup.app"' in text
-    assert 'chmod -R go-w "$STAGE/setup.app"' in text
-    assert 'mv "$STAGE/setup.app" "$APP"' in text
+    (base / "python/bin/python3").symlink_to(sys.executable)
+    stat_body = (
+        'case "$2" in '
+        f'%u) case "$3" in *commit-config.sh) echo {commit_uid};; *) echo 0;; esac;; '
+        '*) case "$3" in *secrets) echo "_mailgw 700";; *) echo "root 644";; esac;; '
+        "esac"
+    )
+    for name, body in (("id", "echo 0"), ("stat", stat_body)):
+        (stubs / name).write_text(f"#!/bin/bash\n{body}\n")
+        (stubs / name).chmod(0o755)
+    text = (DEPLOY / script).read_text()
+    text = text.replace("export PATH=", f"export PATH={stubs}:")
+    text = text.replace('BASE="/Library/Application Support/mailgw"', f'BASE="{base}"')
+    target = box / script
+    target.write_text(text)
+    target.chmod(0o755)
+    if mode == "symlink":
+        (box / "commit-config.sh").symlink_to(DEPLOY / "commit-config.sh")
+    elif mode == "non_root":
+        shutil.copy2(DEPLOY / "commit-config.sh", box / "commit-config.sh")
+        (box / "commit-config.sh").chmod(0o755)
+    before = (base / "etc/config.json").read_text()
+    args = (
+        ["gmail", "g1", "me@gmail.com"]
+        if script == "add-account.sh"
+        else ["set", "list_accounts"]
+    )
+    res = subprocess.run(
+        ["/bin/bash", str(target), *args],
+        check=False,
+        env={"PATH": "/usr/bin:/bin"},
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert res.returncode != 0
+    assert "commit-config.sh" in res.stderr
+    assert (base / "etc/config.json").read_text() == before
+
+
+def _prepare_commit_helper(box: Path):
+    """Prepara commit-config.sh con stub per id/sudo/chown/chmod e patch require_root_owned."""
+    base, stubs = box / "base", box / "bin"
+    for d in ("app", "etc", "secrets"):
+        (base / d).mkdir(parents=True, exist_ok=True)
+    os.chmod(base / "secrets", 0o700)
+    shutil.copytree(ROOT / "src/mailgw", base / "app/mailgw")
+    stubs.mkdir(parents=True, exist_ok=True)
+    log = box / "order.log"
+    real_chmod = shutil.which("chmod")
+    assert real_chmod
+    for name, body in (
+        ("id", "echo 0"),
+        ("sudo", 'shift 2; exec "$@"'),
+        ("chown", f'echo chown >> "{log}"; exit 0'),
+        ("chmod", f'echo chmod >> "{log}"; exec "{real_chmod}" "$@"'),
+    ):
+        (stubs / name).write_text(f"#!/bin/bash\n{body}\n")
+        (stubs / name).chmod(0o755)
+    commit_text = (DEPLOY / "commit-config.sh").read_text()
+    old_load = "from mailgw import config\ncfg = config.load"
+    assert old_load in commit_text
+    commit_text = commit_text.replace(
+        old_load,
+        "from mailgw import config\nconfig.require_root_owned = lambda p: None\ncfg = config.load",
+    )
+    helper = box / "commit-config.sh"
+    helper.write_text(commit_text)
+    helper.chmod(0o755)
+    env = {"PATH": f"{stubs}:/usr/bin:/bin:/usr/sbin:/sbin"}
+    return base, helper, log, env
+
+
+def test_commit_config_cleans_temp_file_on_validation_failure(box):
+    base, helper, _log, env = _prepare_commit_helper(box)
+    cfg = base / "etc/config.json"
+    original = json.dumps({"socket_path": "/x", "allowed_uids": [501], "accounts": {}})
+    cfg.write_text(original)
+    work = base / "etc/.config.bad123"
+    work.write_text('{"not_valid_config": true}\n')
+    res = subprocess.run(
+        ["/bin/bash", str(helper), str(base), str(work), str(cfg), sys.executable],
+        check=False,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert res.returncode != 0
+    assert not work.exists()
+    assert cfg.read_text() == original
+    assert not (base / "etc/config.json.prev").exists()
+
+
+def test_commit_config_chmod_before_chown_and_verify_account(box):
+    base, helper, log, env = _prepare_commit_helper(box)
+    cfg = base / "etc/config.json"
+    original = json.dumps(
+        {
+            "socket_path": "/x",
+            "allowed_uids": [501],
+            "secrets_dir": str(base / "secrets"),
+            "accounts": {},
+        }
+    )
+    cfg.write_text(original)
+    for name in ("gmail1-id", "gmail1-secret", "gmail1-refresh"):
+        p = base / "secrets" / name
+        p.write_text("val")
+        os.chmod(p, 0o400)
+    staged = {
+        "socket_path": "/x",
+        "allowed_uids": [501],
+        "secrets_dir": str(base / "secrets"),
+        "accounts": {
+            "gmail1": {
+                "type": "gmail",
+                "address": "me@gmail.com",
+                "client_id_name": "gmail1-id",
+                "client_secret_name": "gmail1-secret",
+                "refresh_token_name": "gmail1-refresh",
+            },
+        },
+    }
+    work = base / "etc/.config.ok1234"
+    work.write_text(json.dumps(staged))
+    res = subprocess.run(
+        [
+            "/bin/bash",
+            str(helper),
+            "--verify-account",
+            "gmail1",
+            str(base),
+            str(work),
+            str(cfg),
+            sys.executable,
+        ],
+        check=False,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert res.returncode == 0, res.stderr
+    assert not work.exists()
+    assert json.loads(cfg.read_text()) == staged
+    assert (base / "etc/config.json.prev").read_text() == original
+    assert oct(cfg.stat().st_mode & 0o777) == "0o644"
+    assert log.read_text().splitlines() == ["chmod", "chown"]
+
+    # Segreto mancante: fallisce la verifica account, rimuove il temporaneo e non tocca config.json.
+    (base / "secrets/gmail1-secret").unlink()
+    before = cfg.read_text()
+    work2 = base / "etc/.config.badacc"
+    work2.write_text(json.dumps(staged))
+    res2 = subprocess.run(
+        [
+            "/bin/bash",
+            str(helper),
+            "--verify-account",
+            "gmail1",
+            str(base),
+            str(work2),
+            str(cfg),
+            sys.executable,
+        ],
+        check=False,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert res2.returncode != 0
+    assert not work2.exists()
+    assert cfg.read_text() == before

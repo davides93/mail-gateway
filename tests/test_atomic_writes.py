@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 
 from mailgw import __main__ as main_mod
-from mailgw import config, gate, setup_ui
+from mailgw import accounts, config, gate
 from mailgw.errors import GatewayError
 from mailgw.history import History
 from mailgw.service import ALL_TOOLS, MailService
@@ -134,7 +134,7 @@ def test_write_secret_validates_and_writes_0400(tmp_path):
 
 
 def test_write_json_atomic_formatting_mode_and_reexport(tmp_path):
-    assert setup_ui.write_json_atomic is config.write_json_atomic
+    assert accounts.write_json_atomic is config.write_json_atomic
     target = tmp_path / "state.json"
     data = {"z": 1, "a": ["x", "y"]}
 
@@ -167,14 +167,9 @@ def test_gate_has_no_setup_ui_import_and_persists_modes(tmp_path):
 
     g.set_mode("create_draft", gate.OFF)
 
-    settings_path = state_dir / config.SETTINGS_NAME
     modes_path = state_dir / gate.MODES_NAME
-    assert _mode(settings_path) == 0o600
+    assert not (state_dir / "settings.json").exists()
     assert _mode(modes_path) == 0o600
-    assert (
-        "create_draft"
-        not in json.loads(settings_path.read_text(encoding="utf-8"))["enabled_tools"]
-    )
     assert (
         json.loads(modes_path.read_text(encoding="utf-8"))["modes"]["create_draft"]
         == gate.OFF

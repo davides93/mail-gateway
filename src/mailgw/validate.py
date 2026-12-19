@@ -53,6 +53,12 @@ def integer(value, name: str, low: int, high: int) -> int:
     return value
 
 
+def boolean(value, name: str) -> bool:
+    if type(value) is not bool:
+        raise _bad(f"{name} deve essere un booleano")
+    return value
+
+
 def date(value, name: str) -> datetime.date:
     if re.fullmatch(r"\d{4}-\d{2}-\d{2}", _string(value, name)):
         try:

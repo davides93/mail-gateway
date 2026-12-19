@@ -3,8 +3,11 @@
 import base64
 import hashlib
 import json
+import socket
 import sys
 import threading
+import time
+import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -12,12 +15,11 @@ from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
-from mailgw.errors import ConfigError
-
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 import google_consent as gc
 
 from fakes import _serve
+from mailgw.errors import ConfigError
 
 CLIENT = ("FINTO-id", "FINTO-secret")
 OK_SCOPE = " ".join(gc.SCOPES)
@@ -31,7 +33,7 @@ class _Token(BaseHTTPRequestHandler):
         body = self.rfile.read(int(self.headers["Content-Length"]))
         self.server.forms.append({k: v[0] for k, v in parse_qs(body.decode()).items()})
         status, reply = self.server.reply
-        data = json.dumps(reply).encode()
+        data = reply if isinstance(reply, bytes) else json.dumps(reply).encode()
         self.send_response(status)
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
@@ -109,9 +111,153 @@ def test_full_flow_puts_token_only_in_clipboard_then_clears_it(token_server):
 
 
 def test_wrong_state_is_rejected_before_any_exchange(token_server):
-    errors, _out, clip = drive(token_server, tamper_state=True)
-    assert errors and "state" in errors[0]
-    assert token_server.forms == [] and clip == []
+    shown, clip, errors, statuses = [], [], [], []
+
+    def show(text=""):
+        shown.append(text)
+        if text.startswith(gc.AUTH_URL):
+            query = parse_qs(urlsplit(text).query)
+            base = query["redirect_uri"][0]
+            real_state = query["state"][0]
+
+            def browser():
+                try:
+                    urllib.request.urlopen(
+                        base + "?state=sbagliato&code=FINTO-evil"
+                    ).read()
+                except urllib.error.HTTPError as exc:
+                    statuses.append(exc.code)
+                else:
+                    statuses.append(200)
+                assert token_server.forms == [] and clip == []
+                with urllib.request.urlopen(
+                    base + f"?state={real_state}&code=FINTO-code"
+                ) as resp:
+                    statuses.append(resp.status)
+
+            threading.Thread(target=browser, daemon=True).start()
+
+    try:
+        gc.run(
+            read_secret=lambda prompt: CLIENT[0 if "ID" in prompt else 1],
+            show=show,
+            wait_enter=lambda prompt: None,
+            copy=clip.append,
+            timeout=5,
+            exchange_kwargs={
+                "url": f"http://127.0.0.1:{token_server.server_address[1]}/token",
+                "hosts": frozenset({("127.0.0.1", token_server.server_address[1])}),
+                "loopback": True,
+            },
+        )
+    except gc.ConsentError as exc:
+        errors.append(str(exc))
+
+    assert errors == []
+    assert statuses == [400, 200]
+    assert (
+        len(token_server.forms) == 1 and token_server.forms[0]["code"] == "FINTO-code"
+    )
+    assert clip == ["FINTO-refresh", ""]
+
+
+def _raw_http(port: int, request: bytes) -> bytes:
+    with socket.create_connection(("127.0.0.1", port), timeout=2.0) as sock:
+        sock.sendall(request)
+        chunks = []
+        while chunk := sock.recv(4096):
+            chunks.append(chunk)
+        return b"".join(chunks)
+
+
+def test_invalid_host_is_rejected_and_listener_stays_open():
+    server = gc.listen()
+    port = server.server_address[1]
+    result, errors = [], []
+
+    def run_wait():
+        try:
+            result.append(
+                gc.wait_for_redirect(server, state="stato-valido", timeout=2.0)
+            )
+        except gc.ConsentError as exc:
+            errors.append(str(exc))
+
+    worker = threading.Thread(target=run_wait, daemon=True)
+    worker.start()
+
+    bad_requests = [
+        b"GET /callback?state=stato-valido&code=evil HTTP/1.1\r\nHost: evil.example\r\nConnection: close\r\n\r\n",
+        f"GET /callback?state=stato-valido&code=evil HTTP/1.1\r\nHost: 127.0.0.1:{port + 1}\r\nConnection: close\r\n\r\n".encode(),
+        b"GET /callback?state=stato-valido&code=evil HTTP/1.0\r\n\r\n",
+    ]
+    for req in bad_requests:
+        resp = _raw_http(port, req)
+        assert resp.startswith(b"HTTP/1.0 421 ")
+
+    ok_req = (
+        f"GET /callback?state=stato-valido&code=FINTO-ok HTTP/1.1\r\n"
+        f"Host: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+    ).encode()
+    ok_resp = _raw_http(port, ok_req)
+    assert ok_resp.startswith(b"HTTP/1.0 200 ")
+
+    worker.join(timeout=2.0)
+    assert not worker.is_alive()
+    assert errors == []
+    assert result == ["FINTO-ok"]
+
+
+def test_stalled_connection_does_not_hang_past_timeout():
+    server = gc.listen()
+    port = server.server_address[1]
+    stalled = socket.create_connection(("127.0.0.1", port), timeout=1.0)
+    try:
+        stalled.sendall(b"G")
+        started = time.monotonic()
+        with pytest.raises(gc.ConsentError, match="tempo scaduto"):
+            gc.wait_for_redirect(server, state="stato-timeout", timeout=0.3)
+        elapsed = time.monotonic() - started
+        assert elapsed < 1.0
+    finally:
+        stalled.close()
+
+
+def test_stalled_connection_does_not_block_concurrent_valid_callback():
+    server = gc.listen()
+    port = server.server_address[1]
+    stalled = socket.create_connection(("127.0.0.1", port), timeout=1.0)
+    result, errors = [], []
+    try:
+        stalled.sendall(b"G")
+
+        def run_wait():
+            try:
+                result.append(
+                    gc.wait_for_redirect(server, state="stato-valido", timeout=2.0)
+                )
+            except gc.ConsentError as exc:
+                errors.append(str(exc))
+
+        worker = threading.Thread(target=run_wait, daemon=True)
+        worker.start()
+
+        started = time.monotonic()
+        ok_req = (
+            f"GET /callback?state=stato-valido&code=FINTO-concurrent HTTP/1.1\r\n"
+            f"Host: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+        ).encode()
+        ok_resp = _raw_http(port, ok_req)
+        assert ok_resp.startswith(b"HTTP/1.0 200 ")
+
+        worker.join(timeout=2.0)
+        elapsed = time.monotonic() - started
+        assert not worker.is_alive()
+        assert elapsed < 1.0
+        assert errors == []
+        assert result == ["FINTO-concurrent"]
+    finally:
+        stalled.close()
 
 
 def test_user_denied_consent(token_server):
@@ -152,6 +298,9 @@ def test_user_denied_consent(token_server):
             "più ampi",
         ),
         ((200, {"refresh_token": "a\nb", "scope": OK_SCOPE}), "token di rinnovo"),
+        ((200, {"refresh_token": "", "scope": OK_SCOPE}), "token di rinnovo"),
+        ((200, {"refresh_token": "a" * 8001, "scope": OK_SCOPE}), "token di rinnovo"),
+        ((200, b"[" * 2000 + b"]" * 2000), "rifiutato lo scambio"),
     ],
 )
 def test_bad_token_replies_never_reach_the_clipboard(token_server, reply, message):

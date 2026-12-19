@@ -14,3 +14,9 @@ repos:
         files: ^src/
         pass_filenames: false
         args: [--python-version=3.12, src]
+  - repo: https://github.com/shellcheck-py/shellcheck-py
+    rev: v0.12.0.1
+    hooks:
+      - id: shellcheck
+        files: ^(app|deploy)/.*\.sh$
+        args: ["--severity=style"]

@@ -10,12 +10,12 @@ from pathlib import Path
 
 import pytest
 
+from test_accounts import token_server as _token_server_fixture
 from test_flow import attachment_args
 from test_gate import DRAFT, call
 from test_gate import keys as _keys_fixture
 from test_gate import make as _make_fixture
 from test_gate import w as _w_fixture
-from test_setup_ui import token_server as _token_server_fixture
 
 __all__ = ["_keys_fixture", "_make_fixture", "_token_server_fixture", "_w_fixture"]
 
@@ -32,7 +32,7 @@ pytestmark = [
     pytest.mark.skipif(
         not shutil.which("xcrun")
         or subprocess.run(
-            ["xcrun", "-f", "swiftc"], capture_output=True, check=False
+            ["xcrun", "-f", "swiftc"], check=False, capture_output=True
         ).returncode,
         reason="serve swiftc",
     ),
@@ -45,7 +45,7 @@ def apptool(tmp_path_factory):
     binary = folder / "apptool"
     sources = [
         APP / "Sources" / f"{name}.swift"
-        for name in ("Messages", "Request", "Client", "Service")
+        for name in ("Messages", "Request", "Client", "Service", "Accessibility")
     ]
     subprocess.run(
         [
@@ -64,12 +64,58 @@ def apptool(tmp_path_factory):
     return str(binary)
 
 
+@pytest.fixture(scope="module")
+def asynctool(tmp_path_factory):
+    folder = tmp_path_factory.mktemp("asynctool")
+    binary = folder / "asynctool"
+    sources = [
+        APP / "Sources" / f"{name}.swift"
+        for name in ("Messages", "Request", "Client", "Service")
+    ]
+    subprocess.run(
+        [
+            "xcrun",
+            "swiftc",
+            "-parse-as-library",
+            "-module-cache-path",
+            str(folder / "modules"),
+            *map(str, sources),
+            str(APP / "tests" / "asynctool.swift"),
+            "-o",
+            str(binary),
+        ],
+        check=True,
+    )
+    return str(binary)
+
+
 @pytest.fixture
 def tool(apptool, w):
     def run(*command, uid=None):
         out = subprocess.run(
             [
                 apptool,
+                w.server.path,
+                str(os.getuid() if uid is None else uid),
+                w.approval.private,
+                w.channel.private,
+                *command,
+            ],
+            check=True,
+            capture_output=True,
+            timeout=60,
+        )
+        return json.loads(out.stdout)
+
+    return run
+
+
+@pytest.fixture
+def async_tool(asynctool, w):
+    def run(*command, uid=None):
+        out = subprocess.run(
+            [
+                asynctool,
                 w.server.path,
                 str(os.getuid() if uid is None else uid),
                 w.approval.private,
@@ -111,6 +157,31 @@ def test_app_shows_and_signs_exactly_what_the_service_asks(w, tool):
     assert tool("approve", item["nonce"]) == {}
     assert tool("state")["approved"] == [item["nonce"]]
     assert call(w, "create_draft", draft, requester="bot-a")["ok"]
+
+    # bozza di risposta citata con reply_all: mostra destinatari risolti e flag
+    failed, found = w.proxy.tool("search_messages", account_id="pec")
+    assert not failed, found
+    msg_id = found["messages"][0]["message_id"]
+    reply_draft = {
+        **DRAFT,
+        "reply_to_message_id": msg_id,
+        "quote_original": True,
+        "reply_all": True,
+    }
+    reply2 = call(w, "create_draft", reply_draft, requester="bot-a")
+    assert reply2["error"]["code"] == "APPROVAL_PENDING", reply2
+    [item2] = tool("state")["pending"]
+    shown2 = values(item2["screen"])
+    assert item2["problem"] == ""
+    assert shown2["A (3)"] == [
+        "a@example.test",
+        "evil@example.test",
+        "vittima@example.test",
+    ]
+    assert shown2["Rispondi a tutti"] == ["Sì"]
+    assert shown2["Cita originale"] == ["Sì"]
+    assert tool("approve", item2["nonce"]) == {}
+    assert call(w, "create_draft", reply_draft, requester="bot-a")["ok"]
 
 
 def test_app_deny_modes_accounts_and_wrong_peer(w, tool):
@@ -168,20 +239,142 @@ def test_app_reports_expired_approvals(make, apptool):
     assert run("state")["expired"] == [[item["nonce"], "approvata"]]
 
 
+def test_app_cancels_in_flight_events_under_100ms(w, async_tool):
+    result = async_tool("cancel-events")
+    assert result["cancelled"] is True, result
+    assert result["elapsed_ms"] < 100.0, result
+
+
+def test_app_single_flight_accounts_cancels_prior_loads(w, async_tool):
+    result = async_tool("single-flight-accounts")
+    assert result["ok"] is True, result
+    assert result["latest_generation"] == 5, result
+
+
 @pytest.mark.parametrize(
     "url,ok",
     [
         ("https://accounts.google.com/o/oauth2/v2/auth?x=1", True),
         ("https://login.microsoftonline.com/consumers/oauth2/v2.0/authorize", True),
+        ("https://login.microsoftonline.com/organizations/oauth2/v2.0/authorize", True),
         ("http://accounts.google.com/", False),
         ("https://accounts.google.com.evil.test/", False),
         ("https://a@accounts.google.com/", False),
+        ("https://%61@accounts.google.com/", False),
         ("file:///etc/passwd", False),
     ],
 )
 def test_app_opens_only_the_two_login_pages(apptool, url, ok):
     out = subprocess.run([apptool, "login-url", url], check=True, capture_output=True)
     assert json.loads(out.stdout) == {"ok": ok}
+
+
+@pytest.mark.parametrize(
+    "label,expected",
+    [
+        ("Salva allegato", "Salva allegato"),
+        ("  Crea bozza  ", "Crea bozza"),
+        ("", "Strumento"),
+        ("   ", "Strumento"),
+        ("Salva\u202eallegato\n", "Salva\u2039U+202E\u203aallegato\u2039U+A\u203a"),
+        ("\u0000", "\u2039U+0\u203a"),
+    ],
+)
+def test_tool_picker_accessibility_label(apptool, label, expected):
+    out = subprocess.run(
+        [apptool, "a11y-tool-label", json.dumps({"label": label})],
+        check=True,
+        capture_output=True,
+    )
+    assert json.loads(out.stdout) == {"label": expected}
+
+
+@pytest.mark.parametrize(
+    "name,address,expected",
+    [
+        ("gmail1", "user@gmail.com", "Scollega gmail1"),
+        ("", "user@gmail.com", "Scollega user@gmail.com"),
+        (None, "user@gmail.com", "Scollega user@gmail.com"),
+        ("   ", "user@gmail.com", "Scollega user@gmail.com"),
+        ("", "", "Scollega"),
+        (None, None, "Scollega"),
+        (
+            "pec\u202e1\n",
+            "user@pec.it",
+            "Scollega pec\u2039U+202E\u203a1\u2039U+A\u203a",
+        ),
+        ("", "a\u200db@pec.it", "Scollega a\u2039U+200D\u203ab@pec.it"),
+        ("\u0000", "fallback@pec.it", "Scollega \u2039U+0\u203a"),
+    ],
+)
+def test_disconnect_button_accessibility_label(apptool, name, address, expected):
+    out = subprocess.run(
+        [
+            apptool,
+            "a11y-disconnect-label",
+            json.dumps({"name": name, "address": address}),
+        ],
+        check=True,
+        capture_output=True,
+    )
+    assert json.loads(out.stdout) == {"label": expected}
+
+
+@pytest.mark.parametrize(
+    "results,expected",
+    [
+        (["Casella collegata."], "Ultimo esito: Casella collegata."),
+        (
+            ["Casella collegata.", "Pronta all'uso."],
+            "Ultimo esito: Casella collegata. Pronta all'uso.",
+        ),
+        ([], ""),
+        (None, ""),
+        (["", "   "], ""),
+        (
+            ["Esito\u202eok\n", "\u0000"],
+            "Ultimo esito: Esito\u2039U+202E\u203aok\u2039U+A\u203a \u2039U+0\u203a",
+        ),
+    ],
+)
+def test_account_result_announcement(apptool, results, expected):
+    out = subprocess.run(
+        [apptool, "a11y-account-result", json.dumps({"results": results})],
+        check=True,
+        capture_output=True,
+    )
+    assert json.loads(out.stdout) == {"announcement": expected}
+
+
+def test_voiceover_announcer_sanitizes_skips_empty_and_deduplicates(apptool):
+    items = ["", "   ", "Rifiutata.", "Rifiutata.", "", "Rifiutata.", "Errore\n\u202e"]
+    out = subprocess.run(
+        [apptool, "a11y-announce", json.dumps({"items": items, "sanitized": False})],
+        check=True,
+        capture_output=True,
+    )
+    assert json.loads(out.stdout) == {
+        "announced": [
+            "Rifiutata.",
+            "Rifiutata.",
+            "Errore\u2039U+A\u203a\u2039U+202E\u203a",
+        ]
+    }
+
+    presanitized = [
+        "Ultimo esito: OK\u2039U+A\u203a",
+        "Ultimo esito: OK\u2039U+A\u203a",
+    ]
+    out = subprocess.run(
+        [
+            apptool,
+            "a11y-announce",
+            json.dumps({"items": presanitized, "sanitized": True}),
+        ],
+        check=True,
+        capture_output=True,
+    )
+    assert json.loads(out.stdout) == {"announced": ["Ultimo esito: OK\u2039U+A\u203a"]}
 
 
 def environment(**extra):
@@ -222,11 +415,11 @@ def test_pkg_builds_only_from_the_expected_source(tmp_path):
     def build():
         return subprocess.run(
             [str(source / "app" / "build-pkg.sh")],
+            check=False,
             capture_output=True,
             text=True,
             env=environment(TREE=tree),
             timeout=600,
-            check=False,
         )
 
     (source / "extra").write_text("x")
@@ -271,15 +464,15 @@ def test_pkg_builds_only_from_the_expected_source(tmp_path):
         app = expanded / "Payload" / inside
         flags = subprocess.run(
             ["codesign", "-d", "--verbose=2", str(app)],
+            check=False,
             capture_output=True,
             text=True,
-            check=False,
         ).stderr
         assert "runtime" in flags
         rights = subprocess.run(
             ["codesign", "-d", "--entitlements", "-", "--xml", str(app)],
-            capture_output=True,
             check=False,
+            capture_output=True,
         ).stdout
         assert b"get-task-allow" not in rights
         plist = plistlib.loads((app / "Contents" / "Info.plist").read_bytes())
@@ -304,8 +497,8 @@ def test_pkg_builds_only_from_the_expected_source(tmp_path):
 def test_build_rejects_unsafe_parameters(tmp_path, name, value):
     done = subprocess.run(
         [str(APP / "build-app.sh"), str(tmp_path / "x.app")],
+        check=False,
         capture_output=True,
         env=environment(**{name: value}),
-        check=False,
     )
     assert done.returncode != 0 and not (tmp_path / "x.app").exists()
