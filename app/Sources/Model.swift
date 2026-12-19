@@ -116,7 +116,7 @@ final class Model: ObservableObject {
                     connectionProblem = nil
                     status = "Servizio: \(error.localizedDescription)"
                 }
-                try? await Task.sleep(nanoseconds: 3_000_000_000)
+                try? await Task.sleep(for: .seconds(3))
             }
         }
     }
@@ -288,7 +288,7 @@ final class Model: ObservableObject {
             message = "Rinnovo automatico non disponibile: \(Self.renewScriptPath) non trovato."
             return
         }
-        let renew = URL(fileURLWithPath: Self.renewScriptPath)
+        let renew = URL(filePath: Self.renewScriptPath, directoryHint: .notDirectory)
         if NSWorkspace.shared.open(renew) {
             NSApplication.shared.terminate(nil)
         } else {
