@@ -56,32 +56,71 @@ def auth_url(client_id: str, redirect_uri: str, state: str, challenge: str,
     return AUTH_URL + "?" + urlencode(query)
 
 
+class _Server(http.server.ThreadingHTTPServer):
+    daemon_threads = True
+    block_on_close = False
+
+    def handle_error(self, request, client_address):
+        pass
+
+
 class _Catcher(http.server.BaseHTTPRequestHandler):
+    server_version = "mailgw"
+    sys_version = ""
+    timeout = 5
+
     def log_message(self, *args):
         pass
 
-    def do_GET(self):
-        parts = urlsplit(self.path)
-        if parts.path != "/callback":
-            self.send_error(404)
-            return
-        self.server.result = {k: v[0] for k, v in parse_qs(parts.query).items()}
-        body = "Fatto: puoi chiudere questa scheda e tornare al Terminale.".encode()
-        self.send_response(200)
+    def _send(self, status: int, text: str) -> None:
+        body = text.encode("utf-8")
+        self.send_response(status)
         self.send_header("Content-Type", "text/plain; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
         self.end_headers()
         self.wfile.write(body)
-        self.server.done.set()
+
+    def do_GET(self):
+        port = self.server.server_address[1]
+        if self.headers.get("Host") != f"127.0.0.1:{port}":
+            self._send(421, "Host non valido.")
+            return
+        parts = urlsplit(self.path)
+        if parts.path != "/callback":
+            self._send(404, "Non trovato.")
+            return
+        try:
+            query = {k: v[0] for k, v in parse_qs(parts.query, max_num_fields=20).items()}
+        except ValueError:
+            self._send(400, "Richiesta non valida.")
+            return
+        expected = self.server.expected_state
+        if not expected or not secrets.compare_digest(query.get("state", ""), expected):
+            self._send(400, "Stato OAuth non valido.")
+            return
+        with self.server.lock:
+            if self.server.result is not None:
+                self._send(400, "Richiesta già elaborata.")
+                return
+            self.server.result = query
+        try:
+            self._send(200, "Fatto: puoi chiudere questa scheda e tornare al Terminale.")
+        finally:
+            self.server.done.set()
 
 
-def listen() -> http.server.HTTPServer:
-    server = http.server.HTTPServer(("127.0.0.1", 0), _Catcher)
-    server.result, server.done = None, threading.Event()
+def listen() -> http.server.ThreadingHTTPServer:
+    server = _Server(("127.0.0.1", 0), _Catcher)
+    server.result = None
+    server.done = threading.Event()
+    server.lock = threading.Lock()
+    server.expected_state = ""
     return server
 
 
 def wait_for_redirect(server, state: str, timeout: float) -> str:
+    server.expected_state = state
     thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.1},
                               daemon=True)
     thread.start()

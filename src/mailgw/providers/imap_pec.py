@@ -6,7 +6,9 @@ import collections
 import contextlib
 import datetime
 import imaplib
+import ipaddress
 import re
+import socket
 import ssl
 import threading
 import time
@@ -17,9 +19,30 @@ from ..errors import ConfigError, GatewayError
 from ..sanitize import one_line
 from .base import (MAX_MESSAGE_BYTES, Criteria, Draft, Fetched, Summary, build_rfc822, iso)
 
-ALLOWED_ENDPOINTS = frozenset({("mail.postecert.it", 993), ("mail.postecertifica.it", 993)})
-ALLOWED_DRAFTS = frozenset({"Drafts", "Bozze", "INBOX.Drafts", "INBOX.Bozze"})
-ALLOWED_SENT = frozenset({"Sent", "Inviata", "Posta inviata", "INBOX.Sent", "INBOX.Inviata"})
+# Registro curato: host TLS:993 -> (cartella bozze predefinita, cartella inviata predefinita)
+CURATED_IMAP_PROVIDERS: dict[str, tuple[str, str]] = {
+    "imap.fastmail.com": ("Drafts", "Sent"),
+    "imap.mail.me.com": ("Drafts", "Sent Messages"),
+    "imap.mail.yahoo.com": ("Draft", "Sent"),
+    "imap.zoho.com": ("Drafts", "Sent"),
+    "imappro.zoho.com": ("Drafts", "Sent"),
+    "mail.postecert.it": ("Bozze", "Inviata"),
+    "mail.postecertifica.it": ("Bozze", "Inviata"),
+    "imaps.pec.aruba.it": ("INBOX.Drafts", "INBOX.Sent"),
+    "mbox.cert.legalmail.it": ("INBOX.Drafts", "INBOX.Sent"),
+    "imaps.pec.register.it": ("INBOX.Drafts", "INBOX.Sent"),
+}
+ALLOWED_ENDPOINTS = frozenset((host, 993) for host in CURATED_IMAP_PROVIDERS)
+ALLOWED_DRAFTS = frozenset({"Draft", "Drafts", "Bozze", "INBOX.Drafts", "INBOX.Bozze"})
+ALLOWED_SENT = frozenset({
+    "Sent", "Sent Messages", "Sent Mail", "Sent Items",
+    "Inviata", "Posta inviata", "INBOX.Sent", "INBOX.Inviata", "INBOX.Posta inviata",
+})
+
+
+def default_folders_for_host(host: str) -> tuple[str, str]:
+    """Restituisce (drafts_folder, sent_folder) predefiniti per l'host curato o standard."""
+    return CURATED_IMAP_PROVIDERS.get(host, ("Drafts", "Sent"))
 
 FETCH_META = "(RFC822.SIZE INTERNALDATE FLAGS)"
 FETCH_BODYSTRUCTURE = "(BODYSTRUCTURE)"
@@ -71,7 +94,13 @@ class GuardedIMAP4(_CommandGuard, imaplib.IMAP4):
 
 
 class GuardedIMAP4SSL(_CommandGuard, imaplib.IMAP4_SSL):
-    pass
+    def _create_socket(self, timeout):
+        sock = _connect_public(self.host, self.port, timeout)
+        try:
+            return self.ssl_context.wrap_socket(sock, server_hostname=self.host)
+        except BaseException:
+            sock.close()
+            raise
 
 
 _SSL_CONTEXT_LOCK = threading.Lock()
@@ -87,7 +116,61 @@ def _default_ssl_context() -> ssl.SSLContext:
     return _SSL_CONTEXT
 
 
+def _is_public_ip(ip_str: str) -> bool:
+    """Ammette solo indirizzi IP pubblici instradabili (blocca loopback, privati, link-local, multicast, riservati)."""
+    try:
+        addr = ipaddress.ip_address(ip_str)
+    except ValueError:
+        return False
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        addr = addr.ipv4_mapped
+    return addr.is_global and not (
+        addr.is_private
+        or addr.is_loopback
+        or addr.is_link_local
+        or addr.is_multicast
+        or addr.is_reserved
+        or addr.is_unspecified
+    )
+
+
+def _resolve_public_ips(host: str, port: int) -> list[tuple]:
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except OSError:
+        raise GatewayError("PROVIDER_UNAVAILABLE") from None
+    if not infos:
+        raise GatewayError("PROVIDER_UNAVAILABLE")
+    for info in infos:
+        if not _is_public_ip(info[4][0]):
+            raise GatewayError("PROVIDER_UNAVAILABLE")
+    return infos
+
+
+def _connect_public(host: str, port: int, timeout: float | None) -> socket.socket:
+    infos = _resolve_public_ips(host, port)
+    last_err: OSError | None = None
+    for family, socktype, proto, _, sockaddr in infos:
+        sock = None
+        try:
+            sock = socket.socket(family, socktype, proto)
+            if timeout is not None:
+                sock.settimeout(timeout)
+            sock.connect(sockaddr)
+            return sock
+        except OSError as exc:
+            last_err = exc
+            if sock is not None:
+                sock.close()
+    if last_err is not None:
+        raise last_err
+    raise GatewayError("PROVIDER_UNAVAILABLE")
+
+
 def tls_connect(host: str, port: int) -> imaplib.IMAP4:
+    if port != 993:
+        raise ConfigError("è richiesta la porta TLS 993")
+    _resolve_public_ips(host, port)
     return GuardedIMAP4SSL(host, port, ssl_context=_default_ssl_context(), timeout=30)
 
 
@@ -233,7 +316,7 @@ class ImapPecProvider:
     supports_reply = True
 
     def __init__(self, address: str, host: str, port: int, drafts_folder: str,
-                 password: Callable[[], str], sent_folder: str = "Sent",
+                 password: Callable[[], str], sent_folder: str | None = None,
                  allowed_endpoints=ALLOWED_ENDPOINTS,
                  connect: Callable[[str, int], imaplib.IMAP4] = tls_connect,
                  max_idle: int = 4, idle_ttl: float = 60.0,
@@ -241,6 +324,8 @@ class ImapPecProvider:
                  max_bodystructure_scan: int = MAX_BODYSTRUCTURE_SCAN):
         if (host, port) not in allowed_endpoints:
             raise ConfigError("host IMAP non in allowlist")
+        if sent_folder is None:
+            sent_folder = default_folders_for_host(host)[1]
         if drafts_folder not in ALLOWED_DRAFTS or sent_folder not in ALLOWED_SENT:
             raise ConfigError("cartella bozze o inviata non consentita")
         self.address = address
