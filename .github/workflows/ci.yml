@@ -40,16 +40,31 @@ jobs:
           changed=$(git -c core.quotePath=false diff --name-only HEAD^1 HEAD)
           echo "Changed files:"
           echo "$changed"
-          if printf '%s\n' "$changed" | grep -Eq '^(src/|app/|tests/|deploy/|pyproject\.toml$|uv\.lock$|\.github/workflows/ci\.yml$|\.github/workflows/release\.yml$)'; then
+          if grep -Eq '^(src/|app/|tests/|deploy/|pyproject\.toml$|uv\.lock$|\.github/workflows/ci\.yml$|\.github/workflows/release\.yml$)' <<< "$changed"; then
             echo "macos=true" >> "$GITHUB_OUTPUT"
           else
             echo "macos=false" >> "$GITHUB_OUTPUT"
           fi
-          if printf '%s\n' "$changed" | grep -Eq '^(app/|deploy/|src/|\.github/workflows/ci\.yml$|\.github/workflows/release\.yml$)'; then
+          if grep -Eq '^(app/|deploy/|src/|\.github/workflows/ci\.yml$|\.github/workflows/release\.yml$)' <<< "$changed"; then
             echo "release=true" >> "$GITHUB_OUTPUT"
           else
             echo "release=false" >> "$GITHUB_OUTPUT"
           fi
+
+  lint-workflows:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
+        with:
+          version: "0.13.5"
+          enable-cache: true
+          cache-dependency-glob: "uv.lock"
+      - name: Lint workflows
+        run: uv run --locked --python 3.12 actionlint
 
   test-linux:
     runs-on: ubuntu-latest
@@ -146,7 +161,7 @@ jobs:
           grep -Eq '^impronta-app: [0-9a-f]{64}$' IMPRONTE.txt
 
   ci-gate:
-    needs: [changes, test-linux, test-macos, verify-release-linux]
+    needs: [changes, lint-workflows, test-linux, test-macos, verify-release-linux]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -154,13 +169,18 @@ jobs:
       - name: Check required job results
         env:
           CHANGES_RESULT: ${{ needs.changes.result }}
+          LINT_WORKFLOWS_RESULT: ${{ needs.lint-workflows.result }}
           LINUX_RESULT: ${{ needs.test-linux.result }}
           MACOS_RESULT: ${{ needs.test-macos.result }}
           VERIFY_RELEASE_RESULT: ${{ needs.verify-release-linux.result }}
         run: |
-          echo "changes=$CHANGES_RESULT test-linux=$LINUX_RESULT test-macos=$MACOS_RESULT verify-release-linux=$VERIFY_RELEASE_RESULT"
+          echo "changes=$CHANGES_RESULT lint-workflows=$LINT_WORKFLOWS_RESULT test-linux=$LINUX_RESULT test-macos=$MACOS_RESULT verify-release-linux=$VERIFY_RELEASE_RESULT"
           if [ "$CHANGES_RESULT" != "success" ]; then
             echo "changes job did not succeed: $CHANGES_RESULT"
+            exit 1
+          fi
+          if [ "$LINT_WORKFLOWS_RESULT" != "success" ]; then
+            echo "lint-workflows job did not succeed: $LINT_WORKFLOWS_RESULT"
             exit 1
           fi
           if [ "$LINUX_RESULT" != "success" ]; then
