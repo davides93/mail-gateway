@@ -111,11 +111,48 @@ class _TextExtractor(HTMLParser):
                 self._anchor_chars += len(chunk)
 
 
+_ASCII_STRIP = {
+    code: None
+    for code in range(128)
+    if chr(code) not in "\n\t" and unicodedata.category(chr(code))[0] == "C"
+}
+
+
+def _strip_controls(chunk: str) -> str:
+    if chunk.isascii():
+        return chunk.translate(_ASCII_STRIP)
+    disallowed = {
+        ord(c): None
+        for c in set(chunk)
+        if c not in "\n\t" and unicodedata.category(c)[0] == "C"
+    }
+    return chunk.translate(disallowed) if disallowed else chunk
+
+
 def clean_text(value: str, limit: int = MAX_BODY_CHARS) -> str:
     """Rimuove controlli, override bidirezionali e caratteri invisibili; tronca."""
-    value = value.replace("\r\n", "\n").replace("\r", "\n")
-    kept = (c for c in value if c in "\n\t" or unicodedata.category(c)[0] != "C")
-    return "".join(kept)[:limit]
+    if limit <= 0 or not value:
+        return ""
+    chunk_size = max(limit, 4096)
+    parts: list[str] = []
+    kept = 0
+    pos = 0
+    total = len(value)
+    while pos < total and kept < limit:
+        end = min(pos + chunk_size, total)
+        if end < total and value[end - 1] == "\r" and value[end] == "\n":
+            end += 1
+        chunk = value[pos:end].replace("\r\n", "\n").replace("\r", "\n")
+        cleaned = _strip_controls(chunk)
+        if cleaned:
+            remaining = limit - kept
+            if len(cleaned) > remaining:
+                parts.append(cleaned[:remaining])
+                break
+            parts.append(cleaned)
+            kept += len(cleaned)
+        pos = end
+    return "".join(parts)
 
 
 def one_line(value: str, limit: int = MAX_HEADER_CHARS) -> str:
