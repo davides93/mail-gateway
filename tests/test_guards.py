@@ -225,11 +225,42 @@ def test_pec_inner_message():
     assert forged.body_source == "message" and forged.sender == "busta@pec.example.test"
 
 
-@pytest.mark.macos
-def test_peer_uid_is_real():
+def test_peer_uid_is_real(monkeypatch):
+    import sys
+    from mailgw import peercred
+
     left, right = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
     with left, right:
         assert peer_uid(left) == os.getuid()
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as unconnected:
+        with pytest.raises(OSError):
+            peer_uid(unconnected)
+
+    class FakeSock:
+        def __init__(self, raw):
+            self._raw = raw
+
+        def getsockopt(self, level, optname, buflen):
+            return self._raw
+
+    monkeypatch.setattr(sys, "platform", "win32")
+    with pytest.raises(OSError):
+        peer_uid(FakeSock(b""))
+
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(socket, "SO_PEERCRED", 17, raising=False)
+    assert peer_uid(FakeSock(peercred._UCRED.pack(123, 501, 20))) == 501
+    with pytest.raises(OSError):
+        peer_uid(FakeSock(b"\x00"))
+    with pytest.raises(OSError):
+        peer_uid(FakeSock(peercred._UCRED.pack(0, 0xFFFFFFFF, 0xFFFFFFFF)))
+
+    monkeypatch.setattr(sys, "platform", "darwin")
+    assert peer_uid(FakeSock(peercred._XUCRED.pack(0, 501, 0, *([0] * 16)))) == 501
+    with pytest.raises(OSError):
+        peer_uid(FakeSock(b"\x00"))
+    with pytest.raises(OSError):
+        peer_uid(FakeSock(peercred._XUCRED.pack(1, 501, 0, *([0] * 16))))
 
 
 def test_bind_refuses_unsafe_locations(short_dir):
@@ -859,6 +890,132 @@ def test_imap_pool_teardown_queue_overflow_shuts_down_locally():
         fake.server_close()
 
 
+def test_read_message_inline_attachments_parity_handoff_and_isolation():
+    import base64
+    from mailgw.service import MAX_LISTED_ATTACHMENTS
+
+    raw = hostile_email("http://127.0.0.1:9")
+    fake = fake_imap(raw)
+    try:
+        provider = imap_provider(fake)
+        service = MailService({"pec": provider}, cache_max_bytes=0)  # Fixture replaces content under the same UID.
+        message_id = service.dispatch("search_messages", {"account_id": "pec"})["messages"][0]["message_id"]
+
+        msg = service.dispatch("read_message", {"account_id": "pec", "message_id": message_id})
+        assert msg["attachments_truncated"] is False
+        assert len(msg["attachments"]) == 1
+        att = msg["attachments"][0]
+        assert not {"filename", "mime_type"} & set(att)
+        assert att["attachment_id"].startswith("a_")
+        assert att["size_bytes"] == len(b"#!/bin/sh\necho pwned\n")
+        assert att["downloadable"] is True
+        assert att["untrusted_content"]["source"] == "email"
+        assert att["untrusted_content"]["filename"] == "../../evil.sh"
+        assert att["untrusted_content"]["mime_type"] == "application/octet-stream"
+
+        # Direct fetch_attachment handoff without calling list_attachments
+        fetched = service.dispatch("fetch_attachment", {
+            "account_id": "pec", "message_id": message_id, "attachment_id": att["attachment_id"],
+        })
+        assert base64.b64decode(fetched["data_base64"]) == b"#!/bin/sh\necho pwned\n"
+
+        # Exact parity with list_attachments
+        listed = service.dispatch("list_attachments", {"account_id": "pec", "message_id": message_id})
+        assert listed == {"truncated": False, "attachments": msg["attachments"]}
+
+        # Body pagination keeps truncated independent from attachments_truncated
+        page = service.dispatch("read_message", {
+            "account_id": "pec", "message_id": message_id, "max_chars": 3,
+        })
+        assert page["truncated"] is True
+        assert page["attachments_truncated"] is False
+        assert page["attachments"] == msg["attachments"]
+
+        # Oversized attachment marks downloadable: False while smaller ones remain True
+        sized_mail = EmailMessage()
+        sized_mail["Subject"] = "Allegati"
+        sized_mail.set_content("corpo")
+        sized_mail.add_attachment(b"ok", maintype="text", subtype="plain", filename="piccolo.txt")
+        sized_mail.add_attachment(b"0123456789", maintype="application", subtype="octet-stream", filename="grande.bin")
+        fake.raw = sized_mail.as_bytes()
+        small_limit_service = MailService({"pec": provider}, max_attachment_bytes=5)
+        mid2 = small_limit_service.dispatch("search_messages", {"account_id": "pec"})["messages"][0]["message_id"]
+        sized_msg = small_limit_service.dispatch("read_message", {"account_id": "pec", "message_id": mid2})
+        assert sized_msg["attachments_truncated"] is False
+        assert [a["downloadable"] for a in sized_msg["attachments"]] == [True, False]
+        assert [a["size_bytes"] for a in sized_msg["attachments"]] == [2, 10]
+        with pytest.raises(GatewayError) as caught:
+            small_limit_service.dispatch("fetch_attachment", {
+                "account_id": "pec", "message_id": mid2,
+                "attachment_id": sized_msg["attachments"][1]["attachment_id"],
+            })
+        assert caught.value.code == "LIMIT_EXCEEDED"
+
+        # More than MAX_LISTED_ATTACHMENTS sets attachments_truncated independently of body truncated
+        many_mail = EmailMessage()
+        many_mail["Subject"] = "Tanti"
+        many_mail.set_content("breve")
+        for i in range(MAX_LISTED_ATTACHMENTS + 2):
+            many_mail.add_attachment(b"x", maintype="application", subtype="octet-stream", filename=f"f{i}.bin")
+        fake.raw = many_mail.as_bytes()
+        many_msg = service.dispatch("read_message", {"account_id": "pec", "message_id": message_id})
+        assert many_msg["truncated"] is False
+        assert many_msg["attachments_truncated"] is True
+        assert len(many_msg["attachments"]) == MAX_LISTED_ATTACHMENTS
+        many_listed = service.dispatch("list_attachments", {"account_id": "pec", "message_id": message_id})
+        assert many_listed == {"truncated": True, "attachments": many_msg["attachments"]}
+
+        # Empty-attachment message returns empty list and attachments_truncated: False
+        empty_mail = EmailMessage()
+        empty_mail["Subject"] = "Solo testo"
+        empty_mail.set_content("nessun allegato")
+        fake.raw = empty_mail.as_bytes()
+        empty_msg = service.dispatch("read_message", {"account_id": "pec", "message_id": message_id})
+        assert empty_msg["attachments"] == []
+        assert empty_msg["attachments_truncated"] is False
+    finally:
+        provider.close()
+        fake.shutdown()
+        fake.server_close()
+
+
+def test_read_message_unreadable_mime_and_pec_inner_attachments(monkeypatch):
+    inner = EmailMessage()
+    inner["Subject"] = "Comunicazione"
+    inner.set_content("testo interno")
+    inner.add_attachment(b"%PDF", maintype="application", subtype="pdf", filename="atto.pdf")
+    outer = EmailMessage()
+    outer["Subject"] = "POSTA CERTIFICATA: Comunicazione"
+    outer["From"] = "busta@pec.example.test"
+    outer["X-Trasporto"] = "posta-certificata"
+    outer.set_content("busta")
+    outer.add_attachment(inner, filename="postacert.eml")
+
+    fake = fake_imap(outer.as_bytes())
+    try:
+        provider = imap_provider(fake)
+        service = MailService({"pec": provider}, cache_max_bytes=0)  # Exercise the MIME parser on each read.
+        message_id = service.dispatch("search_messages", {"account_id": "pec"})["messages"][0]["message_id"]
+
+        pec_msg = service.dispatch("read_message", {"account_id": "pec", "message_id": message_id})
+        assert pec_msg["body_source"] == "pec_inner"
+        assert pec_msg["attachments_truncated"] is False
+        assert [a["untrusted_content"]["filename"] for a in pec_msg["attachments"]] == [
+            "postacert.eml", "atto.pdf"
+        ]
+
+        # Unreadable MIME falls back to _unreadable -> empty attachments, attachments_truncated: False
+        monkeypatch.setattr(mime, "_walk", lambda _m: (_ for _ in ()).throw(RecursionError("deep")))
+        unreadable_msg = service.dispatch("read_message", {"account_id": "pec", "message_id": message_id})
+        assert unreadable_msg["untrusted_content"]["body_text"] == mime.UNREADABLE
+        assert unreadable_msg["attachments"] == []
+        assert unreadable_msg["attachments_truncated"] is False
+    finally:
+        provider.close()
+        fake.shutdown()
+        fake.server_close()
+
+
 def _group_thread_email(body: str = "Ciao\u202e\u200b\x07team\nSeconda riga") -> bytes:
     msg = EmailMessage()
     msg["From"] = "Alice Rossi <alice@example.test>"
@@ -887,8 +1044,8 @@ def test_mcp_schema_advertises_outlook_reply_quote_original_and_reply_all():
         for t in TOOLS
         for k, v in t["inputSchema"]["properties"].items()
     }
-    assert len(all_descs) == 19
-    assert len(set(all_descs.values())) == 19
+    assert len(all_descs) == 23
+    assert len(set(all_descs.values())) == 23
 
 
 def test_quote_original_and_reply_all_validation_rejects_bad_inputs_before_provider():
@@ -1080,3 +1237,408 @@ def test_reply_all_enforces_recipient_limits():
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+@pytest.mark.parametrize("args,literal", [
+    (("ALL",), None),
+    (("UNSEEN",), None),
+    (("UID", "1:1"), None),
+    (("UID", "1:99"), None),
+    (("UID", "1:99", "UNSEEN"), None),
+    (("UID", "1:99", "SINCE", "01-Dec-2026"), None),
+    (("UID", "1:99", "BEFORE", "10-Dec-2026"), None),
+    (("UID", "1:99", "SINCE", "01-Dec-2026", "BEFORE", "10-Dec-2026"), None),
+    (("UID", "1:99", "SINCE", "01-Dec-2026", "BEFORE", "10-Dec-2026", "UNSEEN"), None),
+    (("SINCE", "01-Dec-2026"), None),
+    (("BEFORE", "10-Dec-2026"), None),
+    (("SINCE", "01-Dec-2026", "UNSEEN"), None),
+    (("SINCE", "01-Dec-2026", "BEFORE", "10-Dec-2026"), None),
+    (("CHARSET", "UTF-8", "FROM"), b"alice@pec.example.it"),
+    (("CHARSET", "UTF-8", "SUBJECT"), b"fattura"),
+    (("CHARSET", "UTF-8", "TEXT"), b"ciao"),
+    (("CHARSET", "UTF-8", "UNSEEN", "FROM"), b"alice@pec.example.it"),
+    (("CHARSET", "UTF-8", "UID", "1:99", "FROM"), b"alice@pec.example.it"),
+    (("CHARSET", "UTF-8", "SINCE", "01-Dec-2026", "SUBJECT"), b"fattura"),
+    (("CHARSET", "UTF-8", "BEFORE", "10-Dec-2026", "TEXT"), b"ciao"),
+    (("CHARSET", "UTF-8", "UID", "1:99", "SINCE", "01-Dec-2026", "BEFORE", "10-Dec-2026", "UNSEEN", "FROM"),
+     b"alice@pec.example.it"),
+])
+def test_imap_guard_allows_valid_uid_search_combinations(args, literal):
+    fake = fake_imap(b"")
+    try:
+        conn = GuardedIMAP4("127.0.0.1", fake.server_address[1], timeout=5)
+        conn.drafts_folder = "Bozze"
+        conn.folders = frozenset({"INBOX", "Bozze"})
+        conn.login("a", "b")
+        conn.select("INBOX", readonly=True)
+        if literal is not None:
+            conn.literal = literal
+        status, _ = conn.uid("SEARCH", *args)
+        assert status == "OK"
+        assert fake.commands[-1] == "UID SEARCH " + " ".join(args)
+        conn.logout()
+    finally:
+        fake.shutdown()
+        fake.server_close()
+
+
+@pytest.mark.parametrize("args", [
+    ("UID", "1:*"),
+    ("UID", "1:99,100"),
+    ("UID", "0:5"),
+    ("UID", "1:0"),
+    ("UID", "1:05"),
+    ("UID", "2:99"),
+    ("UID", "1:99", "ALL"),
+    ("UID", "1:99", "UID", "1:50"),
+    ("UID", "1:99", "\\Seen"),
+    ("UNSEEN", "ALL"),
+    ("UNSEEN", "UNSEEN"),
+    ("CHARSET", "UTF-8", "UNSEEN"),
+    ("CHARSET", "UTF-8", "UID", "1:99"),
+    ("CHARSET", "UTF-8", "FROM", "SUBJECT"),
+    ("CHARSET", "UTF-8", "UID", "1:*", "FROM"),
+    ("UID", "1:99 OR ALL"),
+    ("UID", "1:99\r\nEXPUNGE"),
+])
+def test_imap_guard_rejects_malformed_uid_search(args):
+    fake = fake_imap(b"")
+    try:
+        conn = GuardedIMAP4("127.0.0.1", fake.server_address[1], timeout=5)
+        conn.drafts_folder = "Bozze"
+        conn.folders = frozenset({"INBOX", "Bozze"})
+        conn.login("a", "b")
+        conn.state = "SELECTED"
+        sent = list(fake.commands)
+        with pytest.raises(GatewayError) as caught:
+            conn.uid("SEARCH", *args)
+        assert caught.value.code == "INTERNAL"
+        assert caught.value.message == "comando IMAP non consentito"
+        assert fake.commands == sent
+        conn.shutdown()
+    finally:
+        fake.shutdown()
+        fake.server_close()
+
+
+def test_pec_filtered_search_without_dates_skips_uid_search_all():
+    import datetime
+
+    fake = fake_imap(hostile_email("http://127.0.0.1:9"), uids=(5, 10))
+    provider = imap_provider(fake)
+    try:
+        for criteria, expected_cmd, expected_lit in (
+            (Criteria(folder="inbox", sender="alice@pec.example.it"),
+             "UID SEARCH CHARSET UTF-8 FROM", b"alice@pec.example.it"),
+            (Criteria(folder="inbox", subject="Fattura"),
+             "UID SEARCH CHARSET UTF-8 SUBJECT", b"Fattura"),
+            (Criteria(folder="inbox", text="allegato"),
+             "UID SEARCH CHARSET UTF-8 TEXT", b"allegato"),
+            (Criteria(folder="inbox", sender="alice@pec.example.it",
+                      after=datetime.date(2026, 12, 1), before=datetime.date(2026, 12, 10)),
+             "UID SEARCH CHARSET UTF-8 SINCE 01-Dec-2026 BEFORE 10-Dec-2026 FROM",
+             b"alice@pec.example.it"),
+        ):
+            fake.commands.clear()
+            fake.literals.clear()
+            summaries, cursor = provider.search(criteria, 20, None)
+            search_cmds = [c for c in fake.commands if c.startswith("UID SEARCH")]
+            assert search_cmds == [expected_cmd]
+            assert "UID SEARCH ALL" not in search_cmds
+            assert expected_lit in fake.literals
+            assert [s.native_id for s in summaries] == ["INBOX:77:10", "INBOX:77:5"]
+            assert cursor is None
+
+        # Unfiltered first page still uses UID SEARCH ALL
+        fake.commands.clear()
+        provider.search(Criteria(folder="inbox"), 20, None)
+        search_cmds = [c for c in fake.commands if c.startswith("UID SEARCH")]
+        assert search_cmds == ["UID SEARCH ALL"]
+    finally:
+        provider.close()
+        fake.shutdown()
+        fake.server_close()
+
+
+def test_pec_multi_filter_selectivity_order_and_empty_short_circuit():
+    import datetime
+
+    def handle_empty_first(command, literal):
+        if "FROM" in command:
+            return []
+        return [10, 20, 30]
+
+    fake = fake_imap(hostile_email("http://127.0.0.1:9"), search_handler=handle_empty_first)
+    provider = imap_provider(fake)
+    try:
+        # First filter (FROM) returns empty -> stops after 1 UID SEARCH command
+        crit = Criteria(
+            folder="inbox",
+            after=datetime.date(2026, 1, 1),
+            before=datetime.date(2026, 12, 31),
+            sender="nobody@pec.example.it",
+            subject="fattura",
+            text="pagamento",
+        )
+        summaries, cursor = provider.search(crit, 20, None)
+        search_cmds = [c for c in fake.commands if c.startswith("UID SEARCH")]
+        assert summaries == [] and cursor is None
+        assert search_cmds == [
+            "UID SEARCH CHARSET UTF-8 SINCE 01-Jan-2026 BEFORE 31-Dec-2026 FROM",
+        ]
+
+        # Second filter (SUBJECT) produces empty intersection -> stops after 2 UID SEARCH commands
+        def handle_empty_second(command, literal):
+            if "FROM" in command:
+                return [10, 20]
+            if "SUBJECT" in command:
+                return [30]
+            return [10, 20, 30]
+
+        fake.search_handler = handle_empty_second
+        fake.commands.clear()
+        summaries, cursor = provider.search(crit, 20, None)
+        search_cmds = [c for c in fake.commands if c.startswith("UID SEARCH")]
+        assert summaries == [] and cursor is None
+        assert search_cmds == [
+            "UID SEARCH CHARSET UTF-8 SINCE 01-Jan-2026 BEFORE 31-Dec-2026 FROM",
+            "UID SEARCH CHARSET UTF-8 SINCE 01-Jan-2026 BEFORE 31-Dec-2026 SUBJECT",
+        ]
+
+        # All three intersect on UID 20 -> FROM, SUBJECT, TEXT order with date bounds on each
+        def handle_intersect(command, literal):
+            if "FROM" in command:
+                return [10, 20]
+            if "SUBJECT" in command:
+                return [20, 30]
+            return [5, 20]
+
+        fake.search_handler = handle_intersect
+        fake.commands.clear()
+        summaries, cursor = provider.search(crit, 20, None)
+        search_cmds = [c for c in fake.commands if c.startswith("UID SEARCH")]
+        assert [s.native_id for s in summaries] == ["INBOX:77:20"]
+        assert cursor is None
+        assert search_cmds == [
+            "UID SEARCH CHARSET UTF-8 SINCE 01-Jan-2026 BEFORE 31-Dec-2026 FROM",
+            "UID SEARCH CHARSET UTF-8 SINCE 01-Jan-2026 BEFORE 31-Dec-2026 SUBJECT",
+            "UID SEARCH CHARSET UTF-8 SINCE 01-Jan-2026 BEFORE 31-Dec-2026 TEXT",
+        ]
+    finally:
+        provider.close()
+        fake.shutdown()
+        fake.server_close()
+
+
+def test_pec_cursor_pagination_pushdown_validity_and_last_le_1():
+    fake = fake_imap(hostile_email("http://127.0.0.1:9"), uids=(1, 2, 3, 4, 5))
+    provider = imap_provider(fake)
+    try:
+        # Page 1: descending UID order, lookahead sets cursor to 77:4
+        p1, c1 = provider.search(Criteria(folder="inbox"), 2, None)
+        assert [s.native_id for s in p1] == ["INBOX:77:5", "INBOX:77:4"]
+        assert c1 == "77:4"
+        assert [c for c in fake.commands if c.startswith("UID SEARCH")] == ["UID SEARCH ALL"]
+
+        # Page 2: pushes UID 1:3 to the server
+        fake.commands.clear()
+        p2, c2 = provider.search(Criteria(folder="inbox"), 2, c1)
+        assert [s.native_id for s in p2] == ["INBOX:77:3", "INBOX:77:2"]
+        assert c2 == "77:2"
+        assert [c for c in fake.commands if c.startswith("UID SEARCH")] == ["UID SEARCH UID 1:3"]
+
+        # Page 3: pushes UID 1:1 to the server, no more pages
+        fake.commands.clear()
+        p3, c3 = provider.search(Criteria(folder="inbox"), 2, c2)
+        assert [s.native_id for s in p3] == ["INBOX:77:1"]
+        assert c3 is None
+        assert [c for c in fake.commands if c.startswith("UID SEARCH")] == ["UID SEARCH UID 1:1"]
+
+        # Filtered cursor pagination sends UID 1:<last-1> on every UID SEARCH command
+        fake.commands.clear()
+        pf, cf = provider.search(
+            Criteria(folder="inbox", sender="alice@pec.example.it", subject="fattura"), 2, "77:4")
+        assert [s.native_id for s in pf] == ["INBOX:77:3", "INBOX:77:2"]
+        assert cf == "77:2"
+        assert [c for c in fake.commands if c.startswith("UID SEARCH")] == [
+            "UID SEARCH CHARSET UTF-8 UID 1:3 FROM",
+            "UID SEARCH CHARSET UTF-8 UID 1:3 SUBJECT",
+        ]
+
+        # last <= 1 short-circuits without sending UID SEARCH
+        for terminal_cursor in ("77:1", "77:0"):
+            fake.commands.clear()
+            empty, next_c = provider.search(Criteria(folder="inbox"), 2, terminal_cursor)
+            assert empty == [] and next_c is None
+            assert [c for c in fake.commands if c.startswith("UID SEARCH")] == []
+
+        # UIDVALIDITY mismatch raises CURSOR_EXPIRED before calling UID SEARCH
+        fake.commands.clear()
+        with pytest.raises(GatewayError) as caught:
+            provider.search(Criteria(folder="inbox"), 2, "99:4")
+        assert caught.value.code == "CURSOR_EXPIRED"
+        assert [c for c in fake.commands if c.startswith("UID SEARCH")] == []
+    finally:
+        provider.close()
+        fake.shutdown()
+        fake.server_close()
+def test_html_to_text_and_links_filtering_and_caps():
+    from mailgw.sanitize import (
+        MAX_LINK_TEXT_CHARS,
+        MAX_LINK_URL_CHARS,
+        MAX_LINKS,
+        html_to_text,
+        html_to_text_and_links,
+    )
+
+    html = (
+        '<html><head><title>t</title><a href="https://head.example.test">in-head</a></head>'
+        '<body>'
+        '<script><a href="https://script.example.test">in-script</a></script>'
+        '<iframe src="https://frame.example.test"><a href="https://iframe.example.test">in-iframe</a></iframe>'
+        '<svg><a href="https://svg.example.test">in-svg</a></svg>'
+        '<p><a href="  https://meet.example.test/room\r\n?id=1\u202e ">Join <script>evil()</script> meeting\u202e</a></p>'
+        '<p><a href="HTTP://docs.example.test/file">Download</a></p>'
+        '<p><a href="mailto:support@example.test?subject=Help">Email\tSupport</a></p>'
+        '<p><a href="javascript:alert(1)">js</a>'
+        '<a href="java\tscript:alert(1)">js-tab</a>'
+        '<a href="data:text/html,<script>1</script>">data</a>'
+        '<a href="vbscript:msgbox(1)">vbs</a>'
+        '<a href="file:///etc/passwd">file</a>'
+        '<a href="ftp://files.example.test/a">ftp</a>'
+        '<a href="/relative/path">rel</a>'
+        '<a href="//protocol-rel.example.test/x">proto-rel</a>'
+        '<a href="mailto:   ">empty-mailto</a>'
+        '<a href="http:///no-host">no-host</a>'
+        '<a href="https://[invalid-ipv6">bad-url</a></p>'
+        '<a href="https://dedup.example.test/1"><img src="https://img.example.test/btn.png"></a>'
+        '<a href="https://dedup.example.test/1">Filled Label</a>'
+        '<a href="https://dedup.example.test/1">Ignored Second Label</a>'
+        '<a href="https://unclosed.example.test/1">First<a href="https://unclosed.example.test/2">Second'
+        '</body></html>'
+    )
+    text, links = html_to_text_and_links(html)
+    assert text == html_to_text(html)
+    assert "in-head" not in text and "in-script" not in text and "in-iframe" not in text
+    assert "evil()" not in text and "\u202e" not in text
+    assert links == [
+        {"text": "Join meeting", "url": "https://meet.example.test/room ?id=1"},
+        {"text": "Download", "url": "HTTP://docs.example.test/file"},
+        {"text": "Email Support", "url": "mailto:support@example.test?subject=Help"},
+        {"text": "Filled Label", "url": "https://dedup.example.test/1"},
+        {"text": "First", "url": "https://unclosed.example.test/1"},
+        {"text": "Second", "url": "https://unclosed.example.test/2"},
+    ]
+
+    # Length and count caps
+    long_url = "https://cap.example.test/" + ("a" * 3000)
+    long_label = "L" * 500
+    many = [f'<a href="{long_url}">{long_label}</a>'] + [
+        f'<a href="https://track.example.test/{i}">Item {i}</a>' for i in range(80)
+    ]
+    _, capped = html_to_text_and_links("".join(many))
+    assert len(capped) == MAX_LINKS
+    assert len(capped[0]["url"]) == MAX_LINK_URL_CHARS
+    assert len(capped[0]["text"]) == MAX_LINK_TEXT_CHARS
+    assert capped[-1] == {"text": "Item 48", "url": "https://track.example.test/48"}
+
+
+def test_reply_to_and_multipart_alternative_links():
+    # 1. multipart/alternative keeps plain text in body while extracting HTML links + Reply-To
+    msg = EmailMessage()
+    msg["From"] = "NoReply <noreply@example.test>"
+    msg["Reply-To"] = "Supporto <support@example.test>, =?utf-8?q?Ufficio_Vendite?= <sales@example.test>"
+    msg["To"] = "utente@example.test"
+    msg["Subject"] = "Invito"
+    msg.set_content("Partecipa alla riunione oggi alle 15:00.")
+    msg.add_alternative(
+        '<html><body><p>Partecipa</p><a href="https://meet.example.test/abc">Join meeting</a>'
+        '<a href="javascript:alert(1)">Bad</a></body></html>',
+        subtype="html",
+    )
+    parsed = mime.parse(msg.as_bytes())
+    assert parsed.body.strip() == "Partecipa alla riunione oggi alle 15:00."
+    assert "https://" not in parsed.body
+    assert parsed.reply_to == [
+        "Supporto <support@example.test>",
+        "Ufficio Vendite <sales@example.test>",
+    ]
+    assert parsed.links == [{"text": "Join meeting", "url": "https://meet.example.test/abc"}]
+
+    # 2. Reply-To caps (50 addresses, 320 chars)
+    many_reply_to = ", ".join(f"u{i}@example.test" for i in range(60))
+    cap_msg = EmailMessage()
+    cap_msg["Reply-To"] = many_reply_to
+    cap_msg.set_content("ok")
+    assert len(mime.parse(cap_msg.as_bytes()).reply_to) == 50
+
+    long_reply = EmailMessage()
+    long_reply["Reply-To"] = ("A" * 400) + " <a@example.test>"
+    long_reply.set_content("ok")
+    assert len(mime.parse(long_reply.as_bytes()).reply_to[0]) <= 320
+
+    # 3. _unreadable still parses Reply-To when headers are readable
+    nested_head = "".join(f'Content-Type: multipart/mixed; boundary="b{i}"\n\n--b{i}\n' for i in range(3000))
+    unreadable_raw = ("Subject: rotto\nReply-To: help@example.test\n" + nested_head + "x").encode()
+    unreadable = mime.parse(unreadable_raw)
+    assert unreadable.body == mime.UNREADABLE
+    assert unreadable.reply_to == ["help@example.test"]
+    assert unreadable.links == []
+
+    # 4. PEC postacert.eml preserves inner Reply-To and HTML links
+    inner = EmailMessage()
+    inner["Subject"] = "Fattura"
+    inner["From"] = "azienda@pec.example.test"
+    inner["Reply-To"] = "amministrazione@example.test"
+    inner.set_content("Fattura disponibile.")
+    inner.add_alternative(
+        '<html><body><a href="https://portal.example.test/invoice/42">Scarica fattura</a></body></html>',
+        subtype="html",
+    )
+    outer = EmailMessage()
+    outer["Subject"] = "POSTA CERTIFICATA: Fattura"
+    outer["From"] = "busta@pec.example.test"
+    outer["X-Trasporto"] = "posta-certificata"
+    outer.set_content("busta")
+    outer.add_attachment(inner, filename="postacert.eml")
+    pec_parsed = mime.parse(outer.as_bytes(), pec=True)
+    assert pec_parsed.body_source == "pec_inner"
+    assert pec_parsed.reply_to == ["amministrazione@example.test"]
+    assert pec_parsed.links == [{"text": "Scarica fattura", "url": "https://portal.example.test/invoice/42"}]
+
+
+def test_read_message_exposes_reply_to_and_links_in_untrusted_content():
+    canary = fake_http()
+    canary_url = f"http://127.0.0.1:{canary.server_address[1]}"
+    msg = EmailMessage()
+    msg["From"] = "Notifier <noreply@example.test>"
+    msg["Reply-To"] = "Team <team@example.test>"
+    msg["To"] = "io@pec.example.test"
+    msg["Subject"] = "Aggiornamento"
+    msg.set_content("Corpo semplice senza URL.")
+    msg.add_alternative(
+        f'<html><body><p>Corpo HTML</p><a href="{canary_url}/join">Entra</a>'
+        f'<a href="javascript:evil()">No</a></body></html>',
+        subtype="html",
+    )
+    fake = fake_imap(msg.as_bytes())
+    try:
+        service = MailService({"pec": imap_provider(fake)})
+        mid = service.dispatch("search_messages", {"account_id": "pec"})["messages"][0]["message_id"]
+        result = service.dispatch("read_message", {"account_id": "pec", "message_id": mid})
+        assert not {"subject", "from", "body_text", "reply_to", "links"} & set(result)
+        content = result["untrusted_content"]
+        assert content["body_text"].strip() == "Corpo semplice senza URL."
+        assert "http" not in content["body_text"]
+        assert content["reply_to"] == ["Team <team@example.test>"]
+        assert content["links"] == [{"text": "Entra", "url": f"{canary_url}/join"}]
+        assert result["total_chars"] == len(content["body_text"])
+        page = service.dispatch("read_message", {"account_id": "pec", "message_id": mid, "max_chars": 5})
+        assert page["truncated"] and page["next_offset"] == 5 and page["untrusted_content"]["body_text"] == "Corpo"
+        assert canary.requests == []
+    finally:
+        fake.shutdown()
+        fake.server_close()
+        canary.shutdown()
+        canary.server_close()
+

@@ -28,7 +28,7 @@ from mailgw.providers import gmail, outlook
 from mailgw.server import UnixServer
 from mailgw.service import ALL_TOOLS, MailService
 from mailgw.verify import KeyError_
-from test_flow import DRAFT, SIX, attachment_args, first_message, raw_call
+from test_flow import DRAFT, EXPECTED_TOOLS, attachment_args, first_message, raw_call
 from test_accounts import CLIENT_ID, CLIENT_SECRET, REFRESH, put, token_server  # noqa: F401
 
 
@@ -178,15 +178,13 @@ def writes(w):
             or " APPEND " in c.upper()]
 
 
-@pytest.mark.macos
 def test_defaults_reads_free_writes_ask(w):
     assert channel(w, "app_status")["result"]["modes"] == gatemod.DEFAULT_MODES
-    assert [t["name"] for t in w.proxy.rpc("tools/list")["result"]["tools"]] == SIX
+    assert [t["name"] for t in w.proxy.rpc("tools/list")["result"]["tools"]] == EXPECTED_TOOLS
     first_message(w, "pec")  # lettura libera
     assert pending(w) == []
 
 
-@pytest.mark.macos
 def test_draft_waits_runs_once_for_identical_request(w):
     failed, error = w.proxy.tool("create_draft", **DRAFT)
     assert failed and error["code"] == "APPROVAL_PENDING" and error["retryable"]
@@ -211,7 +209,6 @@ def test_draft_waits_runs_once_for_identical_request(w):
     assert not failed and again == done and len(writes(w)) == 1
 
 
-@pytest.mark.macos
 def test_waiting_call_returns_result_when_approved(make):
     w = make(wait=20)
     result = {}
@@ -229,7 +226,6 @@ def call_long(w, params):
     return w.proxy.tool("create_draft", **params)
 
 
-@pytest.mark.macos
 def test_deny(w):
     w.proxy.tool("create_draft", **DRAFT)
     [item] = pending(w)
@@ -254,7 +250,6 @@ def test_save_attachment_through_approval(w):
     assert len(list(w.attachments.iterdir())) == 1
 
 
-@pytest.mark.macos
 def test_content_changed_delivers_nothing(w, monkeypatch):
     args = attachment_args(w, "pec")
     w.proxy.tool("save_attachment", **args)
@@ -266,7 +261,6 @@ def test_content_changed_delivers_nothing(w, monkeypatch):
     assert failed and error["code"] == "CONTENT_CHANGED"
 
 
-@pytest.mark.macos
 def test_same_name_other_mailbox_delivers_nothing(w, monkeypatch):
     w.proxy.tool("create_draft", **DRAFT)
     [item] = pending(w)
@@ -276,7 +270,6 @@ def test_same_name_other_mailbox_delivers_nothing(w, monkeypatch):
     assert failed and error["code"] == "CONTENT_CHANGED" and writes(w) == []
 
 
-@pytest.mark.macos
 def test_invalid_request_is_not_shown_to_the_user(w):
     for bad in ({**DRAFT, "to": ["non-un-indirizzo"]}, {**DRAFT, "body_text": "a b"},
                 {**DRAFT, "account_id": "ignoto"}):
@@ -285,7 +278,6 @@ def test_invalid_request_is_not_shown_to_the_user(w):
     assert pending(w) == []
 
 
-@pytest.mark.macos
 def test_slow_provider_never_exceeds_wait_and_runs_once(make, monkeypatch):
     w = make(wait=0.5)
     w.proxy.tool("create_draft", **DRAFT)
@@ -313,7 +305,6 @@ def test_slow_provider_never_exceeds_wait_and_runs_once(make, monkeypatch):
     assert gatemod.WAIT_SECONDS < 60
 
 
-@pytest.mark.macos
 def test_set_mode_requires_approver_and_fresh_challenge(w):
     off = {"tool": "read_message", "mode": "off"}
     assert admin(w, "app_set_mode", off, key=w.channel)["error"]["code"] == "BAD_SIGNATURE"
@@ -326,7 +317,7 @@ def test_set_mode_requires_approver_and_fresh_challenge(w):
     assert call(w, "app_set_mode", {"tool": "read_message", "mode": "free"})["error"]["code"] \
         == "INVALID_ARGUMENT"
     assert [t["name"] for t in w.proxy.rpc("tools/list")["result"]["tools"]] \
-        == [t for t in SIX if t != "read_message"]
+        == [t for t in EXPECTED_TOOLS if t != "read_message"]
     response = call(w, "read_message", {"account_id": "pec", "message_id": "x"})
     assert response["error"]["code"] == "TOOL_DISABLED"
     assert os.stat(w.state / "modes.json").st_mode & 0o777 == 0o600
@@ -341,7 +332,6 @@ def test_set_mode_requires_approver_and_fresh_challenge(w):
     assert "message_subject" in json.loads(pending(w)[0]["details"])["context"]
 
 
-@pytest.mark.macos
 def test_turning_a_tool_off_cancels_its_pending_requests(w):
     w.proxy.tool("create_draft", **DRAFT)
     [item] = pending(w)
@@ -350,7 +340,6 @@ def test_turning_a_tool_off_cancels_its_pending_requests(w):
     assert approve(w, item)["error"]["code"] == "UNKNOWN_REQUEST"
 
 
-@pytest.mark.macos
 def test_root_ceiling_locks_tool(make):
     w = make(ceiling=["list_accounts"])
     assert admin(w, "app_set_mode", {"tool": "create_draft", "mode": "ask"})["error"]["code"] \
@@ -359,7 +348,6 @@ def test_root_ceiling_locks_tool(make):
     assert "create_draft" in channel(w, "app_status")["result"]["locked"]
 
 
-@pytest.mark.macos
 def test_set_mode_writes_only_modes_and_ceiling_reload_preserves_modes(w):
     assert admin(w, "app_set_mode", {"tool": "create_draft", "mode": "free"})["ok"]
     assert not (w.state / "settings.json").exists()
@@ -387,7 +375,6 @@ def test_migration_keeps_disabled_tools_off(make):
                               "list_accounts": "free", "create_draft": "ask"}
 
 
-@pytest.mark.macos
 @pytest.mark.parametrize("damage", ["garbage", "shape", "unknown", "world", "link", "dir"])
 def test_unreadable_modes_close_everything(w, damage):
     path = w.state / "modes.json"
@@ -409,10 +396,9 @@ def test_unreadable_modes_close_everything(w, damage):
     assert w.proxy.rpc("tools/list")["result"]["tools"] == []
 
 
-@pytest.mark.macos
 def test_without_registered_keys_ask_and_app_are_closed(make):
     w = make(registered=False)
-    free_tools = ["list_accounts", "search_messages", "read_message", "list_attachments"]
+    free_tools = ["list_accounts", "list_folders", "search_messages", "read_message", "read_messages", "list_attachments"]
     assert [t["name"] for t in w.proxy.rpc("tools/list")["result"]["tools"]] == free_tools
     assert call(w, "get_capabilities", {})["result"] == {"enabled_tools": free_tools}
     first_message(w, "pec")
@@ -425,7 +411,6 @@ def test_without_registered_keys_ask_and_app_are_closed(make):
     assert writes(w) == []
 
 
-@pytest.mark.macos
 def test_app_channel_auth_and_events(w):
     for op in ("app_status", "app_events", "app_history", "app_accounts", "app_challenge"):
         args = {"since": 0} if op == "app_events" else {}
@@ -444,7 +429,6 @@ def test_app_channel_auth_and_events(w):
     assert time.monotonic() - started < 4 and state["version"] != version
 
 
-@pytest.mark.macos
 def test_requester_is_validated(w):
     for bad in ("A B", "x" * 33, 7, "a\nb"):
         assert call(w, "list_accounts", {}, requester=bad)["error"]["code"] == "INVALID_ARGUMENT"
@@ -452,7 +436,6 @@ def test_requester_is_validated(w):
     assert history(w)[0]["requester"] == "sconosciuto"
 
 
-@pytest.mark.macos
 def test_pending_limits(w):
     codes = []
     for requester, n in (("a", 3), ("b", 2), ("c", 2), ("d", 1)):
@@ -465,7 +448,6 @@ def test_pending_limits(w):
     assert len(pending(w)) == 6
 
 
-@pytest.mark.macos
 def test_expired_approval_is_not_used(make):
     w = make(ttl=2)
     w.proxy.tool("create_draft", **DRAFT)
@@ -479,7 +461,6 @@ def test_expired_approval_is_not_used(make):
     assert gone["nonce"] == item["nonce"] and gone["approved"] is True
 
 
-@pytest.mark.macos
 def test_history_has_no_content(w, caplog):
     caplog.set_level(logging.DEBUG, "mailgw")
     secret = {**DRAFT, "subject": "OGGETTO-CANARINO", "body_text": "TESTO-CANARINO",
@@ -531,7 +512,6 @@ def pec_form():
     return {**PEC, "host": sorted(ALLOWED_ENDPOINTS)[0][0], "drafts_folder": sorted(ALLOWED_DRAFTS)[0]}
 
 
-@pytest.mark.macos
 def test_connect_and_remove_pec(w, caplog):
     caplog.set_level(logging.DEBUG, "mailgw")
     assert admin(w, "app_pec_add", pec_form(), key=w.channel)["error"]["code"] == "BAD_SIGNATURE"
@@ -563,7 +543,6 @@ def callback(url_text, query, host=None):
     return response.status, body
 
 
-@pytest.mark.macos
 def test_connect_gmail_with_loopback_callback(w, token_server, caplog):  # noqa: F811
     caplog.set_level(logging.DEBUG, "mailgw")
     saved = admin(w, "app_provider_save", {"provider": "google", "client_id": CLIENT_ID,
@@ -588,7 +567,6 @@ def test_connect_gmail_with_loopback_callback(w, token_server, caplog):  # noqa:
         callback(url, f"state={state}&code=x")
 
 
-@pytest.mark.macos
 def test_oauth_without_confirmed_identity_saves_nothing(w, token_server):  # noqa: F811
     token_server.reply = (200, {**token_server.reply[1], "id_token": "x.e30.y"})
     put(w.root, "google-client-id", CLIENT_ID)
@@ -604,7 +582,6 @@ def test_oauth_without_confirmed_identity_saves_nothing(w, token_server):  # noq
 
 # ---- 2b ------------------------------------------------------------------------------------------
 
-@pytest.mark.macos
 def test_changing_requester_cannot_flush_decisions_from_history(w, monkeypatch):
     for kind in (history_mod.ROUTINE, history_mod.REQUEST):
         monkeypatch.setitem(history_mod.MAX_ROWS, kind, 5)
@@ -629,12 +606,10 @@ def test_changing_requester_cannot_flush_decisions_from_history(w, monkeypatch):
     assert any(o[2] == "RATE_LIMITED" for o in outcomes) and len(rows) <= 5 + 5 + 3
 
 
-@pytest.mark.macos
 def test_requester_app_is_reserved(w):
     assert call(w, "list_accounts", {}, requester="app")["error"]["code"] == "INVALID_ARGUMENT"
 
 
-@pytest.mark.macos
 def test_approved_request_survives_saturated_limits(w):
     w.proxy.tool("create_draft", **DRAFT)
     [item] = pending(w)
@@ -649,7 +624,6 @@ def test_approved_request_survives_saturated_limits(w):
     assert len(writes(w)) == 1
 
 
-@pytest.mark.macos
 @pytest.mark.parametrize("approve_after_hangup", [True, False])
 def test_disconnected_bot_gets_the_outcome_already_produced(make, approve_after_hangup):
     w = make(wait=20)
@@ -675,7 +649,6 @@ def test_disconnected_bot_gets_the_outcome_already_produced(make, approve_after_
     assert len(writes(w)) == 1 and pending(w) == []
 
 
-@pytest.mark.macos
 def test_finished_results_do_not_fill_the_open_limit(w):
     for i in range(4):
         draft = {**DRAFT, "subject": str(i)}
@@ -684,7 +657,6 @@ def test_finished_results_do_not_fill_the_open_limit(w):
         assert not w.proxy.tool("create_draft", **draft)[0]
 
 
-@pytest.mark.macos
 def test_rotating_requesters_hit_global_call_limit_and_bound_windows(w):
     rate_limited = 0
     for i in range(1500):
@@ -700,7 +672,6 @@ def test_rotating_requesters_hit_global_call_limit_and_bound_windows(w):
     assert channel(w, "app_status")["ok"]
 
 
-@pytest.mark.macos
 def test_single_requester_rate_limit_does_not_exhaust_global_call_limit(w):
     for _ in range(gatemod.CALL_LIMIT[0] + 10):
         call(w, "list_accounts", {"invalid": 1}, requester="bot-spam")
@@ -727,6 +698,344 @@ def test_windows_evicts_expired_and_caps_keys():
     now[0] += 10.0
     assert not win.full("k6")
     assert len(win._times) == 0
+
+
+def _make_callback_api(tmp_path):
+    from mailgw import accounts, appapi
+
+    for d in ("secrets", "state", "etc"):
+        (tmp_path / d).mkdir(mode=0o700, exist_ok=True)
+        os.chmod(tmp_path / d, 0o700)
+    raw = {"socket_path": "/x/s", "allowed_uids": [os.getuid()],
+           "secrets_dir": str(tmp_path / "secrets"),
+           "accounts_file": str(tmp_path / "state" / "accounts.json"), "accounts": {},
+           "providers": {"google": {"client_id_name": "google-client-id",
+                                    "client_secret_name": "google-client-secret"}}}
+    cfg = tmp_path / "etc" / "config.json"
+    cfg.write_text(json.dumps(raw))
+    store = accounts.AccountStore(str(cfg), root_check=lambda p: None, reload_service=lambda d: True)
+
+    class _DummyGate:
+        def drop_account(self, name):
+            pass
+
+        def bump(self):
+            pass
+
+    return appapi.AppApi(_DummyGate(), accounts=store), store
+
+
+def _drip_until_closed(sock, interval=0.35, max_wait=5.0):
+    sock.settimeout(interval)
+    started = time.monotonic()
+    while time.monotonic() - started < max_wait:
+        try:
+            sock.sendall(b"a")
+        except OSError:
+            return time.monotonic() - started
+        try:
+            if sock.recv(1024) == b"":
+                return time.monotonic() - started
+        except TimeoutError:
+            pass
+        except OSError:
+            return time.monotonic() - started
+    return None
+
+
+def test_appapi_callback_slowloris_does_not_block_and_hits_total_deadline(tmp_path, monkeypatch):
+    from mailgw import accounts, appapi
+
+    assert appapi._Callback.timeout == 5
+    assert appapi._Server.max_workers == 8
+    monkeypatch.setattr(appapi._Callback, "timeout", 1.8)
+    api, store = _make_callback_api(tmp_path)
+    store.flows["pending-state"] = accounts.Flow(
+        "google", "g1", "me@gmail.com", "consumers", "v", "http://127.0.0.1/oauth/callback",
+        store.clock())
+    with api._admin:
+        port = api._listen()
+    sock = None
+    try:
+        sock = socket.create_connection(("127.0.0.1", port), timeout=5.0)
+        sock.sendall(b"GET /oauth/callback?")
+
+        # Concurrent legitimate callback probe must return 400 immediately, not time out.
+        t0 = time.monotonic()
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=2.0)
+        conn.request("GET", "/oauth/callback?state=unknown", headers={"Host": f"127.0.0.1:{port}"})
+        resp = conn.getresponse()
+        resp.read()
+        conn.close()
+        assert resp.status == 400
+        assert time.monotonic() - t0 < 1.0
+
+        elapsed = _drip_until_closed(sock, interval=0.35, max_wait=5.0)
+        assert elapsed is not None, "slow callback connection was not closed at total deadline"
+        assert elapsed < 4.0
+    finally:
+        if sock is not None:
+            sock.close()
+        with api._admin:
+            store.flows.clear()
+            if api._listener is not None:
+                api._listener.handled = True
+        deadline = time.monotonic() + 3.0
+        while api._listener is not None and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert api._listener is None
+
+
+def test_appapi_callback_bounded_workers_and_clean_shutdown(tmp_path, monkeypatch):
+    from mailgw import accounts, appapi
+
+    monkeypatch.setattr(appapi._Callback, "timeout", 2.0)
+    monkeypatch.setattr(appapi._Server, "max_workers", 3)
+    api, store = _make_callback_api(tmp_path)
+    store.flows["pending-state"] = accounts.Flow(
+        "google", "g1", "me@gmail.com", "consumers", "v", "http://127.0.0.1/oauth/callback",
+        store.clock())
+    with api._admin:
+        port = api._listen()
+        server = api._listener
+    stalled = []
+    try:
+        for _ in range(3):
+            s = socket.create_connection(("127.0.0.1", port), timeout=2.0)
+            s.sendall(b"GET /")
+            stalled.append(s)
+        deadline = time.monotonic() + 2.0
+        while server._workers._value > 0 and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert server._workers._value == 0
+
+        # Excess connection closes immediately instead of hanging.
+        t0 = time.monotonic()
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=2.0)
+        with pytest.raises((http.client.HTTPException, OSError)):
+            conn.request("GET", "/oauth/callback?state=unknown", headers={"Host": f"127.0.0.1:{port}"})
+            conn.getresponse()
+        conn.close()
+        assert time.monotonic() - t0 < 1.0
+
+        for s in stalled:
+            s.close()
+        stalled.clear()
+
+        deadline = time.monotonic() + 2.0
+        while server._workers._value < 3 and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert server._workers._value == 3
+
+        # Even with a stalled client still connected, _serve_callbacks must exit cleanly once flows clear.
+        stalled.append(socket.create_connection(("127.0.0.1", port), timeout=2.0))
+        stalled[-1].sendall(b"GET /")
+        with api._admin:
+            store.flows.clear()
+            server.handled = True
+        t0 = time.monotonic()
+        while api._listener is not None and time.monotonic() - t0 < 2.0:
+            time.sleep(0.05)
+        assert api._listener is None and time.monotonic() - t0 < 1.5
+    finally:
+        for s in stalled:
+            s.close()
+
+
+def test_appapi_callback_request_line_and_header_limits(tmp_path):
+    from mailgw import accounts, appapi
+
+    api, store = _make_callback_api(tmp_path)
+    store.flows["pending-state"] = accounts.Flow(
+        "google", "g1", "me@gmail.com", "consumers", "v", "http://127.0.0.1/oauth/callback",
+        store.clock())
+    with api._admin:
+        port = api._listen()
+    try:
+        # Request line > MAX_REQUEST_LINE -> 414
+        with socket.create_connection(("127.0.0.1", port), timeout=2.0) as s:
+            s.sendall(b"GET /" + b"a" * (appapi.MAX_REQUEST_LINE + 16) + b" HTTP/1.0\r\n\r\n")
+            resp = s.recv(4096)
+        assert b"414" in resp
+
+        # Header line > MAX_HEADER_LINE -> 431
+        with socket.create_connection(("127.0.0.1", port), timeout=2.0) as s:
+            s.sendall(
+                b"GET /style.css HTTP/1.0\r\n"
+                + f"Host: 127.0.0.1:{port}\r\n".encode("ascii")
+                + b"X-Big: " + b"b" * (appapi.MAX_HEADER_LINE + 16) + b"\r\n\r\n"
+            )
+            resp = s.recv(4096)
+        assert b"431" in resp
+
+        # Header count > MAX_HEADERS -> 431
+        headers = "".join(f"X-H-{i}: v\r\n" for i in range(appapi.MAX_HEADERS + 2)).encode("ascii")
+        with socket.create_connection(("127.0.0.1", port), timeout=2.0) as s:
+            s.sendall(
+                b"GET /style.css HTTP/1.0\r\n"
+                + f"Host: 127.0.0.1:{port}\r\n".encode("ascii")
+                + headers + b"\r\n"
+            )
+            resp = s.recv(4096)
+        assert b"431" in resp
+    finally:
+        with api._admin:
+            store.flows.clear()
+            if api._listener is not None:
+                api._listener.handled = True
+        deadline = time.monotonic() + 3.0
+        while api._listener is not None and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert api._listener is None
+
+
+def test_channel_auth_rate_limits_invalid_signatures_and_stops_verify(short_dir, keys, monkeypatch):
+    from mailgw.appapi import AppApi
+    from mailgw.gate import Gate
+
+    approval, channel_key = keys
+    now = [1000.0]
+    state_dir = short_dir / "chan_rl_state"
+    state_dir.mkdir(mode=0o700)
+    service = MailService({})
+    gate = Gate(service, lambda: (approval.pem, channel_key.pem), History(None),
+                state_dir=str(state_dir), wait=0.2, monotonic=lambda: now[0])
+    app = AppApi(gate, accounts=None, event_seconds=0.05)
+    server = UnixServer(str(short_dir / "chan_rl.sock"), service, [os.getuid()],
+                        peer_uid_of=lambda _: os.getuid(), app_api=app)
+    server.bind()
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    verify_calls = 0
+    real_verify = gatemod.verify
+
+    def counting_verify(pem, message, signature):
+        nonlocal verify_calls
+        verify_calls += 1
+        return real_verify(pem, message, signature)
+
+    monkeypatch.setattr(gatemod, "verify", counting_verify)
+
+    def send(payload):
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
+            conn.settimeout(5.0)
+            conn.connect(server.path)
+            frames.send(conn, json.dumps(payload).encode())
+            return json.loads(frames.receive(conn, frames.MAX_RESPONSE_BYTES, 5.0))
+
+    try:
+        inert_sig = base64.b64encode(b"\x00" * 64).decode("ascii")
+        codes = []
+        for i in range(70):
+            resp = send({
+                "v": 1, "id": f"req-{i}", "op": "app_status",
+                "params": {"args": "{}", "ts": int(time.time()), "salt": "0" * 32,
+                           "signature": inert_sig},
+            })
+            assert not resp["ok"]
+            codes.append(resp["error"]["code"])
+
+        fail_cap = gatemod.CHANNEL_AUTH_FAIL_LIMIT[0]
+        assert codes[:fail_cap] == ["UNAUTHORIZED"] * fail_cap
+        assert codes[fail_cap:] == ["RATE_LIMITED"] * (70 - fail_cap)
+        assert verify_calls == fail_cap
+
+        # After the failed-auth window expires, the same salt is still usable by the legitimate app
+        now[0] += gatemod.CHANNEL_AUTH_FAIL_LIMIT[1] + 1.0
+        ts = int(time.time())
+        sig = channel_key.sign(gatemod.channel_message("app_status", b"{}", ts, "0" * 32))
+        ok_resp = send({
+            "v": 1, "id": "req-ok", "op": "app_status",
+            "params": {"args": "{}", "ts": ts, "salt": "0" * 32, "signature": sig},
+        })
+        assert ok_resp["ok"]
+        assert verify_calls == fail_cap + 1
+    finally:
+        server.stop()
+        thread.join(timeout=5)
+
+
+def test_channel_auth_replayed_salt_skips_verify_and_legitimate_polling_succeeds(
+        short_dir, keys, monkeypatch):
+    from mailgw.appapi import AppApi
+    from mailgw.gate import Gate
+
+    approval, channel_key = keys
+    now = [2000.0]
+    state_dir = short_dir / "chan_poll_state"
+    state_dir.mkdir(mode=0o700)
+    service = MailService({})
+    gate = Gate(service, lambda: (approval.pem, channel_key.pem), History(str(state_dir / "h.db")),
+                state_dir=str(state_dir), wait=0.2, monotonic=lambda: now[0])
+    app = AppApi(gate, accounts=None, event_seconds=0.01)
+
+    verify_calls = 0
+    real_verify = gatemod.verify
+
+    def counting_verify(pem, message, signature):
+        nonlocal verify_calls
+        verify_calls += 1
+        return real_verify(pem, message, signature)
+
+    monkeypatch.setattr(gatemod, "verify", counting_verify)
+
+    def signed(op, args=None, *, salt=None, sig_override=None):
+        text = json.dumps(args or {})
+        salt = salt or secrets.token_hex(16)
+        ts = int(time.time())
+        sig = sig_override or channel_key.sign(gatemod.channel_message(op, text.encode(), ts, salt))
+        return app.handle(op, {"args": text, "ts": ts, "salt": salt, "signature": sig})
+
+    # 1. Valid request succeeds and caches the salt
+    assert "modes" in signed("app_status", salt="b" * 32)
+    assert verify_calls == 1
+
+    # 2. Replaying the already-used salt is rejected BEFORE calling verify()
+    with pytest.raises(GatewayError) as exc:
+        signed("app_status", salt="b" * 32)
+    assert exc.value.code == "UNAUTHORIZED"
+    assert verify_calls == 1
+
+    # 3. A failed attempt on a fresh salt does not block a later valid request with that same salt
+    bad_sig = base64.b64encode(b"\x00" * 64).decode("ascii")
+    with pytest.raises(GatewayError) as exc:
+        signed("app_status", salt="c" * 32, sig_override=bad_sig)
+    assert exc.value.code == "UNAUTHORIZED"
+    assert verify_calls == 2
+    assert "modes" in signed("app_status", salt="c" * 32)
+    assert verify_calls == 3
+
+    # 4. Normal legitimate app polling stays within the limit (well above CHANNEL_AUTH_FAIL_LIMIT)
+    for _ in range(10):
+        status = signed("app_status")
+        assert "version" in status
+        events = signed("app_events", {"since": status["version"] - 1})
+        assert events["version"] == status["version"]
+        hist = signed("app_history", {"limit": 10})
+        assert "entries" in hist
+
+    # 5. Saturating bot call limits does not affect channel authentication
+    for i in range(gatemod.CALL_LIMIT_TOTAL[0] + 5):
+        try:
+            gate.dispatch("list_accounts", {}, requester=f"bot-{i}")
+        except GatewayError:
+            pass
+    assert "modes" in signed("app_status")
+
+    # 6. Exhausting CHANNEL_AUTH_LIMIT rejects without calling verify() and recovers after window
+    remaining = gatemod.CHANNEL_AUTH_LIMIT[0] - (3 + 1 + 30 + 1)
+    for _ in range(remaining):
+        signed("app_status")
+    calls_before_limit = verify_calls
+    with pytest.raises(GatewayError) as exc:
+        signed("app_status")
+    assert exc.value.code == "RATE_LIMITED"
+    assert verify_calls == calls_before_limit
+
+    now[0] += gatemod.CHANNEL_AUTH_LIMIT[1] + 1.0
+    assert "modes" in signed("app_status")
+    assert verify_calls == calls_before_limit + 1
 
 
 def test_history_wal_pragmas_and_file_mode(short_dir):

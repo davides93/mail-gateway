@@ -20,7 +20,8 @@ from collections import OrderedDict, deque
 from . import config
 from .errors import ConfigError, GatewayError
 from .history import DECISION, REQUEST, ROUTINE
-from .service import ALL_TOOLS, SCHEMA, TOOL_OF_OP, check_keys
+from .limits import Window
+from .service import ALL_TOOLS, SCHEMA, TOOL_OF_OP, MailService, check_keys
 from .verify import KeyError_, verify
 
 APPROVAL_PREFIX = "mailgw-approval-v2"   # firma dell'approvatore su una richiesta di un bot
@@ -46,6 +47,10 @@ OPEN_LIMIT = (10, 600)
 OPEN_LIMIT_TOTAL = (20, 600)
 CALL_LIMIT = (30, 60)        # per richiedente (MailService ne ammette 60 in tutto)
 CALL_LIMIT_TOTAL = (120, 60)  # in tutto: ruotare il nome non aggira il limite
+FETCH_LIMIT = (60, 60)       # messaggi letti al minuto per richiedente
+FETCH_LIMIT_TOTAL = (120, 60)  # messaggi letti al minuto in tutto
+CHANNEL_AUTH_LIMIT = (120, 60)       # chiamate canale al minuto (burst legittimi dell'app)
+CHANNEL_AUTH_FAIL_LIMIT = (20, 60)   # verifiche canale fallite al minuto
 MAX_WINDOW_KEYS = 256        # tetto di chiavi attive in `_Windows`
 
 REQUESTER = re.compile(r"[a-z0-9_-]{1,32}")
@@ -105,17 +110,21 @@ class _Windows:
             return None
         return times
 
-    def full(self, key) -> bool:
+    def full(self, key, cost: int = 1) -> bool:
         now = self._monotonic()
         self._evict_expired(now)
         times = self._recent(key, now)
-        return self._count <= 0 or (times is not None and len(times) >= self._count)
+        used = len(times) if times is not None else 0
+        return self._count <= 0 or used + cost > self._count
 
-    def take(self, key) -> None:
+    def take(self, key, cost: int = 1) -> None:
+        if cost <= 0:
+            return
         now = self._monotonic()
         self._evict_expired(now)
         times = self._recent(key, now)
-        if self._count <= 0 or (times is not None and len(times) >= self._count):
+        used = len(times) if times is not None else 0
+        if self._count <= 0 or used + cost > self._count:
             raise GatewayError("RATE_LIMITED")
         if times is None:
             while len(self._times) >= self._max_keys and self._times:
@@ -124,7 +133,7 @@ class _Windows:
             self._times[key] = times
         else:
             self._times.move_to_end(key)
-        times.append(now)
+        times.extend([now] * cost)
 
 
 class Gate:
@@ -139,8 +148,12 @@ class Gate:
         self._clock, self._monotonic = clock, monotonic
         self._calls = _Windows(CALL_LIMIT, monotonic)
         self._all_calls = _Windows(CALL_LIMIT_TOTAL, monotonic)
+        self._fetches = _Windows(FETCH_LIMIT, monotonic)
+        self._all_fetches = _Windows(FETCH_LIMIT_TOTAL, monotonic)
         self._opens = _Windows(OPEN_LIMIT, monotonic)
         self._all_opens = _Windows(OPEN_LIMIT_TOTAL, monotonic)
+        self._channel_auth = Window(*CHANNEL_AUTH_LIMIT, clock=monotonic)
+        self._channel_auth_fails = Window(*CHANNEL_AUTH_FAIL_LIMIT, clock=monotonic)
         self._jobs: dict = {}        # (richiedente, op, parametri) -> record
         self._waiters: dict = {}
         self._salts: dict = {}       # sale già usato -> scadenza
@@ -148,9 +161,6 @@ class Gate:
         self._version = 0
         self._expired: deque = deque(maxlen=MAX_EXPIRED)  # per l'app: scadute di recente
         self.changed = threading.Condition(threading.RLock())
-
-    def has_account(self, name) -> bool:
-        return self.service.has_account(name)
 
     # ---- modi -------------------------------------------------------------------------------
 
@@ -236,6 +246,22 @@ class Gate:
         account = params.get("account_id")
         account = account if self.service.has_account(account) else "-"
         mode = self.modes()[tool]
+        if op == "read_messages" and mode != OFF:
+            ids, _, _ = MailService._batch_of(params)
+            with self.changed:
+                if (requester, op, frozen) not in self._jobs:
+                    cost = len(ids)
+                    if self._all_fetches.full("*", cost):
+                        raise GatewayError("RATE_LIMITED")
+                    self._fetches.take(requester, cost)
+                    self._all_fetches.take("*", cost)
+        elif op == "read_message" and mode != OFF:
+            with self.changed:
+                if (requester, op, frozen) not in self._jobs:
+                    if self._all_fetches.full("*", 1):
+                        raise GatewayError("RATE_LIMITED")
+                    self._fetches.take(requester, 1)
+                    self._all_fetches.take("*", 1)
         with self.changed:  # già approvata ed eseguita, o in corso: si ritira, non si rifà
             started = self._jobs.get((requester, op, frozen), {}).get("state") in ("running", "done")
         if mode == ASK or (mode != OFF and started):
@@ -525,14 +551,27 @@ class Gate:
             raise GatewayError("APPROVAL_UNAVAILABLE") from None
 
     def auth_channel(self, op, args: bytes, ts, salt, signature: bytes) -> None:
+        if self._channel_auth_fails.full():
+            raise GatewayError("RATE_LIMITED")
+        self._channel_auth.take()
         if (type(ts) is not int or not isinstance(salt, str) or not _HEX32.fullmatch(salt)
-                or abs(self._clock() - ts) > CHANNEL_SKEW_SECONDS
-                or not verify(self._keys()[1], channel_message(op, args, ts, salt), signature)):
+                or abs(self._clock() - ts) > CHANNEL_SKEW_SECONDS):
+            self._channel_auth_fails.record()
             raise GatewayError("UNAUTHORIZED")
         with self.changed:
             now = self._clock()
             self._salts = {s: until for s, until in self._salts.items() if until > now}
             if salt in self._salts:
+                self._channel_auth_fails.record()
+                raise GatewayError("UNAUTHORIZED")
+        if not verify(self._keys()[1], channel_message(op, args, ts, salt), signature):
+            self._channel_auth_fails.record()
+            raise GatewayError("UNAUTHORIZED")
+        with self.changed:
+            now = self._clock()
+            self._salts = {s: until for s, until in self._salts.items() if until > now}
+            if salt in self._salts:
+                self._channel_auth_fails.record()
                 raise GatewayError("UNAUTHORIZED")
             self._salts[salt] = ts + 2 * CHANNEL_SKEW_SECONDS
 

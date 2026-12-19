@@ -1,8 +1,15 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
 [project]
 name = "mail-gateway"
 version = "0.1.0"
 requires-python = ">=3.12"
 dependencies = []  # solo libreria standard: nulla di terzi nel servizio privilegiato
+
+[project.scripts]
+mailgw-proxy = "mailgw_proxy.__main__:main"
 
 [dependency-groups]
 dev = [
@@ -11,13 +18,13 @@ dev = [
     "shellcheck-py",
 ]
 
-[tool.uv]
-package = false
+[tool.hatch.build.targets.wheel]
+packages = ["src/mailgw", "src/mailgw_proxy"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src", "tests"]
 addopts = "-p no:cacheprovider"
 markers = [
-    "macos: tests requiring macOS (LOCAL_PEERCRED, xattr quarantine, osacompile, or xcrun/swiftc)",
+    "macos: tests requiring macOS (xattr quarantine, osacompile, or xcrun/swiftc)",
 ]
