@@ -74,4 +74,7 @@ Istruzioni e controlli locali per chi lavora su `mail-gateway`.
   - Mantenere `permissions: contents: read` a livello di workflow e mantenere il job `build` in sola lettura (nessun `contents: write`, `id-token: write` o `attestations: write`).
   - Concedere `contents: write`, `id-token: write` e `attestations: write` solo al job `publish` (eseguito esclusivamente su tag `app-v*`).
   - Mantenere `persist-credentials: false` su `actions/checkout` e fissare tutte le GitHub Actions a uno SHA di commit completo a 40 caratteri.
+- **Aggiornamenti dipendenze (`.github/dependabot.yml`):**
+  - Dependabot gestisce gli aggiornamenti settimanali raggruppati (con cooldown di 7 giorni) per le GitHub Actions fissate a SHA nei workflow e per le dipendenze di sviluppo in `uv.lock`.
+  - Gli input `version` di `astral-sh/setup-uv` in `.github/workflows/ci.yml` e `.github/workflows/release.yml` non sono aggiornati automaticamente da Dependabot e richiedono aggiornamento manuale.
 - **Artefatti di release:** non rimuovere o alterare la generazione di `IMPRONTE.txt` e `SHA256SUMS` in `app/release.sh`. La firma Apple Developer e la notarizzazione in CI restano fuori ambito.
