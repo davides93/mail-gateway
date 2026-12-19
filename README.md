@@ -1,6 +1,6 @@
 # mail-gateway (scheletro)
 
-    bot -> mailgw_proxy (MCP stdio) -> socket Unix -> mailgw -> IMAP PEC / Gmail / Outlook
+    bot -> mailgw_proxy (MCP stdio / Streamable HTTP) -> socket Unix -> mailgw -> IMAP PEC / Gmail / Outlook
 
 Interfaccia: `CONTRACT.md`. Sei tool: `list_accounts`, `search_messages`, `read_message`,
 `list_attachments`, `save_attachment`, `create_draft`. Nessun invio, cancellazione,
@@ -34,9 +34,18 @@ Suite di sicurezza di Rigel contro lo scheletro (T4-T7 e parte di T1):
 
 ## Avvio del proxy (dopo il Passo 2)
 
+Modalità predefinita (`stdio`):
+
     PYTHONPATH=src python3.12 -m mailgw_proxy --attachments-root /percorso/assoluto/del/task
 
-Il proxy accetta il servizio solo se gira come `_mailgw`.
+Modalità Streamable HTTP locale (endpoint `/mcp`, solo loopback `127.0.0.1`, `localhost` o `::1`):
+
+    export MAILGW_HTTP_TOKEN="$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')"
+    PYTHONPATH=src python3.12 -m mailgw_proxy \
+      --transport streamable-http --host 127.0.0.1 --port 8765 \
+      --attachments-root /percorso/assoluto/del/task
+
+In alternativa a `MAILGW_HTTP_TOKEN` è possibile leggere il token da un file con permessi ristretti (`0600`) tramite `--auth-token-file /percorso/al/token` (il token non viene mai accettato come argomento CLI in chiaro). Il proxy verifica gli header `Host`, `Origin` e `Authorization: Bearer <token>` prima di elaborare le richieste JSON-RPC e accetta il servizio solo se gira come `_mailgw`.
 
 ## Account e app OAuth
 
@@ -59,6 +68,13 @@ Permessi minimi da concedere al consenso (da ricontrollare sulla documentazione 
 - L'utente che avvia OpenMausBot deve essere nel gruppo `mailgwclients` (vale dopo un nuovo login).
 - Controllo senza sudo: `.venv/bin/python tools/live_check.py`.
 - Aggiunta account: vedi `deploy/README.md`.
+
+## Registrazione in client MCP Streamable HTTP (Claude Connectors, ChatGPT Developer Mode, Open WebUI)
+- Avvia il proxy in locale con `--transport streamable-http --host 127.0.0.1 --port 8765` e `MAILGW_HTTP_TOKEN` (o `--auth-token-file`).
+- URL del server MCP: `http://127.0.0.1:8765/mcp`
+- Intestazione di autenticazione: `Authorization: Bearer <token>`
+- Il server gestisce sessioni tramite `Mcp-Session-Id` (emesso su `initialize`, revocabile con `DELETE /mcp`) e risponde `405` a `GET /mcp` (solo richieste/risposte, nessuno stream SSE).
+- Le configurazioni `stdio` esistenti continuano a funzionare invariate perché `--transport` ha `stdio` come valore predefinito.
 
 ## Scostamenti da CONTRACT.md (da decidere con Ada)
 - Socket in `/var/db/mailgw-run/` e non `/var/run/mailgw/`: `/var/run` viene svuotata al
