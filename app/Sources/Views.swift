@@ -1,4 +1,54 @@
+import AppKit
 import SwiftUI
+
+/// Colori semantici di stato adattivi (Light/Dark e Aumenta contrasto) conformi a WCAG 2.2 AA/AAA.
+enum StatusColor {
+    static let warning = Color(nsColor: dynamic(
+        light: 0x9A4700,
+        lightHighContrast: 0x7A3500,
+        dark: 0xFFB340,
+        darkHighContrast: 0xFFC466
+    ))
+
+    static let error = Color(nsColor: dynamic(
+        light: 0xB71C1C,
+        lightHighContrast: 0x8E0000,
+        dark: 0xFF6961,
+        darkHighContrast: 0xFF9990
+    ))
+
+    private static func dynamic(
+        light: UInt32,
+        lightHighContrast: UInt32,
+        dark: UInt32,
+        darkHighContrast: UInt32
+    ) -> NSColor {
+        NSColor(name: nil) { appearance in
+            switch appearance.bestMatch(from: [
+                .accessibilityHighContrastDarkAqua,
+                .accessibilityHighContrastAqua,
+                .darkAqua,
+                .vibrantDark,
+                .aqua,
+                .vibrantLight,
+            ]) ?? .aqua {
+            case .accessibilityHighContrastDarkAqua: return srgb(darkHighContrast)
+            case .accessibilityHighContrastAqua: return srgb(lightHighContrast)
+            case .darkAqua, .vibrantDark: return srgb(dark)
+            default: return srgb(light)
+            }
+        }
+    }
+
+    private static func srgb(_ hex: UInt32) -> NSColor {
+        NSColor(
+            srgbRed: CGFloat((hex >> 16) & 0xFF) / 255.0,
+            green: CGFloat((hex >> 8) & 0xFF) / 255.0,
+            blue: CGFloat(hex & 0xFF) / 255.0,
+            alpha: 1.0
+        )
+    }
+}
 
 /// Tutto ciò che arriva da fuori passa da `visible` e da qui: nessuna interpretazione di markdown.
 private func verbatim(_ text: String) -> Text { Text(verbatim: text) }
@@ -16,7 +66,7 @@ struct ContentView: View {
         VStack(alignment: .leading, spacing: 8) {
             verbatim(model.status).font(.headline)
             verbatim("Versione \(appVersion)").font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
-            if !model.message.isEmpty { verbatim(model.message).foregroundStyle(.orange).textSelection(.enabled) }
+            if !model.message.isEmpty { verbatim(model.message).foregroundStyle(StatusColor.warning).textSelection(.enabled) }
             TabView(selection: $model.activeTab) {
                 RequestsTab(model: model).tabItem { verbatim("Richieste") }.tag(AppTab.requests)
                 ToolsTab(model: model).tabItem { verbatim("Strumenti") }.tag(AppTab.tools)
@@ -87,7 +137,7 @@ private struct RequestsTab: View {
             }
             if let item = pending.first(where: { $0.nonce == model.selected }) {
                 if let shown = item.screen { RequestView(shown: shown).id(item.nonce) } else {
-                    verbatim(item.problem ?? "Richiesta non leggibile").foregroundStyle(.red)
+                    verbatim(item.problem ?? "Richiesta non leggibile").foregroundStyle(StatusColor.error)
                 }
                 verbatim("Scade alle \(clock(item.expires)).").font(.caption)
                 HStack {
@@ -98,7 +148,7 @@ private struct RequestsTab: View {
                 }
                 .task(id: item.nonce) {
                     armed = nil
-                    try? await Task.sleep(nanoseconds: 1_000_000_000)
+                    try? await Task.sleep(for: .seconds(1))
                     if !Task.isCancelled { armed = item.nonce }
                 }
             }
@@ -118,7 +168,7 @@ private struct RequestsTab: View {
             ForEach(expired.suffix(5).reversed()) { item in
                 verbatim((item.approved ? "Scaduta SENZA essere eseguita (era approvata): " : "Scaduta senza risposta: ")
                     + "\(toolName(item.op)) · \(item.requester) · \(clock(item.expires))")
-                    .font(.caption).foregroundStyle(item.approved ? .orange : .secondary)
+                    .font(.caption).foregroundStyle(item.approved ? StatusColor.warning : .secondary)
             }
         }
     }
@@ -142,8 +192,8 @@ private struct RequestView: View {
                 }
             }.frame(maxWidth: .infinity, alignment: .leading)
             if shown.fields.reduce(0, { $0 + max(1, $1.values.count) }) > 12 {
-                verbatim("⚠️ Elenco lungo: scorri per vedere tutti i campi e i destinatari.").foregroundStyle(.orange)
-                ScrollView { list }.frame(height: 260).border(.orange)
+                verbatim("⚠️ Elenco lungo: scorri per vedere tutti i campi e i destinatari.").foregroundStyle(StatusColor.warning)
+                ScrollView { list }.frame(height: 260).border(StatusColor.warning)
             } else {
                 list
             }
@@ -367,7 +417,7 @@ private struct KeyTab: View {
             }
             // Profilo gratuito: ogni 7 giorni. Lo script è di root e si apre in Terminale.
             Button("Rinnova la firma (chiude l'app)") {
-                let renew = URL(fileURLWithPath: "/Library/Application Support/mailgw-app/Rinnova.command")
+                let renew = URL(filePath: "/Library/Application Support/mailgw-app/Rinnova.command", directoryHint: .notDirectory)
                 if NSWorkspace.shared.open(renew) { NSApplication.shared.terminate(nil) }
             }
             Spacer()
