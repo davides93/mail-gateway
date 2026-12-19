@@ -56,8 +56,9 @@ class _ImapHandler(socketserver.StreamRequestHandler):
                     normalized[uid] = entry
             return normalized
         raw = self.server.raw
-        return {5: {"raw": raw, "size": len(raw), "flags": (),
-                    "bodystructure": _default_bodystructure(raw)}}
+        default_msg = {"raw": raw, "size": len(raw), "flags": (),
+                       "bodystructure": _default_bodystructure(raw)}
+        return {uid: default_msg for uid in self.server.uids}
 
     def handle(self):
         self.send("* OK finto")
@@ -78,13 +79,19 @@ class _ImapHandler(socketserver.StreamRequestHandler):
                 self.send("* CAPABILITY IMAP4rev1")
             elif verb == "EXAMINE":
                 self.send(f"* {len(messages)} EXISTS")
-                self.send("* OK [UIDVALIDITY 77] ok")
+                self.send(f"* OK [UIDVALIDITY {self.server.uidvalidity}] ok")
             elif command.startswith("UID SEARCH"):
-                if "UNSEEN" in command.split()[2:]:
-                    matched = [uid for uid, m in sorted(messages.items())
-                               if not any(f.lower() == "\\seen" for f in m.get("flags", ()))]
+                if self.server.search_handler is not None:
+                    matched = list(self.server.search_handler(command, literal))
                 else:
-                    matched = sorted(messages)
+                    if "UNSEEN" in command.split()[2:]:
+                        matched = [uid for uid, m in sorted(messages.items())
+                                   if not any(f.lower() == "\\seen" for f in m.get("flags", ()))]
+                    else:
+                        matched = sorted(messages)
+                    if bound := re.search(r"\bUID 1:(\d+)\b", command):
+                        hi = int(bound[1])
+                        matched = [u for u in matched if u <= hi]
                 self.send("* SEARCH " + " ".join(map(str, matched)) if matched else "* SEARCH")
             elif command.startswith("UID FETCH"):
                 parts = command.split(" ", 3)
@@ -93,6 +100,10 @@ class _ImapHandler(socketserver.StreamRequestHandler):
                     requested = list(reversed(requested))
                 for seq, uid in enumerate(requested, 1):
                     msg = messages.get(uid)
+                    if msg is None and self.server.messages is None:
+                        raw = self.server.raw
+                        msg = {"raw": raw, "size": len(raw), "flags": (),
+                               "bodystructure": _default_bodystructure(raw)}
                     if msg is None:
                         continue
                     raw = msg["raw"]
@@ -137,15 +148,19 @@ class _ImapHandler(socketserver.StreamRequestHandler):
             self.send(f"{tag} OK fatto")
 
 
-def fake_imap(raw: bytes = b"", messages: dict[int, dict | bytes] | None = None, *,
+def fake_imap(raw: bytes = b"", messages: dict[int, dict | bytes] | None = None,
+              uids=(5,), search_handler=None, uidvalidity: int = 77, *,
               uid_after_literal: bool = False, reverse_fetch: bool = False):
     server = socketserver.ThreadingTCPServer(("127.0.0.1", 0), _ImapHandler)
     server.daemon_threads = True
     server.raw = raw
     server.messages = None if messages is None else dict(messages)
+    server.commands, server.literals = [], []
+    server.uids = tuple(uids)
+    server.search_handler = search_handler
+    server.uidvalidity = uidvalidity
     server.uid_after_literal = uid_after_literal
     server.reverse_fetch = reverse_fetch
-    server.commands, server.literals = [], []
     return _serve(server)
 
 

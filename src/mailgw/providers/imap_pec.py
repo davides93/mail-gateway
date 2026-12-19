@@ -5,8 +5,12 @@ Il vincolo è imposto in `_command`, il punto da cui imaplib invia ogni comando.
 import collections
 import contextlib
 import datetime
+import heapq
 import imaplib
+import ipaddress
+import json
 import re
+import socket
 import ssl
 import threading
 import time
@@ -15,11 +19,40 @@ from collections.abc import Callable
 from .. import mime
 from ..errors import ConfigError, GatewayError
 from ..sanitize import one_line
-from .base import (MAX_MESSAGE_BYTES, Criteria, Draft, Fetched, Summary, build_rfc822, iso)
+from .base import (MAX_FOLDERS, MAX_MESSAGE_BYTES, Criteria, Draft, Fetched, Folder, Summary,
+                   build_rfc822, iso)
 
-ALLOWED_ENDPOINTS = frozenset({("mail.postecert.it", 993), ("mail.postecertifica.it", 993)})
-ALLOWED_DRAFTS = frozenset({"Drafts", "Bozze", "INBOX.Drafts", "INBOX.Bozze"})
-ALLOWED_SENT = frozenset({"Sent", "Inviata", "Posta inviata", "INBOX.Sent", "INBOX.Inviata"})
+# Registro curato: host TLS:993 -> (cartella bozze predefinita, cartella inviata predefinita)
+CURATED_IMAP_PROVIDERS: dict[str, tuple[str, str]] = {
+    "imap.fastmail.com": ("Drafts", "Sent"),
+    "imap.mail.me.com": ("Drafts", "Sent Messages"),
+    "imap.mail.yahoo.com": ("Draft", "Sent"),
+    "imap.zoho.com": ("Drafts", "Sent"),
+    "imappro.zoho.com": ("Drafts", "Sent"),
+    "mail.postecert.it": ("Bozze", "Inviata"),
+    "mail.postecertifica.it": ("Bozze", "Inviata"),
+    "imaps.pec.aruba.it": ("INBOX.Drafts", "INBOX.Sent"),
+    "mbox.cert.legalmail.it": ("INBOX.Drafts", "INBOX.Sent"),
+    "imaps.pec.register.it": ("INBOX.Drafts", "INBOX.Sent"),
+}
+ALLOWED_ENDPOINTS = frozenset((host, 993) for host in CURATED_IMAP_PROVIDERS)
+ALLOWED_DRAFTS = frozenset({"Draft", "Drafts", "Bozze", "INBOX.Drafts", "INBOX.Bozze"})
+ALLOWED_SENT = frozenset({
+    "Sent", "Sent Messages", "Sent Mail", "Sent Items",
+    "Inviata", "Posta inviata", "INBOX.Sent", "INBOX.Inviata", "INBOX.Posta inviata",
+})
+MAX_ALL_MAILBOXES = 50
+_EXCLUDED_FLAGS = frozenset({"\\noselect", "\\trash", "\\junk"})
+_EXCLUDED_MAILBOX_NAMES = frozenset({
+    "trash", "spam", "junk", "deleted items", "deleted messages",
+    "cestino", "posta eliminata", "posta indesiderata",
+})
+_LIST_LINE = re.compile(rb'^\(([^)]*)\)\s+(?:"([^"]*)"|NIL)\s+(.+)$', re.IGNORECASE)
+
+
+def default_folders_for_host(host: str) -> tuple[str, str]:
+    """Restituisce (drafts_folder, sent_folder) predefiniti per l'host curato o standard."""
+    return CURATED_IMAP_PROVIDERS.get(host, ("Drafts", "Sent"))
 
 FETCH_META = "(RFC822.SIZE INTERNALDATE FLAGS)"
 FETCH_BODYSTRUCTURE = "(BODYSTRUCTURE)"
@@ -32,8 +65,15 @@ _MAX_BS_PARTS = 200
 _LITERAL_LEN = re.compile(rb"\{\d+\}\s*$")
 _MONTHS = "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split()
 _DATE = r"\d{2}-[A-Z][a-z]{2}-\d{4}"
+_UID_RANGE = r"UID 1:[1-9]\d*"
+_DATES = rf"(?:SINCE {_DATE}(?: BEFORE {_DATE})?|BEFORE {_DATE})"
 _SEARCH = re.compile(
-    rf"ALL|UNSEEN|SINCE {_DATE}(?: BEFORE {_DATE})?|BEFORE {_DATE}|CHARSET UTF-8 (?:TEXT|FROM|SUBJECT)")
+    rf"ALL"
+    rf"|{_UID_RANGE}(?: {_DATES})?(?: UNSEEN)?"
+    rf"|{_DATES}(?: UNSEEN)?"
+    rf"|UNSEEN"
+    rf"|CHARSET UTF-8 (?:{_UID_RANGE} )?(?:{_DATES} )?(?:UNSEEN )?(?:TEXT|FROM|SUBJECT)"
+)
 _UID_SET = re.compile(r"[0-9]+(?:,[0-9]+){0,49}")
 _UID_RE = re.compile(rb"\bUID (\d+)\b")
 
@@ -53,7 +93,9 @@ class _CommandGuard:
     def _command(self, name, *args):
         plain = [_plain(a) for a in args if a is not None]
         allowed = name in ("CAPABILITY", "LOGIN", "LOGOUT")
-        if name == "EXAMINE":
+        if name == "LIST":
+            allowed = plain == ["", "*"]
+        elif name == "EXAMINE":
             allowed = len(plain) == 1 and plain[0] in self.folders
         elif name == "APPEND":
             allowed = bool(plain) and plain[0] == self.drafts_folder
@@ -73,7 +115,13 @@ class GuardedIMAP4(_CommandGuard, imaplib.IMAP4):
 
 
 class GuardedIMAP4SSL(_CommandGuard, imaplib.IMAP4_SSL):
-    pass
+    def _create_socket(self, timeout):
+        sock = _connect_public(self.host, self.port, timeout)
+        try:
+            return self.ssl_context.wrap_socket(sock, server_hostname=self.host)
+        except BaseException:
+            sock.close()
+            raise
 
 
 _SSL_CONTEXT_LOCK = threading.Lock()
@@ -89,12 +137,110 @@ def _default_ssl_context() -> ssl.SSLContext:
     return _SSL_CONTEXT
 
 
+def _is_public_ip(ip_str: str) -> bool:
+    """Ammette solo indirizzi IP pubblici instradabili (blocca loopback, privati, link-local, multicast, riservati)."""
+    try:
+        addr = ipaddress.ip_address(ip_str)
+    except ValueError:
+        return False
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        addr = addr.ipv4_mapped
+    return addr.is_global and not (
+        addr.is_private
+        or addr.is_loopback
+        or addr.is_link_local
+        or addr.is_multicast
+        or addr.is_reserved
+        or addr.is_unspecified
+    )
+
+
+def _resolve_public_ips(host: str, port: int) -> list[tuple]:
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except OSError:
+        raise GatewayError("PROVIDER_UNAVAILABLE") from None
+    if not infos:
+        raise GatewayError("PROVIDER_UNAVAILABLE")
+    for info in infos:
+        if not _is_public_ip(info[4][0]):
+            raise GatewayError("PROVIDER_UNAVAILABLE")
+    return infos
+
+
+def _connect_public(host: str, port: int, timeout: float | None) -> socket.socket:
+    infos = _resolve_public_ips(host, port)
+    last_err: OSError | None = None
+    for family, socktype, proto, _, sockaddr in infos:
+        sock = None
+        try:
+            sock = socket.socket(family, socktype, proto)
+            if timeout is not None:
+                sock.settimeout(timeout)
+            sock.connect(sockaddr)
+            return sock
+        except OSError as exc:
+            last_err = exc
+            if sock is not None:
+                sock.close()
+    if last_err is not None:
+        raise last_err
+    raise GatewayError("PROVIDER_UNAVAILABLE")
+
+
 def tls_connect(host: str, port: int) -> imaplib.IMAP4:
+    if port != 993:
+        raise ConfigError("è richiesta la porta TLS 993")
+    _resolve_public_ips(host, port)
     return GuardedIMAP4SSL(host, port, ssl_context=_default_ssl_context(), timeout=30)
 
 
 def _quoted(folder: str) -> str:
-    return f'"{folder}"' if " " in folder else folder
+    return f'"{folder}"' if any(c in folder for c in ' ()') else folder
+
+
+def _parse_list_entry(item) -> tuple[frozenset[str], str | None, str] | None:
+    if isinstance(item, tuple):
+        if len(item) != 2 or not isinstance(item[0], bytes) or not isinstance(item[1], bytes):
+            return None
+        header, literal = item
+        match = _LIST_LINE.match(header)
+        if not match:
+            return None
+        flags_raw, delim_raw, _ = match.groups()
+        name = literal.decode("utf-8", "replace")
+    elif isinstance(item, bytes):
+        match = _LIST_LINE.match(item.strip())
+        if not match:
+            return None
+        flags_raw, delim_raw, name_raw = match.groups()
+        name_bytes = name_raw.strip()
+        if len(name_bytes) >= 2 and name_bytes[:1] == b'"' and name_bytes[-1:] == b'"':
+            name_bytes = name_bytes[1:-1].replace(b'\\"', b'"').replace(b"\\\\", b"\\")
+        name = name_bytes.decode("utf-8", "replace")
+    else:
+        return None
+    if not name or any(ord(c) < 32 or ord(c) == 127 or c in '"\\' for c in name):
+        return None
+    flags = frozenset(f.lower() for f in flags_raw.decode("ascii", "replace").split())
+    delim = delim_raw.decode("utf-8", "replace") if delim_raw is not None else None
+    return flags, delim, name
+
+
+def _is_excluded_mailbox(name: str, flags: frozenset[str], delim: str | None,
+                         configured: frozenset[str]) -> bool:
+    if flags & _EXCLUDED_FLAGS:
+        return True
+    if name in configured:
+        return False
+    lowered = name.strip().lower()
+    if lowered in _EXCLUDED_MAILBOX_NAMES:
+        return True
+    if delim and delim in name:
+        leaf = name.rsplit(delim, 1)[-1].strip().lower()
+        if leaf in _EXCLUDED_MAILBOX_NAMES:
+            return True
+    return False
 
 
 def _imap_date(day: datetime.date) -> str:
@@ -232,10 +378,9 @@ def _bodystructure_has_attachments(data) -> bool | None:
 
 class ImapPecProvider:
     kind = "pec"
-    supports_reply = True
 
     def __init__(self, address: str, host: str, port: int, drafts_folder: str,
-                 password: Callable[[], str], sent_folder: str = "Sent",
+                 password: Callable[[], str], sent_folder: str | None = None,
                  allowed_endpoints=ALLOWED_ENDPOINTS,
                  connect: Callable[[str, int], imaplib.IMAP4] = tls_connect,
                  max_idle: int = 4, idle_ttl: float = 60.0,
@@ -243,11 +388,14 @@ class ImapPecProvider:
                  max_bodystructure_scan: int = MAX_BODYSTRUCTURE_SCAN):
         if (host, port) not in allowed_endpoints:
             raise ConfigError("host IMAP non in allowlist")
+        if sent_folder is None:
+            sent_folder = default_folders_for_host(host)[1]
         if drafts_folder not in ALLOWED_DRAFTS or sent_folder not in ALLOWED_SENT:
             raise ConfigError("cartella bozze o inviata non consentita")
         self.address = address
         self._endpoint = (host, port)
         self._folders = {"inbox": "INBOX", "sent": sent_folder, "drafts": drafts_folder}
+        self._verified_folders: set[str] = set(self._folders.values())
         self._password = password
         self._connect = connect
         self._max_idle = max_idle
@@ -257,6 +405,16 @@ class ImapPecProvider:
         self._idle: collections.deque[tuple[imaplib.IMAP4, float]] = collections.deque()
         self._pool_lock = threading.Lock()
         self._closed = False
+
+    def _current_verified(self) -> frozenset[str]:
+        with self._pool_lock:
+            return frozenset(self._verified_folders)
+
+    def _remember_verified(self, conn: imaplib.IMAP4, names) -> None:
+        with self._pool_lock:
+            self._verified_folders.update(names)
+            verified = frozenset(self._verified_folders)
+        conn.folders = verified
 
     @staticmethod
     def _logout(conn: imaplib.IMAP4) -> None:
@@ -272,7 +430,7 @@ class ImapPecProvider:
             if not isinstance(conn, _CommandGuard):
                 raise GatewayError("INTERNAL")
             conn.drafts_folder = self._folders["drafts"]
-            conn.folders = frozenset(self._folders.values())
+            conn.folders = self._current_verified()
             password = self._password()
             try:
                 conn.login(self.address, password)
@@ -306,6 +464,7 @@ class ImapPecProvider:
             try:
                 status, _ = conn.capability()
                 if status == "OK":
+                    conn.folders = self._current_verified()
                     return conn
             except (OSError, imaplib.IMAP4.error):
                 pass
@@ -350,8 +509,58 @@ class ImapPecProvider:
             else:
                 self._logout(conn)
 
-    def _examine(self, conn, folder: str) -> str:
-        status, _ = conn.select(_quoted(self._folders[folder]), readonly=True)  # EXAMINE
+    def _list_mailboxes(self, conn) -> tuple[list[Folder], bool]:
+        status, data = conn.list('""', "*")
+        if status != "OK":
+            raise GatewayError("PROVIDER_UNAVAILABLE")
+        configured = frozenset(self._folders.values())
+        parsed_entries: list[tuple[str, frozenset[str], str | None]] = []
+        seen: set[str] = set()
+        for item in data or []:
+            if item is None:
+                continue
+            parsed = _parse_list_entry(item)
+            if parsed is None:
+                continue
+            flags, delim, name = parsed
+            if name in seen or _is_excluded_mailbox(name, flags, delim, configured):
+                continue
+            seen.add(name)
+            parsed_entries.append((name, flags, delim))
+        truncated = len(parsed_entries) > MAX_FOLDERS
+        kept = parsed_entries[:MAX_FOLDERS]
+        kept_names = {name for name, _, _ in kept}
+        self._remember_verified(conn, kept_names)
+        folders: list[Folder] = []
+        for name, flags, delim in kept:
+            if name == self._folders["inbox"] or name.upper() == "INBOX":
+                role = "inbox"
+            elif name == self._folders["sent"] or "\\sent" in flags:
+                role = "sent"
+            elif name == self._folders["drafts"] or "\\drafts" in flags:
+                role = "drafts"
+            elif "\\archive" in flags or name.strip().lower() in ("archive", "archivio"):
+                role = "archive"
+            else:
+                role = "custom"
+            parent_native_id = None
+            if delim and delim in name:
+                parent = name.rsplit(delim, 1)[0]
+                if parent in kept_names:
+                    parent_native_id = parent
+            folders.append(Folder(name, one_line(name), role, parent_native_id))
+        return folders, truncated
+
+    def list_folders(self) -> tuple[list[Folder], bool]:
+        with self._session() as conn:
+            return self._list_mailboxes(conn)
+
+    def _examine_mailbox(self, conn, mailbox: str) -> str:
+        verified = self._current_verified()
+        if mailbox not in verified:
+            raise GatewayError("NOT_FOUND")
+        conn.folders = verified
+        status, _ = conn.select(_quoted(mailbox), readonly=True)  # EXAMINE
         if status != "OK":
             raise GatewayError("PROVIDER_UNAVAILABLE")
         _, validity = conn.response("UIDVALIDITY")
@@ -464,36 +673,61 @@ class ImapPecProvider:
             raise GatewayError("NOT_FOUND")
         return result
 
-    def _uids(self, conn, criteria: Criteria) -> list[int]:
+    def _uids(self, conn, criteria: Criteria, limit: int | None = None,
+              max_uid: int | None = None) -> list[int]:
+        if max_uid is not None and max_uid < 1:
+            return []
         def run(*args, literal=None):
             if literal is not None:
                 conn.literal = literal.encode("utf-8")  # letterale: nessuna iniezione
-            status, data = conn.uid("SEARCH", *args)
+            try:
+                status, data = conn.uid("SEARCH", *args)
+            finally:
+                conn.literal = None
             if status != "OK":
                 raise GatewayError("PROVIDER_UNAVAILABLE")
-            return {int(u) for u in (data[0] or b"").split()}
+            uids = {int(u) for u in (data[0] or b"").split()}
+            if max_uid is not None:
+                uids = {u for u in uids if u <= max_uid}
+            return uids
 
-        dates = []
+        base: list[str] = []
+        if max_uid is not None:
+            base += ["UID", f"1:{max_uid}"]
         if criteria.after:
-            dates += ["SINCE", _imap_date(criteria.after)]
+            base += ["SINCE", _imap_date(criteria.after)]
         if criteria.before:
-            dates += ["BEFORE", _imap_date(criteria.before)]
-        if dates:
-            found = run(*dates)
-            if criteria.unread_only:
-                found &= run("UNSEEN")
-        elif criteria.unread_only:
-            found = run("UNSEEN")
+            base += ["BEFORE", _imap_date(criteria.before)]
+        if criteria.unread_only:
+            base.append("UNSEEN")
+
+        # imaplib ammette un letterale per comando: ordina per selettività e interseca.
+        filters = [
+            (key, value)
+            for key, value in (("FROM", criteria.sender),
+                               ("SUBJECT", criteria.subject),
+                               ("TEXT", criteria.text))
+            if value
+        ]
+        if filters:
+            first_key, first_value = filters[0]
+            found = run("CHARSET", "UTF-8", *base, first_key, literal=first_value)
+            for key, value in filters[1:]:
+                if not found:
+                    return []
+                found &= run("CHARSET", "UTF-8", *base, key, literal=value)
+        elif base:
+            found = run(*base)
         else:
             found = run("ALL")
-        # imaplib ammette un letterale per comando: una ricerca per filtro, poi intersezione.
-        for key, value in (("TEXT", criteria.text), ("FROM", criteria.sender),
-                           ("SUBJECT", criteria.subject)):
-            if value and found:
-                found &= run("CHARSET", "UTF-8", key, literal=value)
-        return sorted(found, reverse=True)
 
-    def _build_summaries(self, conn, folder: str, validity: str, page_uids: list[str],
+        if not found:
+            return []
+        if limit is None:
+            return sorted(found, reverse=True)
+        return heapq.nlargest(limit + 1, found)
+
+    def _build_summaries(self, conn, mailbox: str, validity: str, page_uids: list[str],
                          known_has_attachments: bool | None = None) -> list[Summary]:
         if not page_uids:
             return []
@@ -523,30 +757,112 @@ class ImapPecProvider:
             else:
                 has_att = large_has_att[uid]
             results.append(Summary(
-                f"{folder}:{validity}:{uid}", received, size, has_att,
+                f"{mailbox}:{validity}:{uid}", received, size, has_att,
                 parsed.subject, parsed.sender, parsed.to,
                 one_line(parsed.body, 300) if small else "",
                 is_unread=is_unread))
         return results
 
+    def _ordered_mailboxes(self, conn) -> list[str]:
+        folders, _ = self._list_mailboxes(conn)
+        names = [f.native_id for f in folders]
+        if not names:
+            names = list(self._folders.values())
+        preferred = [self._folders["inbox"], self._folders["sent"], self._folders["drafts"]]
+        ordered = [m for m in preferred if m in names]
+        ordered += sorted(m for m in names if m not in ordered)
+        return ordered[:MAX_ALL_MAILBOXES]
+
+    def _search_all(self, conn, criteria: Criteria, limit: int, cursor: str | None):
+        mailboxes = self._ordered_mailboxes(conn)
+        start_idx = 0
+        resume_validity: str | None = None
+        resume_uid: int | None = None
+        if cursor:
+            try:
+                state = json.loads(cursor)
+                target = state["m"]
+                resume_validity = state["v"]
+                resume_uid = state["u"]
+            except (ValueError, KeyError, TypeError):
+                raise GatewayError("CURSOR_EXPIRED") from None
+            if target not in mailboxes:
+                raise GatewayError("CURSOR_EXPIRED")
+            start_idx = mailboxes.index(target)
+
+        results: list[Summary] = []
+        scanned = 0
+        for idx in range(start_idx, len(mailboxes)):
+            mailbox = mailboxes[idx]
+            validity = self._examine_mailbox(conn, mailbox)
+            if idx == start_idx and resume_validity is not None and validity != resume_validity:
+                raise GatewayError("CURSOR_EXPIRED")
+            max_uid = (resume_uid - 1) if (idx == start_idx and resume_uid is not None) else None
+            if not criteria.has_attachments:
+                remaining = limit - len(results)
+                if remaining == 0:
+                    if self._uids(conn, criteria, limit=1, max_uid=max_uid):
+                        return results, json.dumps({"m": mailbox, "v": validity, "u": None})
+                    continue
+                uids = self._uids(conn, criteria, limit=remaining, max_uid=max_uid)
+                if not uids:
+                    continue
+                taken = uids[:remaining]
+                results.extend(self._build_summaries(
+                    conn, mailbox, validity, [str(uid) for uid in taken]))
+                if len(uids) > len(taken):
+                    return results, json.dumps({"m": mailbox, "v": validity, "u": taken[-1]})
+            else:
+                scan_budget = self._max_bodystructure_scan - scanned
+                if scan_budget <= 0 or len(results) >= limit:
+                    if self._uids(conn, criteria, limit=1, max_uid=max_uid):
+                        return results, json.dumps({"m": mailbox, "v": validity, "u": None})
+                    continue
+                uids = self._uids(conn, criteria, limit=scan_budget, max_uid=max_uid)
+                if not uids:
+                    continue
+                matched_uids: list[str] = []
+                last_scanned = None
+                for uid in uids:
+                    if len(results) + len(matched_uids) >= limit or scanned >= self._max_bodystructure_scan:
+                        results.extend(self._build_summaries(
+                            conn, mailbox, validity, matched_uids, known_has_attachments=True))
+                        return results, json.dumps({"m": mailbox, "v": validity, "u": last_scanned})
+                    scanned += 1
+                    last_scanned = uid
+                    if self._has_attachments(conn, str(uid)) is True:
+                        matched_uids.append(str(uid))
+                results.extend(self._build_summaries(
+                    conn, mailbox, validity, matched_uids, known_has_attachments=True))
+        return results, None
+
     def search(self, criteria: Criteria, limit: int, cursor: str | None):
         with self._session() as conn:
-            validity = self._examine(conn, criteria.folder)
-            uids = self._uids(conn, criteria)
+            if criteria.folder == "all" and criteria.folder_native_id is None:
+                return self._search_all(conn, criteria, limit, cursor)
+            mailbox = (criteria.folder_native_id
+                       if criteria.folder_native_id is not None
+                       else self._folders[criteria.folder])
+            validity = self._examine_mailbox(conn, mailbox)
+            max_uid = None
             if cursor:
                 previous, _, last = cursor.partition(":")
                 if previous != validity:
                     raise GatewayError("CURSOR_EXPIRED")
-                uids = [u for u in uids if u < int(last)]
+                max_uid = int(last) - 1
+                if max_uid < 1:
+                    return [], None
             if not criteria.has_attachments:
+                uids = self._uids(conn, criteria, limit=limit, max_uid=max_uid)
                 page = uids[:limit]
                 if not page:
                     return [], None
                 results = self._build_summaries(
-                    conn, criteria.folder, validity, [str(u) for u in page])
+                    conn, mailbox, validity, [str(u) for u in page])
                 more = f"{validity}:{page[-1]}" if len(uids) > limit else None
                 return results, more
 
+            uids = self._uids(conn, criteria, limit=self._max_bodystructure_scan, max_uid=max_uid)
             matched_uids: list[str] = []
             scanned = 0
             last_scanned = None
@@ -561,13 +877,13 @@ class ImapPecProvider:
                 if self._has_attachments(conn, str(uid)) is True:
                     matched_uids.append(str(uid))
             results = self._build_summaries(
-                conn, criteria.folder, validity, matched_uids, known_has_attachments=True)
+                conn, mailbox, validity, matched_uids, known_has_attachments=True)
             return results, more
 
     def fetch(self, native_id: str) -> Fetched:
-        folder, validity, uid = native_id.split(":")
+        mailbox, validity, uid = native_id.rsplit(":", 2)
         with self._session() as conn:
-            if self._examine(conn, folder) != validity:
+            if self._examine_mailbox(conn, mailbox) != validity:
                 raise GatewayError("NOT_FOUND")
             size, received, _ = self._meta(conn, uid)
             if size is not None and size > MAX_MESSAGE_BYTES:
@@ -576,6 +892,52 @@ class ImapPecProvider:
             if len(raw) > MAX_MESSAGE_BYTES:
                 raise GatewayError("LIMIT_EXCEEDED")
             return Fetched(raw, received)
+
+    def fetch_many(self, native_ids: list[str], deadline: float | None = None,
+                   clock: Callable[[], float] | None = None) -> dict[str, Fetched | GatewayError]:
+        now = clock or self._clock
+        by_folder: dict[str, list[tuple[str, str, str]]] = {}
+        for native_id in native_ids:
+            folder, validity, uid = native_id.rsplit(":", 2)
+            by_folder.setdefault(folder, []).append((native_id, validity, uid))
+
+        results: dict[str, Fetched | GatewayError] = {}
+        for folder, items in by_folder.items():
+            if deadline is not None and now() >= deadline:
+                for native_id, _, _ in items:
+                    results[native_id] = GatewayError("PROVIDER_UNAVAILABLE")
+                continue
+            try:
+                with self._session() as conn:
+                    current_validity = self._examine_mailbox(conn, folder)
+                    for native_id, validity, uid in items:
+                        if deadline is not None and now() >= deadline:
+                            results[native_id] = GatewayError("PROVIDER_UNAVAILABLE")
+                            continue
+                        if current_validity != validity:
+                            results[native_id] = GatewayError("NOT_FOUND")
+                            continue
+                        try:
+                            size, received, _ = self._meta(conn, uid)
+                            if size is not None and size > MAX_MESSAGE_BYTES:
+                                results[native_id] = GatewayError("LIMIT_EXCEEDED")
+                                continue
+                            raw = self._literal(conn, uid, FETCH_FULL)
+                            if len(raw) > MAX_MESSAGE_BYTES:
+                                results[native_id] = GatewayError("LIMIT_EXCEEDED")
+                                continue
+                            results[native_id] = Fetched(raw, received)
+                        except GatewayError as exc:
+                            if exc.code in ("NOT_FOUND", "LIMIT_EXCEEDED"):
+                                results[native_id] = exc
+                            else:
+                                raise
+            except GatewayError as exc:
+                if exc.code == "AUTH_REQUIRED":
+                    raise
+                for native_id, _, _ in items:
+                    results.setdefault(native_id, GatewayError("PROVIDER_UNAVAILABLE"))
+        return results
 
     def create_draft(self, draft: Draft) -> None:
         message = build_rfc822(self.address, draft)

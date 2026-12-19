@@ -17,8 +17,6 @@ from mailgw.providers import oauth, outlook
 from test_gate import (DRAFT, admin, approve, callback, channel, keys, make, pending, w)  # noqa: F401
 from test_accounts import REFRESH, id_token, token_server  # noqa: F401
 
-pytestmark = pytest.mark.macos
-
 MS_REPLY = {"access_token": "MS-ACCESS", "refresh_token": "MS-REFRESH-1",
             "id_token": id_token("me@hotmail.it"),
             "scope": "https://graph.microsoft.com/Mail.ReadWrite openid profile email"}
@@ -123,7 +121,7 @@ def test_outlook_add_use_rotate_remove(w, fake_microsoft):  # noqa: F811
     tokens, graph = fake_microsoft
     connect_outlook(w, "hotmail")
     assert accounts(w)["hotmail"] == {"name": "hotmail", "type": "outlook", "managed": True,
-                                      "address": "me@hotmail.it", "status": "ready"}
+                                      "address": "me@hotmail.it", "status": "ready", "tenant": "consumers"}
     assert secret(w, "hotmail-refresh") == "MS-REFRESH-1"
 
     tokens.reply = (200, {**MS_REPLY, "refresh_token": "MS-REFRESH-2"})   # Microsoft ruota il token
