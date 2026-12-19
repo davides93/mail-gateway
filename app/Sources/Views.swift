@@ -231,6 +231,46 @@ private struct ToolsTab: View {
     }
 }
 
+private let shortNameFormatHint = "Lettere minuscole a-z, cifre 0-9, _ o -, max 20 caratteri"
+
+private struct LabeledInputRow<Content: View>: View {
+    let label: String
+    let caption: String?
+    let content: () -> Content
+
+    init(_ label: String, caption: String? = nil, @ViewBuilder content: @escaping () -> Content) {
+        self.label = label
+        self.caption = caption
+        self.content = content
+    }
+
+    var body: some View {
+        LabeledContent {
+            VStack(alignment: .leading, spacing: 2) {
+                content()
+                if let caption {
+                    verbatim(caption)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        } label: {
+            verbatim(label)
+                .frame(width: 180, alignment: .leading)
+        }
+    }
+}
+
+private func oauthProvider(for type: String?) -> String? {
+    switch type {
+    case "gmail": return "google"
+    case "outlook": return "microsoft"
+    default: return nil
+    }
+}
+
 private struct AccountsTab: View {
     @ObservedObject var model: Model
     @State private var removing: String?
@@ -291,10 +331,14 @@ private struct AccountsTab: View {
         let current = model.providers.first { $0.name == provider }
         let missingTenant = provider == "microsoft" && resolvedMicrosoftTenant.isEmpty
         return VStack(alignment: .leading, spacing: 6) {
-            Picker("Fornitore", selection: $provider) {
-                verbatim("Google").tag("google")
-                verbatim("Microsoft").tag("microsoft")
-            }.pickerStyle(.segmented)
+            LabeledInputRow("Fornitore") {
+                Picker("Fornitore", selection: $provider) {
+                    verbatim("Google").tag("google")
+                    verbatim("Microsoft").tag("microsoft")
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+            }
             if provider == "google" {
                 verbatim("Requisiti app Google: client OAuth «App desktop» con Gmail API e stato "
                     + "«In production» (in Test i token scadono dopo 7 giorni).")
@@ -309,25 +353,46 @@ private struct AccountsTab: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
             if current?.configured == true { verbatim("App già configurata.").font(.caption) }
-            TextField("Client ID dell'app", text: $clientID)
-            if current?.needsSecret == true { SecureField("Client secret", text: $clientSecret) }
+            LabeledInputRow("Client ID dell'app") {
+                TextField("Client ID dell'app", text: $clientID)
+                    .labelsHidden()
+            }
+            if current?.needsSecret == true {
+                LabeledInputRow("Client secret") {
+                    SecureField("Client secret", text: $clientSecret)
+                        .labelsHidden()
+                }
+            }
             if current?.configured == true { Toggle("Sostituisci quella salvata", isOn: $replace) }
             Button("Salva l'app (Touch ID)") {
                 model.saveProvider(provider, clientID: clientID, secret: clientSecret, replace: replace)
                 clientSecret = ""
             }.disabled(model.busy || clientID.isEmpty)
             Divider()
-            TextField("Nome breve (es. gmail1)", text: $name)
-            TextField("Indirizzo", text: $address)
+            LabeledInputRow("Nome breve", caption: shortNameFormatHint) {
+                TextField("Nome breve", text: $name, prompt: verbatim("es. gmail1"))
+                    .labelsHidden()
+                    .accessibilityHint(verbatim(shortNameFormatHint))
+            }
+            LabeledInputRow("Indirizzo") {
+                TextField("Indirizzo", text: $address)
+                    .labelsHidden()
+            }
             if provider == "microsoft" {
-                Picker("Tipo di account Microsoft", selection: $msTenantMode) {
-                    verbatim("Personale (consumers)").tag("consumers")
-                    verbatim("Aziendale o scolastico (organizations)").tag("organizations")
-                    verbatim("Qualsiasi account Microsoft (common)").tag("common")
-                    verbatim("Tenant personalizzato (Entra ID)").tag("custom")
+                LabeledInputRow("Tipo di account Microsoft") {
+                    Picker("Tipo di account Microsoft", selection: $msTenantMode) {
+                        verbatim("Personale (consumers)").tag("consumers")
+                        verbatim("Aziendale o scolastico (organizations)").tag("organizations")
+                        verbatim("Qualsiasi account Microsoft (common)").tag("common")
+                        verbatim("Tenant personalizzato (Entra ID)").tag("custom")
+                    }
+                    .labelsHidden()
                 }
                 if msTenantMode == "custom" {
-                    TextField("Tenant ID o dominio (es. contoso.onmicrosoft.com)", text: $msCustomTenant)
+                    LabeledInputRow("Tenant ID o dominio") {
+                        TextField("Tenant ID o dominio", text: $msCustomTenant, prompt: verbatim("es. contoso.onmicrosoft.com"))
+                            .labelsHidden()
+                    }
                 }
             }
             Button("Collega (Touch ID, poi login nel browser)") {
@@ -339,17 +404,33 @@ private struct AccountsTab: View {
 
     private var pec: some View {
         VStack(alignment: .leading, spacing: 6) {
-            TextField("Nome breve (es. pec)", text: $pecName)
-            TextField("Indirizzo PEC", text: $pecAddress)
-            Picker("Server", selection: $host) {
-                verbatim("—").tag("")
-                ForEach(model.pecHosts, id: \.self) { verbatim($0).tag($0) }
+            LabeledInputRow("Nome breve", caption: shortNameFormatHint) {
+                TextField("Nome breve", text: $pecName, prompt: verbatim("es. pec"))
+                    .labelsHidden()
+                    .accessibilityHint(verbatim(shortNameFormatHint))
             }
-            Picker("Cartella bozze", selection: $folder) {
-                verbatim("—").tag("")
-                ForEach(model.draftFolders, id: \.self) { verbatim($0).tag($0) }
+            LabeledInputRow("Indirizzo PEC") {
+                TextField("Indirizzo PEC", text: $pecAddress)
+                    .labelsHidden()
             }
-            SecureField("Password della casella", text: $password)
+            LabeledInputRow("Server") {
+                Picker("Server", selection: $host) {
+                    verbatim("—").tag("")
+                    ForEach(model.pecHosts, id: \.self) { verbatim($0).tag($0) }
+                }
+                .labelsHidden()
+            }
+            LabeledInputRow("Cartella bozze") {
+                Picker("Cartella bozze", selection: $folder) {
+                    verbatim("—").tag("")
+                    ForEach(model.draftFolders, id: \.self) { verbatim($0).tag($0) }
+                }
+                .labelsHidden()
+            }
+            LabeledInputRow("Password della casella") {
+                SecureField("Password della casella", text: $password)
+                    .labelsHidden()
+            }
             Button("Aggiungi la PEC (Touch ID)") {
                 model.addPEC(name: pecName, address: pecAddress, host: host, folder: folder, password: password)
                 password = ""
