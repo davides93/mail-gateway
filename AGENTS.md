@@ -16,6 +16,24 @@ Run the exact commands used in `.github/workflows/ci.yml` before opening a pull 
   uv run --locked --python 3.12 pytest -q -m "not macos"
   ```
 
+- **Shell script linting (all scripts in `app/` and `deploy/`, matching `.github/workflows/shellcheck.yml` and `.github/workflows/release.yml`)**:
+
+  ```bash
+  shellcheck app/*.sh deploy/*.sh
+  ```
+
+  Or via `pre-commit` (configured in `.pre-commit-config.yaml` with `shellcheck-py`):
+
+  ```bash
+  pre-commit run shellcheck --all-files
+  ```
+
+- **Workflow linting (`actionlint` + `shellcheck` on `.github/workflows/*.yml`)**:
+
+  ```bash
+  uv run --locked --python 3.12 actionlint
+  ```
+
 ## Test markers
 
 Tests that depend on macOS-only APIs or tools (`LOCAL_PEERCRED` in `src/mailgw/peercred.py`, `/usr/bin/xattr` quarantine attributes, `/usr/bin/osacompile`, or `xcrun`/`swiftc`) are marked with `@pytest.mark.macos` (registered in `pyproject.toml`).
@@ -27,9 +45,50 @@ Tests that depend on macOS-only APIs or tools (`LOCAL_PEERCRED` in `src/mailgw/p
 
 `.github/workflows/ci.yml` runs on pull requests targeting `main` and pushes to `main`:
 
+- `changes` detects modified paths on pull requests and sets `macos` and `release` outputs (both are always `true` on pushes to `main`).
+- `lint-workflows` runs on `ubuntu-latest` for every pull request and `main` push, validating `.github/workflows/*.yml` with `actionlint` and `shellcheck`.
 - `test-linux` runs on `ubuntu-latest` for every pull request and `main` push.
-- `test-macos` runs on `macos-15` for every `main` push and for pull requests modifying `src/**`, `app/**`, `tests/**`, `deploy/**`, `pyproject.toml`, `uv.lock`, or `.github/workflows/ci.yml`.
-- `ci-gate` aggregates job results and is the required status check for branch protection so documentation-only pull requests pass cleanly when `test-macos` is skipped.
+- `test-macos` runs on `macos-15` for every `main` push and for pull requests modifying `src/**`, `app/**`, `tests/**`, `deploy/**`, `pyproject.toml`, `uv.lock`, `.github/workflows/ci.yml`, or `.github/workflows/release.yml`.
+- When `release` is `true` (every `main` push and pull requests modifying `app/**`, `deploy/**`, `src/**`, `.github/workflows/ci.yml`, or `.github/workflows/release.yml`), `test-macos` also verifies a clean git tree across `app`, `deploy`, and `src`, runs `app/release.sh "$RUNNER_TEMP/release"` without a tag argument, verifies `shasum -a 256 -c SHA256SUMS` and the generated artifacts on macOS, and uploads them as `ci-release-dry-run` (`retention-days: 1`).
+- `verify-release-linux` runs on `ubuntu-latest` whenever `release` is `true`, downloads `ci-release-dry-run`, verifies `sha256sum -c SHA256SUMS`, and checks that `IMPRONTE.txt` contains `versione:`, `commit:`, and `impronta-app:` entries.
+- `ci-gate` aggregates `changes`, `lint-workflows`, `test-linux`, `test-macos`, and `verify-release-linux` results and is the required status check for branch protection so documentation-only pull requests pass cleanly when `test-macos` and `verify-release-linux` are skipped.
+
+To reproduce the CI release dry run locally (on macOS for packaging, and on macOS/Linux for checksum verification):
+
+```sh
+app/release.sh /tmp/mailgw-release
+cd /tmp/mailgw-release && sha256sum -c SHA256SUMS
+```
+
+`.github/workflows/shellcheck.yml` runs `shellcheck app/*.sh deploy/*.sh` on `ubuntu-latest` for every pull request targeting `main` and push to `main`. `.github/workflows/release.yml` also runs `shellcheck` as a prerequisite (`needs: shellcheck`) before the `build` job.
+
+## Main branch ruleset
+
+`.github/rulesets/main.json` is the versioned source of truth for the GitHub repository ruleset protecting `main` (`~DEFAULT_BRANCH`):
+
+- Blocks branch deletion and force-pushes (`deletion`, `non_fast_forward`).
+- Requires changes to enter via pull request with `required_approving_review_count: 0` so solo maintainers are not blocked.
+- Requires only `ci-gate` (`GitHub Actions`, integration ID `15368`) with `strict_required_status_checks_policy: false`. **Do not** add `test-macos`, `test-linux`, or `changes` as required status checks—requiring `test-macos` directly would permanently block documentation-only pull requests when `test-macos` is skipped.
+
+GitHub repository settings live outside git, so merging `.github/rulesets/main.json` does not activate or update the ruleset automatically. A repository administrator must inspect and apply it via `gh api` (or GitHub Settings → Rules → Rulesets):
+
+- **Inspect live rulesets:**
+
+  ```bash
+  gh api repos/davides93/mail-gateway/rulesets
+  ```
+
+- **Create the ruleset from the versioned manifest:**
+
+  ```bash
+  gh api -X POST repos/davides93/mail-gateway/rulesets --input .github/rulesets/main.json
+  ```
+
+- **Update an existing ruleset (replace `<ruleset-id>` with the ID from the inspect command):**
+
+  ```bash
+  gh api -X PUT repos/davides93/mail-gateway/rulesets/<ruleset-id> --input .github/rulesets/main.json
+  ```
 
 # AGENTS.md
 
@@ -45,7 +104,13 @@ Istruzioni e controlli locali per chi lavora su `mail-gateway`.
 
    Nota: i test dell'app SwiftUI, del controllo peer Unix e della quarantena allegati richiedono macOS.
 
-2. **Costruzione locale degli archivi di release (macOS):**
+2. **Lint dei workflow GitHub Actions (`actionlint` + `shellcheck`, ambiente bloccato):**
+
+   ```sh
+   uv run --locked --python 3.12 actionlint
+   ```
+
+3. **Costruzione locale degli archivi di release (macOS):**
 
    ```sh
    app/release.sh /tmp/mailgw-release [app-vX.Y.Z]
@@ -54,13 +119,13 @@ Istruzioni e controlli locali per chi lavora su `mail-gateway`.
    Produce `MailGateway-<version>-non-firmata.zip`, `mail-gateway-<version>-sorgenti.tar.gz`,
    `IMPRONTE.txt` e `SHA256SUMS`. L'app prodotta non è firmata: la firma con Personal Team resta sul Mac.
 
-3. **Verifica dei checksum SHA-256:**
+4. **Verifica dei checksum SHA-256:**
 
    ```sh
    cd /tmp/mailgw-release && sha256sum -c SHA256SUMS
    ```
 
-4. **Verifica delle attestazioni di provenienza GitHub (sugli archivi scaricati da una release):**
+5. **Verifica delle attestazioni di provenienza GitHub (sugli archivi scaricati da una release):**
 
    ```sh
    gh attestation verify MailGateway-X.Y.Z-non-firmata.zip --repo davides93/mail-gateway
@@ -74,4 +139,7 @@ Istruzioni e controlli locali per chi lavora su `mail-gateway`.
   - Mantenere `permissions: contents: read` a livello di workflow e mantenere il job `build` in sola lettura (nessun `contents: write`, `id-token: write` o `attestations: write`).
   - Concedere `contents: write`, `id-token: write` e `attestations: write` solo al job `publish` (eseguito esclusivamente su tag `app-v*`).
   - Mantenere `persist-credentials: false` su `actions/checkout` e fissare tutte le GitHub Actions a uno SHA di commit completo a 40 caratteri.
+- **Aggiornamenti dipendenze (`.github/dependabot.yml`):**
+  - Dependabot gestisce gli aggiornamenti settimanali raggruppati (con cooldown di 7 giorni) per le GitHub Actions fissate a SHA nei workflow e per le dipendenze di sviluppo in `uv.lock`.
+  - Gli input `version` di `astral-sh/setup-uv` in `.github/workflows/ci.yml` e `.github/workflows/release.yml` non sono aggiornati automaticamente da Dependabot e richiedono aggiornamento manuale.
 - **Artefatti di release:** non rimuovere o alterare la generazione di `IMPRONTE.txt` e `SHA256SUMS` in `app/release.sh`. La firma Apple Developer e la notarizzazione in CI restano fuori ambito.
