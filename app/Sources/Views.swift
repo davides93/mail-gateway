@@ -10,15 +10,35 @@ private func clock(_ epoch: Int) -> String {
 private let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "sconosciuta"
 
 struct ContentView: View {
-    @StateObject private var model = Model()
+    @ObservedObject var model: Model
 
     var body: some View {
+        let pendingCount = model.state?.pending.count ?? 0
         VStack(alignment: .leading, spacing: 8) {
-            verbatim(model.status).font(.headline)
-            verbatim("Versione \(appVersion)").font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
-            if !model.message.isEmpty { verbatim(model.message).foregroundStyle(.orange).textSelection(.enabled) }
+            HStack(alignment: .top) {
+                VStack(alignment: .leading, spacing: 2) {
+                    verbatim(model.status).font(.headline)
+                    verbatim("Versione \(appVersion)").font(.caption).foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                }
+                Spacer()
+                if model.startupFailed {
+                    Button("Riprova") { model.start() }
+                } else if let activity = model.activeOperation {
+                    HStack(spacing: 6) {
+                        ProgressView().controlSize(.small)
+                        verbatim(activity).font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+            }
+            if !model.message.isEmpty {
+                verbatim(model.message).foregroundStyle(.orange).textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             TabView(selection: $model.activeTab) {
-                RequestsTab(model: model).tabItem { verbatim("Richieste") }.tag(AppTab.requests)
+                RequestsTab(model: model)
+                    .tabItem { verbatim(pendingCount > 0 ? "Richieste (\(pendingCount))" : "Richieste") }
+                    .tag(AppTab.requests)
                 ToolsTab(model: model).tabItem { verbatim("Strumenti") }.tag(AppTab.tools)
                 AccountsTab(model: model).tabItem { verbatim("Caselle") }.tag(AppTab.accounts)
                 HistoryTab(model: model).tabItem { verbatim("Cronologia") }.tag(AppTab.history)
@@ -26,8 +46,7 @@ struct ContentView: View {
             }
         }
         .padding(16)
-        .frame(minWidth: 760, minHeight: 760)
-        .task { await model.start() }
+        .frame(minWidth: 680, minHeight: 560)
     }
 }
 
@@ -70,7 +89,7 @@ private struct RequestsTab: View {
             let pending = model.state?.pending ?? []
             let approved = model.state?.approved ?? []
             let expired = model.state?.expired ?? []
-            if model.connectionProblem == nil && pending.isEmpty && approved.isEmpty && expired.isEmpty {
+            if model.state != nil && pending.isEmpty && approved.isEmpty && expired.isEmpty {
                 verbatim("Nessuna richiesta in attesa. Quando un bot chiede un'operazione in modalità «Chiedi», "
                     + "la richiesta comparirà qui per l'approvazione con Touch ID. Usa «Caselle» per collegare "
                     + "gli account e «Strumenti» per scegliere le operazioni consentite.")
@@ -95,6 +114,15 @@ private struct RequestsTab: View {
                     Button("Approva con Touch ID") { model.approve(item) }
                         .disabled(item.screen == nil || model.busy || armed != item.nonce)
                     Button("Rifiuta") { model.deny(item) }.disabled(model.busy)
+                    if model.busy {
+                        ProgressView().controlSize(.small)
+                        verbatim(model.busyLabel.isEmpty ? "Operazione in corso…" : model.busyLabel)
+                            .font(.caption).foregroundStyle(.secondary)
+                    } else if item.screen != nil && armed != item.nonce {
+                        ProgressView().controlSize(.small)
+                        verbatim("Attendi 1 s per abilitare l'approvazione…")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
                 }
                 .task(id: item.nonce) {
                     armed = nil
@@ -234,7 +262,14 @@ private struct AccountsTab: View {
                 }
                 GroupBox("Gmail / Outlook (solo conti Microsoft personali)") { oauth }
                 GroupBox("PEC") { pec }
-                Button("Aggiorna elenco") { model.loadAccounts() }
+                HStack {
+                    Button("Aggiorna elenco") { model.loadAccounts() }
+                        .disabled(model.isLoadingAccounts)
+                    if model.isLoadingAccounts {
+                        ProgressView().controlSize(.small)
+                        verbatim("Caricamento caselle…").font(.caption).foregroundStyle(.secondary)
+                    }
+                }
             }.padding(8)
         }
         .onAppear { model.loadAccounts() }
@@ -317,16 +352,28 @@ private struct HistoryTab: View {
     var body: some View {
         VStack(alignment: .leading) {
             verbatim("Il richiedente è il nome dichiarato dal chiamante, non verificato.").font(.caption)
-            List(model.history, id: \.self) { row in
-                let outcome = row["outcome"] ?? ""
-                verbatim([row["when"] ?? "", visible(row["requester"] ?? ""),
-                          row["tool"] == "account" ? "Caselle" : toolName(row["tool"] ?? ""),
-                          visible(row["account"] ?? ""), outcomeNames[outcome] ?? visible(outcome)]
-                    .joined(separator: " · ")).textSelection(.enabled)
+            if model.history.isEmpty && !model.isLoadingHistory {
+                verbatim("Nessuna operazione registrata nella cronologia.")
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
+            } else {
+                List(model.history, id: \.self) { row in
+                    let outcome = row["outcome"] ?? ""
+                    verbatim([row["when"] ?? "", visible(row["requester"] ?? ""),
+                              row["tool"] == "account" ? "Caselle" : toolName(row["tool"] ?? ""),
+                              visible(row["account"] ?? ""), outcomeNames[outcome] ?? visible(outcome)]
+                        .joined(separator: " · ")).textSelection(.enabled)
+                }
             }
             HStack {
                 Button("Aggiorna") { model.loadHistory() }
+                    .disabled(model.isLoadingHistory)
                 Button("Carica più vecchie") { model.loadHistory(more: true) }
+                    .disabled(model.isLoadingHistory || !model.hasMoreHistory)
+                if model.isLoadingHistory {
+                    ProgressView().controlSize(.small)
+                    verbatim("Caricamento cronologia…").font(.caption).foregroundStyle(.secondary)
+                }
             }
         }
         .padding(8)
@@ -362,14 +409,13 @@ private struct KeyTab: View {
             HStack {
                 Button("Copia comando di registrazione") { model.copyRegisterCommand() }
                     .disabled(model.registerCommand.isEmpty)
-                Button("Prova la chiave") { model.testKey() }.disabled(model.busy)
+                Button("Prova la chiave") { model.testKey() }
+                    .disabled(model.busy || model.registerCommand.isEmpty)
                 Button("Elimina le chiavi") { confirmDelete = true }
+                    .disabled(model.registerCommand.isEmpty && model.fingerprintText.isEmpty)
             }
             // Profilo gratuito: ogni 7 giorni. Lo script è di root e si apre in Terminale.
-            Button("Rinnova la firma (chiude l'app)") {
-                let renew = URL(fileURLWithPath: "/Library/Application Support/mailgw-app/Rinnova.command")
-                if NSWorkspace.shared.open(renew) { NSApplication.shared.terminate(nil) }
-            }
+            Button("Rinnova la firma (chiude l'app)") { model.renewSignature() }
             Spacer()
         }
         .padding(8)
