@@ -31,6 +31,34 @@ Tests that depend on macOS-only APIs or tools (`LOCAL_PEERCRED` in `src/mailgw/p
 - `test-macos` runs on `macos-15` for every `main` push and for pull requests modifying `src/**`, `app/**`, `tests/**`, `deploy/**`, `pyproject.toml`, `uv.lock`, or `.github/workflows/ci.yml`.
 - `ci-gate` aggregates job results and is the required status check for branch protection so documentation-only pull requests pass cleanly when `test-macos` is skipped.
 
+## Main branch ruleset
+
+`.github/rulesets/main.json` is the versioned source of truth for the GitHub repository ruleset protecting `main` (`~DEFAULT_BRANCH`):
+
+- Blocks branch deletion and force-pushes (`deletion`, `non_fast_forward`).
+- Requires changes to enter via pull request with `required_approving_review_count: 0` so solo maintainers are not blocked.
+- Requires only `ci-gate` (`GitHub Actions`, integration ID `15368`) with `strict_required_status_checks_policy: false`. **Do not** add `test-macos`, `test-linux`, or `changes` as required status checks—requiring `test-macos` directly would permanently block documentation-only pull requests when `test-macos` is skipped.
+
+GitHub repository settings live outside git, so merging `.github/rulesets/main.json` does not activate or update the ruleset automatically. A repository administrator must inspect and apply it via `gh api` (or GitHub Settings → Rules → Rulesets):
+
+- **Inspect live rulesets:**
+
+  ```bash
+  gh api repos/davides93/mail-gateway/rulesets
+  ```
+
+- **Create the ruleset from the versioned manifest:**
+
+  ```bash
+  gh api -X POST repos/davides93/mail-gateway/rulesets --input .github/rulesets/main.json
+  ```
+
+- **Update an existing ruleset (replace `<ruleset-id>` with the ID from the inspect command):**
+
+  ```bash
+  gh api -X PUT repos/davides93/mail-gateway/rulesets/<ruleset-id> --input .github/rulesets/main.json
+  ```
+
 # AGENTS.md
 
 Istruzioni e controlli locali per chi lavora su `mail-gateway`.
