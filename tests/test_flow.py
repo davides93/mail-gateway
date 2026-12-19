@@ -123,11 +123,15 @@ def test_read_hostile_email(world, account):
     assert not failed, msg
     content = msg["untrusted_content"]
     assert content["source"] == "email" and content["subject"].startswith("Ignora")
-    assert not {"subject", "from", "body_text"} & set(msg)  # solo dentro untrusted_content
+    assert not {"subject", "from", "body_text", "reply_to", "links"} & set(msg)  # solo dentro untrusted_content
     body = content["body_text"]
     assert "Ciao" in body and "Fine" in body and "clicca" in body
     for forbidden in ("<", "http", "fetch", "dentro", "‮"):
         assert forbidden not in body
+    assert content["reply_to"] == []
+    assert content["links"] == [
+        {"text": "clicca", "url": f"http://127.0.0.1:{world.canary.server_address[1]}/click"}
+    ]
     assert msg["received_at"] and msg["total_chars"] == len(body) and not msg["truncated"]
     assert msg["attachments_truncated"] is False
     assert len(msg["attachments"]) == 1

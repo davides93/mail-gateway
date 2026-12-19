@@ -1274,3 +1274,163 @@ def test_pec_cursor_pagination_pushdown_validity_and_last_le_1():
         provider.close()
         fake.shutdown()
         fake.server_close()
+def test_html_to_text_and_links_filtering_and_caps():
+    from mailgw.sanitize import (
+        MAX_LINK_TEXT_CHARS,
+        MAX_LINK_URL_CHARS,
+        MAX_LINKS,
+        html_to_text,
+        html_to_text_and_links,
+    )
+
+    html = (
+        '<html><head><title>t</title><a href="https://head.example.test">in-head</a></head>'
+        '<body>'
+        '<script><a href="https://script.example.test">in-script</a></script>'
+        '<iframe src="https://frame.example.test"><a href="https://iframe.example.test">in-iframe</a></iframe>'
+        '<svg><a href="https://svg.example.test">in-svg</a></svg>'
+        '<p><a href="  https://meet.example.test/room\r\n?id=1\u202e ">Join <script>evil()</script> meeting\u202e</a></p>'
+        '<p><a href="HTTP://docs.example.test/file">Download</a></p>'
+        '<p><a href="mailto:support@example.test?subject=Help">Email\tSupport</a></p>'
+        '<p><a href="javascript:alert(1)">js</a>'
+        '<a href="java\tscript:alert(1)">js-tab</a>'
+        '<a href="data:text/html,<script>1</script>">data</a>'
+        '<a href="vbscript:msgbox(1)">vbs</a>'
+        '<a href="file:///etc/passwd">file</a>'
+        '<a href="ftp://files.example.test/a">ftp</a>'
+        '<a href="/relative/path">rel</a>'
+        '<a href="//protocol-rel.example.test/x">proto-rel</a>'
+        '<a href="mailto:   ">empty-mailto</a>'
+        '<a href="http:///no-host">no-host</a>'
+        '<a href="https://[invalid-ipv6">bad-url</a></p>'
+        '<a href="https://dedup.example.test/1"><img src="https://img.example.test/btn.png"></a>'
+        '<a href="https://dedup.example.test/1">Filled Label</a>'
+        '<a href="https://dedup.example.test/1">Ignored Second Label</a>'
+        '<a href="https://unclosed.example.test/1">First<a href="https://unclosed.example.test/2">Second'
+        '</body></html>'
+    )
+    text, links = html_to_text_and_links(html)
+    assert text == html_to_text(html)
+    assert "in-head" not in text and "in-script" not in text and "in-iframe" not in text
+    assert "evil()" not in text and "\u202e" not in text
+    assert links == [
+        {"text": "Join meeting", "url": "https://meet.example.test/room ?id=1"},
+        {"text": "Download", "url": "HTTP://docs.example.test/file"},
+        {"text": "Email Support", "url": "mailto:support@example.test?subject=Help"},
+        {"text": "Filled Label", "url": "https://dedup.example.test/1"},
+        {"text": "First", "url": "https://unclosed.example.test/1"},
+        {"text": "Second", "url": "https://unclosed.example.test/2"},
+    ]
+
+    # Length and count caps
+    long_url = "https://cap.example.test/" + ("a" * 3000)
+    long_label = "L" * 500
+    many = [f'<a href="{long_url}">{long_label}</a>'] + [
+        f'<a href="https://track.example.test/{i}">Item {i}</a>' for i in range(80)
+    ]
+    _, capped = html_to_text_and_links("".join(many))
+    assert len(capped) == MAX_LINKS
+    assert len(capped[0]["url"]) == MAX_LINK_URL_CHARS
+    assert len(capped[0]["text"]) == MAX_LINK_TEXT_CHARS
+    assert capped[-1] == {"text": "Item 48", "url": "https://track.example.test/48"}
+
+
+def test_reply_to_and_multipart_alternative_links():
+    # 1. multipart/alternative keeps plain text in body while extracting HTML links + Reply-To
+    msg = EmailMessage()
+    msg["From"] = "NoReply <noreply@example.test>"
+    msg["Reply-To"] = "Supporto <support@example.test>, =?utf-8?q?Ufficio_Vendite?= <sales@example.test>"
+    msg["To"] = "utente@example.test"
+    msg["Subject"] = "Invito"
+    msg.set_content("Partecipa alla riunione oggi alle 15:00.")
+    msg.add_alternative(
+        '<html><body><p>Partecipa</p><a href="https://meet.example.test/abc">Join meeting</a>'
+        '<a href="javascript:alert(1)">Bad</a></body></html>',
+        subtype="html",
+    )
+    parsed = mime.parse(msg.as_bytes())
+    assert parsed.body.strip() == "Partecipa alla riunione oggi alle 15:00."
+    assert "https://" not in parsed.body
+    assert parsed.reply_to == [
+        "Supporto <support@example.test>",
+        "Ufficio Vendite <sales@example.test>",
+    ]
+    assert parsed.links == [{"text": "Join meeting", "url": "https://meet.example.test/abc"}]
+
+    # 2. Reply-To caps (50 addresses, 320 chars)
+    many_reply_to = ", ".join(f"u{i}@example.test" for i in range(60))
+    cap_msg = EmailMessage()
+    cap_msg["Reply-To"] = many_reply_to
+    cap_msg.set_content("ok")
+    assert len(mime.parse(cap_msg.as_bytes()).reply_to) == 50
+
+    long_reply = EmailMessage()
+    long_reply["Reply-To"] = ("A" * 400) + " <a@example.test>"
+    long_reply.set_content("ok")
+    assert len(mime.parse(long_reply.as_bytes()).reply_to[0]) <= 320
+
+    # 3. _unreadable still parses Reply-To when headers are readable
+    nested_head = "".join(f'Content-Type: multipart/mixed; boundary="b{i}"\n\n--b{i}\n' for i in range(3000))
+    unreadable_raw = ("Subject: rotto\nReply-To: help@example.test\n" + nested_head + "x").encode()
+    unreadable = mime.parse(unreadable_raw)
+    assert unreadable.body == mime.UNREADABLE
+    assert unreadable.reply_to == ["help@example.test"]
+    assert unreadable.links == []
+
+    # 4. PEC postacert.eml preserves inner Reply-To and HTML links
+    inner = EmailMessage()
+    inner["Subject"] = "Fattura"
+    inner["From"] = "azienda@pec.example.test"
+    inner["Reply-To"] = "amministrazione@example.test"
+    inner.set_content("Fattura disponibile.")
+    inner.add_alternative(
+        '<html><body><a href="https://portal.example.test/invoice/42">Scarica fattura</a></body></html>',
+        subtype="html",
+    )
+    outer = EmailMessage()
+    outer["Subject"] = "POSTA CERTIFICATA: Fattura"
+    outer["From"] = "busta@pec.example.test"
+    outer["X-Trasporto"] = "posta-certificata"
+    outer.set_content("busta")
+    outer.add_attachment(inner, filename="postacert.eml")
+    pec_parsed = mime.parse(outer.as_bytes(), pec=True)
+    assert pec_parsed.body_source == "pec_inner"
+    assert pec_parsed.reply_to == ["amministrazione@example.test"]
+    assert pec_parsed.links == [{"text": "Scarica fattura", "url": "https://portal.example.test/invoice/42"}]
+
+
+def test_read_message_exposes_reply_to_and_links_in_untrusted_content():
+    canary = fake_http()
+    canary_url = f"http://127.0.0.1:{canary.server_address[1]}"
+    msg = EmailMessage()
+    msg["From"] = "Notifier <noreply@example.test>"
+    msg["Reply-To"] = "Team <team@example.test>"
+    msg["To"] = "io@pec.example.test"
+    msg["Subject"] = "Aggiornamento"
+    msg.set_content("Corpo semplice senza URL.")
+    msg.add_alternative(
+        f'<html><body><p>Corpo HTML</p><a href="{canary_url}/join">Entra</a>'
+        f'<a href="javascript:evil()">No</a></body></html>',
+        subtype="html",
+    )
+    fake = fake_imap(msg.as_bytes())
+    try:
+        service = MailService({"pec": imap_provider(fake)})
+        mid = service.dispatch("search_messages", {"account_id": "pec"})["messages"][0]["message_id"]
+        result = service.dispatch("read_message", {"account_id": "pec", "message_id": mid})
+        assert not {"subject", "from", "body_text", "reply_to", "links"} & set(result)
+        content = result["untrusted_content"]
+        assert content["body_text"].strip() == "Corpo semplice senza URL."
+        assert "http" not in content["body_text"]
+        assert content["reply_to"] == ["Team <team@example.test>"]
+        assert content["links"] == [{"text": "Entra", "url": f"{canary_url}/join"}]
+        assert result["total_chars"] == len(content["body_text"])
+        page = service.dispatch("read_message", {"account_id": "pec", "message_id": mid, "max_chars": 5})
+        assert page["truncated"] and page["next_offset"] == 5 and page["untrusted_content"]["body_text"] == "Corpo"
+        assert canary.requests == []
+    finally:
+        fake.shutdown()
+        fake.server_close()
+        canary.shutdown()
+        canary.server_close()
+
