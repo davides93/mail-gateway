@@ -10,7 +10,7 @@ import logging
 import re
 import threading
 import time
-from typing import Callable
+from collections.abc import Callable
 from urllib.parse import urlencode
 
 from ..errors import ConfigError, GatewayError
