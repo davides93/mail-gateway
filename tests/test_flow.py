@@ -73,8 +73,8 @@ def test_handshake_and_only_six_tools(world):
             assert isinstance(desc, str) and desc.strip(), (name, prop_name)
             seen_properties[prop_name] = desc
 
-    assert len(seen_properties) == 19
-    assert len(set(seen_properties.values())) == 19
+    assert len(seen_properties) == 21
+    assert len(set(seen_properties.values())) == 21
     assert "YYYY-MM-DD" in seen_properties["after"] and "YYYY-MM-DD" in seen_properties["before"]
     assert "=?" in seen_properties["subject"]
     assert "Outlook" in seen_properties["reply_to_message_id"]
