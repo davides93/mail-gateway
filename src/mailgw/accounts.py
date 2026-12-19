@@ -11,6 +11,7 @@ import os
 import re
 import secrets
 import stat
+import threading
 import time
 
 from . import config, consent, validate
@@ -60,6 +61,7 @@ class AccountStore:
         self.microsoft_kwargs = microsoft_kwargs or {}
         self.revoke_kwargs = revoke_kwargs or {}
         self.pec_check = pec_check or self._pec_check
+        self._lock = threading.Lock()
         self.flows: dict[str, Flow] = {}
         self.flash: list[tuple[str, str]] = []
         self.port = 0
@@ -97,7 +99,33 @@ class AccountStore:
                 else "Salvato, ma il servizio non ha risposto: riavvialo (launchctl kickstart -k system/it.mailgw).")
 
     def say(self, text: str, kind: str = "ok") -> None:
-        self.flash.append((kind, text))
+        with self._lock:
+            self.flash.append((kind, text))
+
+    def clear_flash(self) -> None:
+        with self._lock:
+            self.flash.clear()
+
+    def drain_flash(self) -> list[tuple[str, str]]:
+        with self._lock:
+            flashes = list(self.flash)
+            self.flash.clear()
+        return flashes
+
+    def has_flow(self, state: str) -> bool:
+        with self._lock:
+            return state in self.flows
+
+    def get_flow(self, state: str):
+        with self._lock:
+            return self.flows.get(state)
+
+    def prune_flows(self, now: float | None = None) -> bool:
+        """Rimuove i flussi scaduti e restituisce True se ne restano di attivi."""
+        now = self.clock() if now is None else now
+        with self._lock:
+            self.flows = {s: f for s, f in self.flows.items() if now - f.created < FLOW_SECONDS}
+            return bool(self.flows)
 
     # ---- azioni ----
     def save_provider(self, form):
@@ -162,20 +190,26 @@ class AccountStore:
         else:
             tenant = ""
         now = self.clock()
-        self.flows = {s: f for s, f in self.flows.items() if now - f.created < FLOW_SECONDS}
-        if len(self.flows) >= MAX_FLOWS:
-            return self.say("Troppi accessi in sospeso: riprova tra qualche minuto.", "err")
         verifier, challenge = consent.pkce_pair()
         state = secrets.token_urlsafe(24)
         host = "127.0.0.1" if key == "google" else "localhost"   # Microsoft ammette solo "localhost"
         redirect = f"http://{host}:{self.port}/oauth/callback"
-        self.flows[state] = Flow(key, name, address, tenant, verifier, redirect, now)
+        with self._lock:
+            self.flows = {s: f for s, f in self.flows.items() if now - f.created < FLOW_SECONDS}
+            if len(self.flows) >= MAX_FLOWS:
+                too_many = True
+            else:
+                too_many = False
+                self.flows[state] = Flow(key, name, address, tenant, verifier, redirect, now)
+        if too_many:
+            return self.say("Troppi accessi in sospeso: riprova tra qualche minuto.", "err")
         if key == "google":
             return consent.google_auth_url(client_id, redirect, state, challenge, address)
         return consent.microsoft_auth_url(client_id, redirect, state, challenge, tenant, address)
 
     def finish_oauth(self, query: dict) -> bool:
-        flow = self.flows.pop(query.get("state", ""), None)
+        with self._lock:
+            flow = self.flows.pop(query.get("state", ""), None)
         if flow is None or self.clock() - flow.created >= FLOW_SECONDS:
             self.say("Accesso scaduto o non riconosciuto: ricomincia.", "err")
             return False
