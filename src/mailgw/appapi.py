@@ -23,11 +23,11 @@ from .providers.imap_pec import ALLOWED_DRAFTS
 CSS = """
 *{box-sizing:border-box}
 body{font:14px/1.45 -apple-system,BlinkMacSystemFont,system-ui,sans-serif;margin:0;background:#f5f5f7;color:#1d1d1f}
-.ok{color:#248a3d;font-weight:500}.err{color:#a80015;font-weight:500}
+.ok{color:#1d7533;font-weight:500}.err{color:#a80015;font-weight:500}
 .status-main{max-width:560px;margin:48px auto;padding:0 16px}
 .status-card{background:#fff;border-radius:12px;padding:24px;box-shadow:0 1px 3px #0001;border:1px solid #e5e5ea}
-.status-card.ok{border-top:4px solid #248a3d}
-.status-card.err{border-top:4px solid #ff3b30}
+.status-card.ok{border-top:4px solid #1d7533}
+.status-card.err{border-top:4px solid #d70015}
 .status-card h1{font-size:20px;margin:0 0 10px}
 .status-card p{margin:0 0 10px;overflow-wrap:anywhere}
 .status-card p:last-child{margin-bottom:0}
@@ -39,6 +39,7 @@ def _status_page(title: str, messages, *, kind: str = "err", hint: str | None = 
     """Pagina di stato autonoma (callback OAuth): senza CSRF né moduli."""
     items = [messages] if isinstance(messages, str) else list(messages)
     cls = "ok" if kind == "ok" else "err"
+    role, live = ("status", "polite") if kind == "ok" else ("alert", "assertive")
     return render_status_page(
         f"{title} - Mail Gateway",
         title,
@@ -48,6 +49,8 @@ def _status_page(title: str, messages, *, kind: str = "err", hint: str | None = 
         main_class="status-main",
         card_class=f"status-card {cls}",
         paragraph_class=cls,
+        paragraph_role=role,
+        paragraph_live=live,
         hint=hint,
     )
 

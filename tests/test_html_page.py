@@ -117,6 +117,7 @@ def test_appapi_status_page_escapes_and_uses_shared_shell():
     page = appapi._status_page(hostile, hostile, kind="ok", hint=hostile)
     assert "<script>" not in page
     assert "status-card ok" in page
+    assert "<div role='status' aria-live='polite'>" in page
     assert "class='hint'" in page
     _assert_semantic_document(
         page,

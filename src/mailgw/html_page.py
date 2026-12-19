@@ -36,6 +36,8 @@ def render_status_page(
     main_class: str | None = None,
     card_class: str | None = None,
     paragraph_class: str | None = None,
+    paragraph_role: str | None = None,
+    paragraph_live: str | None = None,
     hint: str | None = None,
 ) -> str:
     """Costruisce una pagina di stato HTML5 completa con landmark `<main>` e `<h1>`."""
@@ -54,8 +56,16 @@ def render_status_page(
         else:
             parts.append(f"<p>{e(text)}</p>")
     pcls = f" class='{e(paragraph_class, quote=True)}'" if paragraph_class else ""
-    for text in paragraphs:
-        parts.append(f"<p{pcls}>{e(text)}</p>")
+    para_html = "".join(f"<p{pcls}>{e(text)}</p>" for text in paragraphs)
+    if paragraph_role or paragraph_live:
+        attrs = []
+        if paragraph_role:
+            attrs.append(f"role='{e(paragraph_role, quote=True)}'")
+        if paragraph_live:
+            attrs.append(f"aria-live='{e(paragraph_live, quote=True)}'")
+        parts.append(f"<div {' '.join(attrs)}>{para_html}</div>")
+    elif para_html:
+        parts.append(para_html)
     if hint:
         parts.append(f"<p class='hint'>{e(hint)}</p>")
     if use_card:
