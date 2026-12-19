@@ -1,14 +1,15 @@
 #!/bin/bash
-# Sceglie quali dei 6 strumenti sono attivi (campo "enabled_tools" di config.json) e li applica
+# Sceglie quali dei 8 strumenti sono attivi (campo "enabled_tools" di config.json) e li applica
 # subito al servizio con SIGHUP (senza riavvio, senza toccare account e segreti).
 #   sudo /var/root/mailgw-deploy/set-tools.sh show
 #   sudo /var/root/mailgw-deploy/set-tools.sh all
-#   sudo /var/root/mailgw-deploy/set-tools.sh set list_accounts,search_messages,read_message
+#   sudo /var/root/mailgw-deploy/set-tools.sh set list_accounts,search_messages,read_message,read_messages
 #   sudo /var/root/mailgw-deploy/set-tools.sh set none          # tutto spento
-# Strumenti: list_accounts search_messages read_message list_attachments save_attachment create_draft
+# Strumenti: list_accounts list_folders search_messages read_message read_messages list_attachments save_attachment create_draft
 # Prova senza privilegi: MAILGW_TEST_ROOT=/cartella/temporanea (solo se non si è root).
 set -euo pipefail
 export PATH=/usr/bin:/bin:/usr/sbin:/sbin
+HERE=$(cd "$(dirname "$0")" && pwd)
 if [ -n "${MAILGW_TEST_ROOT:-}" ]; then
   [ "$(id -u)" -ne 0 ] || { echo "MAILGW_TEST_ROOT è solo per prove senza root" >&2; exit 1; }
   BASE="$MAILGW_TEST_ROOT"; TEST=1; PY="${MAILGW_TEST_PY:-python3}"
@@ -16,9 +17,11 @@ else
   [ "$(id -u)" -eq 0 ] || { echo "serve root" >&2; exit 1; }
   [ "$(stat -f '%u' "$0")" = 0 ] && [ "$(stat -f '%u' "$(dirname "$0")")" = 0 ] \
     || { echo "esegui la copia di root verificata (deploy/README.md)" >&2; exit 1; }
+  [ -f "$HERE/commit-config.sh" ] && [ ! -L "$HERE/commit-config.sh" ] && [ "$(stat -f '%u' "$HERE/commit-config.sh")" = 0 ] \
+    || { echo "commit-config.sh mancante o non verificato in $HERE (deploy/README.md)" >&2; exit 1; }
   BASE="/Library/Application Support/mailgw"; TEST=0; PY="$BASE/python/bin/python3"
 fi
-ALL="list_accounts search_messages read_message list_attachments save_attachment create_draft"
+ALL="list_accounts list_folders search_messages read_message read_messages list_attachments save_attachment create_draft"
 CMD="${1:-}"; LIST=""
 case "$CMD" in
   show|all) [ $# -eq 1 ] || { echo "uso: set-tools.sh show|all|set ELENCO" >&2; exit 2; } ;;
@@ -57,18 +60,12 @@ else:
 with open(dst, "w", encoding="utf-8") as fh:
     json.dump(cfg, fh, indent=2, sort_keys=True); fh.write("\n")
 PYEOF
-chmod 0644 "$WORK"
-if [ "$TEST" = 0 ]; then
-  chown root:wheel "$WORK"
-  sudo -u _mailgw "$PY" -I -B - "$BASE/app" "$WORK" <<'PYEOF'
-import sys
-sys.path.insert(0, sys.argv[1])
-from mailgw import config
-config.load(sys.argv[2])
-PYEOF
+if [ "$TEST" = 1 ]; then
+  "$HERE/commit-config.sh" --test "$BASE" "$WORK" "$CFG" "$PY"
+else
+  "$HERE/commit-config.sh" "$BASE" "$WORK" "$CFG" "$PY"
 fi
-cp -p "$CFG" "$CFG.prev"
-mv -f "$WORK" "$CFG"; trap - EXIT
+trap - EXIT
 echo "config.json aggiornato (copia precedente: config.json.prev)."
 [ "$TEST" = 0 ] || { echo "TEST: nessun segnale."; exit 0; }
 launchctl kill HUP system/it.mailgw || { echo "ATTENZIONE: segnale non inviato: riavvia con launchctl kickstart -k system/it.mailgw" >&2; exit 1; }

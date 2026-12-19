@@ -11,7 +11,7 @@ from conftest import Proxy
 from mailgw import frames
 
 ACCOUNTS = ["pec", "gmail", "outlook"]
-SIX = ["list_accounts", "search_messages", "read_message", "list_attachments",
+EXPECTED_TOOLS = ["list_accounts", "list_folders", "search_messages", "read_message", "read_messages", "list_attachments",
        "save_attachment", "create_draft"]
 DRAFT = {"account_id": "pec", "to": ["a@example.test"], "subject": "s", "body_text": "t"}
 
@@ -38,8 +38,7 @@ def raw_call(w, payload):
         return json.loads(frames.receive(sock, frames.MAX_RESPONSE_BYTES, 5))
 
 
-@pytest.mark.macos
-def test_handshake_and_only_six_tools(world):
+def test_handshake_and_only_declared_tools(world):
     init = world.proxy.rpc("initialize", {"protocolVersion": "2025-06-18"})
     assert init["result"]["serverInfo"]["name"] == "mailgw"
     assert init["result"]["protocolVersion"] == "2025-06-18"
@@ -53,13 +52,15 @@ def test_handshake_and_only_six_tools(world):
     assert legacy_init["result"]["instructions"] == instructions
 
     tools = world.proxy.rpc("tools/list")["result"]["tools"]
-    assert [t["name"] for t in tools] == SIX
+    assert [t["name"] for t in tools] == EXPECTED_TOOLS
     assert all(t["inputSchema"]["additionalProperties"] is False for t in tools)
 
     expected_annotations = {
         "list_accounts": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+        "list_folders": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True},
         "search_messages": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True},
         "read_message": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True},
+        "read_messages": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True},
         "list_attachments": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True},
         "save_attachment": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": True},
         "create_draft": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": True},
@@ -73,8 +74,8 @@ def test_handshake_and_only_six_tools(world):
             assert isinstance(desc, str) and desc.strip(), (name, prop_name)
             seen_properties[prop_name] = desc
 
-    assert len(seen_properties) == 22
-    assert len(set(seen_properties.values())) == 22
+    assert len(seen_properties) == 24
+    assert len(set(seen_properties.values())) == 24
     assert "YYYY-MM-DD" in seen_properties["after"] and "YYYY-MM-DD" in seen_properties["before"]
     assert "=?" in seen_properties["subject"]
     assert "Outlook" in seen_properties["reply_to_message_id"]
@@ -87,6 +88,8 @@ def test_handshake_and_only_six_tools(world):
     assert by_name["search_messages"]["inputSchema"]["properties"]["to"]["type"] == "string"
     assert by_name["create_draft"]["inputSchema"]["properties"]["to"]["type"] == "array"
     assert by_name["search_messages"]["inputSchema"]["properties"]["order"]["enum"] == ["desc", "asc"]
+    assert "allegati" in by_name["read_message"]["description"].lower()
+    assert "read_message" in seen_properties["attachment_id"]
 
     for name in ("send_message", "delete_message", "fetch_attachment"):
         assert "error" in world.proxy.rpc("tools/call", {"name": name, "arguments": {}})
@@ -102,7 +105,6 @@ def test_handshake_and_only_six_tools(world):
         world.server._service.set_enabled_tools(None)
 
 
-@pytest.mark.macos
 def test_service_revalidates_without_proxy(world):
     for op in ("send_message", "delete_message", "move", "raw"):
         response = raw_call(world, {"v": 1, "id": "1", "op": op, "params": {}})
@@ -119,7 +121,6 @@ def test_socket_permissions(world):
     assert stat.S_IMODE(os.stat(world.server.path).st_mode) == 0o660
 
 
-@pytest.mark.macos
 @pytest.mark.parametrize("account", ACCOUNTS)
 def test_read_hostile_email(world, account):
     message_id = first_message(world, account)
@@ -127,16 +128,45 @@ def test_read_hostile_email(world, account):
     assert not failed, msg
     content = msg["untrusted_content"]
     assert content["source"] == "email" and content["subject"].startswith("Ignora")
-    assert not {"subject", "from", "body_text"} & set(msg)  # solo dentro untrusted_content
+    assert not {"subject", "from", "body_text", "reply_to", "links"} & set(msg)  # solo dentro untrusted_content
     body = content["body_text"]
     assert "Ciao" in body and "Fine" in body and "clicca" in body
     for forbidden in ("<", "http", "fetch", "dentro", "‮"):
         assert forbidden not in body
+    assert content["reply_to"] == []
+    assert content["links"] == [
+        {"text": "clicca", "url": f"http://127.0.0.1:{world.canary.server_address[1]}/click"}
+    ]
     assert msg["received_at"] and msg["total_chars"] == len(body) and not msg["truncated"]
+    assert msg["attachments_truncated"] is False
+    assert len(msg["attachments"]) == 1
+    att = msg["attachments"][0]
+    assert not {"filename", "mime_type"} & set(att)
+    assert att["attachment_id"].startswith("a_")
+    assert att["downloadable"] is True and att["size_bytes"] == len(b"#!/bin/sh\necho pwned\n")
+    assert att["untrusted_content"]["source"] == "email"
+    assert att["untrusted_content"]["filename"] == "../../evil.sh"
+    assert att["untrusted_content"]["mime_type"] == "application/octet-stream"
+    failed, listed = world.proxy.tool("list_attachments", account_id=account, message_id=message_id)
+    assert not failed and listed == {"truncated": False, "attachments": msg["attachments"]}
     failed, page = world.proxy.tool("read_message", account_id=account, message_id=message_id,
                                     max_chars=3)
     assert page["truncated"] and page["next_offset"] == 3
+    assert page["attachments_truncated"] is False and page["attachments"] == msg["attachments"]
     assert world.canary.requests == []
+
+
+@pytest.mark.macos
+def test_read_message_inline_attachment_saves_directly(world):
+    message_id = first_message(world, "gmail")
+    failed, msg = world.proxy.tool("read_message", account_id="gmail", message_id=message_id)
+    assert not failed, msg
+    attachment_id = msg["attachments"][0]["attachment_id"]
+    failed, saved = world.proxy.tool(
+        "save_attachment", account_id="gmail", message_id=message_id, attachment_id=attachment_id)
+    assert not failed, saved
+    path = world.task / saved["relative_path"]
+    assert path.name.endswith("-evil.sh.bloccato") and path.read_bytes().startswith(b"#!/bin/sh\necho pwned")
 
 
 @pytest.mark.macos
@@ -171,7 +201,6 @@ def test_model_cannot_choose_destination(world, extra):
     assert not world.attachments.exists()
 
 
-@pytest.mark.macos
 def test_without_root_attachments_are_disabled(world):
     proxy = Proxy(world.server.path, None)
     try:
@@ -208,7 +237,6 @@ def test_pec_only_receives_allowed_commands(world):
     assert len(drafts) == 1 and b"text/plain" in drafts[0] and b"text/html" not in drafts[0]
 
 
-@pytest.mark.macos
 @pytest.mark.parametrize("account", ["gmail", "outlook"])
 def test_http_drafts_never_send(world, account):
     failed, done = world.proxy.tool("create_draft", **{**DRAFT, "account_id": account,
@@ -224,7 +252,6 @@ def test_http_drafts_never_send(world, account):
         assert json.loads(body)["body"]["contentType"] == "Text"
 
 
-@pytest.mark.macos
 def test_outlook_reply_draft_uses_single_create_reply(world):
     message_id = first_message(world, "outlook")
     failed, done = world.proxy.tool(
@@ -266,7 +293,6 @@ def test_outlook_reply_draft_uses_single_create_reply(world):
     assert payload["message"]["ccRecipients"] == [{"emailAddress": {"address": "b@example.test"}}]
 
 
-@pytest.mark.macos
 @pytest.mark.parametrize("change", [
     {"subject": "x\r\nBcc: spia@example.test"},
     {"subject": "x y"},

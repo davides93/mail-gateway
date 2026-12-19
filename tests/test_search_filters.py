@@ -650,9 +650,11 @@ def test_imap_pec_recipient_asc_pagination_and_subday_internaldate_filtering():
         ]
         assert page1["next_cursor"] is not None
 
-        # Verify widened SINCE/BEFORE and literal TO command
-        assert any("UID SEARCH SINCE 15-Dec-2026 BEFORE 18-Dec-2026" in c for c in srv.commands)
-        assert any("UID SEARCH CHARSET UTF-8 TO" in c for c in srv.commands)
+        # Verify widened SINCE/BEFORE pushed down with literal TO command
+        assert any(
+            "UID SEARCH CHARSET UTF-8 SINCE 15-Dec-2026 BEFORE 18-Dec-2026 TO" in c
+            for c in srv.commands
+        )
         assert tricky_to.encode("utf-8") in srv.literals
 
         # Next ascending page returns UID 13 and stops cleanly (no empty trailing page)
