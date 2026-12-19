@@ -39,7 +39,7 @@ restart() {
   launchctl kickstart -k system/it.mailgw || return 1
   for _ in $(seq 1 20); do
     sleep 0.5
-    if [ -S "$sock" ] && launchctl print system/it.mailgw 2>/dev/null | grep -q "state = running"; then
+    if [ -S "$sock" ] && grep -q "state = running" < <(launchctl print system/it.mailgw 2>/dev/null); then
       # Il codice nuovo scrive il pid dopo il bind; quello vecchio (ripristino) non lo scrive.
       [ "${1:-}" = vecchio ] || [ -f "$STATE/mailgw.pid" ] && return 0
     fi

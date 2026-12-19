@@ -256,27 +256,36 @@ class MailService:
         return (validate.integer(params.get("offset", 0), "offset", 0, MAX_BODY_CHARS),
                 validate.integer(params.get("max_chars", 20_000), "max_chars", 1, 20_000))
 
+    def _format_attachments(self, account, message_id, attachments):
+        items = [
+            {"attachment_id": self._handles.issue("a", account, message_id, index),
+             "size_bytes": len(a.data), "downloadable": len(a.data) <= self._max_attachment,
+             "untrusted_content": untrusted_content(
+                 filename=one_line(a.name), mime_type=a.content_type)}
+            for index, a in enumerate(attachments[:MAX_LISTED_ATTACHMENTS])]
+        return items, len(attachments) > MAX_LISTED_ATTACHMENTS
+
     def _read_message(self, account, provider, params):
         offset, size = self._page_of(params)
         fetched, msg = self._load(account, provider, params["message_id"])
         end = offset + size
         more = end < len(msg.body)
         envelope = {"envelope_from": msg.envelope_from} if msg.envelope_from else {}
+        attachments, attachments_truncated = self._format_attachments(
+            account, params["message_id"], msg.attachments)
         return {"message_id": params["message_id"], "received_at": fetched.received_at,
                 "total_chars": len(msg.body), "truncated": more,
                 "next_offset": end if more else None, "body_source": msg.body_source,
+                "attachments": attachments, "attachments_truncated": attachments_truncated,
                 "untrusted_content": untrusted_content(
                     subject=msg.subject, **{"from": msg.sender}, to=msg.to, cc=msg.cc,
                     date_header=msg.date, body_text=msg.body[offset:end], **envelope)}
 
     def _list_attachments(self, account, provider, params):
         _, msg = self._load(account, provider, params["message_id"])
-        return {"truncated": len(msg.attachments) > MAX_LISTED_ATTACHMENTS, "attachments": [
-            {"attachment_id": self._handles.issue("a", account, params["message_id"], index),
-             "size_bytes": len(a.data), "downloadable": len(a.data) <= self._max_attachment,
-             "untrusted_content": untrusted_content(
-                 filename=one_line(a.name), mime_type=a.content_type)}
-            for index, a in enumerate(msg.attachments[:MAX_LISTED_ATTACHMENTS])]}
+        attachments, truncated = self._format_attachments(
+            account, params["message_id"], msg.attachments)
+        return {"truncated": truncated, "attachments": attachments}
 
     def _fetch_attachment(self, account, provider, params):
         """Interna (usata da save_attachment): restituisce byte, non scrive file."""

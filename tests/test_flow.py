@@ -73,8 +73,8 @@ def test_handshake_and_only_six_tools(world):
             assert isinstance(desc, str) and desc.strip(), (name, prop_name)
             seen_properties[prop_name] = desc
 
-    assert len(seen_properties) == 19
-    assert len(set(seen_properties.values())) == 19
+    assert len(seen_properties) == 21
+    assert len(set(seen_properties.values())) == 21
     assert "YYYY-MM-DD" in seen_properties["after"] and "YYYY-MM-DD" in seen_properties["before"]
     assert "=?" in seen_properties["subject"]
     assert "Outlook" in seen_properties["reply_to_message_id"]
@@ -84,6 +84,8 @@ def test_handshake_and_only_six_tools(world):
     assert by_name["create_draft"]["inputSchema"]["properties"]["quote_original"]["type"] == "boolean"
     assert by_name["create_draft"]["inputSchema"]["properties"]["reply_all"]["type"] == "boolean"
     assert "ASCII" in seen_properties["to"] and "ASCII" in seen_properties["cc"]
+    assert "allegati" in by_name["read_message"]["description"].lower()
+    assert "read_message" in seen_properties["attachment_id"]
 
     for name in ("send_message", "delete_message", "fetch_attachment"):
         assert "error" in world.proxy.rpc("tools/call", {"name": name, "arguments": {}})
@@ -130,10 +132,35 @@ def test_read_hostile_email(world, account):
     for forbidden in ("<", "http", "fetch", "dentro", "‮"):
         assert forbidden not in body
     assert msg["received_at"] and msg["total_chars"] == len(body) and not msg["truncated"]
+    assert msg["attachments_truncated"] is False
+    assert len(msg["attachments"]) == 1
+    att = msg["attachments"][0]
+    assert not {"filename", "mime_type"} & set(att)
+    assert att["attachment_id"].startswith("a_")
+    assert att["downloadable"] is True and att["size_bytes"] == len(b"#!/bin/sh\necho pwned\n")
+    assert att["untrusted_content"]["source"] == "email"
+    assert att["untrusted_content"]["filename"] == "../../evil.sh"
+    assert att["untrusted_content"]["mime_type"] == "application/octet-stream"
+    failed, listed = world.proxy.tool("list_attachments", account_id=account, message_id=message_id)
+    assert not failed and listed == {"truncated": False, "attachments": msg["attachments"]}
     failed, page = world.proxy.tool("read_message", account_id=account, message_id=message_id,
                                     max_chars=3)
     assert page["truncated"] and page["next_offset"] == 3
+    assert page["attachments_truncated"] is False and page["attachments"] == msg["attachments"]
     assert world.canary.requests == []
+
+
+@pytest.mark.macos
+def test_read_message_inline_attachment_saves_directly(world):
+    message_id = first_message(world, "gmail")
+    failed, msg = world.proxy.tool("read_message", account_id="gmail", message_id=message_id)
+    assert not failed, msg
+    attachment_id = msg["attachments"][0]["attachment_id"]
+    failed, saved = world.proxy.tool(
+        "save_attachment", account_id="gmail", message_id=message_id, attachment_id=attachment_id)
+    assert not failed, saved
+    path = world.task / saved["relative_path"]
+    assert path.name.endswith("-evil.sh.bloccato") and path.read_bytes().startswith(b"#!/bin/sh\necho pwned")
 
 
 @pytest.mark.macos

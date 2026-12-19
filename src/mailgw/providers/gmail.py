@@ -1,5 +1,6 @@
 """Gmail API. Lo scope `compose` permetterebbe l'invio: lo impedisce l'elenco ROUTES."""
 import base64
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import datetime
 from urllib.parse import quote
 
@@ -17,6 +18,7 @@ ROUTES = (
     ("POST", _ROOT + r"/drafts"),
 )
 _LABELS = {"inbox": "INBOX", "sent": "SENT", "drafts": "DRAFT"}
+MAX_METADATA_WORKERS = 8
 _GMAIL_FIELDS = (
     "id,internalDate,sizeEstimate,labelIds,snippet,"
     "payload(headers,parts(filename,body/attachmentId,parts))"
@@ -71,6 +73,22 @@ class GmailProvider:
         self.address = address
         self._http = transport
 
+    def _fetch_summary(self, message_id: str) -> Summary:
+        meta = self._http.json(
+            "GET", f"{_ROOT}/messages/{quote(message_id, safe='')}",
+            params={"format": "full", "fields": _GMAIL_FIELDS})
+        payload = meta.get("payload") or {}
+        headers = {h["name"].lower(): h["value"]
+                   for h in payload.get("headers", [])}
+        is_unread = "UNREAD" in (meta.get("labelIds") or ())
+        return Summary(
+            message_id, _when(meta.get("internalDate")), meta.get("sizeEstimate"),
+            _has_attachments(payload),
+            decode_words(headers.get("subject", "")),
+            one_line(decode_words(headers.get("from", "")), 320),
+            addresses(headers.get("to", "")), one_line(meta.get("snippet", ""), 300),
+            is_unread=is_unread)
+
     def search(self, criteria: Criteria, limit: int, cursor: str | None):
         params = {"maxResults": limit, "labelIds": _LABELS[criteria.folder]}
         if query := build_query(criteria):
@@ -78,22 +96,24 @@ class GmailProvider:
         if cursor:
             params["pageToken"] = cursor
         found = self._http.json("GET", _ROOT + "/messages", params=params)
-        results = []
-        for item in found.get("messages", [])[:limit]:
-            meta = self._http.json(
-                "GET", f"{_ROOT}/messages/{quote(item['id'], safe='')}",
-                params={"format": "full", "fields": _GMAIL_FIELDS})
-            payload = meta.get("payload") or {}
-            headers = {h["name"].lower(): h["value"]
-                       for h in payload.get("headers", [])}
-            is_unread = "UNREAD" in (meta.get("labelIds") or ())
-            results.append(Summary(
-                item["id"], _when(meta.get("internalDate")), meta.get("sizeEstimate"),
-                _has_attachments(payload),
-                decode_words(headers.get("subject", "")),
-                one_line(decode_words(headers.get("from", "")), 320),
-                addresses(headers.get("to", "")), one_line(meta.get("snippet", ""), 300),
-                is_unread=is_unread))
+        items = found.get("messages", [])[:limit]
+        if len(items) <= 1:
+            results = [self._fetch_summary(item["id"]) for item in items]
+        else:
+            executor = ThreadPoolExecutor(
+                max_workers=min(MAX_METADATA_WORKERS, len(items)),
+                thread_name_prefix="gmail-meta",
+            )
+            try:
+                future_to_index = {
+                    executor.submit(self._fetch_summary, item["id"]): idx
+                    for idx, item in enumerate(items)
+                }
+                results = [None] * len(items)
+                for future in as_completed(future_to_index):
+                    results[future_to_index[future]] = future.result()
+            finally:
+                executor.shutdown(wait=True, cancel_futures=True)
         return results, found.get("nextPageToken")
 
     def fetch(self, native_id: str) -> Fetched:

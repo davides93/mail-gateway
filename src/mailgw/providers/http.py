@@ -37,6 +37,24 @@ def open_connection(scheme: str, host: str, port: int, timeout: float = 30):
     return http.client.HTTPConnection(host, port, timeout=timeout)
 
 
+def post_form(scheme: str, host: str, port: int, path: str, body: dict | bytes,
+              max_bytes: int, timeout: float = 30) -> tuple[int, bytes]:
+    """POST application/x-www-form-urlencoded verso un endpoint già verificato.
+
+    Non segue redirect, legge al massimo `max_bytes` e chiude sempre la connessione.
+    """
+    payload = body if isinstance(body, bytes) else urlencode(body).encode()
+    conn = open_connection(scheme, host, port, timeout=timeout)
+    try:
+        conn.request("POST", path, body=payload, headers={
+            "Content-Type": "application/x-www-form-urlencoded",
+            "Accept": "application/json"})
+        response = conn.getresponse()      # nessun redirect seguito
+        return response.status, response.read(max_bytes)
+    finally:
+        conn.close()
+
+
 def _lost(method: str) -> str:
     # Un POST senza risposta chiara potrebbe aver creato la bozza.
     return "DRAFT_STATE_UNKNOWN" if method == "POST" else "PROVIDER_UNAVAILABLE"

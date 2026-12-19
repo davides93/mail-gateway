@@ -62,7 +62,8 @@ Tutto ciò che è scelto da un mittente (oggetto, indirizzi, nomi, data dichiara
 
 ### 4.3 `read_message`
 - Input: `account_id`*, `message_id`*; `offset` 0-200000 (default 0); `max_chars` 1-20000 (default 20000).
-- Output: `{"message_id","received_at","total_chars","truncated","next_offset","body_source":"message|pec_inner","untrusted_content":{source,notice,subject,from,to,cc,date_header,body_text}}`
+- Output: `{"message_id","received_at","total_chars","truncated","next_offset","body_source":"message|pec_inner","attachments":[{"attachment_id","size_bytes","downloadable","untrusted_content":{source,notice,filename,mime_type}}],"attachments_truncated":false,"untrusted_content":{source,notice,subject,from,to,cc,date_header,body_text}}`
+- `attachments` elenca fino a 50 allegati con gli stessi campi e handle di `list_attachments`; `attachments_truncated` indica se ce ne sono altri (indipendente da `truncated`, che riguarda il corpo).
 - Non cambia lo stato di lettura. PEC: il messaggio interno `postacert.eml` è usato (`body_source: pec_inner`) solo se la busta ha `X-Trasporto: posta-certificata`; in quel caso `untrusted_content` porta anche `envelope_from`, il mittente della busta, distinto dal `from` interno. Firma e validità legale **non** vengono verificate: intestazione e busta sono falsificabili, `pec_inner` non prova l'autenticità.
 
 ### 4.4 `list_attachments`
@@ -196,12 +197,12 @@ L'app deve verificare, prima di scrivere sul socket, che l'altro capo sia `_mail
 | `app_events` | canale | `{since}` → stato, appena `version != since` o dopo 25 s. Massimo 2 insieme. Il timeout di lettura dell'app deve superare 25 s |
 | `app_deny` | canale | `{nonce}` |
 | `app_history` | canale | `{limit?≤200, before_id?}` → `{entries}`, dalla più recente |
-| `app_accounts` | canale | `{}` → `{accounts:[{name,type,address,managed,status}], providers:[{provider,configured,needs_secret}], pec:{hosts,drafts_folders}}` |
+| `app_accounts` | canale | `{}` → `{accounts:[{name,type,address,managed,status,tenant?}], providers:[{provider,configured,needs_secret}], pec:{hosts,drafts_folders}}` (`tenant` presente per le caselle `outlook`) |
 | `app_challenge` | canale | `{}` → `{challenge}` |
 | `app_approve` | decisione | — |
 | `app_set_mode` | approvatore | `{tool, mode}` → `{modes}` |
 | `app_provider_save` | approvatore | `{provider, client_id, client_secret?, replace?:"yes"}` |
-| `app_oauth_start` | approvatore | `{provider, name, address}` → `{auth_url}`; `address` obbligatorio. Microsoft: solo conti personali (`consumers`) |
+| `app_oauth_start` | approvatore | `{provider, name, address, tenant?}` → `{auth_url}`; `address` obbligatorio. Microsoft: `tenant` facoltativo (`consumers`, `organizations`, `common`, o ID/dominio Entra ID valido `[A-Za-z0-9][A-Za-z0-9.-]{0,63}`; predefinito da `providers.microsoft.tenant` o `consumers`) |
 | `app_pec_add` | approvatore | `{name, address, host, drafts_folder, password}` |
 | `app_account_remove` | approvatore | `{name}` |
 

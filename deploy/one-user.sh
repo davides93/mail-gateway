@@ -43,8 +43,8 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 case "${1:-}" in
   prepara)
     [ $# -eq 5 ] || fail "prepara PROGETTO IMPRONTA_APP TEAM_ID SHA1_CERTIFICATO"
-    printf '%s' "$4" | grep -Eqx '[A-Z0-9]{10}' || fail "TEAM_ID non valido"
-    printf '%s' "$5" | grep -Eqx '[0-9A-F]{40}' || fail "SHA-1 del certificato non valido"
+    [[ "$4" =~ ^[A-Z0-9]{10}$ ]] || fail "TEAM_ID non valido"
+    [[ "$5" =~ ^[0-9A-F]{40}$ ]] || fail "SHA-1 del certificato non valido"
     SRC=$(cd "$2" && pwd); cd /
     STAGE=$(mktemp -d /var/root/mailgw-setup.XXXXXX)
     copy_app "$SRC" "$STAGE/app"

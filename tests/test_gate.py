@@ -729,6 +729,155 @@ def test_windows_evicts_expired_and_caps_keys():
     assert len(win._times) == 0
 
 
+def test_channel_auth_rate_limits_invalid_signatures_and_stops_verify(short_dir, keys, monkeypatch):
+    from mailgw.appapi import AppApi
+    from mailgw.gate import Gate
+
+    approval, channel_key = keys
+    now = [1000.0]
+    state_dir = short_dir / "chan_rl_state"
+    state_dir.mkdir(mode=0o700)
+    service = MailService({})
+    gate = Gate(service, lambda: (approval.pem, channel_key.pem), History(None),
+                state_dir=str(state_dir), wait=0.2, monotonic=lambda: now[0])
+    app = AppApi(gate, accounts=None, event_seconds=0.05)
+    server = UnixServer(str(short_dir / "chan_rl.sock"), service, [os.getuid()],
+                        peer_uid_of=lambda _: os.getuid(), app_api=app)
+    server.bind()
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    verify_calls = 0
+    real_verify = gatemod.verify
+
+    def counting_verify(pem, message, signature):
+        nonlocal verify_calls
+        verify_calls += 1
+        return real_verify(pem, message, signature)
+
+    monkeypatch.setattr(gatemod, "verify", counting_verify)
+
+    def send(payload):
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
+            conn.settimeout(5.0)
+            conn.connect(server.path)
+            frames.send(conn, json.dumps(payload).encode())
+            return json.loads(frames.receive(conn, frames.MAX_RESPONSE_BYTES, 5.0))
+
+    try:
+        inert_sig = base64.b64encode(b"\x00" * 64).decode("ascii")
+        codes = []
+        for i in range(70):
+            resp = send({
+                "v": 1, "id": f"req-{i}", "op": "app_status",
+                "params": {"args": "{}", "ts": int(time.time()), "salt": "0" * 32,
+                           "signature": inert_sig},
+            })
+            assert not resp["ok"]
+            codes.append(resp["error"]["code"])
+
+        fail_cap = gatemod.CHANNEL_AUTH_FAIL_LIMIT[0]
+        assert codes[:fail_cap] == ["UNAUTHORIZED"] * fail_cap
+        assert codes[fail_cap:] == ["RATE_LIMITED"] * (70 - fail_cap)
+        assert verify_calls == fail_cap
+
+        # After the failed-auth window expires, the same salt is still usable by the legitimate app
+        now[0] += gatemod.CHANNEL_AUTH_FAIL_LIMIT[1] + 1.0
+        ts = int(time.time())
+        sig = channel_key.sign(gatemod.channel_message("app_status", b"{}", ts, "0" * 32))
+        ok_resp = send({
+            "v": 1, "id": "req-ok", "op": "app_status",
+            "params": {"args": "{}", "ts": ts, "salt": "0" * 32, "signature": sig},
+        })
+        assert ok_resp["ok"]
+        assert verify_calls == fail_cap + 1
+    finally:
+        server.stop()
+        thread.join(timeout=5)
+
+
+def test_channel_auth_replayed_salt_skips_verify_and_legitimate_polling_succeeds(
+        short_dir, keys, monkeypatch):
+    from mailgw.appapi import AppApi
+    from mailgw.gate import Gate
+
+    approval, channel_key = keys
+    now = [2000.0]
+    state_dir = short_dir / "chan_poll_state"
+    state_dir.mkdir(mode=0o700)
+    service = MailService({})
+    gate = Gate(service, lambda: (approval.pem, channel_key.pem), History(str(state_dir / "h.db")),
+                state_dir=str(state_dir), wait=0.2, monotonic=lambda: now[0])
+    app = AppApi(gate, accounts=None, event_seconds=0.01)
+
+    verify_calls = 0
+    real_verify = gatemod.verify
+
+    def counting_verify(pem, message, signature):
+        nonlocal verify_calls
+        verify_calls += 1
+        return real_verify(pem, message, signature)
+
+    monkeypatch.setattr(gatemod, "verify", counting_verify)
+
+    def signed(op, args=None, *, salt=None, sig_override=None):
+        text = json.dumps(args or {})
+        salt = salt or secrets.token_hex(16)
+        ts = int(time.time())
+        sig = sig_override or channel_key.sign(gatemod.channel_message(op, text.encode(), ts, salt))
+        return app.handle(op, {"args": text, "ts": ts, "salt": salt, "signature": sig})
+
+    # 1. Valid request succeeds and caches the salt
+    assert "modes" in signed("app_status", salt="b" * 32)
+    assert verify_calls == 1
+
+    # 2. Replaying the already-used salt is rejected BEFORE calling verify()
+    with pytest.raises(GatewayError) as exc:
+        signed("app_status", salt="b" * 32)
+    assert exc.value.code == "UNAUTHORIZED"
+    assert verify_calls == 1
+
+    # 3. A failed attempt on a fresh salt does not block a later valid request with that same salt
+    bad_sig = base64.b64encode(b"\x00" * 64).decode("ascii")
+    with pytest.raises(GatewayError) as exc:
+        signed("app_status", salt="c" * 32, sig_override=bad_sig)
+    assert exc.value.code == "UNAUTHORIZED"
+    assert verify_calls == 2
+    assert "modes" in signed("app_status", salt="c" * 32)
+    assert verify_calls == 3
+
+    # 4. Normal legitimate app polling stays within the limit (well above CHANNEL_AUTH_FAIL_LIMIT)
+    for _ in range(10):
+        status = signed("app_status")
+        assert "version" in status
+        events = signed("app_events", {"since": status["version"] - 1})
+        assert events["version"] == status["version"]
+        hist = signed("app_history", {"limit": 10})
+        assert "entries" in hist
+
+    # 5. Saturating bot call limits does not affect channel authentication
+    for i in range(gatemod.CALL_LIMIT_TOTAL[0] + 5):
+        try:
+            gate.dispatch("list_accounts", {}, requester=f"bot-{i}")
+        except GatewayError:
+            pass
+    assert "modes" in signed("app_status")
+
+    # 6. Exhausting CHANNEL_AUTH_LIMIT rejects without calling verify() and recovers after window
+    remaining = gatemod.CHANNEL_AUTH_LIMIT[0] - (3 + 1 + 30 + 1)
+    for _ in range(remaining):
+        signed("app_status")
+    calls_before_limit = verify_calls
+    with pytest.raises(GatewayError) as exc:
+        signed("app_status")
+    assert exc.value.code == "RATE_LIMITED"
+    assert verify_calls == calls_before_limit
+
+    now[0] += gatemod.CHANNEL_AUTH_LIMIT[1] + 1.0
+    assert "modes" in signed("app_status")
+    assert verify_calls == calls_before_limit + 1
+
+
 def test_history_wal_pragmas_and_file_mode(short_dir):
     path = short_dir / "history.sqlite3"
     disk = History(str(path))
