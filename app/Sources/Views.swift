@@ -1,4 +1,54 @@
+import AppKit
 import SwiftUI
+
+/// Colori semantici di stato adattivi (Light/Dark e Aumenta contrasto) conformi a WCAG 2.2 AA/AAA.
+enum StatusColor {
+    static let warning = Color(nsColor: dynamic(
+        light: 0x9A4700,
+        lightHighContrast: 0x7A3500,
+        dark: 0xFFB340,
+        darkHighContrast: 0xFFC466
+    ))
+
+    static let error = Color(nsColor: dynamic(
+        light: 0xB71C1C,
+        lightHighContrast: 0x8E0000,
+        dark: 0xFF6961,
+        darkHighContrast: 0xFF9990
+    ))
+
+    private static func dynamic(
+        light: UInt32,
+        lightHighContrast: UInt32,
+        dark: UInt32,
+        darkHighContrast: UInt32
+    ) -> NSColor {
+        NSColor(name: nil) { appearance in
+            switch appearance.bestMatch(from: [
+                .accessibilityHighContrastDarkAqua,
+                .accessibilityHighContrastAqua,
+                .darkAqua,
+                .vibrantDark,
+                .aqua,
+                .vibrantLight,
+            ]) ?? .aqua {
+            case .accessibilityHighContrastDarkAqua: return srgb(darkHighContrast)
+            case .accessibilityHighContrastAqua: return srgb(lightHighContrast)
+            case .darkAqua, .vibrantDark: return srgb(dark)
+            default: return srgb(light)
+            }
+        }
+    }
+
+    private static func srgb(_ hex: UInt32) -> NSColor {
+        NSColor(
+            srgbRed: CGFloat((hex >> 16) & 0xFF) / 255.0,
+            green: CGFloat((hex >> 8) & 0xFF) / 255.0,
+            blue: CGFloat(hex & 0xFF) / 255.0,
+            alpha: 1.0
+        )
+    }
+}
 
 /// Tutto ciò che arriva da fuori passa da `visible` e da qui: nessuna interpretazione di markdown.
 private func verbatim(_ text: String) -> Text { Text(verbatim: text) }
@@ -16,7 +66,7 @@ struct ContentView: View {
         VStack(alignment: .leading, spacing: 8) {
             verbatim(model.status).font(.headline)
             verbatim("Versione \(appVersion)").font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
-            if !model.message.isEmpty { verbatim(model.message).foregroundStyle(.orange).textSelection(.enabled) }
+            if !model.message.isEmpty { verbatim(model.message).foregroundStyle(StatusColor.warning).textSelection(.enabled) }
             TabView(selection: $model.activeTab) {
                 RequestsTab(model: model).tabItem { verbatim("Richieste") }.tag(AppTab.requests)
                 ToolsTab(model: model).tabItem { verbatim("Strumenti") }.tag(AppTab.tools)
@@ -87,7 +137,7 @@ private struct RequestsTab: View {
             }
             if let item = pending.first(where: { $0.nonce == model.selected }) {
                 if let shown = item.screen { RequestView(shown: shown).id(item.nonce) } else {
-                    verbatim(item.problem ?? "Richiesta non leggibile").foregroundStyle(.red)
+                    verbatim(item.problem ?? "Richiesta non leggibile").foregroundStyle(StatusColor.error)
                 }
                 verbatim("Scade alle \(clock(item.expires)).").font(.caption)
                 HStack {
@@ -98,7 +148,7 @@ private struct RequestsTab: View {
                 }
                 .task(id: item.nonce) {
                     armed = nil
-                    try? await Task.sleep(nanoseconds: 1_000_000_000)
+                    try? await Task.sleep(for: .seconds(1))
                     if !Task.isCancelled { armed = item.nonce }
                 }
             }
@@ -118,7 +168,7 @@ private struct RequestsTab: View {
             ForEach(expired.suffix(5).reversed()) { item in
                 verbatim((item.approved ? "Scaduta SENZA essere eseguita (era approvata): " : "Scaduta senza risposta: ")
                     + "\(toolName(item.op)) · \(item.requester) · \(clock(item.expires))")
-                    .font(.caption).foregroundStyle(item.approved ? .orange : .secondary)
+                    .font(.caption).foregroundStyle(item.approved ? StatusColor.warning : .secondary)
             }
         }
     }
@@ -142,8 +192,8 @@ private struct RequestView: View {
                 }
             }.frame(maxWidth: .infinity, alignment: .leading)
             if shown.fields.reduce(0, { $0 + max(1, $1.values.count) }) > 12 {
-                verbatim("⚠️ Elenco lungo: scorri per vedere tutti i campi e i destinatari.").foregroundStyle(.orange)
-                ScrollView { list }.frame(height: 260).border(.orange)
+                verbatim("⚠️ Elenco lungo: scorri per vedere tutti i campi e i destinatari.").foregroundStyle(StatusColor.warning)
+                ScrollView { list }.frame(height: 260).border(StatusColor.warning)
             } else {
                 list
             }
@@ -205,6 +255,8 @@ private struct AccountsTab: View {
     @State private var replace = false
     @State private var name = ""
     @State private var address = ""
+    @State private var msTenantMode = "consumers"
+    @State private var msCustomTenant = ""
     @State private var pecName = ""
     @State private var pecAddress = ""
     @State private var host = ""
@@ -223,7 +275,10 @@ private struct AccountsTab: View {
             VStack(alignment: .leading, spacing: 10) {
                 ForEach(model.accounts, id: \.self) { account in
                     HStack {
-                        verbatim(["name", "type", "address", "status"].map { visible(account[$0] ?? "—") }
+                        let fields = ["name", "type", "address"]
+                            + (account["type"] == "outlook" && !(account["tenant"] ?? "").isEmpty ? ["tenant"] : [])
+                            + ["status"]
+                        verbatim(fields.map { visible(account[$0] ?? "—") }
                             .joined(separator: " · ")).textSelection(.enabled)
                         Spacer()
                         if account["managed"] == "yes" {
@@ -232,7 +287,8 @@ private struct AccountsTab: View {
                                let name = account["name"], !name.isEmpty,
                                let address = account["address"], !address.isEmpty {
                                 Button("Ricollega (Touch ID)") {
-                                    model.connect(provider, name: name, address: address)
+                                    model.connect(provider, name: name, address: address,
+                                                  tenant: account["tenant"])
                                 }.disabled(model.busy)
                             }
                             Button("Scollega") { removing = account["name"] }.disabled(model.busy)
@@ -242,7 +298,7 @@ private struct AccountsTab: View {
                 if model.accounts.isEmpty { verbatim("Nessuna casella.") }
                 DisclosureGroup("Collega una casella", isExpanded: $showConnectAccount) {
                     VStack(alignment: .leading, spacing: 10) {
-                        GroupBox("Gmail / Outlook (solo conti Microsoft personali)") { oauthConnect }
+                        GroupBox("Gmail / Outlook (Microsoft 365)") { oauthConnect }
                         GroupBox("PEC") { pec }
                     }.padding(.top, 6)
                 }
@@ -265,6 +321,8 @@ private struct AccountsTab: View {
             replace = false
             name = ""
             address = ""
+            msTenantMode = "consumers"
+            msCustomTenant = ""
         }
         .confirmationDialog("Scollegare la casella \(visible(removing ?? ""))?", isPresented: Binding(
             get: { removing != nil }, set: { if !$0 { removing = nil } })) {
@@ -272,10 +330,17 @@ private struct AccountsTab: View {
         }
     }
 
+    private var resolvedMicrosoftTenant: String {
+        msTenantMode == "custom"
+            ? msCustomTenant.trimmingCharacters(in: .whitespacesAndNewlines)
+            : msTenantMode
+    }
+
     private var oauthConnect: some View {
         let current = model.providers.first { $0.name == provider }
         let providerConfigured = current?.configured == true
         let nameValid = isValidAccountName(name)
+        let missingTenant = provider == "microsoft" && resolvedMicrosoftTenant.isEmpty
         return VStack(alignment: .leading, spacing: 6) {
             Picker("Fornitore", selection: $provider) {
                 verbatim("Google").tag("google")
@@ -284,21 +349,34 @@ private struct AccountsTab: View {
             TextField("Nome breve (es. gmail1)", text: $name)
             if !name.isEmpty && !nameValid {
                 verbatim("Nome non valido: usa solo a-z, 0-9, _ o - (max 20 caratteri).")
-                    .font(.caption).foregroundStyle(.orange)
+                    .font(.caption).foregroundStyle(StatusColor.warning)
                     .fixedSize(horizontal: false, vertical: true)
             }
             TextField("Indirizzo", text: $address)
+            if provider == "microsoft" {
+                Picker("Tipo di account Microsoft", selection: $msTenantMode) {
+                    verbatim("Personale (consumers)").tag("consumers")
+                    verbatim("Aziendale o scolastico (organizations)").tag("organizations")
+                    verbatim("Qualsiasi account Microsoft (common)").tag("common")
+                    verbatim("Tenant personalizzato (Entra ID)").tag("custom")
+                }
+                if msTenantMode == "custom" {
+                    TextField("Tenant ID o dominio (es. contoso.onmicrosoft.com)", text: $msCustomTenant)
+                }
+            }
             if !providerConfigured {
                 verbatim("Prima configura l'app \(provider == "google" ? "Google" : "Microsoft") in «Configurazione app OAuth».")
                     .font(.caption).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
             Button("Collega (Touch ID, poi login nel browser)") {
-                model.connect(provider, name: name, address: address) {
+                model.connect(provider, name: name, address: address,
+                              tenant: provider == "microsoft" ? resolvedMicrosoftTenant : nil) {
                     name = ""
                     address = ""
+                    msCustomTenant = ""
                 }
-            }.disabled(model.busy || !providerConfigured || !nameValid || address.isEmpty)
+            }.disabled(model.busy || !providerConfigured || !nameValid || address.isEmpty || missingTenant)
         }.padding(6)
     }
 
@@ -315,9 +393,10 @@ private struct AccountsTab: View {
                     .font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
                     .fixedSize(horizontal: false, vertical: true)
             } else {
-                verbatim("Requisiti app Microsoft: solo conti personali, client pubblico, redirect "
-                    + "http://localhost/oauth/callback, permessi Mail.ReadWrite e offline_access "
-                    + "(senza Mail.Send).")
+                verbatim("Requisiti app Microsoft: conti personali (consumers) o aziendali/scolastici "
+                    + "Microsoft 365 / Entra ID (organizations, common o tenant personalizzato), "
+                    + "client pubblico, redirect http://localhost/oauth/callback, permessi "
+                    + "Mail.ReadWrite e offline_access (senza Mail.Send).")
                     .font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -341,7 +420,7 @@ private struct AccountsTab: View {
             TextField("Nome breve (es. pec)", text: $pecName)
             if !pecName.isEmpty && !nameValid {
                 verbatim("Nome non valido: usa solo a-z, 0-9, _ o - (max 20 caratteri).")
-                    .font(.caption).foregroundStyle(.orange)
+                    .font(.caption).foregroundStyle(StatusColor.warning)
                     .fixedSize(horizontal: false, vertical: true)
             }
             TextField("Indirizzo PEC", text: $pecAddress)
@@ -430,7 +509,7 @@ private struct KeyTab: View {
             }
             // Profilo gratuito: ogni 7 giorni. Lo script è di root e si apre in Terminale.
             Button("Rinnova la firma (chiude l'app)") {
-                let renew = URL(fileURLWithPath: "/Library/Application Support/mailgw-app/Rinnova.command")
+                let renew = URL(filePath: "/Library/Application Support/mailgw-app/Rinnova.command", directoryHint: .notDirectory)
                 if NSWorkspace.shared.open(renew) { NSApplication.shared.terminate(nil) }
             }
             Spacer()

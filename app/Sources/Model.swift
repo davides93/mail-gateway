@@ -103,7 +103,7 @@ final class Model: ObservableObject {
                     connectionProblem = nil
                     status = "Servizio: \(error.localizedDescription)"
                 }
-                try? await Task.sleep(nanoseconds: 3_000_000_000)
+                try? await Task.sleep(for: .seconds(3))
             }
         }
     }
@@ -193,11 +193,16 @@ final class Model: ObservableObject {
                       onSuccess: onSuccess)
     }
 
-    func connect(_ provider: String, name: String, address: String,
+    func connect(_ provider: String, name: String, address: String, tenant: String? = nil,
                  onSuccess: @escaping @MainActor () -> Void = {}) {
-        accountAction("app_oauth_start", ["provider": provider, "name": name, "address": address],
-                      reason: "collegare la casella «\(shortened(name, 20))» (\(shortened(address, 60)))",
-                      onSuccess: onSuccess)
+        var args = ["provider": provider, "name": name, "address": address]
+        let cleanTenant = tenant?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        var reason = "collegare la casella «\(shortened(name, 20))» (\(shortened(address, 60)))"
+        if provider == "microsoft", !cleanTenant.isEmpty {
+            args["tenant"] = cleanTenant
+            reason += " [tenant: \(shortened(cleanTenant, 64))]"
+        }
+        accountAction("app_oauth_start", args, reason: reason, onSuccess: onSuccess)
     }
 
     func addPEC(name: String, address: String, host: String, folder: String, password: String,
