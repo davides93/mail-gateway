@@ -126,7 +126,7 @@ private struct RequestsTab: View {
                 }
                 .task(id: item.nonce) {
                     armed = nil
-                    try? await Task.sleep(nanoseconds: 1_000_000_000)
+                    try? await Task.sleep(for: .seconds(1))
                     if !Task.isCancelled { armed = item.nonce }
                 }
             }

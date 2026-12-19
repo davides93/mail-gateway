@@ -133,7 +133,7 @@ final class Model: ObservableObject {
                     connectionProblem = nil
                     status = "Servizio: \(error.localizedDescription)"
                 }
-                try? await Task.sleep(nanoseconds: 3_000_000_000)
+                try? await Task.sleep(for: .seconds(3))
             }
         }
     }
@@ -288,7 +288,7 @@ final class Model: ObservableObject {
     }
 
     func renewSignature() {
-        let renew = URL(fileURLWithPath: "/Library/Application Support/mailgw-app/Rinnova.command")
+        let renew = URL(filePath: "/Library/Application Support/mailgw-app/Rinnova.command", directoryHint: .notDirectory)
         if NSWorkspace.shared.open(renew) {
             NSApplication.shared.terminate(nil)
         } else {
