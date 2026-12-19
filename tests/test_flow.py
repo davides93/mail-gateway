@@ -11,7 +11,7 @@ from conftest import Proxy
 from mailgw import frames
 
 ACCOUNTS = ["pec", "gmail", "outlook"]
-SIX = ["list_accounts", "search_messages", "read_message", "list_attachments",
+SIX = ["list_accounts", "list_folders", "search_messages", "read_message", "list_attachments",
        "save_attachment", "create_draft"]
 DRAFT = {"account_id": "pec", "to": ["a@example.test"], "subject": "s", "body_text": "t"}
 
@@ -57,6 +57,7 @@ def test_handshake_and_only_six_tools(world):
 
     expected_annotations = {
         "list_accounts": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+        "list_folders": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True},
         "search_messages": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True},
         "read_message": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True},
         "list_attachments": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True},
