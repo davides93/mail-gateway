@@ -242,6 +242,10 @@ private func oauthProvider(for type: String?) -> String? {
     }
 }
 
+private func isValidAccountName(_ name: String) -> Bool {
+    name.range(of: "\\A[a-z0-9_-]{1,20}\\z", options: .regularExpression) != nil
+}
+
 private struct AccountsTab: View {
     @ObservedObject var model: Model
     @State private var removing: String?
@@ -258,6 +262,13 @@ private struct AccountsTab: View {
     @State private var host = ""
     @State private var folder = ""
     @State private var password = ""
+    @State private var showConnectAccount = true
+    @State private var showOAuthConfig = true
+
+    private var hasAccounts: Bool { !model.accounts.isEmpty }
+    private var allProvidersConfigured: Bool {
+        !model.providers.isEmpty && model.providers.allSatisfy { $0.configured }
+    }
 
     var body: some View {
         ScrollView {
@@ -285,16 +296,34 @@ private struct AccountsTab: View {
                     }
                 }
                 if model.accounts.isEmpty { verbatim("Nessuna casella.") }
-                if let results = model.state?.accountResult, !results.isEmpty {
-                    verbatim("Ultimo esito: " + results.map { visible($0) }.joined(separator: " ")).font(.caption)
+                DisclosureGroup("Collega una casella", isExpanded: $showConnectAccount) {
+                    VStack(alignment: .leading, spacing: 10) {
+                        GroupBox("Gmail / Outlook (Microsoft 365)") { oauthConnect }
+                        GroupBox("PEC") { pec }
+                    }.padding(.top, 6)
                 }
-                GroupBox("Gmail / Outlook (Microsoft 365)") { oauth }
-                GroupBox("PEC") { pec }
-                Button("Aggiorna elenco") { model.loadAccounts() }
+                DisclosureGroup("Configurazione app OAuth", isExpanded: $showOAuthConfig) {
+                    oauthConfig.padding(.top, 6)
+                }
             }.padding(8)
         }
-        .onAppear { model.loadAccounts() }
+        .onAppear {
+            model.loadAccounts()
+            showConnectAccount = !hasAccounts
+            showOAuthConfig = !allProvidersConfigured
+        }
         .onChange(of: model.state?.version) { model.loadAccounts() }
+        .onChange(of: hasAccounts) { showConnectAccount = !hasAccounts }
+        .onChange(of: allProvidersConfigured) { showOAuthConfig = !allProvidersConfigured }
+        .onChange(of: provider) {
+            clientID = ""
+            clientSecret = ""
+            replace = false
+            name = ""
+            address = ""
+            msTenantMode = "consumers"
+            msCustomTenant = ""
+        }
         .confirmationDialog("Scollegare la casella \(visible(removing ?? ""))?", isPresented: Binding(
             get: { removing != nil }, set: { if !$0 { removing = nil } })) {
             Button("Scollega", role: .destructive) { if let removing { model.remove(removing) } }
@@ -307,9 +336,52 @@ private struct AccountsTab: View {
             : msTenantMode
     }
 
-    private var oauth: some View {
+    private var oauthConnect: some View {
         let current = model.providers.first { $0.name == provider }
+        let providerConfigured = current?.configured == true
+        let nameValid = isValidAccountName(name)
         let missingTenant = provider == "microsoft" && resolvedMicrosoftTenant.isEmpty
+        return VStack(alignment: .leading, spacing: 6) {
+            Picker("Fornitore", selection: $provider) {
+                verbatim("Google").tag("google")
+                verbatim("Microsoft").tag("microsoft")
+            }.pickerStyle(.segmented)
+            TextField("Nome breve (es. gmail1)", text: $name)
+            if !name.isEmpty && !nameValid {
+                verbatim("Nome non valido: usa solo a-z, 0-9, _ o - (max 20 caratteri).")
+                    .font(.caption).foregroundStyle(StatusColor.warning)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            TextField("Indirizzo", text: $address)
+            if provider == "microsoft" {
+                Picker("Tipo di account Microsoft", selection: $msTenantMode) {
+                    verbatim("Personale (consumers)").tag("consumers")
+                    verbatim("Aziendale o scolastico (organizations)").tag("organizations")
+                    verbatim("Qualsiasi account Microsoft (common)").tag("common")
+                    verbatim("Tenant personalizzato (Entra ID)").tag("custom")
+                }
+                if msTenantMode == "custom" {
+                    TextField("Tenant ID o dominio (es. contoso.onmicrosoft.com)", text: $msCustomTenant)
+                }
+            }
+            if !providerConfigured {
+                verbatim("Prima configura l'app \(provider == "google" ? "Google" : "Microsoft") in «Configurazione app OAuth».")
+                    .font(.caption).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Button("Collega (Touch ID, poi login nel browser)") {
+                model.connect(provider, name: name, address: address,
+                              tenant: provider == "microsoft" ? resolvedMicrosoftTenant : nil) {
+                    name = ""
+                    address = ""
+                    msCustomTenant = ""
+                }
+            }.disabled(model.busy || !providerConfigured || !nameValid || address.isEmpty || missingTenant)
+        }.padding(6)
+    }
+
+    private var oauthConfig: some View {
+        let current = model.providers.first { $0.name == provider }
         return VStack(alignment: .leading, spacing: 6) {
             Picker("Fornitore", selection: $provider) {
                 verbatim("Google").tag("google")
@@ -333,33 +405,24 @@ private struct AccountsTab: View {
             if current?.needsSecret == true { SecureField("Client secret", text: $clientSecret) }
             if current?.configured == true { Toggle("Sostituisci quella salvata", isOn: $replace) }
             Button("Salva l'app (Touch ID)") {
-                model.saveProvider(provider, clientID: clientID, secret: clientSecret, replace: replace)
-                clientSecret = ""
+                model.saveProvider(provider, clientID: clientID, secret: clientSecret, replace: replace) {
+                    clientID = ""
+                    clientSecret = ""
+                    replace = false
+                }
             }.disabled(model.busy || clientID.isEmpty)
-            Divider()
-            TextField("Nome breve (es. gmail1)", text: $name)
-            TextField("Indirizzo", text: $address)
-            if provider == "microsoft" {
-                Picker("Tipo di account Microsoft", selection: $msTenantMode) {
-                    verbatim("Personale (consumers)").tag("consumers")
-                    verbatim("Aziendale o scolastico (organizations)").tag("organizations")
-                    verbatim("Qualsiasi account Microsoft (common)").tag("common")
-                    verbatim("Tenant personalizzato (Entra ID)").tag("custom")
-                }
-                if msTenantMode == "custom" {
-                    TextField("Tenant ID o dominio (es. contoso.onmicrosoft.com)", text: $msCustomTenant)
-                }
-            }
-            Button("Collega (Touch ID, poi login nel browser)") {
-                model.connect(provider, name: name, address: address,
-                              tenant: provider == "microsoft" ? resolvedMicrosoftTenant : nil)
-            }.disabled(model.busy || name.isEmpty || address.isEmpty || missingTenant)
         }.padding(6)
     }
 
     private var pec: some View {
-        VStack(alignment: .leading, spacing: 6) {
+        let nameValid = isValidAccountName(pecName)
+        return VStack(alignment: .leading, spacing: 6) {
             TextField("Nome breve (es. pec)", text: $pecName)
+            if !pecName.isEmpty && !nameValid {
+                verbatim("Nome non valido: usa solo a-z, 0-9, _ o - (max 20 caratteri).")
+                    .font(.caption).foregroundStyle(StatusColor.warning)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             TextField("Indirizzo PEC", text: $pecAddress)
             Picker("Server", selection: $host) {
                 verbatim("—").tag("")
@@ -371,9 +434,12 @@ private struct AccountsTab: View {
             }
             SecureField("Password della casella", text: $password)
             Button("Aggiungi la PEC (Touch ID)") {
-                model.addPEC(name: pecName, address: pecAddress, host: host, folder: folder, password: password)
-                password = ""
-            }.disabled(model.busy || pecName.isEmpty || pecAddress.isEmpty || host.isEmpty || folder.isEmpty
+                model.addPEC(name: pecName, address: pecAddress, host: host, folder: folder, password: password) {
+                    pecName = ""
+                    pecAddress = ""
+                    password = ""
+                }
+            }.disabled(model.busy || !nameValid || pecAddress.isEmpty || host.isEmpty || folder.isEmpty
                        || password.isEmpty)
         }.padding(6)
     }
