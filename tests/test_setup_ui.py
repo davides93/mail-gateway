@@ -593,9 +593,114 @@ def test_microsoft_flow_and_scope_rules(ui):
         ui.tokens.reply = (200, {**MS_REPLY, "scope": bad_scope})
         finish(ui, start(ui, provider="microsoft", name="outlook2"))
         assert "outlook2" not in accounts(ui) and "outlook2-refresh" not in listing(ui.root)
-    for tenant in ("x/y", "organizations", "common", "9188040d-6c67-4c5b-b112-36a304b66dad"):
-        ui.b.post("/account/oauth-start", {"provider": "microsoft", "name": "o3", "tenant": tenant})
+    for tenant in ("x/y", "../evil", "bad?tenant", "-leading", "a" * 65, " "):
+        status, _, text = ui.b.post("/account/oauth-start",
+                                    {"provider": "microsoft", "name": "o3", "tenant": tenant})
+        assert status == 400 and "Tenant Microsoft non valido" in text
         assert len(ui.app.flows) == 0, tenant
+
+
+def test_microsoft_entra_tenants_mixed_accounts_and_identity_verification(ui):
+    ui.b.login()
+    ui.b.post("/provider/save", {"provider": "microsoft", "client_id": "MS-APP-ID"})
+
+    # 1. Personal account (default consumers)
+    ui.tokens.reply = (200, MS_REPLY)
+    loc_personal = start(ui, provider="microsoft", name="personal1")
+    parts = urlsplit(loc_personal)
+    assert parts.netloc == "login.microsoftonline.com"
+    assert parts.path == "/consumers/oauth2/v2.0/authorize"
+    assert finish(ui, loc_personal)[0] == 200
+
+    # 2. Work account (organizations) using Entra preferred_username claim
+    org_token = base64.urlsafe_b64encode(
+        json.dumps({"preferred_username": "work@company.com"}).encode()
+    ).decode().rstrip("=")
+    org_reply = {
+        "refresh_token": "MS-WORK-REFRESH",
+        "id_token": f"x.{org_token}.y",
+        "scope": "https://graph.microsoft.com/Mail.ReadWrite offline_access openid profile email",
+    }
+    ui.tokens.reply = (200, org_reply)
+    loc_org = start(ui, provider="microsoft", name="work1", address="work@company.com",
+                    tenant="organizations")
+    assert urlsplit(loc_org).path == "/organizations/oauth2/v2.0/authorize"
+    assert finish(ui, loc_org)[0] == 200
+
+    # 3. Any Microsoft account (common)
+    common_reply = {
+        "refresh_token": "MS-COMMON-REFRESH",
+        "id_token": id_token("user@contoso.org"),
+        "scope": "https://graph.microsoft.com/Mail.ReadWrite openid email",
+    }
+    ui.tokens.reply = (200, common_reply)
+    loc_common = start(ui, provider="microsoft", name="any1", tenant="common")
+    assert urlsplit(loc_common).path == "/common/oauth2/v2.0/authorize"
+    assert finish(ui, loc_common)[0] == 200
+
+    # 4. Custom Entra ID tenant UUID (via custom_tenant overriding preset)
+    tenant_uuid = "9188040d-6c67-4c5b-b112-36a304b66dad"
+    ui.tokens.reply = (200, {**org_reply, "refresh_token": "MS-UUID-REFRESH"})
+    loc_uuid = start(ui, provider="microsoft", name="uuid1", address="work@company.com",
+                     tenant="consumers", custom_tenant=tenant_uuid)
+    assert urlsplit(loc_uuid).path == f"/{tenant_uuid}/oauth2/v2.0/authorize"
+    assert finish(ui, loc_uuid)[0] == 200
+
+    # 5. Custom Entra ID tenant domain
+    ui.tokens.reply = (200, {**org_reply, "refresh_token": "MS-DOMAIN-REFRESH"})
+    loc_dom = start(ui, provider="microsoft", name="dom1", address="work@company.com",
+                    tenant="contoso.onmicrosoft.com")
+    assert urlsplit(loc_dom).path == "/contoso.onmicrosoft.com/oauth2/v2.0/authorize"
+    assert finish(ui, loc_dom)[0] == 200
+
+    # Verify all accounts persisted with their respective tenants in accounts.json
+    saved = accounts(ui)
+    assert saved["personal1"]["tenant"] == "consumers"
+    assert saved["work1"]["tenant"] == "organizations"
+    assert saved["any1"]["tenant"] == "common"
+    assert saved["uuid1"]["tenant"] == tenant_uuid
+    assert saved["dom1"]["tenant"] == "contoso.onmicrosoft.com"
+
+    # 6. Identity mismatch on Entra ID work account is rejected and nothing saved
+    ui.tokens.reply = (200, org_reply)
+    loc_mismatch = start(ui, provider="microsoft", name="mismatch1",
+                         address="other@company.com", tenant="organizations")
+    assert finish(ui, loc_mismatch)[0] == 400
+    assert "mismatch1" not in accounts(ui)
+    assert "mismatch1-refresh" not in listing(ui.root)
+
+    # 7. Default fallback when providers.microsoft omits tenant -> consumers
+    del ui.raw["providers"]["microsoft"]["tenant"]
+    ui.cfg.write_text(json.dumps(ui.raw))
+    loc_default = start(ui, provider="microsoft", name="default1")
+    assert urlsplit(loc_default).path == "/consumers/oauth2/v2.0/authorize"
+    ui.app.flows.clear()
+
+    # 8. Default fallback uses providers.microsoft.tenant when configured
+    ui.raw["providers"]["microsoft"]["tenant"] = "organizations"
+    ui.cfg.write_text(json.dumps(ui.raw))
+    loc_cfg_default = start(ui, provider="microsoft", name="cfgdef1")
+    assert urlsplit(loc_cfg_default).path == "/organizations/oauth2/v2.0/authorize"
+    ui.app.flows.clear()
+
+    # 9. Reconnect for a work account with missing token emits and reuses saved tenant
+    os.unlink(ui.root / "secrets" / "work1-refresh")
+    reconnect_page = ui.b.page()
+    assert "name='name' value='work1'" in reconnect_page
+    assert "name='tenant' value='organizations'" in reconnect_page
+    ui.tokens.reply = (200, {**org_reply, "refresh_token": "MS-WORK-RECONNECTED"})
+    loc_reconn = start(ui, provider="microsoft", name="work1",
+                       address="work@company.com", tenant="organizations")
+    assert urlsplit(loc_reconn).path == "/organizations/oauth2/v2.0/authorize"
+    assert finish(ui, loc_reconn)[0] == 200
+    assert (ui.root / "secrets" / "work1-refresh").read_text() == "MS-WORK-RECONNECTED"
+    assert accounts(ui)["work1"]["tenant"] == "organizations"
+
+    # 10. Removal note covers both personal and organizational Entra ID revocation URLs
+    ui.b.post("/account/remove", {"name": "work1", "confirm": "yes"})
+    remove_page = ui.b.page()
+    assert "account.microsoft.com/privacy/app-access" in remove_page
+    assert "myapplications.microsoft.com" in remove_page
 
 
 def test_provider_error_leaves_no_files_and_no_provider_text(ui):
@@ -982,6 +1087,7 @@ def test_form_controls_have_unique_ids_and_valid_labels(ui):
         "oauth-google-name", "oauth-google-address",
         "provider-google-client-id", "provider-google-client-secret", "provider-google-replace",
         "oauth-microsoft-name", "oauth-microsoft-address",
+        "oauth-microsoft-tenant", "oauth-microsoft-custom-tenant",
         "provider-microsoft-client-id", "provider-microsoft-replace",
         "pec-name", "pec-address", "pec-host", "pec-drafts-folder", "pec-password",
         *{f"tool-{t}" for t in ALL_TOOLS},
@@ -1277,4 +1383,128 @@ def test_appapi_callback_truthful_status_codes_and_stylesheet(env, token_server)
     _assert_styled_status(body)
     assert "Casella collegata: torna all&#x27;app." in body
     assert (root / "secrets" / "g_ok-refresh").read_text() == REFRESH
+
+
+def test_appapi_oauth_start_tenant_signature_validation_and_account_list(env, token_server):
+    import hashlib
+    import subprocess
+    from mailgw import appapi, gate as gatemod
+    from mailgw.errors import GatewayError
+    from mailgw.history import History
+
+    root, cfg, raw = env
+    put(root, "microsoft-client-id", "MS-APP-ID")
+    port = token_server.server_address[1]
+    hosts = frozenset({("127.0.0.1", port)})
+    setup = setup_ui.SetupApp(
+        str(cfg), root_check=lambda p: None, reload_service=lambda d: True,
+        microsoft_kwargs=dict(url=f"http://127.0.0.1:{port}/m", hosts=hosts, loopback=True),
+    )
+
+    # Generate ephemeral P-256 keys via openssl for real signature verification
+    key_dir = root / "keys"
+    key_dir.mkdir()
+    def gen_key(name):
+        priv = str(key_dir / f"{name}.key")
+        subprocess.run(["/usr/bin/openssl", "ecparam", "-name", "prime256v1",
+                        "-genkey", "-noout", "-out", priv], check=True, capture_output=True)
+        pub = subprocess.run(["/usr/bin/openssl", "ec", "-in", priv, "-pubout"],
+                             check=True, capture_output=True).stdout
+        return priv, pub
+
+    app_priv, app_pub = gen_key("approval")
+    ch_priv, ch_pub = gen_key("channel")
+
+    def sign(priv, message: bytes) -> str:
+        sig = subprocess.run(["/usr/bin/openssl", "dgst", "-sha256", "-sign", priv],
+                             input=message, check=True, capture_output=True).stdout
+        return base64.b64encode(sig).decode()
+
+    service = MailService({})
+    gate = gatemod.Gate(
+        service,
+        load_keys=lambda: (app_pub, ch_pub),
+        history=History(str(root / "state" / "history.sqlite3")),
+        state_dir=str(root / "state"),
+    )
+    api = appapi.AppApi(gate, accounts=setup)
+
+    def signed_admin(op, args_dict, *, override_args_text=None):
+        challenge = gate.new_challenge()
+        args_text = json.dumps(args_dict, sort_keys=True)
+        digest = hashlib.sha256(args_text.encode("utf-8")).hexdigest()
+        msg = f"mailgw-admin-v1\n{op}\n{digest}\n{challenge}\n".encode("utf-8")
+        return api.handle(op, {
+            "args": override_args_text if override_args_text is not None else args_text,
+            "challenge": challenge,
+            "signature": sign(app_priv, msg),
+        })
+
+    # 1. Signed app_oauth_start with explicit tenant ("organizations") succeeds
+    res = signed_admin("app_oauth_start", {
+        "provider": "microsoft", "name": "work1",
+        "address": "work@company.com", "tenant": "organizations",
+    })
+    assert res["ok"] and urlsplit(res["auth_url"]).path == "/organizations/oauth2/v2.0/authorize"
+
+    # Complete callback and verify account + tenant persisted
+    org_token = base64.urlsafe_b64encode(
+        json.dumps({"preferred_username": "work@company.com"}).encode()
+    ).decode().rstrip("=")
+    token_server.reply = (200, {
+        "refresh_token": "MS-WORK-RT",
+        "id_token": f"x.{org_token}.y",
+        "scope": "https://graph.microsoft.com/Mail.ReadWrite offline_access openid profile email",
+    })
+    q = parse_qs(urlsplit(res["auth_url"]).query)
+    known, ok = api.finish_callback({"state": q["state"][0], "code": "FINTO-code"})
+    assert known and ok
+
+    # 2. Tampering with tenant after signing fails with BAD_SIGNATURE
+    tampered_args = json.dumps({
+        "provider": "microsoft", "name": "work2",
+        "address": "work@company.com", "tenant": "evil.tenant.example",
+    }, sort_keys=True)
+    with pytest.raises(GatewayError) as exc_info:
+        signed_admin("app_oauth_start", {
+            "provider": "microsoft", "name": "work2",
+            "address": "work@company.com", "tenant": "organizations",
+        }, override_args_text=tampered_args)
+    assert exc_info.value.code == "BAD_SIGNATURE"
+
+    # 3. Unknown key in app_oauth_start is rejected with INVALID_ARGUMENT
+    with pytest.raises(GatewayError) as exc_info:
+        signed_admin("app_oauth_start", {
+            "provider": "microsoft", "name": "work2",
+            "address": "work@company.com", "tenant": "organizations", "unknown": "x",
+        })
+    assert exc_info.value.code == "INVALID_ARGUMENT"
+
+    # 4. Omitting tenant defaults to provider config or consumers
+    res_default = signed_admin("app_oauth_start", {
+        "provider": "microsoft", "name": "pers1", "address": "me@hotmail.it",
+    })
+    assert res_default["ok"] and urlsplit(res_default["auth_url"]).path == "/consumers/oauth2/v2.0/authorize"
+    setup.flows.clear()
+
+    # 5. Invalid tenant format returns ok=False and creates no flow
+    res_bad = signed_admin("app_oauth_start", {
+        "provider": "microsoft", "name": "bad1",
+        "address": "work@company.com", "tenant": "../bad",
+    })
+    assert not res_bad["ok"] and "auth_url" not in res_bad and not setup.flows
+
+    # 6. _account_list returns saved tenant for Outlook accounts (and omits for Gmail)
+    write_accounts(root, {"accounts": {
+        "g1": {"type": "gmail", "address": "a@gmail.com", "refresh_token_name": "g1-refresh"},
+        "work1": {"type": "outlook", "address": "work@company.com",
+                  "refresh_token_name": "work1-refresh", "tenant": "organizations"},
+        "legacy_o": {"type": "outlook", "address": "old@outlook.com",
+                     "refresh_token_name": "legacy_o-refresh"},
+    }})
+    listed = {a["name"]: a for a in api._account_list()["accounts"]}
+    assert "tenant" not in listed["g1"]
+    assert listed["work1"]["tenant"] == "organizations"
+    assert listed["legacy_o"]["tenant"] == "consumers"
+
 

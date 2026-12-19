@@ -103,7 +103,7 @@ def test_outlook_add_use_rotate_remove(w, fake_microsoft):  # noqa: F811
     tokens, graph = fake_microsoft
     connect_outlook(w, "hotmail")
     assert accounts(w)["hotmail"] == {"name": "hotmail", "type": "outlook", "managed": True,
-                                      "address": "me@hotmail.it", "status": "ready"}
+                                      "address": "me@hotmail.it", "status": "ready", "tenant": "consumers"}
     assert secret(w, "hotmail-refresh") == "MS-REFRESH-1"
 
     tokens.reply = (200, {**MS_REPLY, "refresh_token": "MS-REFRESH-2"})   # Microsoft ruota il token

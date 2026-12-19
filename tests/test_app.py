@@ -104,6 +104,7 @@ def test_app_reports_expired_approvals(make, apptool):
 @pytest.mark.parametrize("url,ok", [
     ("https://accounts.google.com/o/oauth2/v2/auth?x=1", True),
     ("https://login.microsoftonline.com/consumers/oauth2/v2.0/authorize", True),
+    ("https://login.microsoftonline.com/organizations/oauth2/v2.0/authorize", True),
     ("http://accounts.google.com/", False), ("https://accounts.google.com.evil.test/", False),
     ("https://a@accounts.google.com/", False), ("file:///etc/passwd", False),
 ])

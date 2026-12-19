@@ -195,12 +195,12 @@ L'app deve verificare, prima di scrivere sul socket, che l'altro capo sia `_mail
 | `app_events` | canale | `{since}` → stato, appena `version != since` o dopo 25 s. Massimo 2 insieme. Il timeout di lettura dell'app deve superare 25 s |
 | `app_deny` | canale | `{nonce}` |
 | `app_history` | canale | `{limit?≤200, before_id?}` → `{entries}`, dalla più recente |
-| `app_accounts` | canale | `{}` → `{accounts:[{name,type,address,managed,status}], providers:[{provider,configured,needs_secret}], pec:{hosts,drafts_folders}}` |
+| `app_accounts` | canale | `{}` → `{accounts:[{name,type,address,managed,status,tenant?}], providers:[{provider,configured,needs_secret}], pec:{hosts,drafts_folders}}` (`tenant` presente per le caselle `outlook`) |
 | `app_challenge` | canale | `{}` → `{challenge}` |
 | `app_approve` | decisione | — |
 | `app_set_mode` | approvatore | `{tool, mode}` → `{modes}` |
 | `app_provider_save` | approvatore | `{provider, client_id, client_secret?, replace?:"yes"}` |
-| `app_oauth_start` | approvatore | `{provider, name, address}` → `{auth_url}`; `address` obbligatorio. Microsoft: solo conti personali (`consumers`) |
+| `app_oauth_start` | approvatore | `{provider, name, address, tenant?}` → `{auth_url}`; `address` obbligatorio. Microsoft: `tenant` facoltativo (`consumers`, `organizations`, `common`, o ID/dominio Entra ID valido `[A-Za-z0-9][A-Za-z0-9.-]{0,63}`; predefinito da `providers.microsoft.tenant` o `consumers`) |
 | `app_pec_add` | approvatore | `{name, address, host, drafts_folder, password}` |
 | `app_account_remove` | approvatore | `{name}` |
 
