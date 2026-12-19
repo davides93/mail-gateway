@@ -6,6 +6,7 @@ import base64
 import hashlib
 import json
 import os
+import re
 import stat
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -346,7 +347,7 @@ def test_gate_modes_and_get_capabilities_without_keys(env):
     gate = gatemod.Gate(service, load_keys, History(None), state_dir=str(state),
                         ceiling=lambda: ceiling[0])
     # Senza keys.json: get_capabilities e tools/list omettono gli strumenti in modo ask
-    expected_free = ["list_accounts", "search_messages", "read_message", "list_attachments"]
+    expected_free = ["list_accounts", "list_folders", "search_messages", "read_message", "list_attachments"]
     assert gate.dispatch("get_capabilities", {}) == {"enabled_tools": expected_free}
     from mailgw_proxy.mcp import McpProxy
 
@@ -817,6 +818,7 @@ def test_appapi_callback_truthful_status_codes_and_stylesheet(env, token_server)
     assert status == 400
     assert headers["Content-Security-Policy"] == "default-src 'none'; style-src 'self'"
     assert_styled_status(body)
+    assert "<div role='alert' aria-live='assertive'>" in body
     assert "Collegamento non riuscito: torna all&#x27;app per i dettagli." in body
     assert "Fatto" not in body
     assert not (root / "secrets" / "g_fail-refresh").exists()
@@ -830,6 +832,7 @@ def test_appapi_callback_truthful_status_codes_and_stylesheet(env, token_server)
     assert status == 200
     assert headers["Content-Security-Policy"] == "default-src 'none'; style-src 'self'"
     assert_styled_status(body)
+    assert "<div role='status' aria-live='polite'>" in body
     assert "Casella collegata: torna all&#x27;app." in body
     assert (root / "secrets" / "g_ok-refresh").read_text() == REFRESH
 
@@ -953,3 +956,78 @@ def test_appapi_oauth_start_tenant_signature_validation_and_account_list(env, to
     assert "tenant" not in listed["g1"]
     assert listed["work1"]["tenant"] == "organizations"
     assert listed["legacy_o"]["tenant"] == "consumers"
+def _contrast_ratio(hex_a: str, hex_b: str) -> float:
+    def lum(h: str) -> float:
+        h = h.lstrip("#")
+        if len(h) == 3:
+            h = "".join(c * 2 for c in h)
+        r, g, b = (int(h[i:i + 2], 16) / 255.0 for i in (0, 2, 4))
+        lin = [c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4 for c in (r, g, b)]
+        return 0.2126 * lin[0] + 0.7152 * lin[1] + 0.0722 * lin[2]
+
+    la, lb = lum(hex_a), lum(hex_b)
+    return (max(la, lb) + 0.05) / (min(la, lb) + 0.05)
+
+
+def test_oauth_status_stylesheet_wcag_contrast(env, token_server):
+    import http.client
+    from mailgw import appapi
+
+    root, cfg, _ = env
+    put(root, "google-client-id", CLIENT_ID)
+    put(root, "google-client-secret", CLIENT_SECRET)
+    port = token_server.server_address[1]
+    hosts = frozenset({("127.0.0.1", port)})
+    store = accounts_mod.AccountStore(
+        str(cfg), root_check=lambda p: None, reload_service=lambda d: True,
+        google_kwargs=dict(url=f"http://127.0.0.1:{port}/g", hosts=hosts, loopback=True),
+    )
+    api = appapi.AppApi(gatemod.Gate(MailService({}), lambda: {}, History(None),
+                                     state_dir=str(root / "state")), store)
+
+    res = api._oauth_start({"provider": "google", "name": "g_css", "address": "me@gmail.com"})
+    assert res["ok"] and "auth_url" in res
+    redirect = urlsplit(parse_qs(urlsplit(res["auth_url"]).query)["redirect_uri"][0])
+
+    try:
+        conn = http.client.HTTPConnection("127.0.0.1", redirect.port, timeout=5)
+        conn.request("GET", "/style.css", headers={"Host": f"127.0.0.1:{redirect.port}"})
+        resp = conn.getresponse()
+        css = resp.read().decode()
+        headers = dict(resp.getheaders())
+        conn.close()
+    finally:
+        store.flows.clear()
+    assert resp.status == 200 and headers["Content-Type"].startswith("text/css")
+
+    def rule_body(selector: str) -> str:
+        match = re.search(r"(?:^|\n|\}\s*)" + re.escape(selector) + r"\{([^}]*)\}", css)
+        assert match is not None, f"missing CSS rule for {selector}"
+        return match.group(1)
+
+    def prop_hex(body: str, prop: str) -> str:
+        match = re.search(r"(?:^|;)\s*" + re.escape(prop) + r":[^;]*(#[0-9a-fA-F]{3,6})", body)
+        assert match is not None, f"missing hex color for {prop} in {body!r}"
+        return match.group(1)
+
+    card_bg = prop_hex(rule_body(".status-card"), "background")
+    body_bg = prop_hex(rule_body("body"), "background")
+    body_fg = prop_hex(rule_body("body"), "color")
+    assert _contrast_ratio(body_fg, body_bg) >= 4.5
+    assert _contrast_ratio(body_fg, card_bg) >= 4.5
+
+    # Status text (.ok, .err, .status-card .hint) on white card background: >= 4.5:1 (WCAG 2.2 SC 1.4.3)
+    ok_fg = prop_hex(rule_body(".ok"), "color")
+    err_fg = prop_hex(rule_body(".err"), "color")
+    hint_fg = prop_hex(rule_body(".status-card .hint"), "color")
+    assert _contrast_ratio(ok_fg, card_bg) >= 4.5
+    assert _contrast_ratio(err_fg, card_bg) >= 4.5
+    assert _contrast_ratio(hint_fg, card_bg) >= 4.5
+
+    # Status card top borders: >= 3.0:1 (WCAG 2.2 SC 1.4.11) and matching ok accent
+    ok_border = prop_hex(rule_body(".status-card.ok"), "border-top")
+    err_border = prop_hex(rule_body(".status-card.err"), "border-top")
+    assert ok_border == ok_fg
+    assert _contrast_ratio(ok_border, card_bg) >= 3.0
+    assert _contrast_ratio(err_border, card_bg) >= 3.0
+    assert err_border == "#d70015"
