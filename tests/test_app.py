@@ -11,7 +11,7 @@ import pytest
 
 from test_gate import DRAFT, call, channel, keys, make, w  # noqa: F401
 from test_flow import attachment_args
-from test_setup_ui import token_server  # noqa: F401
+from test_accounts import token_server  # noqa: F401
 
 APP = Path(__file__).resolve().parent.parent / "app"
 PARAMS = {"BUNDLE_ID": "example.mailgw.app", "ACCESS_GROUP": "example.mailgw.approver",
@@ -106,7 +106,8 @@ def test_app_reports_expired_approvals(make, apptool):
     ("https://accounts.google.com/o/oauth2/v2/auth?x=1", True),
     ("https://login.microsoftonline.com/consumers/oauth2/v2.0/authorize", True),
     ("http://accounts.google.com/", False), ("https://accounts.google.com.evil.test/", False),
-    ("https://a@accounts.google.com/", False), ("file:///etc/passwd", False),
+    ("https://a@accounts.google.com/", False), ("https://%61@accounts.google.com/", False),
+    ("file:///etc/passwd", False),
 ])
 def test_app_opens_only_the_two_login_pages(apptool, url, ok):
     out = subprocess.run([apptool, "login-url", url], check=True, capture_output=True)

@@ -120,7 +120,7 @@ enum PollResult: Sendable {
 
 /// L'indirizzo di login arriva dal servizio: si apre solo se è di Google o Microsoft, in https.
 func loginURL(_ text: String) -> URL? {
-    guard let url = URL(string: text), url.scheme == "https", url.user == nil, url.port == nil,
-          ["accounts.google.com", "login.microsoftonline.com"].contains(url.host ?? "") else { return nil }
+    guard let url = URL(string: text), url.scheme == "https", url.user(percentEncoded: false) == nil, url.port == nil,
+          ["accounts.google.com", "login.microsoftonline.com"].contains(url.host(percentEncoded: false) ?? "") else { return nil }
     return url
 }

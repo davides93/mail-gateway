@@ -19,7 +19,7 @@ import pytest
 
 from conftest import FAKE_SECRET, Proxy, http_provider, imap_provider
 from fakes import fake_http, fake_imap, hostile_email
-from mailgw import config, frames, gate as gatemod
+from mailgw import config, frames, gate as gatemod, migrate
 from mailgw import history as history_mod
 from mailgw.__main__ import HISTORY_NAME, build_app
 from mailgw.errors import GatewayError
@@ -29,7 +29,7 @@ from mailgw.server import UnixServer
 from mailgw.service import ALL_TOOLS, MailService
 from mailgw.verify import KeyError_
 from test_flow import DRAFT, SIX, attachment_args, first_message, raw_call
-from test_setup_ui import CLIENT_ID, CLIENT_SECRET, REFRESH, put, token_server  # noqa: F401
+from test_accounts import CLIENT_ID, CLIENT_SECRET, REFRESH, put, token_server  # noqa: F401
 
 
 class SoftKey:
@@ -56,7 +56,7 @@ def make(short_dir, keys, token_server):  # noqa: F811
     """Costruisce il servizio come fa `main`: build_app + UnixServer(app_api=...)."""
     opened = []
 
-    def factory(*, registered=True, ceiling=None, settings=None, modes=None, **gate_kwargs):
+    def factory(*, registered=True, ceiling=None, modes=None, **gate_kwargs):
         approval, channel = keys
         root = short_dir / str(len(opened))
         for name in ("", "secrets", "state", "etc", "task"):
@@ -72,11 +72,10 @@ def make(short_dir, keys, token_server):  # noqa: F811
             raw["enabled_tools"] = ceiling
         cfg_path = root / "etc" / "config.json"
         cfg_path.write_text(json.dumps(raw))
-        for name, data in (("settings.json", settings), ("modes.json", modes)):
-            if data is not None:
-                path = root / "state" / name
-                path.write_text(data if isinstance(data, str) else json.dumps(data))
-                os.chmod(path, 0o600)
+        if modes is not None:
+            path = root / "state" / "modes.json"
+            path.write_text(modes if isinstance(modes, str) else json.dumps(modes))
+            os.chmod(path, 0o600)
 
         mail = hostile_email("http://127.0.0.1:9")
         imap, gm, out = fake_imap(mail), fake_http(mail), fake_http(mail)
@@ -85,13 +84,11 @@ def make(short_dir, keys, token_server):  # noqa: F811
                      "outlook": http_provider(outlook, outlook.OutlookProvider, out)}
 
         def load():  # le caselle finte più quelle collegate dall'app
-            def reload_cfg():
-                accounts_file = raw["accounts_file"]
-                cfg = config.build(raw, config.load_accounts_file(accounts_file),
-                                   config.load_settings(accounts_file))
-                cfg.accounts = {**providers, **cfg.accounts}
-                return cfg
-            return reload_cfg()
+            current_raw = json.loads(cfg_path.read_text())
+            accounts_file = current_raw["accounts_file"]
+            cfg = config.build(current_raw, config.load_accounts_file(accounts_file))
+            cfg.accounts = {**providers, **cfg.accounts}
+            return cfg
 
         cfg = load()
         service = MailService(cfg.accounts, enabled_tools=sorted(cfg.enabled_tools))
@@ -362,8 +359,30 @@ def test_root_ceiling_locks_tool(make):
     assert "create_draft" in channel(w, "app_status")["result"]["locked"]
 
 
+@pytest.mark.macos
+def test_set_mode_writes_only_modes_and_ceiling_reload_preserves_modes(w):
+    assert admin(w, "app_set_mode", {"tool": "create_draft", "mode": "free"})["ok"]
+    assert not (w.state / "settings.json").exists()
+    modes_before = (w.state / "modes.json").read_text()
+    cfg_path = w.root / "etc" / "config.json"
+    raw = json.loads(cfg_path.read_text())
+    raw["enabled_tools"] = ["read_message"]
+    cfg_path.write_text(json.dumps(raw))
+    assert w.app.reload() is True
+    w.gate.bump()
+    status = channel(w, "app_status")["result"]
+    assert status["modes"] == {**dict.fromkeys(ALL_TOOLS, "off"), "read_message": "free"}
+    assert set(status["locked"]) == set(ALL_TOOLS) - {"read_message"}
+    assert (w.state / "modes.json").read_text() == modes_before
+
+
 def test_migration_keeps_disabled_tools_off(make):
-    w = make(settings={"enabled_tools": ["list_accounts", "create_draft"]})
+    w = make()
+    settings = w.state / "settings.json"
+    settings.write_text(json.dumps({"enabled_tools": ["list_accounts", "create_draft"]}))
+    os.chmod(settings, 0o600)
+    assert migrate.migrate_settings(str(w.state)) is True
+    assert not settings.exists()
     assert w.gate.modes() == {**dict.fromkeys(ALL_TOOLS, "off"),
                               "list_accounts": "free", "create_draft": "ask"}
 
@@ -393,8 +412,14 @@ def test_unreadable_modes_close_everything(w, damage):
 @pytest.mark.macos
 def test_without_registered_keys_ask_and_app_are_closed(make):
     w = make(registered=False)
+    free_tools = ["list_accounts", "search_messages", "read_message", "list_attachments"]
+    assert [t["name"] for t in w.proxy.rpc("tools/list")["result"]["tools"]] == free_tools
+    assert call(w, "get_capabilities", {})["result"] == {"enabled_tools": free_tools}
     first_message(w, "pec")
+    args = attachment_args(w, "pec")
     failed, error = w.proxy.tool("create_draft", **DRAFT)
+    assert failed and error["code"] == "APPROVAL_UNAVAILABLE"
+    failed, error = w.proxy.tool("save_attachment", **args)
     assert failed and error["code"] == "APPROVAL_UNAVAILABLE"
     assert channel(w, "app_status")["error"]["code"] == "APPROVAL_UNAVAILABLE"
     assert writes(w) == []
@@ -778,3 +803,166 @@ def test_app_events_unchanged_heartbeat_skips_state_and_stays_81_bytes(make, mon
         _app_channel_direct(w, "app_events", {"since": bumped["version"]}, key=w.approval)
     assert exc.value.code == "UNAUTHORIZED"
 
+
+def test_history_wal_pragmas_and_file_mode(short_dir):
+    path = short_dir / "history.sqlite3"
+    disk = History(str(path))
+    assert os.stat(path).st_mode & 0o777 == 0o600
+    assert disk._db.execute("PRAGMA journal_mode").fetchone()[0].lower() == "wal"
+    assert disk._db.execute("PRAGMA synchronous").fetchone()[0] == 1  # NORMAL
+    assert disk._db.execute("PRAGMA busy_timeout").fetchone()[0] == 2000
+    disk._db.close()
+
+    mem = History(None)
+    assert mem._db.execute("PRAGMA journal_mode").fetchone()[0].lower() == "memory"
+    assert mem._db.execute("PRAGMA busy_timeout").fetchone()[0] == 2000
+    mem._db.close()
+
+
+def test_history_page_is_read_only_and_add_uses_indexed_pruning(short_dir, monkeypatch):
+    monkeypatch.setitem(history_mod.MAX_ROWS, history_mod.ROUTINE, 3)
+    monkeypatch.setitem(history_mod.MAX_ROWS, history_mod.REQUEST, 2)
+    now = [1_000_000_000]
+    h = History(str(short_dir / "h.sqlite3"), clock=lambda: now[0], age_purge_interval=60)
+    statements = []
+    h._db.set_trace_callback(statements.append)
+
+    for i in range(5):
+        h.add("pec", "list_accounts", f"r{i}", "ok", history_mod.ROUTINE)
+    for i in range(3):
+        h.add("pec", "create_draft", f"q{i}", "APPROVAL_PENDING", history_mod.REQUEST)
+    for i in range(2):
+        h.add("pec", "create_draft", f"d{i}", "ok", history_mod.DECISION)
+
+    assert not any("OFFSET" in s.upper() for s in statements)
+    deletes = [s for s in statements if s.lstrip().upper().startswith("DELETE")]
+    assert len(deletes) == 3  # 2 excess ROUTINE + 1 excess REQUEST
+    assert all("ORDER BY id ASC LIMIT" in s for s in deletes)
+    assert not any("ts <" in s for s in deletes)  # age purge throttled within interval
+
+    counts = dict(h._db.execute("SELECT class, COUNT(*) FROM history GROUP BY class").fetchall())
+    assert counts == {history_mod.ROUTINE: 3, history_mod.REQUEST: 2, history_mod.DECISION: 2}
+
+    # Advance past 90 days: page() must exclude old rows without mutating the database
+    now[0] += 91 * 86400
+    statements.clear()
+    assert h.page(limit=50) == []
+    assert h.page(limit=50, before_id=999) == []
+    assert statements
+    assert not any(
+        s.lstrip().upper().startswith(("DELETE", "INSERT", "UPDATE", "REPLACE"))
+        for s in statements
+    )
+    assert h._db.execute("SELECT COUNT(*) FROM history").fetchone()[0] == 7
+
+    # Next add() after interval runs age purge and resynchronizes per-class counts
+    statements.clear()
+    h.add("pec", "list_accounts", "fresh", "ok", history_mod.ROUTINE)
+    assert any("DELETE FROM history WHERE ts <" in s for s in statements)
+    assert h._db.execute("SELECT COUNT(*) FROM history").fetchone()[0] == 1
+    assert h._counts == {history_mod.ROUTINE: 1}
+    assert len(h.page(limit=50)) == 1
+    h._db.close()
+
+
+def test_gate_releases_lock_before_history_add(short_dir):
+    class FakeService:
+        def __init__(self):
+            self.enabled = set(ALL_TOOLS)
+
+        def set_enabled_tools(self, names):
+            self.enabled = set(names)
+
+        def has_account(self, name):
+            return name == "pec"
+
+        def precheck(self, op, params):
+            return {"account_address": "a@pec.example.test"}
+
+        def address_of(self, account):
+            return "a@pec.example.test"
+
+    class SpyHistory:
+        def __init__(self):
+            self.gate = None
+            self.calls = []
+
+        def add(self, account, tool, requester, outcome, kind=history_mod.ROUTINE):
+            # Probe Gate.changed from another thread: acquire(blocking=False) fails iff held
+            held = [None]
+
+            def probe():
+                got = self.gate.changed.acquire(blocking=False)
+                if got:
+                    self.gate.changed.release()
+                held[0] = not got
+
+            t = threading.Thread(target=probe)
+            t.start()
+            t.join()
+            self.calls.append((outcome, kind, held[0]))
+
+    now = [1_000_000_000.0]
+    mono = [100.0]
+    spy = SpyHistory()
+    gate = gatemod.Gate(
+        FakeService(),
+        lambda: (b"pub", b"chan"),
+        spy,
+        state_dir=str(short_dir),
+        ttl=10,
+        clock=lambda: now[0],
+        monotonic=lambda: mono[0],
+    )
+    spy.gate = gate
+
+    # 1. set_mode
+    gate.set_mode("read_message", gatemod.ASK)
+
+    # 2. _prepare
+    id1 = ("bot-a", "create_draft", gatemod.canonical({"account_id": "pec"}))
+    rec1 = {"requester": "bot-a", "op": "create_draft", "tool": "create_draft",
+            "account": "pec", "state": "preparing", "nonce": "a" * 32,
+            "expires": int(now[0]) + 10, "deadline": mono[0] + 10}
+    with gate.changed:
+        gate._jobs[id1] = rec1
+    gate._prepare(id1, rec1)
+
+    # 3. deny
+    gate.deny(rec1["nonce"])
+
+    # 4. _finish (running -> DECISION, preparing -> ROUTINE)
+    id2 = ("bot-a", "create_draft", gatemod.canonical({"account_id": "pec", "n": 2}))
+    rec2 = {"requester": "bot-a", "op": "create_draft", "tool": "create_draft",
+            "account": "pec", "state": "running", "nonce": "b" * 32,
+            "expires": int(now[0]) + 10, "deadline": mono[0] + 10}
+    with gate.changed:
+        gate._jobs[id2] = rec2
+    gate._finish(id2, rec2, "running", result={"draft_id": "1"})
+    gate._finish(id2, rec2, "preparing", error=GatewayError("INVALID_ARGUMENT"))
+
+    # 5. _purge (pending -> APPROVAL_EXPIRED, approved -> APPROVAL_UNUSED)
+    id3 = ("bot-a", "create_draft", gatemod.canonical({"account_id": "pec", "n": 3}))
+    rec3 = {"requester": "bot-a", "op": "create_draft", "tool": "create_draft",
+            "account": "pec", "state": "pending", "nonce": "c" * 32,
+            "expires": int(now[0]) + 10, "deadline": mono[0] + 10, "details": b"{}"}
+    id4 = ("bot-a", "create_draft", gatemod.canonical({"account_id": "pec", "n": 4}))
+    rec4 = {"requester": "bot-a", "op": "create_draft", "tool": "create_draft",
+            "account": "pec", "state": "approved", "nonce": "d" * 32,
+            "expires": int(now[0]) + 10, "deadline": mono[0] + 10, "details": b"{}"}
+    with gate.changed:
+        gate._jobs[id3] = rec3
+        gate._jobs[id4] = rec4
+    now[0] += 20
+    mono[0] += 20
+    assert gate.pending() == []
+
+    outcomes = [(outcome, kind) for outcome, kind, _ in spy.calls]
+    assert ("MODE_ASK", history_mod.DECISION) in outcomes
+    assert ("APPROVAL_PENDING", history_mod.REQUEST) in outcomes
+    assert ("APPROVAL_DENIED", history_mod.DECISION) in outcomes
+    assert ("ok", history_mod.DECISION) in outcomes
+    assert ("INVALID_ARGUMENT", history_mod.ROUTINE) in outcomes
+    assert ("APPROVAL_EXPIRED", history_mod.REQUEST) in outcomes
+    assert ("APPROVAL_UNUSED", history_mod.DECISION) in outcomes
+    assert all(lock_held is False for _, _, lock_held in spy.calls), spy.calls
