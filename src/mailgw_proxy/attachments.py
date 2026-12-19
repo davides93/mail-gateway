@@ -40,12 +40,16 @@ def safe_name(name: str) -> str:
     return name + BLOCKED_SUFFIX if ext[1:].lower() in ACTIVE else name
 
 
+class _UnsafeDirError(OSError):
+    """Cartella allegati con proprietario o permessi non sicuri."""
+
+
 def _open_dir(path: str, dir_fd: int | None = None) -> int:
     fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
     info = os.fstat(fd)
     if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o022:
         os.close(fd)
-        raise OSError("cartella non sicura")
+        raise _UnsafeDirError("cartella non sicura")
     return fd
 
 
@@ -56,8 +60,16 @@ class AttachmentStore:
 
     def _directory(self) -> int:
         # Nessun ripiego su cwd, home o /tmp.
-        if not self._root or not os.path.isabs(self._root):
-            raise GatewayError("ATTACHMENTS_DISABLED")
+        if not self._root:
+            raise GatewayError(
+                "ATTACHMENTS_DISABLED",
+                "cartella allegati non configurata: imposta --attachments-root",
+            )
+        if not os.path.isabs(self._root):
+            raise GatewayError(
+                "ATTACHMENTS_DISABLED",
+                "cartella allegati non valida: usa un percorso assoluto per --attachments-root",
+            )
         try:
             root_fd = _open_dir(self._root)
             try:
@@ -66,7 +78,32 @@ class AttachmentStore:
                 return _open_dir(SUBDIR, root_fd)
             finally:
                 os.close(root_fd)
-        except OSError:
+        except _UnsafeDirError:
+            raise GatewayError(
+                "ATTACHMENTS_DISABLED",
+                "cartella allegati non sicura: deve appartenere al tuo utente con permessi 0700",
+            ) from None
+        except FileNotFoundError:
+            raise GatewayError(
+                "ATTACHMENTS_DISABLED",
+                "cartella allegati inesistente: crea la cartella prima di avviare il proxy",
+            ) from None
+        except PermissionError:
+            raise GatewayError(
+                "ATTACHMENTS_DISABLED",
+                "accesso negato alla cartella allegati: verifica proprietario e permessi 0700",
+            ) from None
+        except NotADirectoryError:
+            raise GatewayError(
+                "ATTACHMENTS_DISABLED",
+                "cartella allegati non sicura: il percorso deve essere una cartella reale, non un collegamento",
+            ) from None
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise GatewayError(
+                    "ATTACHMENTS_DISABLED",
+                    "cartella allegati non sicura: il percorso deve essere una cartella reale, non un collegamento",
+                ) from None
             raise GatewayError("ATTACHMENTS_DISABLED") from None
 
     def save(self, name: str, data: bytes) -> str:
@@ -80,8 +117,16 @@ class AttachmentStore:
             try:
                 fd = os.open(filename, flags, 0o600, dir_fd=dir_fd)
             except OSError as exc:
-                if exc.errno in (errno.EEXIST, errno.ELOOP):
-                    raise GatewayError("FILE_EXISTS") from None  # mai sovrascrivere né seguire
+                if exc.errno == errno.EEXIST:
+                    raise GatewayError(
+                        "FILE_EXISTS",
+                        "allegato già salvato nella cartella allegati: rimuovilo o rinominalo prima di salvare di nuovo",
+                    ) from None  # mai sovrascrivere
+                if exc.errno == errno.ELOOP:
+                    raise GatewayError(
+                        "FILE_EXISTS",
+                        "destinazione allegato non sicura (collegamento simbolico): rimuovila prima di riprovare",
+                    ) from None  # mai seguire
                 raise GatewayError("INTERNAL") from None
             try:
                 with os.fdopen(fd, "wb") as handle:
