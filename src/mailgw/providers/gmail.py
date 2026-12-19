@@ -89,6 +89,9 @@ class GmailProvider:
             addresses(headers.get("to", "")), one_line(meta.get("snippet", ""), 300),
             is_unread=is_unread)
 
+    def close(self) -> None:
+        self._http.close()
+
     def search(self, criteria: Criteria, limit: int, cursor: str | None):
         params = {"maxResults": limit, "labelIds": _LABELS[criteria.folder]}
         if query := build_query(criteria):

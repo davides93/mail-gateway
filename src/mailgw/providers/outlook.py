@@ -67,6 +67,9 @@ class OutlookProvider:
         self.address = address
         self._http = transport
 
+    def close(self) -> None:
+        self._http.close()
+
     def search(self, criteria: Criteria, limit: int, cursor: str | None):
         params = {"$top": limit, "$select":
                   "id,subject,from,toRecipients,receivedDateTime,hasAttachments,isRead,bodyPreview"}
