@@ -64,9 +64,13 @@ struct ContentView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            verbatim(model.status).font(.headline)
+            verbatim(model.status).font(.headline).fixedSize(horizontal: false, vertical: true)
             verbatim("Versione \(appVersion)").font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
-            if !model.message.isEmpty { verbatim(model.message).foregroundStyle(StatusColor.warning).textSelection(.enabled) }
+                .fixedSize(horizontal: false, vertical: true)
+            if !model.message.isEmpty {
+                verbatim(model.message).foregroundStyle(StatusColor.warning).textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             TabView(selection: $model.activeTab) {
                 RequestsTab(model: model).tabItem { verbatim("Richieste") }.tag(AppTab.requests)
                 ToolsTab(model: model).tabItem { verbatim("Strumenti") }.tag(AppTab.tools)
@@ -76,7 +80,7 @@ struct ContentView: View {
             }
         }
         .padding(16)
-        .frame(minWidth: 760, minHeight: 760)
+        .frame(minWidth: 420, minHeight: 480)
         .task { await model.start() }
     }
 }
@@ -86,7 +90,7 @@ private struct RequestsTab: View {
     @State private var armed: String?   // si può approvare solo ciò che è a video da almeno un secondo
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        AdaptiveScrollContainer {
             if model.connectionProblem == .unregisteredKey {
                 GroupBox("Registrazione della chiave richiesta") {
                     VStack(alignment: .leading, spacing: 8) {
@@ -96,7 +100,7 @@ private struct RequestsTab: View {
                             .font(.caption)
                             .foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
-                        HStack {
+                        AdaptiveActionRow {
                             Button("Copia comando di registrazione") { model.copyRegisterCommand() }
                                 .disabled(model.registerCommand.isEmpty)
                             Button("Apri scheda Chiave") { model.activeTab = .key }
@@ -138,9 +142,11 @@ private struct RequestsTab: View {
             if let item = pending.first(where: { $0.nonce == model.selected }) {
                 if let shown = item.screen { RequestView(shown: shown).id(item.nonce) } else {
                     verbatim(item.problem ?? "Richiesta non leggibile").foregroundStyle(StatusColor.error)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
                 verbatim("Scade alle \(clock(item.expires)).").font(.caption)
-                HStack {
+                    .fixedSize(horizontal: false, vertical: true)
+                AdaptiveActionRow {
                     // Nessun tasto predefinito: Invio non approva. Nessun «consenti sempre».
                     Button("Approva con Touch ID") { model.approve(item) }
                         .disabled(item.screen == nil || model.busy || armed != item.nonce)
@@ -152,9 +158,8 @@ private struct RequestsTab: View {
                     if !Task.isCancelled { armed = item.nonce }
                 }
             }
-            Spacer(minLength: 0)
             events
-        }.padding(8)
+        }
     }
 
     @ViewBuilder private var events: some View {
@@ -164,11 +169,13 @@ private struct RequestsTab: View {
             ForEach(approved) { item in
                 verbatim("Approvata, il bot non l'ha ancora ripetuta: \(toolName(item.op)) · \(item.requester) · "
                     + "entro le \(clock(item.expires))").font(.caption)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             ForEach(expired.suffix(5).reversed()) { item in
                 verbatim((item.approved ? "Scaduta SENZA essere eseguita (era approvata): " : "Scaduta senza risposta: ")
                     + "\(toolName(item.op)) · \(item.requester) · \(clock(item.expires))")
                     .font(.caption).foregroundStyle(item.approved ? StatusColor.warning : .secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
     }
@@ -176,16 +183,24 @@ private struct RequestsTab: View {
 
 private struct RequestView: View {
     let shown: Screen
+    @ScaledMetric(relativeTo: .body) private var longListMinHeight: CGFloat = 180
+    @ScaledMetric(relativeTo: .body) private var longListIdealHeight: CGFloat = 260
+    @ScaledMetric(relativeTo: .body) private var longListMaxHeight: CGFloat = 340
+    @ScaledMetric(relativeTo: .body) private var bodyMinHeight: CGFloat = 160
+    @ScaledMetric(relativeTo: .body) private var bodyIdealHeight: CGFloat = 220
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             verbatim(shown.operation).font(.title.bold())
+                .fixedSize(horizontal: false, vertical: true)
             verbatim("Richiedente: \(requesterLabel(shown.requester))").font(.title3.bold())
+                .fixedSize(horizontal: false, vertical: true)
             // Campi fissi: stanno sopra il corpo e il corpo non può spostarli.
             let list = VStack(alignment: .leading, spacing: 4) {
                 ForEach(shown.fields, id: \.label) { field in
-                    HStack(alignment: .top) {
-                        verbatim(field.label).bold().frame(width: 130, alignment: .leading)
+                    AdaptiveLabeledRow(labelWidth: 130, alignment: .top, minContentWidth: 240) {
+                        verbatim(field.label).bold()
+                    } content: {
                         verbatim(field.values.isEmpty ? "—" : field.values.joined(separator: "\n"))
                             .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
                     }
@@ -193,16 +208,25 @@ private struct RequestView: View {
             }.frame(maxWidth: .infinity, alignment: .leading)
             if shown.fields.reduce(0, { $0 + max(1, $1.values.count) }) > 12 {
                 verbatim("⚠️ Elenco lungo: scorri per vedere tutti i campi e i destinatari.").foregroundStyle(StatusColor.warning)
-                ScrollView { list }.frame(height: 260).border(StatusColor.warning)
+                    .fixedSize(horizontal: false, vertical: true)
+                ScrollView { list }
+                    .frame(minHeight: longListMinHeight, idealHeight: longListIdealHeight, maxHeight: longListMaxHeight)
+                    .border(StatusColor.warning)
             } else {
                 list
             }
             if let body = shown.body {
                 verbatim("Corpo del messaggio (testo non fidato)").font(.caption)
+                    .fixedSize(horizontal: false, vertical: true)
                 ScrollView {
-                    verbatim(body).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+                    verbatim(body).textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                .padding(8).frame(maxHeight: .infinity).background(.quaternary).border(.secondary)
+                .padding(8)
+                .frame(minHeight: bodyMinHeight, idealHeight: bodyIdealHeight, maxHeight: .infinity)
+                .background(.quaternary)
+                .border(.secondary)
             }
         }
     }
@@ -212,25 +236,36 @@ private struct ToolsTab: View {
     @ObservedObject var model: Model
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        AdaptiveScrollContainer {
             verbatim("Ogni cambio richiede il Touch ID.").font(.caption)
+                .fixedSize(horizontal: false, vertical: true)
             ForEach(toolNames, id: \.0) { tool, label in
                 let locked = model.state?.locked.contains(tool) ?? false
-                HStack {
-                    verbatim(label).frame(width: 180, alignment: .leading)
-                    // Il selettore mostra ciò che dice il servizio, mai ciò che si è appena cliccato.
-                    Picker("", selection: Binding(
-                        get: { model.state?.modes[tool] ?? "off" },
-                        set: { if $0 != model.state?.modes[tool] { model.setMode(tool, $0) } })) {
-                        ForEach(modeNames, id: \.0) { verbatim($0.1).tag($0.0) }
+                // Il selettore mostra ciò che dice il servizio, mai ciò che si è appena cliccato.
+                let picker = Picker("", selection: Binding(
+                    get: { model.state?.modes[tool] ?? "off" },
+                    set: { if $0 != model.state?.modes[tool] { model.setMode(tool, $0) } })) {
+                    ForEach(modeNames, id: \.0) { verbatim($0.1).tag($0.0) }
+                }
+                .pickerStyle(.segmented).labelsHidden()
+                .disabled(model.state == nil || model.busy || locked)
+
+                AdaptiveLabeledRow(labelWidth: 180) {
+                    verbatim(label)
+                } content: {
+                    if locked {
+                        AdaptiveActionRow {
+                            picker
+                            verbatim("bloccato dalla configurazione di sistema")
+                                .font(.caption)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    } else {
+                        picker
                     }
-                    .pickerStyle(.segmented).labelsHidden().frame(width: 260)
-                    .disabled(model.state == nil || model.busy || locked)
-                    if locked { verbatim("bloccato dalla configurazione di sistema").font(.caption) }
                 }
             }
-            Spacer()
-        }.padding(8)
+        }
     }
 }
 
@@ -413,20 +448,25 @@ private struct HistoryTab: View {
 private struct KeyTab: View {
     @ObservedObject var model: Model
     @State private var confirmDelete = false
+    @ScaledMetric(relativeTo: .subheadline) private var statusDotSize: CGFloat = 9
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        AdaptiveScrollContainer {
             HStack(spacing: 8) {
                 Circle()
                     .fill(connectionColor)
-                    .frame(width: 9, height: 9)
+                    .frame(width: statusDotSize, height: statusDotSize)
                 verbatim(connectionLabel).font(.subheadline.weight(.medium))
+                    .fixedSize(horizontal: false, vertical: true)
             }
             GroupBox("Come registrare la chiave (una sola volta)") {
                 VStack(alignment: .leading, spacing: 4) {
                     verbatim("1. Copia il comando di registrazione con il pulsante qui sotto.")
+                        .fixedSize(horizontal: false, vertical: true)
                     verbatim("2. Incollalo in Terminale ed eseguilo con la password di amministratore.")
+                        .fixedSize(horizontal: false, vertical: true)
                     verbatim("3. Torna qui: l'app verifica la connessione ogni 3 secondi e si attiva automaticamente.")
+                        .fixedSize(horizontal: false, vertical: true)
                 }
                 .font(.caption)
                 .foregroundStyle(.secondary)
@@ -435,7 +475,8 @@ private struct KeyTab: View {
             }
             verbatim("Impronta: \(model.fingerprintText)")
                 .font(.system(.body, design: .monospaced)).textSelection(.enabled)
-            HStack {
+                .fixedSize(horizontal: false, vertical: true)
+            AdaptiveActionRow {
                 Button("Copia comando di registrazione") { model.copyRegisterCommand() }
                     .disabled(model.registerCommand.isEmpty)
                 Button("Prova la chiave") { model.testKey() }.disabled(model.busy)
@@ -446,9 +487,7 @@ private struct KeyTab: View {
                 let renew = URL(filePath: "/Library/Application Support/mailgw-app/Rinnova.command", directoryHint: .notDirectory)
                 if NSWorkspace.shared.open(renew) { NSApplication.shared.terminate(nil) }
             }
-            Spacer()
         }
-        .padding(8)
         .confirmationDialog("Eliminare le chiavi?", isPresented: $confirmDelete) {
             Button("Elimina", role: .destructive) { model.deleteKeys() }
         }
