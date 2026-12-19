@@ -324,3 +324,56 @@ def test_secrets_and_content_never_reach_logs(world, caplog):
     assert "segreto-finto" not in json.dumps(outputs) + caplog.text
     for private in ("parolachiave", "inesistente", "example.test", "Oggetto"):
         assert private not in caplog.text
+
+
+def test_pec_search_messages_batches_uid_fetches_and_paginates():
+    from email.message import EmailMessage
+
+    from conftest import imap_provider
+    from fakes import fake_imap
+    from mailgw.providers.imap_pec import SNIPPET_MAX_BYTES
+    from mailgw.service import MailService
+
+    def make_msg(uid: int, large: bool = False) -> bytes:
+        msg = EmailMessage()
+        msg["From"] = f"sender{uid}@example.test"
+        msg["To"] = "io@pec.example.test"
+        msg["Subject"] = f"Subject {uid}"
+        msg["Date"] = "Mon, 07 Dec 2026 10:00:00 +0100"
+        msg.set_content(("L" * (SNIPPET_MAX_BYTES + 512)) if large else f"Snippet {uid}")
+        return msg.as_bytes()
+
+    messages = {uid: make_msg(uid, large=(uid == 15)) for uid in range(1, 21)}
+    fake = fake_imap(messages=messages, uid_after_literal=True, reverse_fetch=True)
+    provider = imap_provider(fake)
+    try:
+        service = MailService({"pec": provider})
+        page1 = service.dispatch("search_messages", {"account_id": "pec", "limit": 10})
+        assert len(page1["messages"]) == 10
+        assert page1["next_cursor"] is not None
+        assert [m["untrusted_content"]["subject"] for m in page1["messages"]] == [
+            f"Subject {u}" for u in range(20, 10, -1)
+        ]
+        large_item = page1["messages"][5]  # UID 15
+        assert large_item["has_attachments"] is False
+        assert large_item["untrusted_content"]["snippet"] == ""
+        assert page1["messages"][0]["has_attachments"] is False
+        assert "Snippet 20" in page1["messages"][0]["untrusted_content"]["snippet"]
+        fetches_p1 = [c for c in fake.commands if c.startswith("UID FETCH")]
+        assert len(fetches_p1) == 4
+
+        fake.commands.clear()
+        page2 = service.dispatch("search_messages", {
+            "account_id": "pec", "limit": 10, "cursor": page1["next_cursor"],
+        })
+        assert len(page2["messages"]) == 10
+        assert page2["next_cursor"] is None
+        assert [m["untrusted_content"]["subject"] for m in page2["messages"]] == [
+            f"Subject {u}" for u in range(10, 0, -1)
+        ]
+        fetches_p2 = [c for c in fake.commands if c.startswith("UID FETCH")]
+        assert len(fetches_p2) == 2
+    finally:
+        provider.close()
+        fake.shutdown()
+        fake.server_close()
