@@ -5,7 +5,6 @@ canonica da ricostruire in due linguaggi. Le caselle riusano `accounts.AccountSt
 I segreti (client secret, password PEC) arrivano solo qui, non finiscono in log, argv o risposte.
 """
 import base64
-import html
 import json
 import logging
 import sys
@@ -14,11 +13,12 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.parse import parse_qs, urlsplit
 
 from . import config, consent
+from .accounts import FLOW_SECONDS, secret_exists
 from .errors import ConfigError, GatewayError
 from .gate import APP_REQUESTER
 from .history import DECISION
+from .html_page import render_status_page
 from .providers.imap_pec import ALLOWED_DRAFTS
-from .accounts import FLOW_SECONDS, secret_exists
 
 CSS = """
 *{box-sizing:border-box}
@@ -29,23 +29,27 @@ body{font:14px/1.45 -apple-system,BlinkMacSystemFont,system-ui,sans-serif;margin
 .status-card.ok{border-top:4px solid #248a3d}
 .status-card.err{border-top:4px solid #ff3b30}
 .status-card h1{font-size:20px;margin:0 0 10px}
-.status-card p{margin:0 0 10px}
+.status-card p{margin:0 0 10px;overflow-wrap:anywhere}
+.status-card p:last-child{margin-bottom:0}
 .status-card .hint{color:#6e6e73;font-size:13px;margin:14px 0 0}
 """
 
 
 def _status_page(title: str, messages, *, kind: str = "err", hint: str | None = None) -> str:
     """Pagina di stato autonoma (callback OAuth): senza CSRF né moduli."""
-    e = html.escape
     items = [messages] if isinstance(messages, str) else list(messages)
     cls = "ok" if kind == "ok" else "err"
-    paragraphs = "".join(f"<p class='{cls}'>{e(text)}</p>" for text in items)
-    hint_html = f"<p class='hint'>{e(hint)}</p>" if hint else ""
-    return (f"<!doctype html><html lang='it'><meta charset='utf-8'><title>{e(title)}</title>"
-            "<meta name='viewport' content='width=device-width,initial-scale=1'>"
-            "<link rel='stylesheet' href='/style.css'>"
-            f"<main class='status-main'><section class='status-card {cls}'>"
-            f"<h1>{e(title)}</h1>{paragraphs}{hint_html}</section></main></html>")
+    return render_status_page(
+        f"{title} - Mail Gateway",
+        title,
+        items,
+        stylesheet="/style.css",
+        card=True,
+        main_class="status-main",
+        card_class=f"status-card {cls}",
+        paragraph_class=cls,
+        hint=hint,
+    )
 
 EVENT_SECONDS = 25
 MAX_POLLERS = 2
@@ -325,7 +329,7 @@ class _Callback(BaseHTTPRequestHandler):
             if self.server.handled:
                 self.server.css_served = True
             return self._send(200, CSS, "text/css; charset=utf-8")
-        status, title, kind, text = 404, "Non trovato", "err", "Non trovato."
+        status, title, kind, text = 404, "Pagina non trovata", "err", "Non trovato."
         if host_ok and parts.path == "/oauth/callback":
             try:
                 query = {k: v[0] for k, v in parse_qs(parts.query, max_num_fields=20).items()}
