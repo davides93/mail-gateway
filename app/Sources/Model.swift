@@ -31,6 +31,9 @@ enum ConnectionProblem: Equatable {
 
 @MainActor
 final class Model: ObservableObject {
+    static let historyPageSize = 100
+    static let renewScriptPath = "/Library/Application Support/mailgw-app/Rinnova.command"
+
     @Published var status = "Avvio…"
     @Published var activeTab: AppTab = .requests
     @Published var connectionProblem: ConnectionProblem?
@@ -39,10 +42,15 @@ final class Model: ObservableObject {
     @Published var message = ""            // esito dell'ultima azione
     @Published var busy = false
     @Published var accounts: [[String: String]] = []
+    @Published var accountsError: String?
+    @Published var accountsLoaded = false
     @Published var providers: [(name: String, configured: Bool, needsSecret: Bool)] = []
     @Published var pecHosts: [String] = []
     @Published var draftFolders: [String] = []
     @Published var history: [[String: String]] = []
+    @Published var hasMoreHistory = false
+    @Published var historyError: String?
+    @Published var historyLoaded = false
     @Published var fingerprintText = ""
     @Published var registerCommand = ""
     private var historyEnd: Int?
@@ -92,6 +100,11 @@ final class Model: ObservableObject {
             case .failure(let error):
                 version = nil
                 state = nil
+                accountsError = nil
+                accountsLoaded = false
+                hasMoreHistory = false
+                historyError = nil
+                historyLoaded = false
                 switch (error as? ServiceError)?.errorCode {
                 case "APPROVAL_UNAVAILABLE":
                     connectionProblem = .unregisteredKey
@@ -152,19 +165,24 @@ final class Model: ObservableObject {
     }
 
     func loadAccounts() {
-        guard let api else { return }
+        guard let api, state != nil else { return }
         Task {
             let result = await Task.detached { () -> Result<AccountList, Error> in
                 Result { AccountList(try api.channel("app_accounts")) }
             }.value
+            guard state != nil else { return }
             switch result {
             case .success(let list):
                 accounts = list.accounts
                 providers = list.providers.map { ($0.name, $0.configured, $0.needsSecret) }
                 pecHosts = list.hosts
                 draftFolders = list.folders
+                accountsError = nil
+                accountsLoaded = true
             case .failure(let error):
-                message = "Caselle non leggibili: \(error.localizedDescription)"
+                let text = "Caselle non leggibili: \(error.localizedDescription)"
+                accountsError = text
+                message = text
             }
         }
     }
@@ -204,21 +222,35 @@ final class Model: ObservableObject {
     }
 
     func loadHistory(more: Bool = false) {
-        guard let api else { return }
+        guard let api, state != nil else {
+            hasMoreHistory = false
+            return
+        }
+        if more && (historyEnd == nil || !hasMoreHistory) { return }
         let before = more ? historyEnd : nil
+        let pageSize = Self.historyPageSize
         Task {
             let result = await Task.detached { () -> Result<HistoryPage, Error> in
                 Result {
-                    HistoryPage(try api.channel("app_history", before.map { ["before_id": $0, "limit": 100] }
-                                                ?? ["limit": 100]))
+                    HistoryPage(try api.channel("app_history", before.map { ["before_id": $0, "limit": pageSize] }
+                                                ?? ["limit": pageSize]))
                 }
             }.value
+            guard state != nil else {
+                hasMoreHistory = false
+                return
+            }
             switch result {
             case .success(let page):
                 history = more ? history + page.rows : page.rows
                 historyEnd = page.last ?? (more ? historyEnd : nil)
+                hasMoreHistory = page.rows.count >= pageSize && historyEnd != nil
+                historyError = nil
+                historyLoaded = true
             case .failure(let error):
-                message = "Cronologia non leggibile: \(error.localizedDescription)"
+                let text = "Cronologia non leggibile: \(error.localizedDescription)"
+                historyError = text
+                message = text
             }
         }
     }
@@ -244,6 +276,23 @@ final class Model: ObservableObject {
             message = "Chiavi eliminate. Chiudi l'app."
         } catch {
             message = error.localizedDescription
+        }
+    }
+
+    var canRenewSignature: Bool {
+        FileManager.default.fileExists(atPath: Self.renewScriptPath)
+    }
+
+    func renewSignature() {
+        guard canRenewSignature else {
+            message = "Rinnovo automatico non disponibile: \(Self.renewScriptPath) non trovato."
+            return
+        }
+        let renew = URL(fileURLWithPath: Self.renewScriptPath)
+        if NSWorkspace.shared.open(renew) {
+            NSApplication.shared.terminate(nil)
+        } else {
+            message = "Impossibile aprire \(Self.renewScriptPath). Aprilo manualmente in Terminale per rinnovare la firma."
         }
     }
 }

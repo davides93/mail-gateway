@@ -31,79 +31,102 @@ struct ContentView: View {
     }
 }
 
+private struct ConnectionStatusView: View {
+    @ObservedObject var model: Model
+
+    var body: some View {
+        if model.connectionProblem == .unregisteredKey {
+            GroupBox("Registrazione della chiave richiesta") {
+                VStack(alignment: .leading, spacing: 8) {
+                    verbatim("Questa app ha generato le sue chiavi locali, ma non è ancora autorizzata dal servizio _mailgw.")
+                        .fixedSize(horizontal: false, vertical: true)
+                    verbatim("1. Copia il comando di registrazione qui sotto.\n2. Incollalo in Terminale e conferma con la password di amministratore.\n3. Attendi pochi secondi: questa schermata si aggiorna da sola appena la registrazione termina.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    HStack {
+                        Button("Copia comando di registrazione") { model.copyRegisterCommand() }
+                            .disabled(model.registerCommand.isEmpty)
+                        Button("Apri scheda Chiave") { model.activeTab = .key }
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(6)
+            }
+        } else if model.connectionProblem == .serviceUnavailable {
+            GroupBox("Servizio non raggiungibile") {
+                VStack(alignment: .leading, spacing: 6) {
+                    verbatim("Il servizio _mailgw non risponde sul socket locale. Verifica che sia installato e avviato; l'app riprova automaticamente ogni 3 secondi.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(6)
+            }
+        } else {
+            GroupBox("Stato del servizio") {
+                VStack(alignment: .leading, spacing: 6) {
+                    verbatim(model.status)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(6)
+            }
+        }
+    }
+}
+
 private struct RequestsTab: View {
     @ObservedObject var model: Model
     @State private var armed: String?   // si può approvare solo ciò che è a video da almeno un secondo
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            if model.connectionProblem == .unregisteredKey {
-                GroupBox("Registrazione della chiave richiesta") {
-                    VStack(alignment: .leading, spacing: 8) {
-                        verbatim("Questa app ha generato le sue chiavi locali, ma non è ancora autorizzata dal servizio _mailgw.")
-                            .fixedSize(horizontal: false, vertical: true)
-                        verbatim("1. Copia il comando di registrazione qui sotto.\n2. Incollalo in Terminale e conferma con la password di amministratore.\n3. Attendi pochi secondi: questa schermata si aggiorna da sola appena la registrazione termina.")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                        HStack {
-                            Button("Copia comando di registrazione") { model.copyRegisterCommand() }
-                                .disabled(model.registerCommand.isEmpty)
-                            Button("Apri scheda Chiave") { model.activeTab = .key }
+            if let state = model.state {
+                let pending = state.pending
+                let approved = state.approved
+                let expired = state.expired
+                if pending.isEmpty && approved.isEmpty && expired.isEmpty {
+                    verbatim("Nessuna richiesta in attesa. Quando un bot chiede un'operazione in modalità «Chiedi», "
+                        + "la richiesta comparirà qui per l'approvazione con Touch ID. Usa «Caselle» per collegare "
+                        + "gli account e «Strumenti» per scegliere le operazioni consentite.")
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                if pending.count > 1 {
+                    Picker("In attesa", selection: $model.selected) {
+                        ForEach(pending) { item in
+                            verbatim("\(toolName(item.op)) · \(item.requester) · scade alle \(clock(item.expires))")
+                                .tag(String?.some(item.nonce))
                         }
                     }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(6)
                 }
-            } else if model.connectionProblem == .serviceUnavailable {
-                GroupBox("Servizio non raggiungibile") {
-                    VStack(alignment: .leading, spacing: 6) {
-                        verbatim("Il servizio _mailgw non risponde sul socket locale. Verifica che sia installato e avviato; l'app riprova automaticamente ogni 3 secondi.")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
+                if let item = pending.first(where: { $0.nonce == model.selected }) {
+                    if let shown = item.screen { RequestView(shown: shown).id(item.nonce) } else {
+                        verbatim(item.problem ?? "Richiesta non leggibile").foregroundStyle(.red)
                     }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(6)
-                }
-            }
-            let pending = model.state?.pending ?? []
-            let approved = model.state?.approved ?? []
-            let expired = model.state?.expired ?? []
-            if model.connectionProblem == nil && pending.isEmpty && approved.isEmpty && expired.isEmpty {
-                verbatim("Nessuna richiesta in attesa. Quando un bot chiede un'operazione in modalità «Chiedi», "
-                    + "la richiesta comparirà qui per l'approvazione con Touch ID. Usa «Caselle» per collegare "
-                    + "gli account e «Strumenti» per scegliere le operazioni consentite.")
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            if pending.count > 1 {
-                Picker("In attesa", selection: $model.selected) {
-                    ForEach(pending) { item in
-                        verbatim("\(toolName(item.op)) · \(item.requester) · scade alle \(clock(item.expires))")
-                            .tag(String?.some(item.nonce))
+                    verbatim("Scade alle \(clock(item.expires)).").font(.caption)
+                    HStack {
+                        // Nessun tasto predefinito: Invio non approva. Nessun «consenti sempre».
+                        Button("Approva con Touch ID") { model.approve(item) }
+                            .disabled(item.screen == nil || model.busy || armed != item.nonce)
+                        Button("Rifiuta") { model.deny(item) }.disabled(model.busy)
+                    }
+                    .task(id: item.nonce) {
+                        armed = nil
+                        try? await Task.sleep(nanoseconds: 1_000_000_000)
+                        if !Task.isCancelled { armed = item.nonce }
                     }
                 }
+                Spacer(minLength: 0)
+                events
+            } else {
+                ConnectionStatusView(model: model)
+                Spacer(minLength: 0)
             }
-            if let item = pending.first(where: { $0.nonce == model.selected }) {
-                if let shown = item.screen { RequestView(shown: shown).id(item.nonce) } else {
-                    verbatim(item.problem ?? "Richiesta non leggibile").foregroundStyle(.red)
-                }
-                verbatim("Scade alle \(clock(item.expires)).").font(.caption)
-                HStack {
-                    // Nessun tasto predefinito: Invio non approva. Nessun «consenti sempre».
-                    Button("Approva con Touch ID") { model.approve(item) }
-                        .disabled(item.screen == nil || model.busy || armed != item.nonce)
-                    Button("Rifiuta") { model.deny(item) }.disabled(model.busy)
-                }
-                .task(id: item.nonce) {
-                    armed = nil
-                    try? await Task.sleep(nanoseconds: 1_000_000_000)
-                    if !Task.isCancelled { armed = item.nonce }
-                }
-            }
-            Spacer(minLength: 0)
-            events
         }.padding(8)
     }
 
@@ -163,21 +186,25 @@ private struct ToolsTab: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            verbatim("Ogni cambio richiede il Touch ID.").font(.caption)
-            ForEach(toolNames, id: \.0) { tool, label in
-                let locked = model.state?.locked.contains(tool) ?? false
-                HStack {
-                    verbatim(label).frame(width: 180, alignment: .leading)
-                    // Il selettore mostra ciò che dice il servizio, mai ciò che si è appena cliccato.
-                    Picker("", selection: Binding(
-                        get: { model.state?.modes[tool] ?? "off" },
-                        set: { if $0 != model.state?.modes[tool] { model.setMode(tool, $0) } })) {
-                        ForEach(modeNames, id: \.0) { verbatim($0.1).tag($0.0) }
+            if let state = model.state {
+                verbatim("Ogni cambio richiede il Touch ID.").font(.caption)
+                ForEach(toolNames, id: \.0) { tool, label in
+                    let locked = state.locked.contains(tool)
+                    HStack {
+                        verbatim(label).frame(width: 180, alignment: .leading)
+                        // Il selettore mostra ciò che dice il servizio, mai ciò che si è appena cliccato.
+                        Picker("", selection: Binding(
+                            get: { model.state?.modes[tool] ?? "off" },
+                            set: { if $0 != model.state?.modes[tool] { model.setMode(tool, $0) } })) {
+                            ForEach(modeNames, id: \.0) { verbatim($0.1).tag($0.0) }
+                        }
+                        .pickerStyle(.segmented).labelsHidden().frame(width: 260)
+                        .disabled(model.busy || locked)
+                        if locked { verbatim("bloccato dalla configurazione di sistema").font(.caption) }
                     }
-                    .pickerStyle(.segmented).labelsHidden().frame(width: 260)
-                    .disabled(model.state == nil || model.busy || locked)
-                    if locked { verbatim("bloccato dalla configurazione di sistema").font(.caption) }
                 }
+            } else {
+                ConnectionStatusView(model: model)
             }
             Spacer()
         }.padding(8)
@@ -210,38 +237,66 @@ private struct AccountsTab: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 10) {
-                ForEach(model.accounts, id: \.self) { account in
-                    HStack {
-                        verbatim(["name", "type", "address", "status"].map { visible(account[$0] ?? "—") }
-                            .joined(separator: " · ")).textSelection(.enabled)
-                        Spacer()
-                        if account["managed"] == "yes" {
-                            if account["status"] == "needs_reauth",
-                               let provider = oauthProvider(for: account["type"]),
-                               let name = account["name"], !name.isEmpty,
-                               let address = account["address"], !address.isEmpty {
-                                Button("Ricollega (Touch ID)") {
-                                    model.connect(provider, name: name, address: address)
-                                }.disabled(model.busy)
+                if model.state != nil {
+                    if let accountsError = model.accountsError {
+                        GroupBox("Elenco caselle non disponibile") {
+                            VStack(alignment: .leading, spacing: 6) {
+                                verbatim(accountsError)
+                                    .foregroundStyle(.orange)
+                                    .textSelection(.enabled)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                Button("Riprova") { model.loadAccounts() }
+                                    .disabled(model.state == nil || model.busy)
                             }
-                            Button("Scollega") { removing = account["name"] }.disabled(model.busy)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(6)
                         }
                     }
+                    ForEach(model.accounts, id: \.self) { account in
+                        HStack {
+                            verbatim(["name", "type", "address", "status"].map { visible(account[$0] ?? "—") }
+                                .joined(separator: " · ")).textSelection(.enabled)
+                            Spacer()
+                            if account["managed"] == "yes" {
+                                if account["status"] == "needs_reauth",
+                                   let provider = oauthProvider(for: account["type"]),
+                                   let name = account["name"], !name.isEmpty,
+                                   let address = account["address"], !address.isEmpty {
+                                    Button("Ricollega (Touch ID)") {
+                                        model.connect(provider, name: name, address: address)
+                                    }.disabled(model.state == nil || model.busy)
+                                }
+                                Button("Scollega") { removing = account["name"] }.disabled(model.state == nil || model.busy)
+                            }
+                        }
+                    }
+                    if model.accountsError == nil && model.accounts.isEmpty {
+                        if model.accountsLoaded {
+                            verbatim("Nessuna casella collegata. Configura Gmail, Outlook o PEC nei moduli qui sotto per iniziare.")
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        } else {
+                            verbatim("Caricamento delle caselle…")
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    if let results = model.state?.accountResult, !results.isEmpty {
+                        verbatim("Ultimo esito: " + results.map { visible($0) }.joined(separator: " ")).font(.caption)
+                    }
+                    GroupBox("Gmail / Outlook (solo conti Microsoft personali)") { oauth }
+                    GroupBox("PEC") { pec }
+                    Button("Aggiorna elenco") { model.loadAccounts() }
+                        .disabled(model.state == nil || model.busy)
+                } else {
+                    ConnectionStatusView(model: model)
                 }
-                if model.accounts.isEmpty { verbatim("Nessuna casella.") }
-                if let results = model.state?.accountResult, !results.isEmpty {
-                    verbatim("Ultimo esito: " + results.map { visible($0) }.joined(separator: " ")).font(.caption)
-                }
-                GroupBox("Gmail / Outlook (solo conti Microsoft personali)") { oauth }
-                GroupBox("PEC") { pec }
-                Button("Aggiorna elenco") { model.loadAccounts() }
             }.padding(8)
         }
-        .onAppear { model.loadAccounts() }
-        .onChange(of: model.state?.version) { model.loadAccounts() }
+        .onAppear { if model.state != nil { model.loadAccounts() } }
+        .onChange(of: model.state?.version) { if model.state != nil { model.loadAccounts() } }
         .confirmationDialog("Scollegare la casella \(visible(removing ?? ""))?", isPresented: Binding(
             get: { removing != nil }, set: { if !$0 { removing = nil } })) {
-            Button("Scollega", role: .destructive) { if let removing { model.remove(removing) } }
+            Button("Scollega", role: .destructive) { if let removing, model.state != nil { model.remove(removing) } }
         }
     }
 
@@ -271,13 +326,13 @@ private struct AccountsTab: View {
             Button("Salva l'app (Touch ID)") {
                 model.saveProvider(provider, clientID: clientID, secret: clientSecret, replace: replace)
                 clientSecret = ""
-            }.disabled(model.busy || clientID.isEmpty)
+            }.disabled(model.state == nil || model.busy || clientID.isEmpty)
             Divider()
             TextField("Nome breve (es. gmail1)", text: $name)
             TextField("Indirizzo", text: $address)
             Button("Collega (Touch ID, poi login nel browser)") {
                 model.connect(provider, name: name, address: address)
-            }.disabled(model.busy || name.isEmpty || address.isEmpty)
+            }.disabled(model.state == nil || model.busy || name.isEmpty || address.isEmpty)
         }.padding(6)
     }
 
@@ -297,7 +352,7 @@ private struct AccountsTab: View {
             Button("Aggiungi la PEC (Touch ID)") {
                 model.addPEC(name: pecName, address: pecAddress, host: host, folder: folder, password: password)
                 password = ""
-            }.disabled(model.busy || pecName.isEmpty || pecAddress.isEmpty || host.isEmpty || folder.isEmpty
+            }.disabled(model.state == nil || model.busy || pecName.isEmpty || pecAddress.isEmpty || host.isEmpty || folder.isEmpty
                        || password.isEmpty)
         }.padding(6)
     }
@@ -315,22 +370,56 @@ private struct HistoryTab: View {
     @ObservedObject var model: Model
 
     var body: some View {
-        VStack(alignment: .leading) {
-            verbatim("Il richiedente è il nome dichiarato dal chiamante, non verificato.").font(.caption)
-            List(model.history, id: \.self) { row in
-                let outcome = row["outcome"] ?? ""
-                verbatim([row["when"] ?? "", visible(row["requester"] ?? ""),
-                          row["tool"] == "account" ? "Caselle" : toolName(row["tool"] ?? ""),
-                          visible(row["account"] ?? ""), outcomeNames[outcome] ?? visible(outcome)]
-                    .joined(separator: " · ")).textSelection(.enabled)
-            }
-            HStack {
-                Button("Aggiorna") { model.loadHistory() }
-                Button("Carica più vecchie") { model.loadHistory(more: true) }
+        VStack(alignment: .leading, spacing: 10) {
+            if model.state != nil {
+                verbatim("Il richiedente è il nome dichiarato dal chiamante, non verificato.").font(.caption)
+                if let historyError = model.historyError {
+                    GroupBox("Cronologia non disponibile") {
+                        VStack(alignment: .leading, spacing: 6) {
+                            verbatim(historyError)
+                                .foregroundStyle(.orange)
+                                .textSelection(.enabled)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(6)
+                    }
+                }
+                if model.history.isEmpty {
+                    if model.historyError == nil {
+                        if model.historyLoaded {
+                            verbatim("Nessun evento registrato nella cronologia. Le operazioni dei bot, le approvazioni e le modifiche a strumenti o caselle compariranno qui.")
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        } else {
+                            verbatim("Caricamento della cronologia…")
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    Spacer(minLength: 0)
+                } else {
+                    List(model.history, id: \.self) { row in
+                        let outcome = row["outcome"] ?? ""
+                        verbatim([row["when"] ?? "", visible(row["requester"] ?? ""),
+                                  row["tool"] == "account" ? "Caselle" : toolName(row["tool"] ?? ""),
+                                  visible(row["account"] ?? ""), outcomeNames[outcome] ?? visible(outcome)]
+                            .joined(separator: " · ")).textSelection(.enabled)
+                    }
+                }
+                HStack {
+                    Button("Aggiorna") { model.loadHistory() }
+                        .disabled(model.state == nil || model.busy)
+                    Button("Carica più vecchie") { model.loadHistory(more: true) }
+                        .disabled(model.state == nil || model.busy || !model.hasMoreHistory || model.history.isEmpty)
+                }
+            } else {
+                ConnectionStatusView(model: model)
+                Spacer()
             }
         }
         .padding(8)
-        .onAppear { model.loadHistory() }
+        .onAppear { if model.state != nil { model.loadHistory() } }
+        .onChange(of: model.state != nil) { if model.state != nil { model.loadHistory() } }
     }
 }
 
@@ -366,9 +455,16 @@ private struct KeyTab: View {
                 Button("Elimina le chiavi") { confirmDelete = true }
             }
             // Profilo gratuito: ogni 7 giorni. Lo script è di root e si apre in Terminale.
+            let canRenew = model.canRenewSignature
             Button("Rinnova la firma (chiude l'app)") {
-                let renew = URL(fileURLWithPath: "/Library/Application Support/mailgw-app/Rinnova.command")
-                if NSWorkspace.shared.open(renew) { NSApplication.shared.terminate(nil) }
+                model.renewSignature()
+            }
+            .disabled(!canRenew)
+            if !canRenew {
+                verbatim("Il rinnovo automatico è disponibile solo per le installazioni a utente singolo (script Rinnova.command non presente).")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             Spacer()
         }
