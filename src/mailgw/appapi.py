@@ -28,6 +28,7 @@ log = logging.getLogger("mailgw")
 # op -> chiavi ammesse in args: (obbligatorie, facoltative)
 CHANNEL_OPS = {
     "app_status": ((), ()), "app_events": (("since",), ()), "app_deny": (("nonce",), ()),
+    "app_extend": (("nonce",), ()),
     "app_history": ((), ("limit", "before_id")), "app_accounts": ((), ()),
     "app_challenge": ((), ()),
 }
@@ -110,6 +111,9 @@ class AppApi:
     def _deny(self, args):
         self.gate.deny(args["nonce"])
         return {}
+
+    def _extend(self, args):
+        return self.gate.extend(args["nonce"])
 
     def _history(self, args):
         before = args.get("before_id")
