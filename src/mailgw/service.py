@@ -125,7 +125,7 @@ class MailService:
                            mime_type=found["mime_type"][:MAX_SHOWN],
                            size_bytes=found["size_bytes"], sha256=found["sha256"])
         else:
-            draft = self._draft(provider, params)
+            draft = self._draft(params)
             resolved_to, resolved_cc = list(draft.to), list(draft.cc)
             if "reply_to_message_id" in params:
                 _, original = self._load(account, provider, params["reply_to_message_id"])
@@ -279,7 +279,8 @@ class MailService:
                 "attachments": attachments, "attachments_truncated": attachments_truncated,
                 "untrusted_content": untrusted_content(
                     subject=msg.subject, **{"from": msg.sender}, to=msg.to, cc=msg.cc,
-                    date_header=msg.date, body_text=msg.body[offset:end], **envelope)}
+                    reply_to=msg.reply_to, date_header=msg.date,
+                    body_text=msg.body[offset:end], links=msg.links, **envelope)}
 
     def _list_attachments(self, account, provider, params):
         _, msg = self._load(account, provider, params["message_id"])
@@ -305,7 +306,7 @@ class MailService:
                 "data_base64": base64.b64encode(attachment.data).decode("ascii")}
 
     @staticmethod
-    def _draft(provider, params) -> Draft:
+    def _draft(params) -> Draft:
         quote_original = validate.boolean(params.get("quote_original", False), "quote_original")
         reply_all = validate.boolean(params.get("reply_all", False), "reply_all")
         has_reply = "reply_to_message_id" in params
@@ -314,10 +315,7 @@ class MailService:
                                "quote_original e reply_all richiedono reply_to_message_id")
         if has_reply:
             validate.opaque(params["reply_to_message_id"], "reply_to_message_id")
-            if not provider.supports_reply:
-                raise GatewayError("INVALID_ARGUMENT",
-                                   "reply_to_message_id non supportato per questo account")
-        draft = Draft(
+        return Draft(
             to=validate.recipients(params["to"], "to", 0 if reply_all else 1),
             cc=validate.recipients(params.get("cc", []), "cc", 0),
             subject=validate.draft_subject(params["subject"]),
@@ -325,10 +323,9 @@ class MailService:
             quote_original=quote_original,
             reply_all=reply_all,
         )
-        return draft
 
     def _create_draft(self, account, provider, params):
-        draft = self._draft(provider, params)
+        draft = self._draft(params)
         if "reply_to_message_id" in params:
             reply_id = params["reply_to_message_id"]
             draft.reply_to_native_id = self._resolve_message(account, reply_id)

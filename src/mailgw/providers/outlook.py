@@ -61,11 +61,13 @@ def _address(entry) -> str:
 
 class OutlookProvider:
     kind = "outlook"
-    supports_reply = True
 
     def __init__(self, address: str, transport: HttpTransport):
         self.address = address
         self._http = transport
+
+    def close(self) -> None:
+        self._http.close()
 
     def search(self, criteria: Criteria, limit: int, cursor: str | None):
         params = {"$top": limit, "$select":

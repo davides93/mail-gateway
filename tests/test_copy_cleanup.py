@@ -82,5 +82,5 @@ def test_swift_outcome_names_and_error_fallbacks_cover_all_contract_codes():
     assert gate_outcomes <= outcome_keys, f"mancano esiti gate in outcomeNames: {sorted(gate_outcomes - outcome_keys)}"
     assert contract_codes <= fallback_keys, f"mancano in contractErrorMessages: {sorted(contract_codes - fallback_keys)}"
     assert "portachiavi: errore \\(status)" not in keys_swift
-    assert "Nome breve (es. outlook1)" in views_swift
+    assert 'provider == "google" ? "es. gmail1" : "es. outlook1"' in views_swift
     assert '"Pronta"' in accessibility_swift and '"Da ricollegare"' in accessibility_swift and '"Non raggiungibile"' in accessibility_swift

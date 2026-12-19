@@ -67,7 +67,6 @@ def _when(milliseconds) -> str | None:
 
 class GmailProvider:
     kind = "gmail"
-    supports_reply = True
 
     def __init__(self, address: str, transport: HttpTransport):
         self.address = address
@@ -88,6 +87,9 @@ class GmailProvider:
             one_line(decode_words(headers.get("from", "")), 320),
             addresses(headers.get("to", "")), one_line(meta.get("snippet", ""), 300),
             is_unread=is_unread)
+
+    def close(self) -> None:
+        self._http.close()
 
     def search(self, criteria: Criteria, limit: int, cursor: str | None):
         params = {"maxResults": limit, "labelIds": _LABELS[criteria.folder]}
