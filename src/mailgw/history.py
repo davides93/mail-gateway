@@ -18,36 +18,64 @@ MAX_ROWS = {
     DECISION: 50_000,   # approvate, rifiutate, scritture, cambi di configurazione
 }
 MAX_PAGE = 200
+AGE_PURGE_INTERVAL = 60
 
 log = logging.getLogger("mailgw")
 
 
 class History:
-    def __init__(self, path: str | None, clock=time.time):
+    def __init__(self, path: str | None, clock=time.time,
+                 age_purge_interval: float = AGE_PURGE_INTERVAL):
         """`path` None = solo in memoria (nessuna cartella di stato)."""
         self._clock = clock
         self._lock = threading.Lock()
         self._db = None
+        self._counts: dict[int, int] = {}
+        self._age_purge_interval = age_purge_interval
+        self._last_age_purge: float | None = None
         try:
             if path:  # creato qui con modo 0600; un link al suo posto è un errore
                 os.close(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600))
             self._db = sqlite3.connect(path or ":memory:", check_same_thread=False, timeout=2)
+            self._db.execute("PRAGMA busy_timeout=2000")
+            if path:
+                self._db.execute("PRAGMA journal_mode=WAL")
+                self._db.execute("PRAGMA synchronous=NORMAL")
+            now = self._clock()
             with self._db:
                 self._db.execute("CREATE TABLE IF NOT EXISTS history (id INTEGER PRIMARY KEY "
                                  "AUTOINCREMENT, ts INTEGER, account TEXT, tool TEXT, "
                                  "requester TEXT, outcome TEXT, class INTEGER NOT NULL)")
                 self._db.execute("CREATE INDEX IF NOT EXISTS history_ts ON history (ts)")
                 self._db.execute("CREATE INDEX IF NOT EXISTS history_class ON history (class, id)")
-                self._purge()
+                self._db.execute("DELETE FROM history WHERE ts < ?", (int(now) - KEEP_SECONDS,))
+                counts = self._load_counts()
+                for kind in MAX_ROWS:
+                    counts[kind] = self._prune_class(kind, counts.get(kind, 0))
+            self._counts = counts
+            self._last_age_purge = now
         except (OSError, sqlite3.Error) as exc:
             log.error("cronologia non disponibile (%s)", type(exc).__name__)
+            if self._db is not None:
+                try:
+                    self._db.close()
+                except sqlite3.Error:
+                    pass
             self._db = None
 
-    def _purge(self) -> None:
-        self._db.execute("DELETE FROM history WHERE ts < ?", (int(self._clock()) - KEEP_SECONDS,))
-        for kind, cap in MAX_ROWS.items():  # per classe: via tutto ciò che è oltre le `cap` più recenti
-            self._db.execute("DELETE FROM history WHERE class = ? AND id <= (SELECT id FROM history "
-                             "WHERE class = ? ORDER BY id DESC LIMIT 1 OFFSET ?)", (kind, kind, cap))
+    def _load_counts(self) -> dict[int, int]:
+        rows = self._db.execute("SELECT class, COUNT(*) FROM history GROUP BY class").fetchall()
+        return {kind: count for kind, count in rows}
+
+    def _prune_class(self, kind: int, count: int) -> int:
+        cap = MAX_ROWS.get(kind)
+        if cap is not None and count > cap:
+            cur = self._db.execute(
+                "DELETE FROM history WHERE id IN "
+                "(SELECT id FROM history WHERE class = ? ORDER BY id ASC LIMIT ?)",
+                (kind, count - cap))
+            return max(0, count - cur.rowcount)
+        return count
 
     def add(self, account: str, tool: str, requester: str, outcome: str,
             kind: int = ROUTINE) -> None:
@@ -55,11 +83,24 @@ class History:
             if self._db is None:
                 return
             try:
+                now = self._clock()
+                now_ts = int(now)
+                counts = dict(self._counts)
+                last_age_purge = self._last_age_purge
                 with self._db:
                     self._db.execute("INSERT INTO history (ts, account, tool, requester, outcome, "
                                      "class) VALUES (?, ?, ?, ?, ?, ?)",
-                                     (int(self._clock()), account, tool, requester, outcome, kind))
-                    self._purge()
+                                     (now_ts, account, tool, requester, outcome, kind))
+                    counts[kind] = counts.get(kind, 0) + 1
+                    if last_age_purge is None or now - last_age_purge >= self._age_purge_interval:
+                        cur = self._db.execute("DELETE FROM history WHERE ts < ?",
+                                               (now_ts - KEEP_SECONDS,))
+                        last_age_purge = now
+                        if cur.rowcount > 0:
+                            counts = self._load_counts()
+                    counts[kind] = self._prune_class(kind, counts.get(kind, 0))
+                self._counts = counts
+                self._last_age_purge = last_age_purge
             except sqlite3.Error as exc:
                 log.error("cronologia non scritta (%s)", type(exc).__name__)
 
@@ -69,12 +110,18 @@ class History:
             if self._db is None:
                 return None
             try:
-                with self._db:
-                    self._purge()
+                cutoff = int(self._clock()) - KEEP_SECONDS
+                capped = max(1, min(limit, MAX_PAGE))
+                if before_id is None:
                     rows = self._db.execute(
                         "SELECT id, ts, account, tool, requester, outcome FROM history "
-                        "WHERE (? IS NULL OR id < ?) ORDER BY id DESC LIMIT ?",
-                        (before_id, before_id, max(1, min(limit, MAX_PAGE)))).fetchall()
+                        "WHERE ts >= ? ORDER BY id DESC LIMIT ?",
+                        (cutoff, capped)).fetchall()
+                else:
+                    rows = self._db.execute(
+                        "SELECT id, ts, account, tool, requester, outcome FROM history "
+                        "WHERE id < ? AND ts >= ? ORDER BY id DESC LIMIT ?",
+                        (before_id, cutoff, capped)).fetchall()
             except sqlite3.Error:
                 return None
         return [dict(zip(("id", "ts", "account", "tool", "requester", "outcome"), r)) for r in rows]
