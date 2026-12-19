@@ -11,7 +11,7 @@ from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
-from mailgw import config, consent, setup_ui
+from mailgw import accounts, config, consent
 from mailgw.appapi import AppApi
 from mailgw.providers.imap_pec import ALLOWED_DRAFTS, ALLOWED_ENDPOINTS, GuardedIMAP4, ImapPecProvider
 from mailgw.service import MailService
@@ -150,7 +150,7 @@ def _make_api(env, token_server, pec_check=None):
     root, cfg, _ = env
     port = token_server.server_address[1]
     hosts = frozenset({("127.0.0.1", port)})
-    app = setup_ui.SetupApp(
+    app = accounts.AccountStore(
         str(cfg),
         root_check=lambda p: None,
         reload_service=lambda d: True,
@@ -532,7 +532,7 @@ def test_pec_probe_runs_four_commands_and_transfers_under_1kb_on_large_mailbox(t
             )
 
         monkeypatch.setattr(config, "build_account", fake_build)
-        assert setup_ui.SetupApp._pec_check({"type": "pec"}, str(tmp_path), "probe") is True
+        assert accounts.AccountStore._pec_check({"type": "pec"}, str(tmp_path), "probe") is True
         assert server.commands == ["CAPABILITY", "LOGIN", "EXAMINE", "LOGOUT"]
         assert (server.bytes_sent + server.bytes_received) < 1024
     finally:
