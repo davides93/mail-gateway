@@ -48,48 +48,78 @@ final class Model: ObservableObject {
     private var historyEnd: Int?
     private let keys: KeyStore = KeychainKeys()
     private var api: Api?
+    private var listenTask: Task<Void, Never>?
+    private var accountsTask: Task<Void, Never>?
+    private var accountsGeneration = 0
+    private var historyTask: Task<Void, Never>?
+    private var historyGeneration = 0
 
     func start() async {
-        do {
-            let approval = try keys.publicDER(.approval), channel = try keys.publicDER(.channel)
-            fingerprintText = fingerprint(approval: approval, channel: channel)
-            registerCommand = "/usr/bin/sudo " + quoted("/Library/Application Support/mailgw/app/register-key.sh")
-                + " \(approval.base64EncodedString()) \(channel.base64EncodedString())"
-        } catch {
-            status = "Chiavi non disponibili: \(error.localizedDescription)"
-            return
+        guard listenTask == nil else { return }
+        if api == nil {
+            do {
+                let approval = try keys.publicDER(.approval), channel = try keys.publicDER(.channel)
+                fingerprintText = fingerprint(approval: approval, channel: channel)
+                registerCommand = "/usr/bin/sudo " + quoted("/Library/Application Support/mailgw/app/register-key.sh")
+                    + " \(approval.base64EncodedString()) \(channel.base64EncodedString())"
+            } catch {
+                status = "Chiavi non disponibili: \(error.localizedDescription)"
+                return
+            }
+            guard let server = installedServer() else { status = "Servizio non installato su questo Mac."; return }
+            let keys = keys
+            api = Api(
+                server: server,
+                channelSign: { try keys.sign(.channel, $0, context: LAContext()) },
+                approvalSign: { message, reason in
+                    let context = LAContext()  // nuovo a ogni firma: un Touch ID, una firma
+                    context.localizedReason = reason
+                    context.localizedFallbackTitle = ""
+                    return try keys.sign(.approval, message, context: context)
+                },
+                channelSignAsync: { try await keys.signAsync(.channel, $0, context: LAContext()) },
+                approvalSignAsync: { message, reason in
+                    let context = LAContext()  // nuovo a ogni firma: un Touch ID, una firma
+                    context.localizedReason = reason
+                    context.localizedFallbackTitle = ""
+                    return try await keys.signAsync(.approval, message, context: context)
+                })
         }
-        guard let server = installedServer() else { status = "Servizio non installato su questo Mac."; return }
-        let keys = keys
-        let api = Api(
-            server: server,
-            channelSign: { try keys.sign(.channel, $0, context: LAContext()) },
-            approvalSign: { message, reason in
-                let context = LAContext()  // nuovo a ogni firma: un Touch ID, una firma
-                context.localizedReason = reason
-                context.localizedFallbackTitle = ""
-                return try keys.sign(.approval, message, context: context)
-            })
-        self.api = api
-        await listen(api)
+        guard let api else { return }
+        listenTask = Task { [weak self] in
+            await self?.listen(api)
+            self?.listenTask = nil
+        }
+    }
+
+    func stop() {
+        listenTask?.cancel()
+        listenTask = nil
+        accountsTask?.cancel()
+        accountsTask = nil
+        historyTask?.cancel()
+        historyTask = nil
     }
 
     /// Attesa lunga: il servizio risponde appena qualcosa cambia.
     private func listen(_ api: Api) async {
         var version: Int?
         while !Task.isCancelled {
-            let since = version
-            let result = await Task.detached { () -> Result<ServiceState, Error> in
-                Result {
-                    try ServiceState(since.map { try api.channel("app_events", ["since": $0], seconds: 45) }
-                                     ?? api.channel("app_status"))
+            do {
+                let reply: [String: Any]
+                if let since = version {
+                    reply = try await api.channelAsync("app_events", ["since": since], seconds: 45)
+                } else {
+                    reply = try await api.channelAsync("app_status")
                 }
-            }.value
-            switch result {
-            case .success(let fresh):
+                let fresh = try ServiceState(reply)
+                if Task.isCancelled { return }
                 version = fresh.version
                 apply(fresh)
-            case .failure(let error):
+            } catch is CancellationError {
+                return
+            } catch {
+                if Task.isCancelled { return }
                 version = nil
                 state = nil
                 switch (error as? ServiceError)?.errorCode {
@@ -103,7 +133,11 @@ final class Model: ObservableObject {
                     connectionProblem = nil
                     status = "Servizio: \(error.localizedDescription)"
                 }
-                try? await Task.sleep(nanoseconds: 3_000_000_000)
+                do {
+                    try await Task.sleep(for: .seconds(3))
+                } catch {
+                    return
+                }
             }
         }
     }
@@ -120,57 +154,64 @@ final class Model: ObservableObject {
     }
 
     /// Esegue fuori dal thread principale (Touch ID e rete bloccano) e riporta l'esito.
-    private func run<T: Sendable>(_ work: @escaping @Sendable (Api) throws -> T,
+    private func run<T: Sendable>(_ work: @escaping @Sendable (Api) async throws -> T,
                                   then: @escaping @MainActor (T) -> Void = { (_: T) in }) {
         guard let api, !busy else { return }
         busy = true
         message = ""
         Task {
-            let result = await Task.detached { Result { try work(api) } }.value
-            busy = false
-            switch result {
-            case .success(let value): then(value)
-            case .failure(let error): message = "Non fatto: \(error.localizedDescription)"
+            defer { busy = false }
+            do {
+                let value = try await work(api)
+                then(value)
+            } catch is CancellationError {
+                return
+            } catch {
+                message = "Non fatto: \(error.localizedDescription)"
             }
         }
     }
 
     func approve(_ item: PendingItem) {
-        run({ try $0.approve(item) }) { self.message = "Approvata. Si esegue quando il bot ripete la richiesta." }
+        run({ try await $0.approveAsync(item) }) { self.message = "Approvata. Si esegue quando il bot ripete la richiesta." }
     }
 
     func deny(_ item: PendingItem) {
-        run({ api -> Void in try api.channel("app_deny", ["nonce": item.nonce]) }) { self.message = "Rifiutata." }
+        run({ api -> Void in try await api.channelAsync("app_deny", ["nonce": item.nonce]) }) { self.message = "Rifiutata." }
     }
 
     func setMode(_ tool: String, _ mode: String) {
         let label = modeNames.first { $0.0 == mode }?.1 ?? mode
         run({ api -> Void in
-            try api.admin("app_set_mode", ["tool": tool, "mode": mode],
-                          reason: "impostare «\(toolName(tool))» su \(label)")
+            try await api.adminAsync("app_set_mode", ["tool": tool, "mode": mode],
+                                     reason: "impostare «\(toolName(tool))» su \(label)")
         })
     }
 
     func loadAccounts() {
         guard let api else { return }
-        Task {
-            let result = await Task.detached { () -> Result<AccountList, Error> in
-                Result { AccountList(try api.channel("app_accounts")) }
-            }.value
-            switch result {
-            case .success(let list):
+        accountsTask?.cancel()
+        accountsGeneration += 1
+        let generation = accountsGeneration
+        accountsTask = Task {
+            do {
+                let list = AccountList(try await api.channelAsync("app_accounts"))
+                guard !Task.isCancelled, generation == accountsGeneration else { return }
                 accounts = list.accounts
                 providers = list.providers.map { ($0.name, $0.configured, $0.needsSecret) }
                 pecHosts = list.hosts
                 draftFolders = list.folders
-            case .failure(let error):
+            } catch is CancellationError {
+                return
+            } catch {
+                guard !Task.isCancelled, generation == accountsGeneration else { return }
                 message = "Caselle non leggibili: \(error.localizedDescription)"
             }
         }
     }
 
     private func accountAction(_ op: String, _ args: [String: String], reason: String) {
-        run({ api -> AccountOutcome in AccountOutcome(try api.admin(op, args, reason: reason)) }) { outcome in
+        run({ api -> AccountOutcome in AccountOutcome(try await api.adminAsync(op, args, reason: reason)) }) { outcome in
             self.message = outcome.messages.map { visible($0) }.joined(separator: " ")
             if let address = outcome.authURL {
                 if let url = loginURL(address) { NSWorkspace.shared.open(url) }
@@ -187,9 +228,15 @@ final class Model: ObservableObject {
         accountAction("app_provider_save", args, reason: "salvare la configurazione dell'app \(provider)")
     }
 
-    func connect(_ provider: String, name: String, address: String) {
-        accountAction("app_oauth_start", ["provider": provider, "name": name, "address": address],
-                      reason: "collegare la casella «\(shortened(name, 20))» (\(shortened(address, 60)))")
+    func connect(_ provider: String, name: String, address: String, tenant: String? = nil) {
+        var args = ["provider": provider, "name": name, "address": address]
+        let cleanTenant = tenant?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        var reason = "collegare la casella «\(shortened(name, 20))» (\(shortened(address, 60)))"
+        if provider == "microsoft", !cleanTenant.isEmpty {
+            args["tenant"] = cleanTenant
+            reason += " [tenant: \(shortened(cleanTenant, 64))]"
+        }
+        accountAction("app_oauth_start", args, reason: reason)
     }
 
     func addPEC(name: String, address: String, host: String, folder: String, password: String) {
@@ -205,19 +252,21 @@ final class Model: ObservableObject {
 
     func loadHistory(more: Bool = false) {
         guard let api else { return }
+        historyTask?.cancel()
+        historyGeneration += 1
+        let generation = historyGeneration
         let before = more ? historyEnd : nil
-        Task {
-            let result = await Task.detached { () -> Result<HistoryPage, Error> in
-                Result {
-                    HistoryPage(try api.channel("app_history", before.map { ["before_id": $0, "limit": 100] }
-                                                ?? ["limit": 100]))
-                }
-            }.value
-            switch result {
-            case .success(let page):
+        historyTask = Task {
+            do {
+                let args: [String: Any] = before.map { ["before_id": $0, "limit": 100] } ?? ["limit": 100]
+                let page = HistoryPage(try await api.channelAsync("app_history", args))
+                guard !Task.isCancelled, generation == historyGeneration else { return }
                 history = more ? history + page.rows : page.rows
                 historyEnd = page.last ?? (more ? historyEnd : nil)
-            case .failure(let error):
+            } catch is CancellationError {
+                return
+            } catch {
+                guard !Task.isCancelled, generation == historyGeneration else { return }
                 message = "Cronologia non leggibile: \(error.localizedDescription)"
             }
         }
@@ -231,7 +280,7 @@ final class Model: ObservableObject {
     }
 
     func testKey() {
-        run({ api -> Void in _ = try api.approvalSign(Data("prova".utf8), "provare la chiave di approvazione") }) {
+        run({ api -> Void in _ = try await api.approvalSignAsync(Data("prova".utf8), "provare la chiave di approvazione") }) {
             self.message = "La chiave firma con il Touch ID."
         }
     }
