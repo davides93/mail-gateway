@@ -7,6 +7,7 @@
 # Prova senza privilegi: MAILGW_TEST_ROOT=/cartella/temporanea (solo se non si è root).
 set -euo pipefail
 export PATH=/usr/bin:/bin:/usr/sbin:/sbin
+HERE=$(cd "$(dirname "$0")" && pwd)
 if [ -n "${MAILGW_TEST_ROOT:-}" ]; then
   [ "$(id -u)" -ne 0 ] || { echo "MAILGW_TEST_ROOT è solo per prove senza root" >&2; exit 1; }
   BASE="$MAILGW_TEST_ROOT"; TEST=1; PY="${MAILGW_TEST_PY:-python3}"
@@ -14,6 +15,8 @@ else
   [ "$(id -u)" -eq 0 ] || { echo "serve root" >&2; exit 1; }
   [ "$(stat -f '%u' "$0")" = 0 ] && [ "$(stat -f '%u' "$(dirname "$0")")" = 0 ] \
     || { echo "esegui la copia di root verificata (deploy/README.md)" >&2; exit 1; }
+  [ -f "$HERE/commit-config.sh" ] && [ ! -L "$HERE/commit-config.sh" ] && [ "$(stat -f '%u' "$HERE/commit-config.sh")" = 0 ] \
+    || { echo "commit-config.sh mancante o non verificato in $HERE (deploy/README.md)" >&2; exit 1; }
   BASE="/Library/Application Support/mailgw"; TEST=0; PY="$BASE/python/bin/python3"
 fi
 KIND="${1:-}"; NAME="${2:-}"; ADDR="${3:-}"; TENANT="${4:-}"
@@ -56,25 +59,12 @@ accounts[name] = item
 with open(dst, "w", encoding="utf-8") as fh:
     json.dump(cfg, fh, indent=2, sort_keys=True); fh.write("\n")
 PYEOF
-chmod 0644 "$WORK"
-if [ "$TEST" = 0 ]; then
-  chown root:wheel "$WORK"
-  # Validazione con le stesse regole del servizio, come utente _mailgw (legge davvero i segreti).
-  sudo -u _mailgw "$PY" -I -B - "$BASE/app" "$WORK" "$NAME" <<'PYEOF'
-import json, sys
-sys.path.insert(0, sys.argv[1])
-from mailgw import config
-cfg = config.load(sys.argv[2])
-raw = json.load(open(sys.argv[2], encoding="utf-8"))
-item = raw["accounts"][sys.argv[3]]
-assert sys.argv[3] in cfg.accounts
-for key in ("client_id_name", "client_secret_name", "refresh_token_name"):
-    if key in item:
-        config.file_secret(raw["secrets_dir"], item[key])()
-PYEOF
+if [ "$TEST" = 1 ]; then
+  "$HERE/commit-config.sh" --test --verify-account "$NAME" "$BASE" "$WORK" "$CFG" "$PY"
+else
+  "$HERE/commit-config.sh" --verify-account "$NAME" "$BASE" "$WORK" "$CFG" "$PY"
 fi
-cp -p "$CFG" "$CFG.prev"
-mv -f "$WORK" "$CFG"; trap - EXIT
+trap - EXIT
 echo "config.json aggiornato (copia precedente: config.json.prev)."
 [ "$TEST" = 0 ] || { echo "TEST: nessun riavvio."; exit 0; }
 
@@ -82,7 +72,7 @@ SOCK=$("$PY" -I -B -c 'import json,sys;print(json.load(open(sys.argv[1]))["socke
 up() {
   for _ in $(seq 1 20); do
     sleep 0.5
-    if [ -S "$SOCK" ] && launchctl print system/it.mailgw 2>/dev/null | grep -q "state = running"; then
+    if [ -S "$SOCK" ] && grep -q "state = running" < <(launchctl print system/it.mailgw 2>/dev/null); then
       return 0
     fi
   done
@@ -93,8 +83,11 @@ if launchctl kickstart -k system/it.mailgw && up; then
 fi
 echo "ERRORE: il servizio non è ripartito: ripristino la configurazione precedente." >&2
 BACK=$(mktemp "$BASE/etc/.config.XXXXXX")
-cp -p "$CFG.prev" "$BACK" && chmod 0644 "$BACK" && chown root:wheel "$BACK" && mv -f "$BACK" "$CFG" \
-  || { rm -f "$BACK"; echo "RIPRISTINO FALLITO: controlla a mano $CFG e $CFG.prev" >&2; exit 1; }
+if ! { cp -p "$CFG.prev" "$BACK" && chmod 0644 "$BACK" && chown root:wheel "$BACK" && mv -f "$BACK" "$CFG"; }; then
+  rm -f "$BACK"
+  echo "RIPRISTINO FALLITO: controlla a mano $CFG e $CFG.prev" >&2
+  exit 1
+fi
 if launchctl kickstart -k system/it.mailgw && up; then
   echo "Configurazione precedente ripristinata e servizio attivo." >&2
 else
