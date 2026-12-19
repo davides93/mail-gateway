@@ -16,6 +16,8 @@ umask 022
 HERE=$(cd "$(dirname "$0")" && pwd)
 [ -f "$HERE/manifest.sh" ] && [ ! -L "$HERE/manifest.sh" ] && [ "$(stat -f '%u' "$HERE/manifest.sh")" = 0 ] \
   || { echo "manifest.sh mancante o non verificato in $HERE (deploy/README.md)" >&2; exit 1; }
+[ -f "$HERE/commit-config.sh" ] && [ ! -L "$HERE/commit-config.sh" ] && [ "$(stat -f '%u' "$HERE/commit-config.sh")" = 0 ] \
+  || { echo "commit-config.sh mancante o non verificato in $HERE (deploy/README.md)" >&2; exit 1; }
 SRC=$(cd "$2" && pwd) MANIFEST_SHA=$3
 cd /
 
@@ -105,15 +107,8 @@ import sys
 sys.path.insert(0, sys.argv[1])
 from mailgw import migrate
 sys.exit(migrate.main(sys.argv[2:]))' "$BASE/app" "$CFG" "$WORK" "$STATE"
-chown root:wheel "$WORK"; chmod 0644 "$WORK"
-sudo -u _mailgw "$PY" -I -B - "$BASE/app" "$WORK" <<'PYEOF'
-import sys
-sys.path.insert(0, sys.argv[1])
-from mailgw import config
-config.load(sys.argv[2])
-PYEOF
-cp -p "$CFG" "$CFG.prev"
-mv -f "$WORK" "$CFG"; WORK=""; NEWCFG=1
+"$HERE/commit-config.sh" "$BASE" "$WORK" "$CFG" "$PY"
+WORK=""; NEWCFG=1
 
 # 5. Riavvio con controllo, poi rimozione della vecchia mini-app browser.
 restart || { echo "il servizio non riparte" >&2; tail -n 20 /var/log/mailgw.log >&2; exit 1; }
