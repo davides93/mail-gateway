@@ -25,11 +25,11 @@ from .providers.imap_pec import ALLOWED_DRAFTS
 CSS = """
 *{box-sizing:border-box}
 body{font:14px/1.45 -apple-system,BlinkMacSystemFont,system-ui,sans-serif;margin:0;background:#f5f5f7;color:#1d1d1f}
-.ok{color:#248a3d;font-weight:500}.err{color:#a80015;font-weight:500}
+.ok{color:#1d7533;font-weight:500}.err{color:#a80015;font-weight:500}
 .status-main{max-width:560px;margin:48px auto;padding:0 16px}
 .status-card{background:#fff;border-radius:12px;padding:24px;box-shadow:0 1px 3px #0001;border:1px solid #e5e5ea}
-.status-card.ok{border-top:4px solid #248a3d}
-.status-card.err{border-top:4px solid #ff3b30}
+.status-card.ok{border-top:4px solid #1d7533}
+.status-card.err{border-top:4px solid #d70015}
 .status-card h1{font-size:20px;margin:0 0 10px}
 .status-card p{margin:0 0 10px}
 .status-card .hint{color:#6e6e73;font-size:13px;margin:14px 0 0}
