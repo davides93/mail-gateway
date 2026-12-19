@@ -36,7 +36,7 @@ final class Model: ObservableObject {
     @Published var connectionProblem: ConnectionProblem?
     @Published var state: ServiceState?
     @Published var selected: String?
-    @Published var message = ""            // esito dell'ultima azione
+    @Published var message = ""  // esito dell'ultima azione
     @Published var busy = false
     @Published var accounts: [[String: String]] = []
     @Published var providers: [(name: String, configured: Bool, needsSecret: Bool)] = []
@@ -53,7 +53,8 @@ final class Model: ObservableObject {
         do {
             let approval = try keys.publicDER(.approval), channel = try keys.publicDER(.channel)
             fingerprintText = fingerprint(approval: approval, channel: channel)
-            registerCommand = "/usr/bin/sudo " + quoted("/Library/Application Support/mailgw/app/register-key.sh")
+            registerCommand =
+                "/usr/bin/sudo " + quoted("/Library/Application Support/mailgw/app/register-key.sh")
                 + " \(approval.base64EncodedString()) \(channel.base64EncodedString())"
         } catch {
             status = "Chiavi non disponibili: \(error.localizedDescription)"
@@ -81,8 +82,9 @@ final class Model: ObservableObject {
             let since = version
             let result = await Task.detached { () -> Result<ServiceState, Error> in
                 Result {
-                    try ServiceState(since.map { try api.channel("app_events", ["since": $0], seconds: 45) }
-                                     ?? api.channel("app_status"))
+                    try ServiceState(
+                        since.map { try api.channel("app_events", ["since": $0], seconds: 45) }
+                            ?? api.channel("app_status"))
                 }
             }.value
             switch result {
@@ -120,8 +122,10 @@ final class Model: ObservableObject {
     }
 
     /// Esegue fuori dal thread principale (Touch ID e rete bloccano) e riporta l'esito.
-    private func run<T: Sendable>(_ work: @escaping @Sendable (Api) throws -> T,
-                                  then: @escaping @MainActor (T) -> Void = { (_: T) in }) {
+    private func run<T: Sendable>(
+        _ work: @escaping @Sendable (Api) throws -> T,
+        then: @escaping @MainActor (T) -> Void = { (_: T) in }
+    ) {
         guard let api, !busy else { return }
         busy = true
         message = ""
@@ -146,8 +150,9 @@ final class Model: ObservableObject {
     func setMode(_ tool: String, _ mode: String) {
         let label = modeNames.first { $0.0 == mode }?.1 ?? mode
         run({ api -> Void in
-            try api.admin("app_set_mode", ["tool": tool, "mode": mode],
-                          reason: "impostare «\(toolName(tool))» su \(label)")
+            try api.admin(
+                "app_set_mode", ["tool": tool, "mode": mode],
+                reason: "impostare «\(toolName(tool))» su \(label)")
         })
     }
 
@@ -173,8 +178,11 @@ final class Model: ObservableObject {
         run({ api -> AccountOutcome in AccountOutcome(try api.admin(op, args, reason: reason)) }) { outcome in
             self.message = outcome.messages.map { visible($0) }.joined(separator: " ")
             if let address = outcome.authURL {
-                if let url = loginURL(address) { NSWorkspace.shared.open(url) }
-                else { self.message = "Indirizzo di login inatteso: non lo apro." }
+                if let url = loginURL(address) {
+                    NSWorkspace.shared.open(url)
+                } else {
+                    self.message = "Indirizzo di login inatteso: non lo apro."
+                }
             }
             self.loadAccounts()
         }
@@ -199,10 +207,14 @@ final class Model: ObservableObject {
     }
 
     func addPEC(name: String, address: String, host: String, folder: String, password: String) {
-        accountAction("app_pec_add", ["name": name, "address": address, "host": host,
-                                      "drafts_folder": folder, "password": password],
-                      reason: "aggiungere la PEC «\(shortened(name, 20))» (\(shortened(address, 60))) "
-                          + "su \(shortened(host, 40))")
+        accountAction(
+            "app_pec_add",
+            [
+                "name": name, "address": address, "host": host,
+                "drafts_folder": folder, "password": password,
+            ],
+            reason: "aggiungere la PEC «\(shortened(name, 20))» (\(shortened(address, 60))) "
+                + "su \(shortened(host, 40))")
     }
 
     func remove(_ name: String) {
@@ -215,8 +227,11 @@ final class Model: ObservableObject {
         Task {
             let result = await Task.detached { () -> Result<HistoryPage, Error> in
                 Result {
-                    HistoryPage(try api.channel("app_history", before.map { ["before_id": $0, "limit": 100] }
-                                                ?? ["limit": 100]))
+                    HistoryPage(
+                        try api.channel(
+                            "app_history",
+                            before.map { ["before_id": $0, "limit": 100] }
+                                ?? ["limit": 100]))
                 }
             }.value
             switch result {

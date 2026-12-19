@@ -3,19 +3,21 @@ import SwiftUI
 
 /// Colori semantici di stato adattivi (Light/Dark e Aumenta contrasto) conformi a WCAG 2.2 AA/AAA.
 enum StatusColor {
-    static let warning = Color(nsColor: dynamic(
-        light: 0x9A4700,
-        lightHighContrast: 0x7A3500,
-        dark: 0xFFB340,
-        darkHighContrast: 0xFFC466
-    ))
+    static let warning = Color(
+        nsColor: dynamic(
+            light: 0x9A4700,
+            lightHighContrast: 0x7A3500,
+            dark: 0xFFB340,
+            darkHighContrast: 0xFFC466
+        ))
 
-    static let error = Color(nsColor: dynamic(
-        light: 0xB71C1C,
-        lightHighContrast: 0x8E0000,
-        dark: 0xFF6961,
-        darkHighContrast: 0xFF9990
-    ))
+    static let error = Color(
+        nsColor: dynamic(
+            light: 0xB71C1C,
+            lightHighContrast: 0x8E0000,
+            dark: 0xFF6961,
+            darkHighContrast: 0xFF9990
+        ))
 
     private static func dynamic(
         light: UInt32,
@@ -66,7 +68,9 @@ struct ContentView: View {
         VStack(alignment: .leading, spacing: 8) {
             verbatim(model.status).font(.headline)
             verbatim("Versione \(appVersion)").font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
-            if !model.message.isEmpty { verbatim(model.message).foregroundStyle(StatusColor.warning).textSelection(.enabled) }
+            if !model.message.isEmpty {
+                verbatim(model.message).foregroundStyle(StatusColor.warning).textSelection(.enabled)
+            }
             TabView(selection: $model.activeTab) {
                 RequestsTab(model: model).tabItem { verbatim("Richieste") }.tag(AppTab.requests)
                 ToolsTab(model: model).tabItem { verbatim("Strumenti") }.tag(AppTab.tools)
@@ -83,19 +87,23 @@ struct ContentView: View {
 
 private struct RequestsTab: View {
     @ObservedObject var model: Model
-    @State private var armed: String?   // si può approvare solo ciò che è a video da almeno un secondo
+    @State private var armed: String?  // si può approvare solo ciò che è a video da almeno un secondo
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             if model.connectionProblem == .unregisteredKey {
                 GroupBox("Registrazione della chiave richiesta") {
                     VStack(alignment: .leading, spacing: 8) {
-                        verbatim("Questa app ha generato le sue chiavi locali, ma non è ancora autorizzata dal servizio _mailgw.")
-                            .fixedSize(horizontal: false, vertical: true)
-                        verbatim("1. Copia il comando di registrazione qui sotto.\n2. Incollalo in Terminale e conferma con la password di amministratore.\n3. Attendi pochi secondi: questa schermata si aggiorna da sola appena la registrazione termina.")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
+                        verbatim(
+                            "Questa app ha generato le sue chiavi locali, ma non è ancora autorizzata dal servizio _mailgw."
+                        )
+                        .fixedSize(horizontal: false, vertical: true)
+                        verbatim(
+                            "1. Copia il comando di registrazione qui sotto.\n2. Incollalo in Terminale e conferma con la password di amministratore.\n3. Attendi pochi secondi: questa schermata si aggiorna da sola appena la registrazione termina."
+                        )
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                         HStack {
                             Button("Copia comando di registrazione") { model.copyRegisterCommand() }
                                 .disabled(model.registerCommand.isEmpty)
@@ -108,10 +116,12 @@ private struct RequestsTab: View {
             } else if model.connectionProblem == .serviceUnavailable {
                 GroupBox("Servizio non raggiungibile") {
                     VStack(alignment: .leading, spacing: 6) {
-                        verbatim("Il servizio _mailgw non risponde sul socket locale. Verifica che sia installato e avviato; l'app riprova automaticamente ogni 3 secondi.")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
+                        verbatim(
+                            "Il servizio _mailgw non risponde sul socket locale. Verifica che sia installato e avviato; l'app riprova automaticamente ogni 3 secondi."
+                        )
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(6)
@@ -121,11 +131,13 @@ private struct RequestsTab: View {
             let approved = model.state?.approved ?? []
             let expired = model.state?.expired ?? []
             if model.connectionProblem == nil && pending.isEmpty && approved.isEmpty && expired.isEmpty {
-                verbatim("Nessuna richiesta in attesa. Quando un bot chiede un'operazione in modalità «Chiedi», "
-                    + "la richiesta comparirà qui per l'approvazione con Touch ID. Usa «Caselle» per collegare "
-                    + "gli account e «Strumenti» per scegliere le operazioni consentite.")
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+                verbatim(
+                    "Nessuna richiesta in attesa. Quando un bot chiede un'operazione in modalità «Chiedi», "
+                        + "la richiesta comparirà qui per l'approvazione con Touch ID. Usa «Caselle» per collegare "
+                        + "gli account e «Strumenti» per scegliere le operazioni consentite."
+                )
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
             }
             if pending.count > 1 {
                 Picker("In attesa", selection: $model.selected) {
@@ -136,7 +148,9 @@ private struct RequestsTab: View {
                 }
             }
             if let item = pending.first(where: { $0.nonce == model.selected }) {
-                if let shown = item.screen { RequestView(shown: shown).id(item.nonce) } else {
+                if let shown = item.screen {
+                    RequestView(shown: shown).id(item.nonce)
+                } else {
                     verbatim(item.problem ?? "Richiesta non leggibile").foregroundStyle(StatusColor.error)
                 }
                 verbatim("Scade alle \(clock(item.expires)).").font(.caption)
@@ -162,13 +176,17 @@ private struct RequestsTab: View {
         if !approved.isEmpty || !expired.isEmpty {
             Divider()
             ForEach(approved) { item in
-                verbatim("Approvata, il bot non l'ha ancora ripetuta: \(toolName(item.op)) · \(item.requester) · "
-                    + "entro le \(clock(item.expires))").font(.caption)
+                verbatim(
+                    "Approvata, il bot non l'ha ancora ripetuta: \(toolName(item.op)) · \(item.requester) · "
+                        + "entro le \(clock(item.expires))"
+                ).font(.caption)
             }
             ForEach(expired.suffix(5).reversed()) { item in
-                verbatim((item.approved ? "Scaduta SENZA essere eseguita (era approvata): " : "Scaduta senza risposta: ")
-                    + "\(toolName(item.op)) · \(item.requester) · \(clock(item.expires))")
-                    .font(.caption).foregroundStyle(item.approved ? StatusColor.warning : .secondary)
+                verbatim(
+                    (item.approved ? "Scaduta SENZA essere eseguita (era approvata): " : "Scaduta senza risposta: ")
+                        + "\(toolName(item.op)) · \(item.requester) · \(clock(item.expires))"
+                )
+                .font(.caption).foregroundStyle(item.approved ? StatusColor.warning : .secondary)
             }
         }
     }
@@ -192,7 +210,8 @@ private struct RequestView: View {
                 }
             }.frame(maxWidth: .infinity, alignment: .leading)
             if shown.fields.reduce(0, { $0 + max(1, $1.values.count) }) > 12 {
-                verbatim("⚠️ Elenco lungo: scorri per vedere tutti i campi e i destinatari.").foregroundStyle(StatusColor.warning)
+                verbatim("⚠️ Elenco lungo: scorri per vedere tutti i campi e i destinatari.").foregroundStyle(
+                    StatusColor.warning)
                 ScrollView { list }.frame(height: 260).border(StatusColor.warning)
             } else {
                 list
@@ -219,9 +238,12 @@ private struct ToolsTab: View {
                 HStack {
                     verbatim(label).frame(width: 180, alignment: .leading)
                     // Il selettore mostra ciò che dice il servizio, mai ciò che si è appena cliccato.
-                    Picker("", selection: Binding(
-                        get: { model.state?.modes[tool] ?? "off" },
-                        set: { if $0 != model.state?.modes[tool] { model.setMode(tool, $0) } })) {
+                    Picker(
+                        "",
+                        selection: Binding(
+                            get: { model.state?.modes[tool] ?? "off" },
+                            set: { if $0 != model.state?.modes[tool] { model.setMode(tool, $0) } })
+                    ) {
                         ForEach(modeNames, id: \.0) { verbatim($0.1).tag($0.0) }
                     }
                     .pickerStyle(.segmented).labelsHidden().frame(width: 260)
@@ -264,20 +286,23 @@ private struct AccountsTab: View {
             VStack(alignment: .leading, spacing: 10) {
                 ForEach(model.accounts, id: \.self) { account in
                     HStack {
-                        let fields = ["name", "type", "address"]
+                        let fields =
+                            ["name", "type", "address"]
                             + (account["type"] == "outlook" && !(account["tenant"] ?? "").isEmpty ? ["tenant"] : [])
                             + ["status"]
-                        verbatim(fields.map { visible(account[$0] ?? "—") }
-                            .joined(separator: " · ")).textSelection(.enabled)
+                        verbatim(fields.map { visible(account[$0] ?? "—") }.joined(separator: " · "))
+                            .textSelection(.enabled)
                         Spacer()
                         if account["managed"] == "yes" {
                             if account["status"] == "needs_reauth",
-                               let provider = oauthProvider(for: account["type"]),
-                               let name = account["name"], !name.isEmpty,
-                               let address = account["address"], !address.isEmpty {
+                                let provider = oauthProvider(for: account["type"]),
+                                let name = account["name"], !name.isEmpty,
+                                let address = account["address"], !address.isEmpty
+                            {
                                 Button("Ricollega (Touch ID)") {
-                                    model.connect(provider, name: name, address: address,
-                                                  tenant: account["tenant"])
+                                    model.connect(
+                                        provider, name: name, address: address,
+                                        tenant: account["tenant"])
                                 }.disabled(model.busy)
                             }
                             Button("Scollega") { removing = account["name"] }.disabled(model.busy)
@@ -295,8 +320,11 @@ private struct AccountsTab: View {
         }
         .onAppear { model.loadAccounts() }
         .onChange(of: model.state?.version) { model.loadAccounts() }
-        .confirmationDialog("Scollegare la casella \(visible(removing ?? ""))?", isPresented: Binding(
-            get: { removing != nil }, set: { if !$0 { removing = nil } })) {
+        .confirmationDialog(
+            "Scollegare la casella \(visible(removing ?? ""))?",
+            isPresented: Binding(
+                get: { removing != nil }, set: { if !$0 { removing = nil } })
+        ) {
             Button("Scollega", role: .destructive) { if let removing { model.remove(removing) } }
         }
     }
@@ -316,17 +344,21 @@ private struct AccountsTab: View {
                 verbatim("Microsoft").tag("microsoft")
             }.pickerStyle(.segmented)
             if provider == "google" {
-                verbatim("Requisiti app Google: client OAuth «App desktop» con Gmail API e stato "
-                    + "«In production» (in Test i token scadono dopo 7 giorni).")
-                    .font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
-                    .fixedSize(horizontal: false, vertical: true)
+                verbatim(
+                    "Requisiti app Google: client OAuth «App desktop» con Gmail API e stato "
+                        + "«In production» (in Test i token scadono dopo 7 giorni)."
+                )
+                .font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
             } else {
-                verbatim("Requisiti app Microsoft: conti personali (consumers) o aziendali/scolastici "
-                    + "Microsoft 365 / Entra ID (organizations, common o tenant personalizzato), "
-                    + "client pubblico, redirect http://localhost/oauth/callback, permessi "
-                    + "Mail.ReadWrite e offline_access (senza Mail.Send).")
-                    .font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
-                    .fixedSize(horizontal: false, vertical: true)
+                verbatim(
+                    "Requisiti app Microsoft: conti personali (consumers) o aziendali/scolastici "
+                        + "Microsoft 365 / Entra ID (organizations, common o tenant personalizzato), "
+                        + "client pubblico, redirect http://localhost/oauth/callback, permessi "
+                        + "Mail.ReadWrite e offline_access (senza Mail.Send)."
+                )
+                .font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
             }
             if current?.configured == true { verbatim("App già configurata.").font(.caption) }
             TextField("Client ID dell'app", text: $clientID)
@@ -351,8 +383,9 @@ private struct AccountsTab: View {
                 }
             }
             Button("Collega (Touch ID, poi login nel browser)") {
-                model.connect(provider, name: name, address: address,
-                              tenant: provider == "microsoft" ? resolvedMicrosoftTenant : nil)
+                model.connect(
+                    provider, name: name, address: address,
+                    tenant: provider == "microsoft" ? resolvedMicrosoftTenant : nil)
             }.disabled(model.busy || name.isEmpty || address.isEmpty || missingTenant)
         }.padding(6)
     }
@@ -373,8 +406,9 @@ private struct AccountsTab: View {
             Button("Aggiungi la PEC (Touch ID)") {
                 model.addPEC(name: pecName, address: pecAddress, host: host, folder: folder, password: password)
                 password = ""
-            }.disabled(model.busy || pecName.isEmpty || pecAddress.isEmpty || host.isEmpty || folder.isEmpty
-                       || password.isEmpty)
+            }.disabled(
+                model.busy || pecName.isEmpty || pecAddress.isEmpty || host.isEmpty || folder.isEmpty
+                    || password.isEmpty)
         }.padding(6)
     }
 }
@@ -395,10 +429,14 @@ private struct HistoryTab: View {
             verbatim("Il richiedente è il nome dichiarato dal chiamante, non verificato.").font(.caption)
             List(model.history, id: \.self) { row in
                 let outcome = row["outcome"] ?? ""
-                verbatim([row["when"] ?? "", visible(row["requester"] ?? ""),
-                          row["tool"] == "account" ? "Caselle" : toolName(row["tool"] ?? ""),
-                          visible(row["account"] ?? ""), outcomeNames[outcome] ?? visible(outcome)]
-                    .joined(separator: " · ")).textSelection(.enabled)
+                verbatim(
+                    [
+                        row["when"] ?? "", visible(row["requester"] ?? ""),
+                        row["tool"] == "account" ? "Caselle" : toolName(row["tool"] ?? ""),
+                        visible(row["account"] ?? ""), outcomeNames[outcome] ?? visible(outcome),
+                    ]
+                    .joined(separator: " · ")
+                ).textSelection(.enabled)
             }
             HStack {
                 Button("Aggiorna") { model.loadHistory() }
@@ -443,7 +481,8 @@ private struct KeyTab: View {
             }
             // Profilo gratuito: ogni 7 giorni. Lo script è di root e si apre in Terminale.
             Button("Rinnova la firma (chiude l'app)") {
-                let renew = URL(filePath: "/Library/Application Support/mailgw-app/Rinnova.command", directoryHint: .notDirectory)
+                let renew = URL(
+                    filePath: "/Library/Application Support/mailgw-app/Rinnova.command", directoryHint: .notDirectory)
                 if NSWorkspace.shared.open(renew) { NSApplication.shared.terminate(nil) }
             }
             Spacer()

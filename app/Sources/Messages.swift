@@ -6,7 +6,9 @@ private func hex(_ data: some Sequence<UInt8>) -> String { data.map { String(for
 /// I tre messaggi firmati: devono coincidere byte per byte con gate.py (CONTRACT.md §9-10).
 /// L'app firma l'hash dei byte che MOSTRA o che invia, non un blob preparato da altri.
 func approvalMessage(requester: String, op: String, details: String, nonce: String, expires: Int) -> Data {
-    Data("mailgw-approval-v2\n\(requester)\n\(op)\n\(hex(SHA256.hash(data: Data(details.utf8))))\n\(nonce)\n\(expires)\n".utf8)
+    Data(
+        "mailgw-approval-v2\n\(requester)\n\(op)\n\(hex(SHA256.hash(data: Data(details.utf8))))\n\(nonce)\n\(expires)\n"
+            .utf8)
 }
 
 func channelMessage(op: String, args: Data, ts: Int, salt: String) -> Data {

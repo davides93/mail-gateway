@@ -4,9 +4,10 @@
 
 Run the exact commands used in `.github/workflows/ci.yml` before opening a pull request:
 
-- **macOS (full test suite, including socket peer credentials, quarantine xattr, osacompile, and Swift app tests)**:
+- **macOS (Swift checks + full test suite, including socket peer credentials, quarantine xattr, osacompile, and Swift app tests)**:
 
   ```bash
+  app/check-swift.sh
   uv run --locked --python 3.12 pytest -q
   ```
 
@@ -35,7 +36,7 @@ Tests that depend on macOS-only APIs or tools (`LOCAL_PEERCRED` in `src/mailgw/p
 
 - `lint-workflows` runs on `ubuntu-latest` for every pull request and `main` push, validating `.github/workflows/*.yml` with `actionlint` and `shellcheck`.
 - `test-linux` runs on `ubuntu-latest` for every pull request and `main` push.
-- `test-macos` runs on `macos-15` for every `main` push and for pull requests modifying `src/**`, `app/**`, `tests/**`, `deploy/**`, `pyproject.toml`, `uv.lock`, or `.github/workflows/ci.yml`.
+- `test-macos` runs on `macos-15` for every `main` push and for pull requests modifying `src/**`, `app/**`, `tests/**`, `deploy/**`, `pyproject.toml`, `uv.lock`, `.swift-format`, or `.github/workflows/ci.yml`. It runs `app/check-swift.sh` before `uv run --locked --python 3.12 pytest -q`.
 - `ci-gate` aggregates job results and is the required status check for branch protection so documentation-only pull requests pass cleanly when `test-macos` is skipped.
 
 # AGENTS.md
@@ -44,7 +45,13 @@ Istruzioni e controlli locali per chi lavora su `mail-gateway`.
 
 ## Controlli locali e release
 
-1. **Test suite (Python 3.12, ambiente bloccato):**
+1. **Controlli Swift (macOS, `swift-format` + `swiftc -warnings-as-errors`):**
+
+   ```sh
+   app/check-swift.sh
+   ```
+
+2. **Test suite (Python 3.12, ambiente bloccato):**
 
    ```sh
    uv run --locked --python 3.12 pytest -q
@@ -52,13 +59,13 @@ Istruzioni e controlli locali per chi lavora su `mail-gateway`.
 
    Nota: i test dell'app SwiftUI, del controllo peer Unix e della quarantena allegati richiedono macOS.
 
-2. **Lint dei workflow GitHub Actions (`actionlint` + `shellcheck`, ambiente bloccato):**
+3. **Lint dei workflow GitHub Actions (`actionlint` + `shellcheck`, ambiente bloccato):**
 
    ```sh
    uv run --locked --python 3.12 actionlint
    ```
 
-3. **Costruzione locale degli archivi di release (macOS):**
+4. **Costruzione locale degli archivi di release (macOS):**
 
    ```sh
    app/release.sh /tmp/mailgw-release [app-vX.Y.Z]
@@ -67,13 +74,13 @@ Istruzioni e controlli locali per chi lavora su `mail-gateway`.
    Produce `MailGateway-<version>-non-firmata.zip`, `mail-gateway-<version>-sorgenti.tar.gz`,
    `IMPRONTE.txt` e `SHA256SUMS`. L'app prodotta non è firmata: la firma con Personal Team resta sul Mac.
 
-4. **Verifica dei checksum SHA-256:**
+5. **Verifica dei checksum SHA-256:**
 
    ```sh
    cd /tmp/mailgw-release && sha256sum -c SHA256SUMS
    ```
 
-5. **Verifica delle attestazioni di provenienza GitHub (sugli archivi scaricati da una release):**
+6. **Verifica delle attestazioni di provenienza GitHub (sugli archivi scaricati da una release):**
 
    ```sh
    gh attestation verify MailGateway-X.Y.Z-non-firmata.zip --repo davides93/mail-gateway

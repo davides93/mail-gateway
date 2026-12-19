@@ -38,7 +38,7 @@ jobs:
           changed=$(git -c core.quotePath=false diff --name-only HEAD^1 HEAD)
           echo "Changed files:"
           echo "$changed"
-          if grep -Eq '^(src/|app/|tests/|deploy/|pyproject\.toml$|uv\.lock$|\.github/workflows/ci\.yml$)' <<< "$changed"; then
+          if grep -Eq '^(src/|app/|tests/|deploy/|pyproject\.toml$|uv\.lock$|\.swift-format$|\.github/workflows/ci\.yml$)' <<< "$changed"; then
             echo "macos=true" >> "$GITHUB_OUTPUT"
           else
             echo "macos=false" >> "$GITHUB_OUTPUT"
@@ -88,6 +88,8 @@ jobs:
           version: "0.13.5"
           enable-cache: true
           cache-dependency-glob: "uv.lock"
+      - name: Check Swift (format, lint, warnings-as-errors)
+        run: app/check-swift.sh
       # Sulle PR Linux ha già eseguito tutto il resto: macOS prova solo i test che ne hanno bisogno.
       # Su push a main resta la suite completa.
       - name: Test (macOS)

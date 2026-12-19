@@ -20,7 +20,7 @@ TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
 mkdir -p "$APP/Contents/MacOS"
 sed "s/__BUNDLE_ID__/$BUNDLE_ID/" Info.plist > "$APP/Contents/Info.plist"
-xcrun swiftc -O -module-cache-path "$TMP/modules" -parse-as-library -target arm64-apple-macos14.0 \
+xcrun swiftc -O -warnings-as-errors -module-cache-path "$TMP/modules" -parse-as-library -target arm64-apple-macos14.0 \
   Sources/*.swift -o "$APP/Contents/MacOS/MailGateway"
 
 set --
