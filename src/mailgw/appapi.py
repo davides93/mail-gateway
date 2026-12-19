@@ -4,21 +4,23 @@ L'app firma sempre gli ESATTI byte di `args` (una stringa JSON che ha scritto le
 canonica da ricostruire in due linguaggi. Le caselle riusano `accounts.AccountStore`.
 I segreti (client secret, password PEC) arrivano solo qui, non finiscono in log, argv o risposte.
 """
+
 import base64
 import html
 import json
 import logging
 import sys
 import threading
+from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.parse import parse_qs, urlsplit
 
-from . import config, consent
+from . import consent
+from .accounts import FLOW_SECONDS, secret_exists
 from .errors import ConfigError, GatewayError
 from .gate import APP_REQUESTER
 from .history import DECISION
 from .providers.imap_pec import ALLOWED_DRAFTS
-from .accounts import FLOW_SECONDS, secret_exists
 
 CSS = """
 *{box-sizing:border-box}
@@ -34,18 +36,23 @@ body{font:14px/1.45 -apple-system,BlinkMacSystemFont,system-ui,sans-serif;margin
 """
 
 
-def _status_page(title: str, messages, *, kind: str = "err", hint: str | None = None) -> str:
+def _status_page(
+    title: str, messages, *, kind: str = "err", hint: str | None = None
+) -> str:
     """Pagina di stato autonoma (callback OAuth): senza CSRF né moduli."""
     e = html.escape
     items = [messages] if isinstance(messages, str) else list(messages)
     cls = "ok" if kind == "ok" else "err"
     paragraphs = "".join(f"<p class='{cls}'>{e(text)}</p>" for text in items)
     hint_html = f"<p class='hint'>{e(hint)}</p>" if hint else ""
-    return (f"<!doctype html><html lang='it'><meta charset='utf-8'><title>{e(title)}</title>"
-            "<meta name='viewport' content='width=device-width,initial-scale=1'>"
-            "<link rel='stylesheet' href='/style.css'>"
-            f"<main class='status-main'><section class='status-card {cls}'>"
-            f"<h1>{e(title)}</h1>{paragraphs}{hint_html}</section></main></html>")
+    return (
+        f"<!doctype html><html lang='it'><meta charset='utf-8'><title>{e(title)}</title>"
+        "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+        "<link rel='stylesheet' href='/style.css'>"
+        f"<main class='status-main'><section class='status-card {cls}'>"
+        f"<h1>{e(title)}</h1>{paragraphs}{hint_html}</section></main></html>"
+    )
+
 
 EVENT_SECONDS = 25
 MAX_POLLERS = 2
@@ -55,8 +62,11 @@ log = logging.getLogger("mailgw")
 
 # op -> chiavi ammesse in args: (obbligatorie, facoltative)
 CHANNEL_OPS = {
-    "app_status": ((), ()), "app_events": (("since",), ()), "app_deny": (("nonce",), ()),
-    "app_history": ((), ("limit", "before_id")), "app_accounts": ((), ()),
+    "app_status": ((), ()),
+    "app_events": (("since",), ()),
+    "app_deny": (("nonce",), ()),
+    "app_history": ((), ("limit", "before_id")),
+    "app_accounts": ((), ()),
     "app_challenge": ((), ()),
 }
 ADMIN_OPS = {
@@ -70,6 +80,8 @@ OPS = frozenset(CHANNEL_OPS) | frozenset(ADMIN_OPS) | {"app_approve"}
 
 
 class AppApi:
+    reload: Callable[..., bool]
+
     def __init__(self, gate, accounts=None, event_seconds=EVENT_SECONDS):
         """accounts: `AccountStore` (configurazione e segreti), o None se non c'è un file di caselle."""
         self.gate = gate
@@ -90,8 +102,12 @@ class AppApi:
             self.gate.approve(params["nonce"], _signature(params["signature"]))
             return {}
         admin = op in ADMIN_OPS
-        _exact(params, ("args", "challenge", "signature") if admin else
-               ("args", "ts", "salt", "signature"))
+        _exact(
+            params,
+            ("args", "challenge", "signature")
+            if admin
+            else ("args", "ts", "salt", "signature"),
+        )
         signature = _signature(params["signature"])
         text = params["args"]
         try:
@@ -111,17 +127,26 @@ class AppApi:
         except (ValueError, RecursionError):
             raise GatewayError("INVALID_ARGUMENT", "args non è JSON") from None
         required, optional = (ADMIN_OPS if admin else CHANNEL_OPS)[op]
-        if (not isinstance(args, dict) or set(args) - set(required) - set(optional)
-                or set(required) - set(args)):
+        if (
+            not isinstance(args, dict)
+            or set(args) - set(required) - set(optional)
+            or set(required) - set(args)
+        ):
             raise GatewayError("INVALID_ARGUMENT", "args: campi non validi")
         return getattr(self, "_" + op[4:])(args)
 
     # ---- canale ------------------------------------------------------------------------------
 
     def _state(self, version) -> dict:
-        return {"version": version, "pending": self.gate.pending(), "modes": self.gate.modes(),
-                "approved": self.gate.approved(), "expired": self.gate.expired(),
-                "locked": self.gate.locked(), "last_account_result": self._last_result}
+        return {
+            "version": version,
+            "pending": self.gate.pending(),
+            "modes": self.gate.modes(),
+            "approved": self.gate.approved(),
+            "expired": self.gate.expired(),
+            "locked": self.gate.locked(),
+            "last_account_result": self._last_result,
+        }
 
     def _status(self, args):
         return self._state(self.gate.wait_version(-1, 0))
@@ -141,8 +166,10 @@ class AppApi:
 
     def _history(self, args):
         before = args.get("before_id")
-        rows = self.gate.history.page(_integer(args.get("limit", 50)),
-                                      None if before is None else _integer(before))
+        rows = self.gate.history.page(
+            _integer(args.get("limit", 50)),
+            None if before is None else _integer(before),
+        )
         if rows is None:
             raise GatewayError("INTERNAL", "cronologia non leggibile")
         return {"entries": rows}
@@ -162,21 +189,37 @@ class AppApi:
         raw, secrets_dir, accounts_file, _, providers = app.ctx()
         allowed_endpoints = app.allowed_imap_endpoints(raw)
         managed = app._load_accounts(accounts_file, allowed_endpoints)
-        status = {a["account_id"]: a["status"] for a in self.gate.service.list_accounts()["accounts"]}
+        status = {
+            a["account_id"]: a["status"]
+            for a in self.gate.service.list_accounts()["accounts"]
+        }
         ms_default = providers.get("microsoft", {}).get("tenant") or "consumers"
         accounts = []
         for n, i in sorted({**raw.get("accounts", {}), **managed}.items()):
-            entry = {"name": n, "type": i.get("type"), "address": i.get("address"),
-                     "managed": n in managed, "status": status.get(n, "unavailable")}
+            entry = {
+                "name": n,
+                "type": i.get("type"),
+                "address": i.get("address"),
+                "managed": n in managed,
+                "status": status.get(n, "unavailable"),
+            }
             if i.get("type") == "outlook":
                 entry["tenant"] = i.get("tenant") or ms_default
             accounts.append(entry)
         return {
             "accounts": accounts,
-            "providers": [{"provider": key, "configured": secret_exists(secrets_dir, p["client_id_name"]),
-                           "needs_secret": "client_secret_name" in p} for key, p in providers.items()],
-            "pec": {"hosts": sorted(h for h, _ in allowed_endpoints),
-                    "drafts_folders": sorted(ALLOWED_DRAFTS)},
+            "providers": [
+                {
+                    "provider": key,
+                    "configured": secret_exists(secrets_dir, p["client_id_name"]),
+                    "needs_secret": "client_secret_name" in p,
+                }
+                for key, p in providers.items()
+            ],
+            "pec": {
+                "hosts": sorted(h for h, _ in allowed_endpoints),
+                "drafts_folders": sorted(ALLOWED_DRAFTS),
+            },
         }
 
     def _run(self, action) -> dict:
@@ -188,10 +231,14 @@ class AppApi:
                 value = action(app)
             except (ConfigError, OSError, ValueError, KeyError) as exc:
                 log.error("operazione caselle fallita (%s)", type(exc).__name__)
-                app.say("Operazione non riuscita (configurazione non leggibile).", "err")
+                app.say(
+                    "Operazione non riuscita (configurazione non leggibile).", "err"
+                )
                 value = None
-            result = {"ok": not any(kind == "err" for kind, _ in app.flash),
-                      "messages": [text for _, text in app.flash]}
+            result = {
+                "ok": not any(kind == "err" for kind, _ in app.flash),
+                "messages": [text for _, text in app.flash],
+            }
             app.flash.clear()
         self._last_result = result
         self.gate.bump()
@@ -206,7 +253,9 @@ class AppApi:
         try:
             return self._account_list()
         except (ConfigError, OSError, ValueError, KeyError):
-            raise GatewayError("INTERNAL", "configurazione delle caselle non leggibile") from None
+            raise GatewayError(
+                "INTERNAL", "configurazione delle caselle non leggibile"
+            ) from None
 
     def _set_mode(self, args):
         self.gate.set_mode(args["tool"], args["mode"])
@@ -226,7 +275,10 @@ class AppApi:
         return result
 
     def _account_remove(self, args):
-        form = {**_strings(args), "confirm": "yes"}  # la conferma è la firma dell'approvatore
+        form = {
+            **_strings(args),
+            "confirm": "yes",
+        }  # la conferma è la firma dell'approvatore
         self.gate.drop_account(form["name"])
         result = self._run(lambda app: app.remove_account(form))
         self._record(form["name"], "ACCOUNT_REMOVED", result)
@@ -253,7 +305,9 @@ class AppApi:
             server = _Server(("127.0.0.1", 0), _Callback)
             server.api, server.timeout = self, 0.25
             self._listener = server
-            threading.Thread(target=self._serve_callbacks, args=(server,), daemon=True).start()
+            threading.Thread(
+                target=self._serve_callbacks, args=(server,), daemon=True
+            ).start()
         return self._listener.server_address[1]
 
     def _serve_callbacks(self, server) -> None:
@@ -263,7 +317,9 @@ class AppApi:
             server.handle_request()
             with self._admin:
                 now = app.clock()
-                app.flows = {s: f for s, f in app.flows.items() if now - f.created < FLOW_SECONDS}
+                app.flows = {
+                    s: f for s, f in app.flows.items() if now - f.created < FLOW_SECONDS
+                }
                 if not app.flows:
                     if server.handled:
                         if server.handled_at is None:
@@ -289,12 +345,17 @@ class AppApi:
 
 
 class _Server(HTTPServer):
+    api: AppApi
     handled = False
     handled_at = None
     css_served = False
 
-    def handle_error(self, request, client_address):  # il traceback potrebbe citare dati dell'accesso
-        log.error("errore interno nel callback OAuth (%s)", type(sys.exc_info()[1]).__name__)
+    def handle_error(
+        self, request, client_address
+    ):  # il traceback potrebbe citare dati dell'accesso
+        log.error(
+            "errore interno nel callback OAuth (%s)", type(sys.exc_info()[1]).__name__
+        )
 
 
 class _Callback(BaseHTTPRequestHandler):
@@ -305,13 +366,17 @@ class _Callback(BaseHTTPRequestHandler):
     def log_message(self, *args):  # l'URL contiene il codice: nessun log
         pass
 
-    def _send(self, status: int, body: str, content_type: str = "text/html; charset=utf-8") -> None:
+    def _send(
+        self, status: int, body: str, content_type: str = "text/html; charset=utf-8"
+    ) -> None:
         data = body.encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(data)))
         self.send_header("Cache-Control", "no-store")
-        self.send_header("Content-Security-Policy", "default-src 'none'; style-src 'self'")
+        self.send_header(
+            "Content-Security-Policy", "default-src 'none'; style-src 'self'"
+        )
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("X-Frame-Options", "DENY")
         self.end_headers()
@@ -328,7 +393,9 @@ class _Callback(BaseHTTPRequestHandler):
         status, title, kind, text = 404, "Non trovato", "err", "Non trovato."
         if host_ok and parts.path == "/oauth/callback":
             try:
-                query = {k: v[0] for k, v in parse_qs(parts.query, max_num_fields=20).items()}
+                query = {
+                    k: v[0] for k, v in parse_qs(parts.query, max_num_fields=20).items()
+                }
                 known, ok = self.server.api.finish_callback(query)
             except (ValueError, consent.ConsentError, GatewayError):
                 known, ok = False, False

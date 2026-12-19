@@ -1,4 +1,5 @@
 """Configurazione di produzione: JSON di root, senza segreti. Endpoint fissati nel codice."""
+
 import contextlib
 import fcntl
 import ipaddress
@@ -8,13 +9,18 @@ import re
 import secrets as _random
 import stat
 from dataclasses import dataclass
+from types import ModuleType
 
 from . import validate
 from .errors import ConfigError, GatewayError
 from .providers import gmail, oauth, outlook
 from .providers.http import HttpTransport
 from .providers.imap_pec import (
-    ALLOWED_DRAFTS, ALLOWED_ENDPOINTS, ALLOWED_SENT, ImapPecProvider, default_folders_for_host,
+    ALLOWED_DRAFTS,
+    ALLOWED_ENDPOINTS,
+    ALLOWED_SENT,
+    ImapPecProvider,
+    default_folders_for_host,
 )
 from .service import ALL_TOOLS, DEFAULT_MAX_ATTACHMENT_BYTES, parse_enabled_tools
 
@@ -26,16 +32,24 @@ class Config:
     allowed_uids: list[int]
     max_attachment_bytes: int
     accounts: dict
-    enabled_tools: frozenset = frozenset(ALL_TOOLS)   # tetto in config.json (root)
-    tools_ceiling: frozenset = frozenset(ALL_TOOLS)   # tetto in config.json (root)
+    enabled_tools: frozenset = frozenset(ALL_TOOLS)  # tetto in config.json (root)
+    tools_ceiling: frozenset = frozenset(ALL_TOOLS)  # tetto in config.json (root)
     accounts_file: str | None = None
-    keys_file: str | None = None   # chiavi pubbliche dell'app, scritte da root (register_key)
+    keys_file: str | None = (
+        None  # chiavi pubbliche dell'app, scritte da root (register_key)
+    )
     allowed_imap_endpoints: frozenset = ALLOWED_ENDPOINTS
 
 
 _DNS_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
 _DNS_TLD = re.compile(r"[a-z]{2,63}|xn--[a-z0-9]{1,59}")
-_NON_PUBLIC_SUFFIXES = (".local", ".localhost", ".localdomain", ".internal", ".home.arpa")
+_NON_PUBLIC_SUFFIXES = (
+    ".local",
+    ".localhost",
+    ".localdomain",
+    ".internal",
+    ".home.arpa",
+)
 MAX_CUSTOM_IMAP_HOSTS = 100
 
 
@@ -89,8 +103,12 @@ def file_secret(directory: str, name: str):
         try:
             fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
             info = os.fstat(fd)
-            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
-                    or info.st_mode & 0o077 or info.st_size > MAX_SECRET_BYTES):
+            if (
+                not stat.S_ISREG(info.st_mode)
+                or info.st_uid != os.geteuid()
+                or info.st_mode & 0o077
+                or info.st_size > MAX_SECRET_BYTES
+            ):
                 raise GatewayError("AUTH_REQUIRED")
             data = b""
             while chunk := os.read(fd, 4096):
@@ -101,6 +119,7 @@ def file_secret(directory: str, name: str):
         finally:
             if fd >= 0:
                 os.close(fd)
+
     return read
 
 
@@ -119,7 +138,9 @@ def secrets_lock(directory: str):
 def write_atomic(path: str, data: bytes, *, mode: int = 0o600) -> None:
     """Scrittura atomica su file (temporaneo esclusivo nella stessa cartella + fsync + replace)."""
     tmp = os.path.join(os.path.dirname(path), f".tmp-{_random.token_hex(8)}")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, mode)
+    fd = os.open(
+        tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, mode
+    )
     try:
         with os.fdopen(fd, "wb") as handle:
             handle.write(data)
@@ -150,13 +171,18 @@ def write_json_atomic(path: str, data) -> None:
 def require_root_owned(path: str) -> None:
     info = os.lstat(path)
     if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
-        raise ConfigError(f"{path}: deve essere un file di root non scrivibile da altri")
+        raise ConfigError(
+            f"{path}: deve essere un file di root non scrivibile da altri"
+        )
 
 
 def require_secrets_dir(path: str) -> None:
     info = os.lstat(path)
-    if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid()
-            or info.st_mode & 0o077):
+    if (
+        not stat.S_ISDIR(info.st_mode)
+        or info.st_uid != os.geteuid()
+        or info.st_mode & 0o077
+    ):
         raise ConfigError(f"{path}: deve essere una cartella del servizio, modo 0700")
 
 
@@ -167,8 +193,10 @@ PID_NAME = "mailgw.pid"
 ACCOUNT_KEYS = {
     "gmail": ({"type", "address", "refresh_token_name"}, set()),
     "outlook": ({"type", "address", "refresh_token_name"}, {"tenant"}),
-    "pec": ({"type", "address", "host", "port", "drafts_folder", "secret_name"},
-            {"sent_folder"}),
+    "pec": (
+        {"type", "address", "host", "port", "drafts_folder", "secret_name"},
+        {"sent_folder"},
+    ),
 }
 
 
@@ -176,25 +204,33 @@ def check_account_item(name: str, item, strict: bool = False) -> None:
     validate.account_id(name)
     if not isinstance(item, dict) or item.get("type") not in ACCOUNT_KEYS:
         raise ConfigError(f"account {name}: tipo non supportato")
-    if not strict:   # config.json è di root: resta la vecchia forma, con i suoi campi
+    if not strict:  # config.json è di root: resta la vecchia forma, con i suoi campi
         return
     required, optional = ACCOUNT_KEYS[item["type"]]
     if set(item) - required - optional:
         raise ConfigError(f"account {name}: campi non ammessi")
     if required - set(item):
-        raise ConfigError(f"account {name}: manca il campo {sorted(required - set(item))[0]}")
+        raise ConfigError(
+            f"account {name}: manca il campo {sorted(required - set(item))[0]}"
+        )
 
 
 def check_providers(raw) -> dict:
     """providers: solo i NOMI dei segreti (e il tenant di Microsoft). Nessun URL: gli endpoint sono costanti."""
     providers = raw if raw is not None else {}
-    shape = {"google": ({"client_id_name", "client_secret_name"}, set()),
-             "microsoft": ({"client_id_name"}, {"client_secret_name", "tenant"})}
+    shape = {
+        "google": ({"client_id_name", "client_secret_name"}, set()),
+        "microsoft": ({"client_id_name"}, {"client_secret_name", "tenant"}),
+    }
     if not isinstance(providers, dict) or set(providers) - set(shape):
         raise ConfigError("providers: solo google e microsoft")
     for key, item in providers.items():
         required, optional = shape[key]
-        if not isinstance(item, dict) or set(item) - required - optional or required - set(item):
+        if (
+            not isinstance(item, dict)
+            or set(item) - required - optional
+            or required - set(item)
+        ):
             raise ConfigError(f"providers.{key}: campi non validi")
         for field, value in item.items():
             if field == "tenant":
@@ -210,18 +246,25 @@ def oauth_account(kind: str, item: dict, secrets: str, providers: dict | None = 
     Con `client_id_name` nella casella si usa la vecchia forma (un'app per casella); altrimenti
     l'app OAuth è quella del provider (`providers.google` / `providers.microsoft`).
     """
+
     def secret(key):
         return file_secret(secrets, validate.account_id(app[key]))
 
     if "client_id_name" in item:
-        app = item
+        app: dict = item
     else:
-        app = (providers or {}).get(PROVIDER_OF[kind])
-        if app is None:
+        found = (providers or {}).get(PROVIDER_OF[kind])
+        if found is None:
             raise ConfigError(f"provider {PROVIDER_OF[kind]} non configurato")
+        app = found
     # Vecchia forma: il tenant è obbligatorio nella casella. Nuova: casella, poi provider, poi personale.
-    tenant = item["tenant"] if app is item and kind == "outlook" else (
-        item.get("tenant") or app.get("tenant") or "consumers")
+    tenant = (
+        item["tenant"]
+        if app is item and kind == "outlook"
+        else (item.get("tenant") or app.get("tenant") or "consumers")
+    )
+    module: ModuleType
+    cls: type[gmail.GmailProvider] | type[outlook.OutlookProvider]
     if kind == "gmail":
         module, cls = gmail, gmail.GmailProvider
         url, hosts = oauth.GOOGLE_TOKEN_URL, oauth.GOOGLE_HOSTS
@@ -230,18 +273,34 @@ def oauth_account(kind: str, item: dict, secrets: str, providers: dict | None = 
         module, cls = outlook, outlook.OutlookProvider
         url, hosts = oauth.microsoft_token_url(tenant), oauth.MICROSOFT_HOSTS
         # Le app "public client" di Microsoft non hanno un client secret.
-        client_secret = secret("client_secret_name") if "client_secret_name" in app else None
+        client_secret = (
+            secret("client_secret_name") if "client_secret_name" in app else None
+        )
     refresh = file_secret(secrets, validate.account_id(item["refresh_token_name"]))
 
     def keep(old: str, new: str) -> None:
         with secrets_lock(secrets):
-            if refresh() == old:   # scollegata (errore) o ricollegata (diverso): non si scrive
+            if (
+                refresh() == old
+            ):  # scollegata (errore) o ricollegata (diverso): non si scrive
                 write_secret(secrets, item["refresh_token_name"], new)
 
-    source = oauth.OAuthToken(url, hosts, secret("client_id_name"), refresh, client_secret,
-                              forbid_send_scope=kind == "outlook", keep_refresh=keep)
-    transport = HttpTransport(module.BASE_URL, module.ALLOWED_HOSTS, module.ROUTES,
-                              source.token, refresh=source.refresh)
+    source = oauth.OAuthToken(
+        url,
+        hosts,
+        secret("client_id_name"),
+        refresh,
+        client_secret,
+        forbid_send_scope=kind == "outlook",
+        keep_refresh=keep,
+    )
+    transport = HttpTransport(
+        module.BASE_URL,
+        module.ALLOWED_HOSTS,
+        module.ROUTES,
+        source.token,
+        refresh=source.refresh,
+    )
     return cls(item["address"], transport)
 
 
@@ -256,8 +315,14 @@ def read_state_file(path: str, what: str):
         info = os.lstat(parent)
     except FileNotFoundError:
         return None
-    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
-        raise ConfigError(f"{what}: cartella di stato non conforme (del servizio, modo 0700)")
+    if (
+        not stat.S_ISDIR(info.st_mode)
+        or info.st_uid != os.geteuid()
+        or info.st_mode & 0o077
+    ):
+        raise ConfigError(
+            f"{what}: cartella di stato non conforme (del servizio, modo 0700)"
+        )
     fd = -1
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
@@ -267,8 +332,12 @@ def read_state_file(path: str, what: str):
         raise ConfigError(f"{what}: file non apribile") from None
     try:
         info = os.fstat(fd)
-        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
-                or info.st_mode & 0o077 or info.st_size > MAX_STATE_BYTES):
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_uid != os.geteuid()
+            or info.st_mode & 0o077
+            or info.st_size > MAX_STATE_BYTES
+        ):
             raise ConfigError(f"{what}: file non conforme (del servizio, modo 0600)")
         data = b""
         while chunk := os.read(fd, 65536):
@@ -284,11 +353,15 @@ def read_state_file(path: str, what: str):
 MAX_STATE_BYTES = 256 * 1024
 
 
-def validate_pec_item(name: str, item: dict, allowed_endpoints=ALLOWED_ENDPOINTS) -> None:
-    if ((item["host"], item["port"]) not in allowed_endpoints
-            or item["drafts_folder"] not in ALLOWED_DRAFTS
-            or ("sent_folder" in item and item["sent_folder"] not in ALLOWED_SENT)
-            or not validate.ADDRESS.fullmatch(item["address"])):
+def validate_pec_item(
+    name: str, item: dict, allowed_endpoints=ALLOWED_ENDPOINTS
+) -> None:
+    if (
+        (item["host"], item["port"]) not in allowed_endpoints
+        or item["drafts_folder"] not in ALLOWED_DRAFTS
+        or ("sent_folder" in item and item["sent_folder"] not in ALLOWED_SENT)
+        or not validate.ADDRESS.fullmatch(item["address"])
+    ):
         raise ConfigError(f"account {name}: server o cartella PEC non ammessi")
     validate.account_id(item["secret_name"])
 
@@ -297,7 +370,11 @@ def load_accounts_file(path: str, allowed_endpoints=ALLOWED_ENDPOINTS) -> dict:
     raw = read_state_file(path, "accounts.json")
     if raw is None:
         return {}
-    if not isinstance(raw, dict) or set(raw) != {"accounts"} or not isinstance(raw["accounts"], dict):
+    if (
+        not isinstance(raw, dict)
+        or set(raw) != {"accounts"}
+        or not isinstance(raw["accounts"], dict)
+    ):
         raise ConfigError("accounts.json: forma non valida")
     for name, item in raw["accounts"].items():
         check_account_item(name, item, strict=True)
@@ -306,8 +383,13 @@ def load_accounts_file(path: str, allowed_endpoints=ALLOWED_ENDPOINTS) -> dict:
     return raw["accounts"]
 
 
-def build_account(name: str, item: dict, secrets_dir: str, providers: dict | None = None,
-                  allowed_endpoints=ALLOWED_ENDPOINTS):
+def build_account(
+    name: str,
+    item: dict,
+    secrets_dir: str,
+    providers: dict | None = None,
+    allowed_endpoints=ALLOWED_ENDPOINTS,
+):
     check_account_item(name, item)
     if item["type"] in ("gmail", "outlook"):
         try:
@@ -316,7 +398,9 @@ def build_account(name: str, item: dict, secrets_dir: str, providers: dict | Non
             raise ConfigError(f"account {name}: manca il campo {exc.args[0]}") from None
     default_sent = default_folders_for_host(item["host"])[1]
     return ImapPecProvider(
-        address=item["address"], host=item["host"], port=item["port"],
+        address=item["address"],
+        host=item["host"],
+        port=item["port"],
         drafts_folder=item["drafts_folder"],
         sent_folder=item["sent_folder"] if "sent_folder" in item else default_sent,
         password=file_secret(secrets_dir, validate.account_id(item["secret_name"])),
@@ -334,17 +418,28 @@ def build(raw: dict, extra_accounts: dict | None = None) -> Config:
     entries = dict(raw.get("accounts", {}))
     for name in extra_accounts or {}:
         if name in entries:
-            raise ConfigError(f"account {name}: definito sia in config.json sia in accounts.json")
+            raise ConfigError(
+                f"account {name}: definito sia in config.json sia in accounts.json"
+            )
     entries.update(extra_accounts or {})
-    accounts = {name: build_account(name, item, raw["secrets_dir"], providers,
-                                    allowed_endpoints=allowed_endpoints)
-                for name, item in entries.items()}
+    accounts = {
+        name: build_account(
+            name,
+            item,
+            raw["secrets_dir"],
+            providers,
+            allowed_endpoints=allowed_endpoints,
+        )
+        for name, item in entries.items()
+    }
     return Config(
         socket_path=raw["socket_path"],
         socket_gid=raw.get("socket_gid"),
         allowed_uids=list(raw["allowed_uids"]),
-        max_attachment_bytes=min(raw.get("max_attachment_bytes", DEFAULT_MAX_ATTACHMENT_BYTES),
-                                 DEFAULT_MAX_ATTACHMENT_BYTES),
+        max_attachment_bytes=min(
+            raw.get("max_attachment_bytes", DEFAULT_MAX_ATTACHMENT_BYTES),
+            DEFAULT_MAX_ATTACHMENT_BYTES,
+        ),
         accounts=accounts,
         enabled_tools=ceiling,
         tools_ceiling=ceiling,
@@ -359,14 +454,21 @@ def load(path: str) -> Config:
     with open(path, encoding="utf-8") as handle:
         raw = json.load(handle)
     accounts_file = raw.get("accounts_file")
-    if accounts_file is not None and (not isinstance(accounts_file, str)
-                                      or not os.path.isabs(accounts_file)):
+    if accounts_file is not None and (
+        not isinstance(accounts_file, str) or not os.path.isabs(accounts_file)
+    ):
         raise ConfigError("accounts_file deve essere un percorso assoluto")
     if raw.get("accounts") or accounts_file:
         require_secrets_dir(raw["secrets_dir"])
-    keys_file = raw.setdefault("keys_file", os.path.join(os.path.dirname(path), "keys.json"))
+    keys_file = raw.setdefault(
+        "keys_file", os.path.join(os.path.dirname(path), "keys.json")
+    )
     if not isinstance(keys_file, str) or not os.path.isabs(keys_file):
         raise ConfigError("keys_file deve essere un percorso assoluto")
     allowed_endpoints = parse_allowed_imap_hosts(raw.get("allowed_imap_hosts"))
-    extra = load_accounts_file(accounts_file, allowed_endpoints=allowed_endpoints) if accounts_file else {}
+    extra = (
+        load_accounts_file(accounts_file, allowed_endpoints=allowed_endpoints)
+        if accounts_file
+        else {}
+    )
     return build(raw, extra)

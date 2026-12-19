@@ -7,6 +7,7 @@ chiamata del bot torna entro `wait` secondi anche se il provider è lento, e il 
 ripetendo la stessa richiesta. L'esito resta disponibile fino alla scadenza: chi si era scollegato lo
 ritrova, senza nuova approvazione né nuova esecuzione.
 """
+
 import hashlib
 import json
 import logging
@@ -24,36 +25,42 @@ from .limits import Window
 from .service import ALL_TOOLS, SCHEMA, TOOL_OF_OP, check_keys
 from .verify import KeyError_, verify
 
-APPROVAL_PREFIX = "mailgw-approval-v2"   # firma dell'approvatore su una richiesta di un bot
-CHANNEL_PREFIX = "mailgw-app-v1"         # chiave di canale (silenziosa): leggere e rifiutare
-ADMIN_PREFIX = "mailgw-admin-v1"         # approvatore (Touch ID): modi e caselle
+APPROVAL_PREFIX = (
+    "mailgw-approval-v2"  # firma dell'approvatore su una richiesta di un bot
+)
+CHANNEL_PREFIX = "mailgw-app-v1"  # chiave di canale (silenziosa): leggere e rifiutare
+ADMIN_PREFIX = "mailgw-admin-v1"  # approvatore (Touch ID): modi e caselle
 
 OFF, FREE, ASK = "off", "free", "ask"
 MODES = (OFF, FREE, ASK)
-DEFAULT_MODES = {t: ASK if t in ("create_draft", "save_attachment") else FREE for t in ALL_TOOLS}
+DEFAULT_MODES = {
+    t: ASK if t in ("create_draft", "save_attachment") else FREE for t in ALL_TOOLS
+}
 MODES_NAME = "modes.json"
 
-WAIT_SECONDS = 50            # sotto i 60 s del client
+WAIT_SECONDS = 50  # sotto i 60 s del client
 TTL_SECONDS = 300
 CHANNEL_SKEW_SECONDS = 30
 CHALLENGE_SECONDS = 120
 MAX_CHALLENGES = 8
 MAX_PARAMS_BYTES = 128 * 1024
-MAX_PENDING = 2              # richieste aperte per richiedente
-MAX_PENDING_TOTAL = 6        # e in tutto: il nome è dichiarato, non provato
+MAX_PENDING = 2  # richieste aperte per richiedente
+MAX_PENDING_TOTAL = 6  # e in tutto: il nome è dichiarato, non provato
 MAX_WAITERS = 2
 MAX_WAITERS_TOTAL = 8
 OPEN_LIMIT = (10, 600)
 OPEN_LIMIT_TOTAL = (20, 600)
-CALL_LIMIT = (30, 60)        # per richiedente (MailService ne ammette 60 in tutto)
+CALL_LIMIT = (30, 60)  # per richiedente (MailService ne ammette 60 in tutto)
 CALL_LIMIT_TOTAL = (120, 60)  # in tutto: ruotare il nome non aggira il limite
-CHANNEL_AUTH_LIMIT = (120, 60)       # chiamate canale al minuto (burst legittimi dell'app)
-CHANNEL_AUTH_FAIL_LIMIT = (20, 60)   # verifiche canale fallite al minuto
-MAX_WINDOW_KEYS = 256        # tetto di chiavi attive in `_Windows`
+CHANNEL_AUTH_LIMIT = (120, 60)  # chiamate canale al minuto (burst legittimi dell'app)
+CHANNEL_AUTH_FAIL_LIMIT = (20, 60)  # verifiche canale fallite al minuto
+MAX_WINDOW_KEYS = 256  # tetto di chiavi attive in `_Windows`
 
 REQUESTER = re.compile(r"[a-z0-9_-]{1,32}")
 UNKNOWN_REQUESTER = "sconosciuto"
-APP_REQUESTER = "app"        # riservato alle righe di cronologia dell'app: un bot non può usarlo
+APP_REQUESTER = (
+    "app"  # riservato alle righe di cronologia dell'app: un bot non può usarlo
+)
 MAX_EXPIRED = 20
 _HEX32 = re.compile(r"[0-9a-f]{32}")
 
@@ -61,16 +68,25 @@ log = logging.getLogger("mailgw")
 
 
 def canonical(value) -> bytes:
-    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False,
-                      allow_nan=False).encode("utf-8")
+    return json.dumps(
+        value,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        allow_nan=False,
+    ).encode("utf-8")
 
 
-def approval_message(requester: str, op: str, details: bytes, nonce: str, expires: int) -> bytes:
+def approval_message(
+    requester: str, op: str, details: bytes, nonce: str, expires: int
+) -> bytes:
     """Righe fisse: `requester` e `op` sono da insiemi chiusi, il resto esadecimale o intero."""
     if not REQUESTER.fullmatch(requester) or op not in TOOL_OF_OP:
         raise GatewayError("INVALID_ARGUMENT")
     digest = hashlib.sha256(details).hexdigest()
-    return f"{APPROVAL_PREFIX}\n{requester}\n{op}\n{digest}\n{nonce}\n{expires}\n".encode()
+    return (
+        f"{APPROVAL_PREFIX}\n{requester}\n{op}\n{digest}\n{nonce}\n{expires}\n".encode()
+    )
 
 
 def channel_message(op: str, args: bytes, ts: int, salt: str) -> bytes:
@@ -131,8 +147,19 @@ class _Windows:
 
 
 class Gate:
-    def __init__(self, service, load_keys, history, *, state_dir: str | None, ceiling=None,
-                 wait=WAIT_SECONDS, ttl=TTL_SECONDS, clock=time.time, monotonic=time.monotonic):
+    def __init__(
+        self,
+        service,
+        load_keys,
+        history,
+        *,
+        state_dir: str | None,
+        ceiling=None,
+        wait=WAIT_SECONDS,
+        ttl=TTL_SECONDS,
+        clock=time.time,
+        monotonic=time.monotonic,
+    ):
         """load_keys() -> (PEM approvazione, PEM canale), o KeyError_ se non registrate.
         ceiling() -> strumenti che il file di root permette. state_dir = cartella di _mailgw."""
         self.service, self.history = service, history
@@ -146,12 +173,14 @@ class Gate:
         self._all_opens = _Windows(OPEN_LIMIT_TOTAL, monotonic)
         self._channel_auth = Window(*CHANNEL_AUTH_LIMIT, clock=monotonic)
         self._channel_auth_fails = Window(*CHANNEL_AUTH_FAIL_LIMIT, clock=monotonic)
-        self._jobs: dict = {}        # (richiedente, op, parametri) -> record
+        self._jobs: dict = {}  # (richiedente, op, parametri) -> record
         self._waiters: dict = {}
-        self._salts: dict = {}       # sale già usato -> scadenza
+        self._salts: dict = {}  # sale già usato -> scadenza
         self._challenges: dict = {}  # sfida monouso -> scadenza (monotonic)
         self._version = 0
-        self._expired: deque = deque(maxlen=MAX_EXPIRED)  # per l'app: scadute di recente
+        self._expired: deque = deque(
+            maxlen=MAX_EXPIRED
+        )  # per l'app: scadute di recente
         self.changed = threading.Condition(threading.RLock())
 
     # ---- modi -------------------------------------------------------------------------------
@@ -163,12 +192,18 @@ class Gate:
         try:
             if not os.path.isdir(self._state_dir):
                 raise ConfigError("cartella di stato assente")
-            raw = config.read_state_file(os.path.join(self._state_dir, MODES_NAME), MODES_NAME)
+            raw = config.read_state_file(
+                os.path.join(self._state_dir, MODES_NAME), MODES_NAME
+            )
             if raw is None:
                 return dict(DEFAULT_MODES)
-            if (not isinstance(raw, dict) or set(raw) != {"modes"} or not isinstance(raw["modes"], dict)
-                    or set(raw["modes"]) - set(ALL_TOOLS)
-                    or any(m not in MODES for m in raw["modes"].values())):
+            if (
+                not isinstance(raw, dict)
+                or set(raw) != {"modes"}
+                or not isinstance(raw["modes"], dict)
+                or set(raw["modes"]) - set(ALL_TOOLS)
+                or any(m not in MODES for m in raw["modes"].values())
+            ):
                 raise ConfigError("forma non valida")
         except (ConfigError, OSError) as exc:
             log.error("modi non leggibili (%s): tutto spento", type(exc).__name__)
@@ -192,11 +227,15 @@ class Gate:
         if mode != OFF and tool not in ceiling:
             raise GatewayError("TOOL_LOCKED")
         if not self._state_dir:
-            raise GatewayError("INTERNAL", "nessuna cartella di stato: i modi non si possono salvare")
+            raise GatewayError(
+                "INTERNAL", "nessuna cartella di stato: i modi non si possono salvare"
+            )
         with self.changed:
             modes = {**self._stored_modes(), tool: mode}
             try:
-                config.write_json_atomic(os.path.join(self._state_dir, MODES_NAME), {"modes": modes})
+                config.write_json_atomic(
+                    os.path.join(self._state_dir, MODES_NAME), {"modes": modes}
+                )
             except OSError:
                 raise GatewayError("INTERNAL", "modo non salvato") from None
             self._drop(lambda r: r["tool"] == tool)
@@ -207,16 +246,24 @@ class Gate:
 
     def dispatch(self, op, params, requester=None) -> dict:
         requester = UNKNOWN_REQUESTER if requester is None else requester
-        if (not isinstance(requester, str) or not REQUESTER.fullmatch(requester)
-                or requester == APP_REQUESTER):
+        if (
+            not isinstance(requester, str)
+            or not REQUESTER.fullmatch(requester)
+            or requester == APP_REQUESTER
+        ):
             raise GatewayError("INVALID_ARGUMENT", "richiedente non valido")
         if not isinstance(op, str) or op not in SCHEMA:
             raise GatewayError("INVALID_ARGUMENT", "operazione non supportata")
         if op == "get_capabilities":
             check_keys(SCHEMA[op], params)
             has_keys = self._has_keys()
-            return {"enabled_tools": [t for t, m in self.modes().items()
-                                      if m == FREE or (m == ASK and has_keys)]}
+            return {
+                "enabled_tools": [
+                    t
+                    for t, m in self.modes().items()
+                    if m == FREE or (m == ASK and has_keys)
+                ]
+            }
         try:
             frozen = canonical(params)  # copia: ciò che si approva è ciò che si esegue
         except (TypeError, ValueError, RecursionError):  # include surrogati isolati
@@ -238,8 +285,13 @@ class Gate:
         account = params.get("account_id")
         account = account if self.service.has_account(account) else "-"
         mode = self.modes()[tool]
-        with self.changed:  # già approvata ed eseguita, o in corso: si ritira, non si rifà
-            started = self._jobs.get((requester, op, frozen), {}).get("state") in ("running", "done")
+        with (
+            self.changed
+        ):  # già approvata ed eseguita, o in corso: si ritira, non si rifà
+            started = self._jobs.get((requester, op, frozen), {}).get("state") in (
+                "running",
+                "done",
+            )
         if mode == ASK or (mode != OFF and started):
             return self._ask((requester, op, frozen), tool, account)
         outcome = "INTERNAL"
@@ -255,8 +307,13 @@ class Gate:
         finally:
             # Solo la bozza creata (o forse creata) è una scrittura: ha il suo limite orario. Il resto,
             # rifiuti compresi, non deve poter spingere fuori le decisioni.
-            written = tool == "create_draft" and outcome in ("ok", "DRAFT_STATE_UNKNOWN")
-            self.history.add(account, tool, requester, outcome, DECISION if written else ROUTINE)
+            written = tool == "create_draft" and outcome in (
+                "ok",
+                "DRAFT_STATE_UNKNOWN",
+            )
+            self.history.add(
+                account, tool, requester, outcome, DECISION if written else ROUTINE
+            )
 
     def _ask(self, identity, tool, account) -> dict:
         requester = identity[0]
@@ -274,34 +331,48 @@ class Gate:
                         else:
                             record = self._open(identity, tool, account)
                     if record is not None:
-                        waiting = (self._waiters.get(requester, 0) < MAX_WAITERS
-                                   and sum(self._waiters.values()) < MAX_WAITERS_TOTAL)
+                        waiting = (
+                            self._waiters.get(requester, 0) < MAX_WAITERS
+                            and sum(self._waiters.values()) < MAX_WAITERS_TOTAL
+                        )
                         if waiting:
-                            self._waiters[requester] = self._waiters.get(requester, 0) + 1
+                            self._waiters[requester] = (
+                                self._waiters.get(requester, 0) + 1
+                            )
                         else:
                             until = self._monotonic()
                         try:
                             while True:
                                 expired.extend(self._purge())
-                                if self._jobs.get(identity) is not record:  # scaduta, annullata o ritirata
+                                current = self._jobs.get(identity)
+                                if (
+                                    current is None or current is not record
+                                ):  # scaduta, annullata o ritirata
                                     raise GatewayError("APPROVAL_PENDING")
-                                state = record["state"]
+                                state = current["state"]
                                 if state == "approved":
                                     if self.modes()[tool] == OFF:
                                         del self._jobs[identity]
                                         raise GatewayError("TOOL_DISABLED")
-                                    record["state"] = "running"  # una sola esecuzione
-                                    threading.Thread(target=self._run, args=(identity, record), daemon=True).start()
+                                    current["state"] = "running"  # una sola esecuzione
+                                    threading.Thread(
+                                        target=self._run,
+                                        args=(identity, current),
+                                        daemon=True,
+                                    ).start()
                                 elif state in ("done", "failed"):
                                     # resta fino alla scadenza: una risposta persa non rifà la bozza
-                                    context = record.get("context", {})
-                                    if "account_address" in context and self.service.address_of(
-                                            record["account"]) != context["account_address"]:
+                                    context = current.get("context", {})
+                                    if (
+                                        "account_address" in context
+                                        and self.service.address_of(current["account"])
+                                        != context["account_address"]
+                                    ):
                                         del self._jobs[identity]
                                         raise GatewayError("CONTENT_CHANGED")
                                     if state == "failed":
-                                        raise record["error"]
-                                    return record["result"]
+                                        raise current["error"]
+                                    return current["result"]
                                 elif state == "denied":
                                     raise GatewayError("APPROVAL_DENIED")
                                 left = until - self._monotonic()
@@ -321,19 +392,32 @@ class Gate:
     def _open(self, identity, tool, account) -> dict:
         """Con il lock preso (chiavi già verificate fuori dal lock)."""
         requester = identity[0]
-        open_jobs = [r for r in self._jobs.values()
-                     if r["state"] not in ("denied", "done", "failed")]
-        if (len(open_jobs) >= MAX_PENDING_TOTAL
-                or sum(r["requester"] == requester for r in open_jobs) >= MAX_PENDING
-                or self._all_opens.full("*")):
+        open_jobs = [
+            r
+            for r in self._jobs.values()
+            if r["state"] not in ("denied", "done", "failed")
+        ]
+        if (
+            len(open_jobs) >= MAX_PENDING_TOTAL
+            or sum(r["requester"] == requester for r in open_jobs) >= MAX_PENDING
+            or self._all_opens.full("*")
+        ):
             raise GatewayError("RATE_LIMITED")
         self._opens.take(requester)
         self._all_opens.take("*")
-        record = {"requester": requester, "op": identity[1], "tool": tool, "account": account,
-                  "state": "preparing", "nonce": secrets.token_hex(16)}
+        record = {
+            "requester": requester,
+            "op": identity[1],
+            "tool": tool,
+            "account": account,
+            "state": "preparing",
+            "nonce": secrets.token_hex(16),
+        }
         self._renew(record)
         self._jobs[identity] = record
-        threading.Thread(target=self._prepare, args=(identity, record), daemon=True).start()
+        threading.Thread(
+            target=self._prepare, args=(identity, record), daemon=True
+        ).start()
         return record
 
     def _renew(self, record) -> None:
@@ -341,47 +425,87 @@ class Gate:
         record["expires"] = int(self._clock()) + self._ttl
         record["deadline"] = self._monotonic() + self._ttl
 
-    def _prepare(self, identity, record) -> None:
+    def _prepare(self, identity, record: dict) -> None:
         """Valida PRIMA di chiedere, con le regole del servizio. Può parlare col provider."""
         _, op, frozen = identity
         try:
             context = self.service.precheck(op, json.loads(frozen))
             details = canonical({"context": context, "params": json.loads(frozen)})
-        except Exception as exc:
+        except (
+            GatewayError,
+            ConfigError,
+            OSError,
+            ValueError,
+            TypeError,
+            KeyError,
+            LookupError,
+            RuntimeError,
+        ) as exc:
             return self._finish(identity, record, "preparing", error=_safe(exc, op))
         with self.changed:
-            if self._jobs.get(identity) is not record:
+            current = self._jobs.get(identity)
+            if current is not record:
                 return
             record.update(state="pending", context=context, details=details)
             self._renew(record)
-            entry = (record["account"], record["tool"], record["requester"],
-                     "APPROVAL_PENDING", REQUEST)
+            entry = (
+                record["account"],
+                record["tool"],
+                record["requester"],
+                "APPROVAL_PENDING",
+                REQUEST,
+            )
             self.bump()
         self.history.add(*entry)
 
-    def _run(self, identity, record) -> None:
+    def _run(self, identity, record: dict) -> None:
         _, op, frozen = identity
         try:
             context = record["context"]
-            if "account_address" in context and self.service.address_of(
-                    record["account"]) != context["account_address"]:
-                raise GatewayError("CONTENT_CHANGED")  # il nome ora indica un'altra casella
+            if (
+                "account_address" in context
+                and self.service.address_of(record["account"])
+                != context["account_address"]
+            ):
+                raise GatewayError(
+                    "CONTENT_CHANGED"
+                )  # il nome ora indica un'altra casella
             # approvata dall'utente: il limite al minuto, riempibile da altri, non la può bruciare
             result = self.service.dispatch(op, json.loads(frozen), approved=True)
-            if op == "fetch_attachment" and result.get("sha256") != context.get("sha256"):
+            if op == "fetch_attachment" and result.get("sha256") != context.get(
+                "sha256"
+            ):
                 raise GatewayError("CONTENT_CHANGED")
-        except Exception as exc:
+        except (
+            GatewayError,
+            ConfigError,
+            OSError,
+            ValueError,
+            TypeError,
+            KeyError,
+            LookupError,
+            RuntimeError,
+        ) as exc:
             return self._finish(identity, record, "running", error=_safe(exc, op))
         self._finish(identity, record, "running", result=result)
 
-    def _finish(self, identity, record, expected, result=None, error=None) -> None:
+    def _finish(
+        self, identity, record: dict, expected, result=None, error=None
+    ) -> None:
         # "preparing" = mai arrivata all'utente (richiesta non valida): riga ordinaria
-        self.history.add(record["account"], record["tool"], record["requester"],
-                         error.code if error else "ok",
-                         DECISION if expected == "running" else ROUTINE)
+        self.history.add(
+            record["account"],
+            record["tool"],
+            record["requester"],
+            error.code if error else "ok",
+            DECISION if expected == "running" else ROUTINE,
+        )
         with self.changed:
-            if self._jobs.get(identity) is record and record["state"] == expected:
-                record.update(state="failed" if error else "done", result=result, error=error)
+            current = self._jobs.get(identity)
+            if current is record and record["state"] == expected:
+                record.update(
+                    state="failed" if error else "done", result=result, error=error
+                )
                 self._renew(record)
                 self.bump()
 
@@ -394,12 +518,21 @@ class Gate:
         for identity, record in list(self._jobs.items()):
             if record["state"] == "running":
                 continue
-            if self._clock() >= record["expires"] or self._monotonic() >= record["deadline"]:
+            if (
+                self._clock() >= record["expires"]
+                or self._monotonic() >= record["deadline"]
+            ):
                 approved = record["state"] == "approved"
                 if approved or record["state"] == "pending":
-                    entries.append((record["account"], record["tool"], record["requester"],
-                                    "APPROVAL_UNUSED" if approved else "APPROVAL_EXPIRED",
-                                    DECISION if approved else REQUEST))
+                    entries.append(
+                        (
+                            record["account"],
+                            record["tool"],
+                            record["requester"],
+                            "APPROVAL_UNUSED" if approved else "APPROVAL_EXPIRED",
+                            DECISION if approved else REQUEST,
+                        )
+                    )
                     self._expired.append({**_summary(record), "approved": approved})
                 del self._jobs[identity]
                 self.bump()
@@ -444,9 +577,17 @@ class Gate:
     def pending(self) -> list:
         with self.changed:
             expired = self._purge()
-            items = [{"nonce": r["nonce"], "op": r["op"], "requester": r["requester"],
-                      "expires": r["expires"], "details": r["details"].decode("utf-8")}
-                     for r in self._jobs.values() if r["state"] == "pending"]
+            items = [
+                {
+                    "nonce": r["nonce"],
+                    "op": r["op"],
+                    "requester": r["requester"],
+                    "expires": r["expires"],
+                    "details": r["details"].decode("utf-8"),
+                }
+                for r in self._jobs.values()
+                if r["state"] == "pending"
+            ]
         self._flush_history(expired)
         return items
 
@@ -454,7 +595,9 @@ class Gate:
         """Approvate e non ancora ripetute dal bot: si eseguono solo quando lo fa, entro `expires`."""
         with self.changed:
             expired = self._purge()
-            items = [_summary(r) for r in self._jobs.values() if r["state"] == "approved"]
+            items = [
+                _summary(r) for r in self._jobs.values() if r["state"] == "approved"
+            ]
         self._flush_history(expired)
         return items
 
@@ -479,8 +622,13 @@ class Gate:
             with self.changed:
                 expired.extend(self._purge())
                 record = self._find(nonce)
-                message = approval_message(record["requester"], record["op"], record["details"],
-                                           record["nonce"], record["expires"])
+                message = approval_message(
+                    record["requester"],
+                    record["op"],
+                    record["details"],
+                    record["nonce"],
+                    record["expires"],
+                )
         finally:
             self._flush_history(expired)
         valid = verify(self._keys()[0], message, signature)  # fuori dal lock
@@ -507,8 +655,15 @@ class Gate:
                 entries.extend(self._purge())
                 record = self._find(nonce)
                 record["state"] = "denied"
-                entries.append((record["account"], record["tool"], record["requester"],
-                                "APPROVAL_DENIED", DECISION))
+                entries.append(
+                    (
+                        record["account"],
+                        record["tool"],
+                        record["requester"],
+                        "APPROVAL_DENIED",
+                        DECISION,
+                    )
+                )
                 self.bump()
         finally:
             self._flush_history(entries)
@@ -530,8 +685,12 @@ class Gate:
         if self._channel_auth_fails.full():
             raise GatewayError("RATE_LIMITED")
         self._channel_auth.take()
-        if (type(ts) is not int or not isinstance(salt, str) or not _HEX32.fullmatch(salt)
-                or abs(self._clock() - ts) > CHANNEL_SKEW_SECONDS):
+        if (
+            type(ts) is not int
+            or not isinstance(salt, str)
+            or not _HEX32.fullmatch(salt)
+            or abs(self._clock() - ts) > CHANNEL_SKEW_SECONDS
+        ):
             self._channel_auth_fails.record()
             raise GatewayError("UNAUTHORIZED")
         with self.changed:
@@ -564,7 +723,10 @@ class Gate:
     def auth_admin(self, op, args: bytes, challenge, signature: bytes) -> None:
         """La sfida è del servizio e vale una volta: dopo un riavvio nessuna firma vecchia passa."""
         with self.changed:
-            if not isinstance(challenge, str) or self._challenges.get(challenge, 0) <= self._monotonic():
+            if (
+                not isinstance(challenge, str)
+                or self._challenges.get(challenge, 0) <= self._monotonic()
+            ):
                 raise GatewayError("UNAUTHORIZED")
         if not verify(self._keys()[0], admin_message(op, args, challenge), signature):
             raise GatewayError("BAD_SIGNATURE")

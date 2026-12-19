@@ -1,4 +1,5 @@
 """MCP su stdio (JSON-RPC 2.0, un messaggio per riga), solo `tools`."""
+
 import base64
 import binascii
 import concurrent.futures
@@ -16,42 +17,107 @@ from .client import GatewayClient
 PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
 DEFAULT_MAX_WORKERS = 8
 
-TOOL_SCHEMA = {("save_attachment" if name == "fetch_attachment" else name): keys
-               for name, keys in SCHEMA.items() if name != "get_capabilities"}
+TOOL_SCHEMA = {
+    ("save_attachment" if name == "fetch_attachment" else name): keys
+    for name, keys in SCHEMA.items()
+    if name != "get_capabilities"
+}
 _S = {"type": "string"}
 _DATE = {"type": "string", "pattern": r"^\d{4}-\d{2}-\d{2}$"}
 _PROPERTIES = {
-    "account_id": {**_S, "description": "ID della casella ottenuto da list_accounts ([a-z0-9_-], 1-32 caratteri)."},
-    "message_id": {**_S, "description": "ID opaco del messaggio restituito da search_messages ([A-Za-z0-9_-], 1-512 caratteri)."},
-    "attachment_id": {**_S, "description": "ID opaco dell'allegato restituito da read_message o list_attachments ([A-Za-z0-9_-], 1-512 caratteri)."},
-    "cursor": {**_S, "description": "Token opaco di paginazione da next_cursor di search_messages, valido solo per stesso account e stessi filtri."},
-    "text": {**_S, "description": "Filtro testuale letterale su una riga (max 200 caratteri; vietati a capo e caratteri di controllo)."},
-    "from": {**_S, "description": "Filtro letterale sul mittente su una riga (max 320 caratteri; vietati a capo e caratteri di controllo)."},
-    "subject": {**_S, "description": "Oggetto su una riga (max 200 caratteri; vietati a capo e caratteri di controllo; in create_draft vietato anche =?)."},
-    "body_text": {**_S, "description": "Corpo in testo semplice (text/plain, max 20000 caratteri; niente HTML, separatori di riga Unicode o caratteri di controllo/invisibili eccetto \\n, \\t, \\u200c, \\u200d)."},
-    "reply_to_message_id": {**_S, "description": "ID opaco del messaggio a cui rispondere nel thread; supportato su Gmail, Outlook e PEC."},
-    "quote_original": {"type": "boolean",
-                       "description": "Se true, include nella bozza il testo citato del messaggio originale (default false; richiede reply_to_message_id)."},
-    "reply_all": {"type": "boolean",
-                  "description": "Se true, prepara una risposta a tutti i partecipanti del messaggio originale escluso il proprio indirizzo (default false; richiede reply_to_message_id)."},
+    "account_id": {
+        **_S,
+        "description": "ID della casella ottenuto da list_accounts ([a-z0-9_-], 1-32 caratteri).",
+    },
+    "message_id": {
+        **_S,
+        "description": "ID opaco del messaggio restituito da search_messages ([A-Za-z0-9_-], 1-512 caratteri).",
+    },
+    "attachment_id": {
+        **_S,
+        "description": "ID opaco dell'allegato restituito da read_message o list_attachments ([A-Za-z0-9_-], 1-512 caratteri).",
+    },
+    "cursor": {
+        **_S,
+        "description": "Token opaco di paginazione da next_cursor di search_messages, valido solo per stesso account e stessi filtri.",
+    },
+    "text": {
+        **_S,
+        "description": "Filtro testuale letterale su una riga (max 200 caratteri; vietati a capo e caratteri di controllo).",
+    },
+    "from": {
+        **_S,
+        "description": "Filtro letterale sul mittente su una riga (max 320 caratteri; vietati a capo e caratteri di controllo).",
+    },
+    "subject": {
+        **_S,
+        "description": "Oggetto su una riga (max 200 caratteri; vietati a capo e caratteri di controllo; in create_draft vietato anche =?).",
+    },
+    "body_text": {
+        **_S,
+        "description": "Corpo in testo semplice (text/plain, max 20000 caratteri; niente HTML, separatori di riga Unicode o caratteri di controllo/invisibili eccetto \\n, \\t, \\u200c, \\u200d).",
+    },
+    "reply_to_message_id": {
+        **_S,
+        "description": "ID opaco del messaggio a cui rispondere nel thread; supportato su Gmail, Outlook e PEC.",
+    },
+    "quote_original": {
+        "type": "boolean",
+        "description": "Se true, include nella bozza il testo citato del messaggio originale (default false; richiede reply_to_message_id).",
+    },
+    "reply_all": {
+        "type": "boolean",
+        "description": "Se true, prepara una risposta a tutti i partecipanti del messaggio originale escluso il proprio indirizzo (default false; richiede reply_to_message_id).",
+    },
     "after": {**_DATE, "description": "Data minima inclusiva nel formato YYYY-MM-DD."},
-    "before": {**_DATE, "description": "Data massima esclusiva nel formato YYYY-MM-DD."},
-    "unread_only": {"type": "boolean",
-                    "description": "Se true, restituisce solo i messaggi non letti (default false)."},
-    "has_attachments": {"type": "boolean",
-                        "description": "Se true, restituisce solo i messaggi con allegati (default false)."},
-    "folder": {"type": "string", "enum": ["inbox", "sent", "drafts"],
-               "description": "Cartella della casella: inbox (default), sent o drafts."},
-    "to": {"type": "array", "items": dict(_S), "minItems": 1, "maxItems": 20,
-           "description": "Da 1 a 20 indirizzi email ASCII semplici (utente@dominio.tld, max 254 caratteri ciascuno), senza nome visualizzato, virgole o <>."},
-    "cc": {"type": "array", "items": dict(_S), "maxItems": 20,
-           "description": "Da 0 a 20 indirizzi email ASCII semplici in copia (utente@dominio.tld, max 254 caratteri ciascuno), senza nome visualizzato, virgole o <>."},
-    "limit": {"type": "integer", "minimum": 1, "maximum": 50,
-              "description": "Numero massimo di messaggi per pagina (1-50, default 20)."},
-    "offset": {"type": "integer", "minimum": 0, "maximum": 200000,
-               "description": "Offset iniziale in caratteri nel corpo del messaggio (0-200000, default 0)."},
-    "max_chars": {"type": "integer", "minimum": 1, "maximum": 20000,
-                  "description": "Numero massimo di caratteri del corpo da restituire (1-20000, default 20000)."},
+    "before": {
+        **_DATE,
+        "description": "Data massima esclusiva nel formato YYYY-MM-DD.",
+    },
+    "unread_only": {
+        "type": "boolean",
+        "description": "Se true, restituisce solo i messaggi non letti (default false).",
+    },
+    "has_attachments": {
+        "type": "boolean",
+        "description": "Se true, restituisce solo i messaggi con allegati (default false).",
+    },
+    "folder": {
+        "type": "string",
+        "enum": ["inbox", "sent", "drafts"],
+        "description": "Cartella della casella: inbox (default), sent o drafts.",
+    },
+    "to": {
+        "type": "array",
+        "items": dict(_S),
+        "minItems": 1,
+        "maxItems": 20,
+        "description": "Da 1 a 20 indirizzi email ASCII semplici (utente@dominio.tld, max 254 caratteri ciascuno), senza nome visualizzato, virgole o <>.",
+    },
+    "cc": {
+        "type": "array",
+        "items": dict(_S),
+        "maxItems": 20,
+        "description": "Da 0 a 20 indirizzi email ASCII semplici in copia (utente@dominio.tld, max 254 caratteri ciascuno), senza nome visualizzato, virgole o <>.",
+    },
+    "limit": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 50,
+        "description": "Numero massimo di messaggi per pagina (1-50, default 20).",
+    },
+    "offset": {
+        "type": "integer",
+        "minimum": 0,
+        "maximum": 200000,
+        "description": "Offset iniziale in caratteri nel corpo del messaggio (0-200000, default 0).",
+    },
+    "max_chars": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 20000,
+        "description": "Numero massimo di caratteri del corpo da restituire (1-20000, default 20000).",
+    },
 }
 _DESCRIPTIONS = {
     "list_accounts": "Elenca le caselle disponibili.",
@@ -62,12 +128,42 @@ _DESCRIPTIONS = {
     "create_draft": "Crea una bozza di solo testo. Non invia nulla.",
 }
 _ANNOTATIONS = {
-    "list_accounts": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
-    "search_messages": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True},
-    "read_message": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True},
-    "list_attachments": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True},
-    "save_attachment": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": True},
-    "create_draft": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": True},
+    "list_accounts": {
+        "readOnlyHint": True,
+        "destructiveHint": False,
+        "idempotentHint": True,
+        "openWorldHint": False,
+    },
+    "search_messages": {
+        "readOnlyHint": True,
+        "destructiveHint": False,
+        "idempotentHint": True,
+        "openWorldHint": True,
+    },
+    "read_message": {
+        "readOnlyHint": True,
+        "destructiveHint": False,
+        "idempotentHint": True,
+        "openWorldHint": True,
+    },
+    "list_attachments": {
+        "readOnlyHint": True,
+        "destructiveHint": False,
+        "idempotentHint": True,
+        "openWorldHint": True,
+    },
+    "save_attachment": {
+        "readOnlyHint": False,
+        "destructiveHint": False,
+        "idempotentHint": False,
+        "openWorldHint": True,
+    },
+    "create_draft": {
+        "readOnlyHint": False,
+        "destructiveHint": False,
+        "idempotentHint": False,
+        "openWorldHint": True,
+    },
 }
 _INSTRUCTIONS = (
     "Chiama sempre list_accounts prima degli altri strumenti per ottenere gli account_id configurati. "
@@ -75,14 +171,24 @@ _INSTRUCTIONS = (
     "Se una chiamata restituisce APPROVAL_PENDING, ripeti la stessa chiamata con argomenti identici dopo l'approvazione dell'utente."
 )
 TOOLS = [
-    {"name": name, "description": _DESCRIPTIONS[name], "annotations": _ANNOTATIONS[name], "inputSchema": {
-        "type": "object", "additionalProperties": False, "required": list(required),
-        "properties": {key: _PROPERTIES[key] for key in required + optional}}}
+    {
+        "name": name,
+        "description": _DESCRIPTIONS[name],
+        "annotations": _ANNOTATIONS[name],
+        "inputSchema": {
+            "type": "object",
+            "additionalProperties": False,
+            "required": list(required),
+            "properties": {key: _PROPERTIES[key] for key in required + optional},
+        },
+    }
     for name, (required, optional) in TOOL_SCHEMA.items()
 ]
 
 
-READ_ONLY_TOOLS = frozenset({"list_accounts", "search_messages", "read_message", "list_attachments"})
+READ_ONLY_TOOLS = frozenset(
+    {"list_accounts", "search_messages", "read_message", "list_attachments"}
+)
 
 
 class McpProxy:
@@ -92,7 +198,8 @@ class McpProxy:
         store: AttachmentStore,
         max_workers: int = DEFAULT_MAX_WORKERS,
         max_inflight: int | None = None,
-        *, read_only: bool = False,
+        *,
+        read_only: bool = False,
     ):
         if max_workers < 1:
             raise ValueError("max_workers deve essere >= 1")
@@ -109,7 +216,9 @@ class McpProxy:
 
     def call_tool(self, name: str, arguments) -> dict:
         if self._read_only and name not in READ_ONLY_TOOLS:
-            raise GatewayError("INVALID_ARGUMENT", "Strumento non disponibile in sola lettura")
+            raise GatewayError(
+                "INVALID_ARGUMENT", "Strumento non disponibile in sola lettura"
+            )
         check_keys(TOOL_SCHEMA[name], arguments)
         if name != "save_attachment":
             return self._client.call(name, arguments)
@@ -121,9 +230,14 @@ class McpProxy:
             filename, mime_type = result["filename"], result["mime_type"]
         except (binascii.Error, KeyError, ValueError):
             raise GatewayError("INTERNAL", "risposta del servizio non valida") from None
-        return {"relative_path": self._store.save(filename, data), "size_bytes": len(data),
-                "sha256": result["sha256"],
-                "untrusted_content": untrusted_content(filename=filename, mime_type=mime_type)}
+        return {
+            "relative_path": self._store.save(filename, data),
+            "size_bytes": len(data),
+            "sha256": result["sha256"],
+            "untrusted_content": untrusted_content(
+                filename=filename, mime_type=mime_type
+            ),
+        }
 
     def handle(self, message) -> dict | None:
         if not isinstance(message, dict) or not isinstance(message.get("method"), str):
@@ -131,37 +245,67 @@ class McpProxy:
         if "id" not in message:
             return None  # notifica
         request_id, method = message["id"], message["method"]
-        params = message.get("params") if isinstance(message.get("params"), dict) else {}
+        raw_params = message.get("params")
+        params: dict = raw_params if isinstance(raw_params, dict) else {}
         if method == "initialize":
             version = params.get("protocolVersion")
-            return _result(request_id, {
-                "protocolVersion": version if version in PROTOCOL_VERSIONS else PROTOCOL_VERSIONS[0],
-                "capabilities": {"tools": {}},
-                "serverInfo": {"name": "mailgw", "version": "0.1.0"},
-                "instructions": _INSTRUCTIONS})
+            return _result(
+                request_id,
+                {
+                    "protocolVersion": version
+                    if version in PROTOCOL_VERSIONS
+                    else PROTOCOL_VERSIONS[0],
+                    "capabilities": {"tools": {}},
+                    "serverInfo": {"name": "mailgw", "version": "0.1.0"},
+                    "instructions": _INSTRUCTIONS,
+                },
+            )
         if method == "ping":
             return _result(request_id, {})
         if method == "tools/list":
             try:
-                enabled = set(self._client.call("get_capabilities", {})["enabled_tools"])
+                enabled = set(
+                    self._client.call("get_capabilities", {})["enabled_tools"]
+                )
             except (GatewayError, KeyError, TypeError):
                 return _error(request_id, -32000, "servizio di posta non disponibile")
             if self._read_only:
                 enabled.intersection_update(READ_ONLY_TOOLS)
-            return _result(request_id, {"tools": [t for t in TOOLS if t["name"] in enabled]})
+            return _result(
+                request_id, {"tools": [t for t in TOOLS if t["name"] in enabled]}
+            )
         if method == "tools/call":
             name = params.get("name")
             if not isinstance(name, str) or name not in TOOL_SCHEMA:
                 return _error(request_id, -32602, "tool sconosciuto")
             try:
-                payload, failed = self.call_tool(name, params.get("arguments", {})), False
+                payload, failed = (
+                    self.call_tool(name, params.get("arguments", {})),
+                    False,
+                )
             except GatewayError as exc:
                 payload, failed = exc.as_dict(), True
-            except Exception:
+            except (
+                OSError,
+                ValueError,
+                TypeError,
+                KeyError,
+                LookupError,
+                RuntimeError,
+            ):
                 payload, failed = GatewayError("INTERNAL").as_dict(), True
-            return _result(request_id, {
-                "content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False)}],
-                "isError": failed})
+            return _result(
+                request_id,
+                {
+                    "content": [
+                        {
+                            "type": "text",
+                            "text": json.dumps(payload, ensure_ascii=False),
+                        }
+                    ],
+                    "isError": failed,
+                },
+            )
         return _error(request_id, -32601, "metodo non supportato")
 
     def _write_response(self, stdout, response: dict | None) -> None:
@@ -190,7 +334,9 @@ class McpProxy:
                 try:
                     message = json.loads(line)
                 except (ValueError, RecursionError):
-                    self._write_response(stdout, _error(None, -32700, "JSON non valido"))
+                    self._write_response(
+                        stdout, _error(None, -32700, "JSON non valido")
+                    )
                     continue
                 if _is_gateway_request(message):
                     inflight.acquire()
@@ -216,4 +362,8 @@ def _result(request_id, result):
 
 
 def _error(request_id, code, message):
-    return {"jsonrpc": "2.0", "id": request_id, "error": {"code": code, "message": message}}
+    return {
+        "jsonrpc": "2.0",
+        "id": request_id,
+        "error": {"code": code, "message": message},
+    }

@@ -63,18 +63,24 @@ class Provider(Protocol):
     address: str
     supports_reply: bool
 
-    def search(self, criteria: Criteria, limit: int, cursor: str | None
-               ) -> tuple[list[Summary], str | None]: ...
+    def search(
+        self, criteria: Criteria, limit: int, cursor: str | None
+    ) -> tuple[list[Summary], str | None]: ...
     def fetch(self, native_id: str) -> Fetched: ...
     def create_draft(self, draft: Draft) -> None: ...
 
 
 def iso(moment: datetime.datetime) -> str:
-    return moment.astimezone(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return moment.astimezone(datetime.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def build_quoted_body(reply_body: str, sender: str, date: str, original_body: str,
-                      limit: int = MAX_QUOTED_DRAFT_CHARS) -> str:
+def build_quoted_body(
+    reply_body: str,
+    sender: str,
+    date: str,
+    original_body: str,
+    limit: int = MAX_QUOTED_DRAFT_CHARS,
+) -> str:
     """Costruisce un blocco citato in testo semplice sanificato con prefisso '> ' e lunghezza limitata."""
     clean_sender = one_line(sender, 320)
     clean_date = one_line(date, 120)
@@ -86,7 +92,9 @@ def build_quoted_body(reply_body: str, sender: str, date: str, original_body: st
         header = f"On {clean_date}:"
     else:
         header = "Original message:"
-    sanitized = clean_text(original_body.replace("\u2028", "\n").replace("\u2029", "\n"))
+    sanitized = clean_text(
+        original_body.replace("\u2028", "\n").replace("\u2029", "\n")
+    )
     quoted = "\n".join(f"> {line}" for line in sanitized.split("\n"))
     prefix = f"{reply_body}\n\n{header}\n"
     combined = prefix + quoted

@@ -2,6 +2,7 @@
 
 Il vincolo è imposto in `_command`, il punto da cui imaplib invia ogni comando.
 """
+
 import collections
 import contextlib
 import datetime
@@ -18,7 +19,15 @@ from collections.abc import Callable
 from .. import mime
 from ..errors import ConfigError, GatewayError
 from ..sanitize import one_line
-from .base import (MAX_MESSAGE_BYTES, Criteria, Draft, Fetched, Summary, build_rfc822, iso)
+from .base import (
+    MAX_MESSAGE_BYTES,
+    Criteria,
+    Draft,
+    Fetched,
+    Summary,
+    build_rfc822,
+    iso,
+)
 
 # Registro curato: host TLS:993 -> (cartella bozze predefinita, cartella inviata predefinita)
 CURATED_IMAP_PROVIDERS: dict[str, tuple[str, str]] = {
@@ -35,15 +44,25 @@ CURATED_IMAP_PROVIDERS: dict[str, tuple[str, str]] = {
 }
 ALLOWED_ENDPOINTS = frozenset((host, 993) for host in CURATED_IMAP_PROVIDERS)
 ALLOWED_DRAFTS = frozenset({"Draft", "Drafts", "Bozze", "INBOX.Drafts", "INBOX.Bozze"})
-ALLOWED_SENT = frozenset({
-    "Sent", "Sent Messages", "Sent Mail", "Sent Items",
-    "Inviata", "Posta inviata", "INBOX.Sent", "INBOX.Inviata", "INBOX.Posta inviata",
-})
+ALLOWED_SENT = frozenset(
+    {
+        "Sent",
+        "Sent Messages",
+        "Sent Mail",
+        "Sent Items",
+        "Inviata",
+        "Posta inviata",
+        "INBOX.Sent",
+        "INBOX.Inviata",
+        "INBOX.Posta inviata",
+    }
+)
 
 
 def default_folders_for_host(host: str) -> tuple[str, str]:
     """Restituisce (drafts_folder, sent_folder) predefiniti per l'host curato o standard."""
     return CURATED_IMAP_PROVIDERS.get(host, ("Drafts", "Sent"))
+
 
 FETCH_META = "(RFC822.SIZE INTERNALDATE FLAGS)"
 FETCH_BODYSTRUCTURE = "(BODYSTRUCTURE)"
@@ -90,8 +109,12 @@ class _CommandGuard:
             if plain[0] == "SEARCH":
                 allowed = bool(_SEARCH.fullmatch(" ".join(plain[1:])))
             elif plain[0] == "FETCH":
-                allowed = (len(plain) == 3 and plain[1].isdigit()
-                           and plain[2] in (FETCH_META, FETCH_BODYSTRUCTURE, FETCH_HEADERS, FETCH_FULL))
+                allowed = (
+                    len(plain) == 3
+                    and plain[1].isdigit()
+                    and plain[2]
+                    in (FETCH_META, FETCH_BODYSTRUCTURE, FETCH_HEADERS, FETCH_FULL)
+                )
         if not allowed:
             raise GatewayError("INTERNAL", "comando IMAP non consentito")
         return super()._command(name, *args)
@@ -116,12 +139,14 @@ _SSL_CONTEXT: ssl.SSLContext | None = None
 
 
 def _default_ssl_context() -> ssl.SSLContext:
-    global _SSL_CONTEXT
-    if _SSL_CONTEXT is None:
+    ctx = globals()["_SSL_CONTEXT"]
+    if ctx is None:
         with _SSL_CONTEXT_LOCK:
-            if _SSL_CONTEXT is None:
-                _SSL_CONTEXT = ssl.create_default_context()
-    return _SSL_CONTEXT
+            ctx = globals()["_SSL_CONTEXT"]
+            if ctx is None:
+                ctx = ssl.create_default_context()
+                globals()["_SSL_CONTEXT"] = ctx
+    return ctx
 
 
 def _is_public_ip(ip_str: str) -> bool:
@@ -150,7 +175,8 @@ def _resolve_public_ips(host: str, port: int) -> list[tuple]:
     if not infos:
         raise GatewayError("PROVIDER_UNAVAILABLE")
     for info in infos:
-        if not _is_public_ip(info[4][0]):
+        ip_str = info[4][0]
+        if not isinstance(ip_str, str) or not _is_public_ip(ip_str):
             raise GatewayError("PROVIDER_UNAVAILABLE")
     return infos
 
@@ -252,9 +278,13 @@ def _parse_imap_sexp(data) -> list | None:
 
 def _find_bodystructure(nodes) -> list | None:
     for i, item in enumerate(nodes):
-        if (isinstance(item, tuple) and item[0] == "ATOM"
-                and item[1].upper() == "BODYSTRUCTURE"
-                and i + 1 < len(nodes) and isinstance(nodes[i + 1], list)):
+        if (
+            isinstance(item, tuple)
+            and item[0] == "ATOM"
+            and item[1].upper() == "BODYSTRUCTURE"
+            and i + 1 < len(nodes)
+            and isinstance(nodes[i + 1], list)
+        ):
             return nodes[i + 1]
         if isinstance(item, list):
             found = _find_bodystructure(item)
@@ -323,13 +353,21 @@ class ImapPecProvider:
     kind = "pec"
     supports_reply = True
 
-    def __init__(self, address: str, host: str, port: int, drafts_folder: str,
-                 password: Callable[[], str], sent_folder: str | None = None,
-                 allowed_endpoints=ALLOWED_ENDPOINTS,
-                 connect: Callable[[str, int], imaplib.IMAP4] = tls_connect,
-                 max_idle: int = 4, idle_ttl: float = 60.0,
-                 clock: Callable[[], float] = time.monotonic,
-                 max_bodystructure_scan: int = MAX_BODYSTRUCTURE_SCAN):
+    def __init__(
+        self,
+        address: str,
+        host: str,
+        port: int,
+        drafts_folder: str,
+        password: Callable[[], str],
+        sent_folder: str | None = None,
+        allowed_endpoints=ALLOWED_ENDPOINTS,
+        connect: Callable[[str, int], imaplib.IMAP4] = tls_connect,
+        max_idle: int = 4,
+        idle_ttl: float = 60.0,
+        clock: Callable[[], float] = time.monotonic,
+        max_bodystructure_scan: int = MAX_BODYSTRUCTURE_SCAN,
+    ):
         if (host, port) not in allowed_endpoints:
             raise ConfigError("host IMAP non in allowlist")
         if sent_folder is None:
@@ -442,7 +480,9 @@ class ImapPecProvider:
                 self._logout(conn)
 
     def _examine(self, conn, folder: str) -> str:
-        status, _ = conn.select(_quoted(self._folders[folder]), readonly=True)  # EXAMINE
+        status, _ = conn.select(
+            _quoted(self._folders[folder]), readonly=True
+        )  # EXAMINE
         if status != "OK":
             raise GatewayError("PROVIDER_UNAVAILABLE")
         _, validity = conn.response("UIDVALIDITY")
@@ -462,15 +502,21 @@ class ImapPecProvider:
         raise GatewayError("NOT_FOUND")
 
     def _meta(self, conn, uid: str) -> tuple[int | None, str | None, bool | None]:
-        line = b" ".join(p[0] if isinstance(p, tuple) else p for p in self._fetch(conn, uid, FETCH_META))
+        line = b" ".join(
+            p[0] if isinstance(p, tuple) else p
+            for p in self._fetch(conn, uid, FETCH_META)
+        )
         size = re.search(rb"RFC822\.SIZE (\d+)", line)
         date = re.search(rb'INTERNALDATE "([^"]{1,40})"', line)
         flags = re.search(rb"FLAGS\s*\(([^)]*)\)", line, re.IGNORECASE)
         received = None
         if date:
             with contextlib.suppress(ValueError):
-                received = iso(datetime.datetime.strptime(
-                    date[1].decode("ascii").strip(), "%d-%b-%Y %H:%M:%S %z"))
+                received = iso(
+                    datetime.datetime.strptime(
+                        date[1].decode("ascii").strip(), "%d-%b-%Y %H:%M:%S %z"
+                    )
+                )
         is_unread = None
         if flags:
             tokens = {t.lower() for t in flags[1].split()}
@@ -478,10 +524,17 @@ class ImapPecProvider:
         return (int(size[1]) if size else None), received, is_unread
 
     def _has_attachments(self, conn, uid: str) -> bool | None:
-        return _bodystructure_has_attachments(self._fetch(conn, uid, FETCH_BODYSTRUCTURE))
+        return _bodystructure_has_attachments(
+            self._fetch(conn, uid, FETCH_BODYSTRUCTURE)
+        )
 
-    def _uids(self, conn, criteria: Criteria, limit: int | None = None,
-              max_uid: int | None = None) -> list[int]:
+    def _uids(
+        self,
+        conn,
+        criteria: Criteria,
+        limit: int | None = None,
+        max_uid: int | None = None,
+    ) -> list[int]:
         if max_uid is not None and max_uid < 1:
             return []
 
@@ -512,9 +565,11 @@ class ImapPecProvider:
         # imaplib ammette un letterale per comando: ordina per selettività e interseca.
         filters = [
             (key, value)
-            for key, value in (("FROM", criteria.sender),
-                               ("SUBJECT", criteria.subject),
-                               ("TEXT", criteria.text))
+            for key, value in (
+                ("FROM", criteria.sender),
+                ("SUBJECT", criteria.subject),
+                ("TEXT", criteria.text),
+            )
             if value
         ]
         if filters:
@@ -535,12 +590,20 @@ class ImapPecProvider:
             return sorted(found, reverse=True)
         return heapq.nlargest(limit + 1, found)
 
-    def _build_summary(self, conn, folder: str, validity: str, uid: str,
-                       known_has_attachments: bool | None = None) -> Summary:
+    def _build_summary(
+        self,
+        conn,
+        folder: str,
+        validity: str,
+        uid: str,
+        known_has_attachments: bool | None = None,
+    ) -> Summary:
         size, received, is_unread = self._meta(conn, uid)
         small = size is not None and size <= SNIPPET_MAX_BYTES
         # In elenco mittente e oggetto sono sempre quelli della busta ricevuta.
-        parsed = mime.parse(self._literal(conn, uid, FETCH_FULL if small else FETCH_HEADERS))
+        parsed = mime.parse(
+            self._literal(conn, uid, FETCH_FULL if small else FETCH_HEADERS)
+        )
         if known_has_attachments is not None:
             has_att: bool | None = known_has_attachments
         elif small:
@@ -548,10 +611,16 @@ class ImapPecProvider:
         else:
             has_att = self._has_attachments(conn, uid)
         return Summary(
-            f"{folder}:{validity}:{uid}", received, size, has_att,
-            parsed.subject, parsed.sender, parsed.to,
+            f"{folder}:{validity}:{uid}",
+            received,
+            size,
+            has_att,
+            parsed.subject,
+            parsed.sender,
+            parsed.to,
             one_line(parsed.body, 300) if small else "",
-            is_unread=is_unread)
+            is_unread=is_unread,
+        )
 
     def search(self, criteria: Criteria, limit: int, cursor: str | None):
         with self._session() as conn:
@@ -567,12 +636,16 @@ class ImapPecProvider:
             if not criteria.has_attachments:
                 uids = self._uids(conn, criteria, limit=limit, max_uid=max_uid)
                 page = uids[:limit]
-                results = [self._build_summary(conn, criteria.folder, validity, str(uid))
-                           for uid in page]
+                results = [
+                    self._build_summary(conn, criteria.folder, validity, str(uid))
+                    for uid in page
+                ]
                 more = f"{validity}:{page[-1]}" if len(uids) > limit else None
                 return results, more
 
-            uids = self._uids(conn, criteria, limit=self._max_bodystructure_scan, max_uid=max_uid)
+            uids = self._uids(
+                conn, criteria, limit=self._max_bodystructure_scan, max_uid=max_uid
+            )
             results = []
             scanned = 0
             last_scanned = None
@@ -585,8 +658,15 @@ class ImapPecProvider:
                 scanned += 1
                 last_scanned = uid
                 if self._has_attachments(conn, str(uid)) is True:
-                    results.append(self._build_summary(
-                        conn, criteria.folder, validity, str(uid), known_has_attachments=True))
+                    results.append(
+                        self._build_summary(
+                            conn,
+                            criteria.folder,
+                            validity,
+                            str(uid),
+                            known_has_attachments=True,
+                        )
+                    )
             return results, more
 
     def fetch(self, native_id: str) -> Fetched:
@@ -606,7 +686,9 @@ class ImapPecProvider:
         message = build_rfc822(self.address, draft)
         with self._session() as conn:
             try:
-                status, _ = conn.append(_quoted(self._folders["drafts"]), "(\\Draft)", None, message)
+                status, _ = conn.append(
+                    _quoted(self._folders["drafts"]), "(\\Draft)", None, message
+                )
             except (OSError, imaplib.IMAP4.abort):
                 raise GatewayError("DRAFT_STATE_UNKNOWN") from None  # mai ritentare
             if status != "OK":

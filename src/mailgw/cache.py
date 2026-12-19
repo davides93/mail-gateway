@@ -1,9 +1,10 @@
 """Cache LRU in memoria con budget in byte, TTL monotono e single-flight per i messaggi."""
+
+import threading
+import time
 from collections import OrderedDict
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
-import threading
-import time
 
 from .errors import GatewayError
 from .mime import ParsedMessage
@@ -57,7 +58,11 @@ def estimate_size(meta: MessageMeta, msg: ParsedMessage) -> int:
     for addr in msg.cc:
         total += _utf8_len(addr)
     for attachment in msg.attachments:
-        total += _utf8_len(attachment.name) + _utf8_len(attachment.content_type) + len(attachment.data)
+        total += (
+            _utf8_len(attachment.name)
+            + _utf8_len(attachment.content_type)
+            + len(attachment.data)
+        )
     return total
 
 
@@ -147,7 +152,11 @@ class MessageCache:
             active = self._inflight.get(key) is flight
             if active:
                 del self._inflight[key]
-                if self._max_bytes > 0 and self._ttl_seconds > 0 and size_bytes <= self._max_bytes:
+                if (
+                    self._max_bytes > 0
+                    and self._ttl_seconds > 0
+                    and size_bytes <= self._max_bytes
+                ):
                     self._put_locked(key, value, size_bytes, self._clock())
             flight.done.set()
         return value

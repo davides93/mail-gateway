@@ -1,4 +1,5 @@
 """Unit and benchmark tests for concurrent Gmail metadata fetching."""
+
 import json
 import threading
 import time
@@ -45,10 +46,14 @@ class _GmailStubHandler(BaseHTTPRequestHandler):
             if s.token_delay:
                 time.sleep(s.token_delay)
             with s.lock:
-                s.token_requests.append({k: v[0] for k, v in parse_qs(body.decode()).items()})
+                s.token_requests.append(
+                    {k: v[0] for k, v in parse_qs(body.decode()).items()}
+                )
                 number = len(s.token_requests)
                 s.valid_token = f"FINTO-access-{number}"
-            return self._reply(200, {"access_token": f"FINTO-access-{number}", "expires_in": 3600})
+            return self._reply(
+                200, {"access_token": f"FINTO-access-{number}", "expires_in": 3600}
+            )
         self._reply(404, {})
 
     def do_GET(self):
@@ -72,7 +77,7 @@ class _GmailStubHandler(BaseHTTPRequestHandler):
 
         prefix = "/gmail/v1/users/me/messages/"
         if path.startswith(prefix):
-            msg_id = path[len(prefix):]
+            msg_id = path[len(prefix) :]
             with s.lock:
                 s.in_flight += 1
                 if s.in_flight > s.max_conc:
@@ -88,19 +93,28 @@ class _GmailStubHandler(BaseHTTPRequestHandler):
                     return self._reply(401, {})
                 if msg_id in s.fail_status:
                     return self._reply(s.fail_status[msg_id], {})
-                meta = s.metadata.get(msg_id, {
-                    "internalDate": "1796634000000",
-                    "sizeEstimate": 1024,
-                    "snippet": f"Snippet {msg_id}",
-                    "payload": {
-                        "headers": [
-                            {"name": "Subject", "value": f"Subject {msg_id}"},
-                            {"name": "From", "value": f"Sender <{msg_id}@example.test>"},
-                            {"name": "To", "value": "io@example.test"},
-                            {"name": "Date", "value": "Mon, 07 Dec 2026 10:00:00 +0000"},
-                        ]
+                meta = s.metadata.get(
+                    msg_id,
+                    {
+                        "internalDate": "1796634000000",
+                        "sizeEstimate": 1024,
+                        "snippet": f"Snippet {msg_id}",
+                        "payload": {
+                            "headers": [
+                                {"name": "Subject", "value": f"Subject {msg_id}"},
+                                {
+                                    "name": "From",
+                                    "value": f"Sender <{msg_id}@example.test>",
+                                },
+                                {"name": "To", "value": "io@example.test"},
+                                {
+                                    "name": "Date",
+                                    "value": "Mon, 07 Dec 2026 10:00:00 +0000",
+                                },
+                            ]
+                        },
                     },
-                })
+                )
                 return self._reply(200, meta)
             finally:
                 with s.lock:
@@ -134,9 +148,13 @@ def gmail_stub():
     server.server_close()
 
 
-def test_zero_and_one_message_execute_inline_without_thread_pool(gmail_stub, monkeypatch):
+def test_zero_and_one_message_execute_inline_without_thread_pool(
+    gmail_stub, monkeypatch
+):
     def fail_executor(*args, **kwargs):
-        raise AssertionError("ThreadPoolExecutor must not be instantiated for <= 1 messages")
+        raise AssertionError(
+            "ThreadPoolExecutor must not be instantiated for <= 1 messages"
+        )
 
     monkeypatch.setattr(gmail, "ThreadPoolExecutor", fail_executor)
     provider = _make_provider(gmail_stub.server_address[1])
@@ -176,7 +194,10 @@ def test_preserves_exact_order_when_responses_arrive_out_of_order(gmail_stub):
                 "headers": [
                     {"name": "Subject", "value": f"=?utf-8?q?Oggetto_{idx}?="},
                     {"name": "From", "value": f"Mittente {idx} <s{idx}@example.test>"},
-                    {"name": "To", "value": f"a{idx}@example.test, b{idx}@example.test"},
+                    {
+                        "name": "To",
+                        "value": f"a{idx}@example.test, b{idx}@example.test",
+                    },
                 ],
                 "parts": [{"filename": f"doc_{idx}.pdf"}] if idx % 3 == 0 else [],
             },
@@ -214,14 +235,19 @@ def test_50_message_benchmark_under_250ms_and_bounded_concurrency(gmail_stub):
     assert gmail_stub.list_calls == 1
     assert len(gmail_stub.meta_calls) == 50
     assert 1 < gmail_stub.max_conc <= gmail.MAX_METADATA_WORKERS
-    assert elapsed_ms < 250.0, f"50-message search took {elapsed_ms:.2f} ms (limit 250 ms)"
+    assert elapsed_ms < 250.0, (
+        f"50-message search took {elapsed_ms:.2f} ms (limit 250 ms)"
+    )
 
 
-@pytest.mark.parametrize("status,expected_code", [
-    (404, "NOT_FOUND"),
-    (429, "RATE_LIMITED"),
-    (500, "PROVIDER_UNAVAILABLE"),
-])
+@pytest.mark.parametrize(
+    "status,expected_code",
+    [
+        (404, "NOT_FOUND"),
+        (429, "RATE_LIMITED"),
+        (500, "PROVIDER_UNAVAILABLE"),
+    ],
+)
 def test_error_cancels_pending_work_propagates_code_and_leaks_no_threads(
     gmail_stub, status, expected_code
 ):

@@ -1,4 +1,5 @@
 """Unit tests for consolidated atomic file writes in mailgw.config."""
+
 import ast
 import json
 import logging
@@ -139,7 +140,10 @@ def test_write_json_atomic_formatting_mode_and_reexport(tmp_path):
 
     config.write_json_atomic(str(target), data)
 
-    assert target.read_text(encoding="utf-8") == json.dumps(data, indent=2, sort_keys=True) + "\n"
+    assert (
+        target.read_text(encoding="utf-8")
+        == json.dumps(data, indent=2, sort_keys=True) + "\n"
+    )
     assert _mode(target) == 0o600
     assert _tmp_entries(tmp_path) == []
 
@@ -151,7 +155,9 @@ def test_gate_has_no_setup_ui_import_and_persists_modes(tmp_path):
         if isinstance(node, ast.Import):
             assert all("setup_ui" not in alias.name for alias in node.names)
         elif isinstance(node, ast.ImportFrom):
-            assert node.module != "setup_ui" and (node.module is None or "setup_ui" not in node.module)
+            assert node.module != "setup_ui" and (
+                node.module is None or "setup_ui" not in node.module
+            )
 
     state_dir = tmp_path / "state"
     state_dir.mkdir(mode=0o700)
@@ -164,7 +170,10 @@ def test_gate_has_no_setup_ui_import_and_persists_modes(tmp_path):
     modes_path = state_dir / gate.MODES_NAME
     assert not (state_dir / "settings.json").exists()
     assert _mode(modes_path) == 0o600
-    assert json.loads(modes_path.read_text(encoding="utf-8"))["modes"]["create_draft"] == gate.OFF
+    assert (
+        json.loads(modes_path.read_text(encoding="utf-8"))["modes"]["create_draft"]
+        == gate.OFF
+    )
     assert _tmp_entries(state_dir) == []
 
 

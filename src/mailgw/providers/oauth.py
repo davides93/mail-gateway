@@ -4,6 +4,7 @@ ruotato dal provider viene salvato al posto del vecchio.
 Nessun segreto in log, errori o eccezioni concatenate. Il testo delle risposte
 dell'endpoint non viene mai riportato al chiamante.
 """
+
 import http.client
 import json
 import logging
@@ -27,7 +28,9 @@ _TRANSIENT = frozenset({"temporarily_unavailable", "server_error"})
 
 
 def microsoft_token_url(tenant: str) -> str:
-    if not isinstance(tenant, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.-]{0,63}", tenant):
+    if not isinstance(tenant, str) or not re.fullmatch(
+        r"[A-Za-z0-9][A-Za-z0-9.-]{0,63}", tenant
+    ):
         raise ConfigError("tenant non valido")
     return f"https://login.microsoftonline.com/{tenant}/oauth2/v2.0/token"
 
@@ -35,13 +38,19 @@ def microsoft_token_url(tenant: str) -> str:
 class OAuthToken:
     """Sorgente di access token per un account. Thread-safe."""
 
-    def __init__(self, url: str, allowed_hosts: frozenset, client_id: Callable[[], str],
-                 refresh_token: Callable[[], str],
-                 client_secret: Callable[[], str] | None = None,
-                 allow_loopback_http: bool = False, timeout: float = 15,
-                 forbid_send_scope: bool = False,
-                 clock: Callable[[], float] = time.monotonic,
-                 keep_refresh: Callable[[str, str], None] | None = None):
+    def __init__(
+        self,
+        url: str,
+        allowed_hosts: frozenset,
+        client_id: Callable[[], str],
+        refresh_token: Callable[[], str],
+        client_secret: Callable[[], str] | None = None,
+        allow_loopback_http: bool = False,
+        timeout: float = 15,
+        forbid_send_scope: bool = False,
+        clock: Callable[[], float] = time.monotonic,
+        keep_refresh: Callable[[str, str], None] | None = None,
+    ):
         parts, port = check_endpoint(url, allowed_hosts, allow_loopback_http)
         if parts.query or parts.fragment:
             raise ConfigError("URL del token non valido")
@@ -49,7 +58,9 @@ class OAuthToken:
         self._path = parts.path
         self._client_id, self._client_secret = client_id, client_secret
         self._stored_refresh = refresh_token
-        self._keep = keep_refresh   # (salvato, ruotato): scrive il nuovo token di rinnovo
+        self._keep = (
+            keep_refresh  # (salvato, ruotato): scrive il nuovo token di rinnovo
+        )
         self._timeout, self._clock = timeout, clock
         self._forbid_send = forbid_send_scope
         self._lock = threading.Lock()
@@ -77,20 +88,25 @@ class OAuthToken:
                 raise GatewayError(self._failure)
             self._access = None
             try:
-                self._renew()
+                access = self._renew()
                 self._failure = None
             except GatewayError as exc:
                 self._failure = exc.code
                 raise
             finally:
                 self._attempts += 1
-            return self._access
+            return access
 
-    def _renew(self) -> None:
+    def _renew(self) -> str:
         stored = self._stored_refresh()
-        current = self._rotated[1] if self._rotated and self._rotated[0] == stored else stored
-        form = {"grant_type": "refresh_token", "client_id": self._client_id(),
-                "refresh_token": current}
+        current = (
+            self._rotated[1] if self._rotated and self._rotated[0] == stored else stored
+        )
+        form = {
+            "grant_type": "refresh_token",
+            "client_id": self._client_id(),
+            "refresh_token": current,
+        }
         if self._client_secret:
             form["client_secret"] = self._client_secret()
         if not all(form.values()):
@@ -107,15 +123,18 @@ class OAuthToken:
             if status == 429:
                 raise GatewayError("RATE_LIMITED")
             error = reply.get("error")
-            if status in (400, 401, 403) and not (isinstance(error, str) and error in _TRANSIENT):
+            if status in (400, 401, 403) and not (
+                isinstance(error, str) and error in _TRANSIENT
+            ):
                 if error == "invalid_grant":  # solo qui il token ruotato è da buttare
                     self._rotated = None
                 raise GatewayError("AUTH_REQUIRED")
             raise GatewayError("PROVIDER_UNAVAILABLE")
         # Un consenso che permette l'invio non viene usato (scope Microsoft Mail.Send*).
         scopes = str(reply.get("scope", "")).lower().split()
-        if self._forbid_send and any(s.rsplit("/", 1)[-1].startswith("mail.send")
-                                     for s in scopes):
+        if self._forbid_send and any(
+            s.rsplit("/", 1)[-1].startswith("mail.send") for s in scopes
+        ):
             raise GatewayError("AUTH_REQUIRED")
         access, lifetime = reply.get("access_token"), reply.get("expires_in", 3600)
         if not isinstance(access, str) or not _TOKEN.fullmatch(access):
@@ -130,16 +149,26 @@ class OAuthToken:
             if self._keep and rotated != stored:
                 try:
                     self._keep(stored, rotated)
-                except (OSError, GatewayError) as exc:   # resta in memoria, si ritenta al prossimo rinnovo
+                except (
+                    OSError,
+                    GatewayError,
+                ) as exc:  # resta in memoria, si ritenta al prossimo rinnovo
                     logging.getLogger("mailgw").warning(
-                        "token di rinnovo ruotato non salvato (%s)", type(exc).__name__)
+                        "token di rinnovo ruotato non salvato (%s)", type(exc).__name__
+                    )
         self._access = access
         margin = EXPIRY_MARGIN if lifetime > EXPIRY_MARGIN else 0
         self._expires = started + lifetime - margin
+        return access
 
     def _post(self, body: bytes) -> tuple[int, bytes]:
         try:
-            return post_form(*self._endpoint, self._path, body, MAX_TOKEN_RESPONSE,
-                             timeout=self._timeout)
+            return post_form(
+                *self._endpoint,
+                self._path,
+                body,
+                MAX_TOKEN_RESPONSE,
+                timeout=self._timeout,
+            )
         except (OSError, http.client.HTTPException):
             raise GatewayError("PROVIDER_UNAVAILABLE") from None

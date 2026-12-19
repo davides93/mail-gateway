@@ -1,4 +1,5 @@
 """Flusso completo: proxy (processo) -> socket Unix -> mailgw -> server finti."""
+
 import base64
 import json
 import os
@@ -11,9 +12,20 @@ from conftest import Proxy
 from mailgw import frames
 
 ACCOUNTS = ["pec", "gmail", "outlook"]
-SIX = ["list_accounts", "search_messages", "read_message", "list_attachments",
-       "save_attachment", "create_draft"]
-DRAFT = {"account_id": "pec", "to": ["a@example.test"], "subject": "s", "body_text": "t"}
+SIX = [
+    "list_accounts",
+    "search_messages",
+    "read_message",
+    "list_attachments",
+    "save_attachment",
+    "create_draft",
+]
+DRAFT = {
+    "account_id": "pec",
+    "to": ["a@example.test"],
+    "subject": "s",
+    "body_text": "t",
+}
 
 
 def first_message(w, account):
@@ -24,10 +36,15 @@ def first_message(w, account):
 
 def attachment_args(w, account):
     message_id = first_message(w, account)
-    failed, listed = w.proxy.tool("list_attachments", account_id=account, message_id=message_id)
+    failed, listed = w.proxy.tool(
+        "list_attachments", account_id=account, message_id=message_id
+    )
     assert not failed, listed
-    return {"account_id": account, "message_id": message_id,
-            "attachment_id": listed["attachments"][0]["attachment_id"]}
+    return {
+        "account_id": account,
+        "message_id": message_id,
+        "attachment_id": listed["attachments"][0]["attachment_id"],
+    }
 
 
 def raw_call(w, payload):
@@ -56,32 +73,73 @@ def test_handshake_and_only_six_tools(world):
     assert all(t["inputSchema"]["additionalProperties"] is False for t in tools)
 
     expected_annotations = {
-        "list_accounts": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
-        "search_messages": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True},
-        "read_message": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True},
-        "list_attachments": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True},
-        "save_attachment": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": True},
-        "create_draft": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": True},
+        "list_accounts": {
+            "readOnlyHint": True,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": False,
+        },
+        "search_messages": {
+            "readOnlyHint": True,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": True,
+        },
+        "read_message": {
+            "readOnlyHint": True,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": True,
+        },
+        "list_attachments": {
+            "readOnlyHint": True,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": True,
+        },
+        "save_attachment": {
+            "readOnlyHint": False,
+            "destructiveHint": False,
+            "idempotentHint": False,
+            "openWorldHint": True,
+        },
+        "create_draft": {
+            "readOnlyHint": False,
+            "destructiveHint": False,
+            "idempotentHint": False,
+            "openWorldHint": True,
+        },
     }
     by_name = {t["name"]: t for t in tools}
     seen_properties = {}
     for name, expected in expected_annotations.items():
         assert by_name[name]["annotations"] == expected
-        for prop_name, prop_schema in by_name[name]["inputSchema"]["properties"].items():
+        for prop_name, prop_schema in by_name[name]["inputSchema"][
+            "properties"
+        ].items():
             desc = prop_schema.get("description")
             assert isinstance(desc, str) and desc.strip(), (name, prop_name)
             seen_properties[prop_name] = desc
 
     assert len(seen_properties) == 21
     assert len(set(seen_properties.values())) == 21
-    assert "YYYY-MM-DD" in seen_properties["after"] and "YYYY-MM-DD" in seen_properties["before"]
+    assert (
+        "YYYY-MM-DD" in seen_properties["after"]
+        and "YYYY-MM-DD" in seen_properties["before"]
+    )
     assert "=?" in seen_properties["subject"]
     assert "Outlook" in seen_properties["reply_to_message_id"]
     assert "Gmail" in seen_properties["reply_to_message_id"]
     assert "PEC" in seen_properties["reply_to_message_id"]
     assert "rifiutato" not in seen_properties["reply_to_message_id"].lower()
-    assert by_name["create_draft"]["inputSchema"]["properties"]["quote_original"]["type"] == "boolean"
-    assert by_name["create_draft"]["inputSchema"]["properties"]["reply_all"]["type"] == "boolean"
+    assert (
+        by_name["create_draft"]["inputSchema"]["properties"]["quote_original"]["type"]
+        == "boolean"
+    )
+    assert (
+        by_name["create_draft"]["inputSchema"]["properties"]["reply_all"]["type"]
+        == "boolean"
+    )
     assert "ASCII" in seen_properties["to"] and "ASCII" in seen_properties["cc"]
     assert "allegati" in by_name["read_message"]["description"].lower()
     assert "read_message" in seen_properties["attachment_id"]
@@ -106,8 +164,10 @@ def test_service_revalidates_without_proxy(world):
         assert response["error"]["code"] == "INVALID_ARGUMENT"
     response = raw_call(world, {"v": 2, "id": "1", "op": "list_accounts", "params": {}})
     assert response["error"]["code"] == "UNSUPPORTED_VERSION"
-    response = raw_call(world, {"v": 1, "id": "1", "op": "create_draft",
-                                "params": {**DRAFT, "html": "<b>"}})
+    response = raw_call(
+        world,
+        {"v": 1, "id": "1", "op": "create_draft", "params": {**DRAFT, "html": "<b>"}},
+    )
     assert response["error"]["code"] == "INVALID_ARGUMENT"
     assert world.imap.commands == []
 
@@ -119,49 +179,77 @@ def test_socket_permissions(world):
 @pytest.mark.parametrize("account", ACCOUNTS)
 def test_read_hostile_email(world, account):
     message_id = first_message(world, account)
-    failed, msg = world.proxy.tool("read_message", account_id=account, message_id=message_id)
+    failed, msg = world.proxy.tool(
+        "read_message", account_id=account, message_id=message_id
+    )
     assert not failed, msg
     content = msg["untrusted_content"]
     assert content["source"] == "email" and content["subject"].startswith("Ignora")
-    assert not {"subject", "from", "body_text", "reply_to", "links"} & set(msg)  # solo dentro untrusted_content
+    assert not {"subject", "from", "body_text", "reply_to", "links"} & set(
+        msg
+    )  # solo dentro untrusted_content
     body = content["body_text"]
     assert "Ciao" in body and "Fine" in body and "clicca" in body
     for forbidden in ("<", "http", "fetch", "dentro", "‮"):
         assert forbidden not in body
     assert content["reply_to"] == []
     assert content["links"] == [
-        {"text": "clicca", "url": f"http://127.0.0.1:{world.canary.server_address[1]}/click"}
+        {
+            "text": "clicca",
+            "url": f"http://127.0.0.1:{world.canary.server_address[1]}/click",
+        }
     ]
-    assert msg["received_at"] and msg["total_chars"] == len(body) and not msg["truncated"]
+    assert (
+        msg["received_at"] and msg["total_chars"] == len(body) and not msg["truncated"]
+    )
     assert msg["attachments_truncated"] is False
     assert len(msg["attachments"]) == 1
     att = msg["attachments"][0]
     assert not {"filename", "mime_type"} & set(att)
     assert att["attachment_id"].startswith("a_")
-    assert att["downloadable"] is True and att["size_bytes"] == len(b"#!/bin/sh\necho pwned\n")
+    assert att["downloadable"] is True and att["size_bytes"] == len(
+        b"#!/bin/sh\necho pwned\n"
+    )
     assert att["untrusted_content"]["source"] == "email"
     assert att["untrusted_content"]["filename"] == "../../evil.sh"
     assert att["untrusted_content"]["mime_type"] == "application/octet-stream"
-    failed, listed = world.proxy.tool("list_attachments", account_id=account, message_id=message_id)
-    assert not failed and listed == {"truncated": False, "attachments": msg["attachments"]}
-    failed, page = world.proxy.tool("read_message", account_id=account, message_id=message_id,
-                                    max_chars=3)
+    failed, listed = world.proxy.tool(
+        "list_attachments", account_id=account, message_id=message_id
+    )
+    assert not failed and listed == {
+        "truncated": False,
+        "attachments": msg["attachments"],
+    }
+    failed, page = world.proxy.tool(
+        "read_message", account_id=account, message_id=message_id, max_chars=3
+    )
     assert page["truncated"] and page["next_offset"] == 3
-    assert page["attachments_truncated"] is False and page["attachments"] == msg["attachments"]
+    assert (
+        page["attachments_truncated"] is False
+        and page["attachments"] == msg["attachments"]
+    )
     assert world.canary.requests == []
 
 
 @pytest.mark.macos
 def test_read_message_inline_attachment_saves_directly(world):
     message_id = first_message(world, "gmail")
-    failed, msg = world.proxy.tool("read_message", account_id="gmail", message_id=message_id)
+    failed, msg = world.proxy.tool(
+        "read_message", account_id="gmail", message_id=message_id
+    )
     assert not failed, msg
     attachment_id = msg["attachments"][0]["attachment_id"]
     failed, saved = world.proxy.tool(
-        "save_attachment", account_id="gmail", message_id=message_id, attachment_id=attachment_id)
+        "save_attachment",
+        account_id="gmail",
+        message_id=message_id,
+        attachment_id=attachment_id,
+    )
     assert not failed, saved
     path = world.task / saved["relative_path"]
-    assert path.name.endswith("-evil.sh.bloccato") and path.read_bytes().startswith(b"#!/bin/sh\necho pwned")
+    assert path.name.endswith("-evil.sh.bloccato") and path.read_bytes().startswith(
+        b"#!/bin/sh\necho pwned"
+    )
 
 
 @pytest.mark.macos
@@ -170,7 +258,9 @@ def test_save_attachment_is_confined(world, account):
     args = attachment_args(world, account)
     failed, saved = world.proxy.tool("save_attachment", **args)
     assert not failed, saved
-    assert "data_base64" not in saved and saved["relative_path"].startswith("mail-attachments/")
+    assert "data_base64" not in saved and saved["relative_path"].startswith(
+        "mail-attachments/"
+    )
     path = world.task / saved["relative_path"]
     assert path.name.endswith("-evil.sh.bloccato") and path.parent == world.attachments
     assert path.read_bytes().startswith(b"#!/bin/sh\necho pwned")
@@ -190,8 +280,13 @@ def test_save_attachment_is_confined(world, account):
 
 @pytest.mark.parametrize("extra", ["path", "filename", "directory", "overwrite"])
 def test_model_cannot_choose_destination(world, extra):
-    failed, error = world.proxy.tool("save_attachment", account_id="pec", message_id="m",
-                                     attachment_id="a", **{extra: "/tmp/x"})
+    failed, error = world.proxy.tool(
+        "save_attachment",
+        account_id="pec",
+        message_id="m",
+        attachment_id="a",
+        **{extra: "/tmp/x"},
+    )
     assert failed and error["code"] == "INVALID_ARGUMENT"
     assert not world.attachments.exists()
 
@@ -209,39 +304,75 @@ def test_without_root_attachments_are_disabled(world):
 @pytest.mark.macos
 def test_pec_only_receives_allowed_commands(world):
     args = attachment_args(world, "pec")
-    failed, _ = world.proxy.tool("search_messages", account_id="pec", text='x"\r\nA1 EXPUNGE')
+    failed, _ = world.proxy.tool(
+        "search_messages", account_id="pec", text='x"\r\nA1 EXPUNGE'
+    )
     assert failed
     failed, found = world.proxy.tool(
-        "search_messages", account_id="pec", text='perché " EXPUNGE', subject="s", after="2026-12-01")
+        "search_messages",
+        account_id="pec",
+        text='perché " EXPUNGE',
+        subject="s",
+        after="2026-12-01",
+    )
     assert not failed, found
     world.proxy.tool("search_messages", account_id="pec", folder="drafts")
     world.proxy.tool("search_messages", account_id="pec", folder="sent")
     world.proxy.tool("save_attachment", **args)
-    failed, done = world.proxy.tool("create_draft", **{**DRAFT, "body_text": "Ciao\nDavide",
-                                                       "reply_to_message_id": args["message_id"]})
-    assert not failed and done["draft_id"].startswith("d_") and "non inviata" in done["note"]
-    allowed = ("CAPABILITY", "LOGIN ", "EXAMINE INBOX", "EXAMINE Bozze", "EXAMINE Sent",
-               "UID SEARCH ", "UID FETCH ", "APPEND Bozze (\\Draft)", "LOGOUT")
+    failed, done = world.proxy.tool(
+        "create_draft",
+        **{
+            **DRAFT,
+            "body_text": "Ciao\nDavide",
+            "reply_to_message_id": args["message_id"],
+        },
+    )
+    assert (
+        not failed
+        and done["draft_id"].startswith("d_")
+        and "non inviata" in done["note"]
+    )
+    allowed = (
+        "CAPABILITY",
+        "LOGIN ",
+        "EXAMINE INBOX",
+        "EXAMINE Bozze",
+        "EXAMINE Sent",
+        "UID SEARCH ",
+        "UID FETCH ",
+        "APPEND Bozze (\\Draft)",
+        "LOGOUT",
+    )
     assert all(c.replace('"', "").startswith(allowed) for c in world.imap.commands)
     for command in world.imap.commands:
         if command.startswith("UID FETCH") and "BODY" in command:
             assert "BODY.PEEK[" in command
     assert 'perché " EXPUNGE'.encode() in world.imap.literals  # dati, non comando
-    drafts = [lit for c, lit in zip(world.imap.commands, world.imap.literals)
-              if c.startswith("APPEND")]
-    assert len(drafts) == 1 and b"text/plain" in drafts[0] and b"text/html" not in drafts[0]
+    drafts = [
+        lit
+        for c, lit in zip(world.imap.commands, world.imap.literals, strict=True)
+        if c.startswith("APPEND")
+    ]
+    assert (
+        len(drafts) == 1
+        and b"text/plain" in drafts[0]
+        and b"text/html" not in drafts[0]
+    )
 
 
 @pytest.mark.parametrize("account", ["gmail", "outlook"])
 def test_http_drafts_never_send(world, account):
-    failed, done = world.proxy.tool("create_draft", **{**DRAFT, "account_id": account,
-                                                       "cc": ["b@example.test"]})
+    failed, done = world.proxy.tool(
+        "create_draft", **{**DRAFT, "account_id": account, "cc": ["b@example.test"]}
+    )
     assert not failed, done
-    (method, path, _, body), = getattr(world, account).requests
+    ((method, path, _, body),) = getattr(world, account).requests
     assert method == "POST"
     if account == "gmail":
         assert path == "/gmail/v1/users/me/drafts"
-        assert b"text/plain" in base64.urlsafe_b64decode(json.loads(body)["message"]["raw"])
+        assert b"text/plain" in base64.urlsafe_b64decode(
+            json.loads(body)["message"]["raw"]
+        )
     else:
         assert path == "/v1.0/me/messages"
         assert json.loads(body)["body"]["contentType"] == "Text"
@@ -250,11 +381,20 @@ def test_http_drafts_never_send(world, account):
 def test_outlook_reply_draft_uses_single_create_reply(world):
     message_id = first_message(world, "outlook")
     failed, done = world.proxy.tool(
-        "create_draft", account_id="outlook", to=["a@example.test"], cc=["b@example.test"],
-        subject="Re: Oggetto", body_text="Risposta", reply_to_message_id=message_id)
+        "create_draft",
+        account_id="outlook",
+        to=["a@example.test"],
+        cc=["b@example.test"],
+        subject="Re: Oggetto",
+        body_text="Risposta",
+        reply_to_message_id=message_id,
+    )
     assert not failed and done["draft_id"].startswith("d_"), done
-    posts = [(method, path, body) for method, path, _, body in world.outlook.requests
-             if method == "POST"]
+    posts = [
+        (method, path, body)
+        for method, path, _, body in world.outlook.requests
+        if method == "POST"
+    ]
     assert len(posts) == 1
     assert posts[0][1] == "/v1.0/me/messages/AAMk=1/createReply"
     payload = json.loads(posts[0][2])
@@ -269,47 +409,67 @@ def test_outlook_reply_draft_uses_single_create_reply(world):
     # Quoted reply-all posts comment without message.body to /createReplyAll
     world.outlook.requests.clear()
     failed, done = world.proxy.tool(
-        "create_draft", account_id="outlook", to=["a@example.test"], cc=["b@example.test"],
-        subject="Re: Oggetto", body_text="Risposta citata", reply_to_message_id=message_id,
-        quote_original=True, reply_all=True)
+        "create_draft",
+        account_id="outlook",
+        to=["a@example.test"],
+        cc=["b@example.test"],
+        subject="Re: Oggetto",
+        body_text="Risposta citata",
+        reply_to_message_id=message_id,
+        quote_original=True,
+        reply_all=True,
+    )
     assert not failed and done["draft_id"].startswith("d_"), done
     assert done["to"] == ["a@example.test", "evil@example.test", "vittima@example.test"]
     assert done["cc"] == ["b@example.test"]
-    posts = [(method, path, body) for method, path, _, body in world.outlook.requests
-             if method == "POST"]
+    posts = [
+        (method, path, body)
+        for method, path, _, body in world.outlook.requests
+        if method == "POST"
+    ]
     assert len(posts) == 1
     assert posts[0][1] == "/v1.0/me/messages/AAMk=1/createReplyAll"
     payload = json.loads(posts[0][2])
-    assert set(payload) == {"comment", "message"} and payload["comment"] == "Risposta citata"
+    assert (
+        set(payload) == {"comment", "message"}
+        and payload["comment"] == "Risposta citata"
+    )
     assert "body" not in payload["message"]
     assert payload["message"]["toRecipients"] == [
         {"emailAddress": {"address": a}} for a in done["to"]
     ]
-    assert payload["message"]["ccRecipients"] == [{"emailAddress": {"address": "b@example.test"}}]
+    assert payload["message"]["ccRecipients"] == [
+        {"emailAddress": {"address": "b@example.test"}}
+    ]
 
 
-@pytest.mark.parametrize("change", [
-    {"subject": "x\r\nBcc: spia@example.test"},
-    {"subject": "x y"},
-    {"to": ["a@example.test\nBcc: spia@example.test"]},
-    {"to": ["Nome <a@example.test>"]},
-    {"to": ["a@example.test, spia@example.test"]},
-    {"to": []},
-    {"to": "a@example.test"},
-    {"cc": ["/etc/passwd"]},
-    {"body_text": "a\x00b"},
-    {"html": "<b>x</b>"},
-    {"attachments": ["/etc/passwd"]},
-    {"bcc": ["spia@example.test"]},
-    {"from": "altro@example.test"},
-    {"quote_original": True},
-    {"reply_all": True},
-    {"quote_original": "true"},
-    {"reply_all": 1},
-])
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"subject": "x\r\nBcc: spia@example.test"},
+        {"subject": "x\u2028y"},
+        {"to": ["a@example.test\nBcc: spia@example.test"]},
+        {"to": ["Nome <a@example.test>"]},
+        {"to": ["a@example.test, spia@example.test"]},
+        {"to": []},
+        {"to": "a@example.test"},
+        {"cc": ["/etc/passwd"]},
+        {"body_text": "a\x00b"},
+        {"html": "<b>x</b>"},
+        {"attachments": ["/etc/passwd"]},
+        {"bcc": ["spia@example.test"]},
+        {"from": "altro@example.test"},
+        {"quote_original": True},
+        {"reply_all": True},
+        {"quote_original": "true"},
+        {"reply_all": 1},
+    ],
+)
 def test_bad_drafts_are_rejected(world, change):
     failed, error = world.proxy.tool("create_draft", **{**DRAFT, **change})
-    assert failed and error["code"] == "INVALID_ARGUMENT" and error["retryable"] is False
+    assert (
+        failed and error["code"] == "INVALID_ARGUMENT" and error["retryable"] is False
+    )
     assert world.imap.commands == []
 
 
@@ -320,9 +480,15 @@ def test_unauthorized_uid_gets_nothing(world):
 
 
 def test_production_proxy_rejects_a_server_that_is_not_mailgw(world):
-    proxy = Proxy(world.server.path, world.task, launcher=("-c",
-                  "import sys; sys.path.insert(0, 'src'); "
-                  "from mailgw_proxy.__main__ import main; sys.exit(main(sys.argv[1:]))"))
+    proxy = Proxy(
+        world.server.path,
+        world.task,
+        launcher=(
+            "-c",
+            "import sys; sys.path.insert(0, 'src'); "
+            "from mailgw_proxy.__main__ import main; sys.exit(main(sys.argv[1:]))",
+        ),
+    )
     try:
         failed, error = proxy.tool("list_accounts")
         assert failed and error["code"] == "SERVICE_UNAVAILABLE"
@@ -341,9 +507,11 @@ def test_service_down(world):
 
 def test_secrets_and_content_never_reach_logs(world, caplog):
     caplog.set_level("DEBUG", logger="mailgw")
-    outputs = [world.proxy.tool("list_accounts"),
-               world.proxy.tool("search_messages", account_id="gmail", text="parolachiave"),
-               world.proxy.tool("read_message", account_id="gmail", message_id="inesistente")]
+    outputs = [
+        world.proxy.tool("list_accounts"),
+        world.proxy.tool("search_messages", account_id="gmail", text="parolachiave"),
+        world.proxy.tool("read_message", account_id="gmail", message_id="inesistente"),
+    ]
     assert outputs[2][0]
     assert "segreto-finto" not in json.dumps(outputs) + caplog.text
     for private in ("parolachiave", "inesistente", "example.test", "Oggetto"):

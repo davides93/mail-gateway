@@ -1,7 +1,8 @@
 """Gmail API. Lo scope `compose` permetterebbe l'invio: lo impedisce l'elenco ROUTES."""
+
 import base64
-from concurrent.futures import ThreadPoolExecutor, as_completed
 import datetime
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from urllib.parse import quote
 
 from ..mime import addresses, decode_words
@@ -56,13 +57,15 @@ def _has_attachments(part, depth: int = 0) -> bool:
     body = part.get("body")
     if part.get("filename") or (isinstance(body, dict) and body.get("attachmentId")):
         return True
-    return any(_has_attachments(child, depth + 1) for child in (part.get("parts") or ()))
+    return any(
+        _has_attachments(child, depth + 1) for child in (part.get("parts") or ())
+    )
 
 
 def _when(milliseconds) -> str | None:
     if not milliseconds:
         return None
-    return iso(datetime.datetime.fromtimestamp(int(milliseconds) / 1000, datetime.timezone.utc))
+    return iso(datetime.datetime.fromtimestamp(int(milliseconds) / 1000, datetime.UTC))
 
 
 class GmailProvider:
@@ -75,19 +78,24 @@ class GmailProvider:
 
     def _fetch_summary(self, message_id: str) -> Summary:
         meta = self._http.json(
-            "GET", f"{_ROOT}/messages/{quote(message_id, safe='')}",
-            params={"format": "full", "fields": _GMAIL_FIELDS})
+            "GET",
+            f"{_ROOT}/messages/{quote(message_id, safe='')}",
+            params={"format": "full", "fields": _GMAIL_FIELDS},
+        )
         payload = meta.get("payload") or {}
-        headers = {h["name"].lower(): h["value"]
-                   for h in payload.get("headers", [])}
+        headers = {h["name"].lower(): h["value"] for h in payload.get("headers", [])}
         is_unread = "UNREAD" in (meta.get("labelIds") or ())
         return Summary(
-            message_id, _when(meta.get("internalDate")), meta.get("sizeEstimate"),
+            message_id,
+            _when(meta.get("internalDate")),
+            meta.get("sizeEstimate"),
             _has_attachments(payload),
             decode_words(headers.get("subject", "")),
             one_line(decode_words(headers.get("from", "")), 320),
-            addresses(headers.get("to", "")), one_line(meta.get("snippet", ""), 300),
-            is_unread=is_unread)
+            addresses(headers.get("to", "")),
+            one_line(meta.get("snippet", ""), 300),
+            is_unread=is_unread,
+        )
 
     def close(self) -> None:
         self._http.close()
@@ -112,22 +120,31 @@ class GmailProvider:
                     executor.submit(self._fetch_summary, item["id"]): idx
                     for idx, item in enumerate(items)
                 }
-                results = [None] * len(items)
+                pending: list[Summary | None] = [None] * len(items)
                 for future in as_completed(future_to_index):
-                    results[future_to_index[future]] = future.result()
+                    pending[future_to_index[future]] = future.result()
+                results = [summary for summary in pending if summary is not None]
             finally:
                 executor.shutdown(wait=True, cancel_futures=True)
         return results, found.get("nextPageToken")
 
     def fetch(self, native_id: str) -> Fetched:
-        data = self._http.json("GET", f"{_ROOT}/messages/{quote(native_id, safe='')}",
-                               params={"format": "raw"})
+        data = self._http.json(
+            "GET",
+            f"{_ROOT}/messages/{quote(native_id, safe='')}",
+            params={"format": "raw"},
+        )
         raw = data["raw"]
-        return Fetched(base64.urlsafe_b64decode(raw + "=" * (-len(raw) % 4)),
-                       _when(data.get("internalDate")), data.get("threadId"))
+        return Fetched(
+            base64.urlsafe_b64decode(raw + "=" * (-len(raw) % 4)),
+            _when(data.get("internalDate")),
+            data.get("threadId"),
+        )
 
     def create_draft(self, draft: Draft) -> None:
-        message = {"raw": base64.urlsafe_b64encode(build_rfc822(self.address, draft)).decode()}
+        message = {
+            "raw": base64.urlsafe_b64encode(build_rfc822(self.address, draft)).decode()
+        }
         if draft.thread_id:
             message["threadId"] = draft.thread_id
         self._http.request("POST", _ROOT + "/drafts", payload={"message": message})

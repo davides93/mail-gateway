@@ -1,4 +1,5 @@
 """Server su socket Unix. Una richiesta per connessione (CONTRACT.md §2)."""
+
 import json
 import logging
 import os
@@ -18,13 +19,23 @@ REQUEST_DEADLINE = 10.0
 CONTROL_PLANE_READ_DEADLINE = 2.0
 RESPONSE_DEADLINE = 10.0
 MAX_CONCURRENT = 4
-MAX_CONCURRENT_GATE = 32   # col gate le chiamate restano aperte in attesa (i limiti veri sono lì)
-MAX_CONCURRENT_APP = 8     # slot riservati al piano di controllo (MailGateway.app)
+MAX_CONCURRENT_GATE = (
+    32  # col gate le chiamate restano aperte in attesa (i limiti veri sono lì)
+)
+MAX_CONCURRENT_APP = 8  # slot riservati al piano di controllo (MailGateway.app)
 
 
 class UnixServer:
-    def __init__(self, path: str, service: MailService, allowed_uids, gid: int | None = None,
-                 peer_uid_of=peer_uid, app_api=None, app_uid: int | None = None):
+    def __init__(
+        self,
+        path: str,
+        service: MailService,
+        allowed_uids,
+        gid: int | None = None,
+        peer_uid_of=peer_uid,
+        app_api=None,
+        app_uid: int | None = None,
+    ):
         """Con `app_api` ogni richiesta passa dal gate; senza, va diritta al servizio (solo test)."""
         if not allowed_uids:
             raise ConfigError("allowed_uids vuoto")
@@ -47,8 +58,10 @@ class UnixServer:
     def bind(self) -> None:
         parent = os.stat(os.path.dirname(self.path))
         if parent.st_uid != os.geteuid() or parent.st_mode & 0o022:
-            raise ConfigError("la cartella del socket deve essere del servizio "
-                              "e non scrivibile da altri")
+            raise ConfigError(
+                "la cartella del socket deve essere del servizio "
+                "e non scrivibile da altri"
+            )
         try:
             existing = os.lstat(self.path)
         except FileNotFoundError:
@@ -97,7 +110,10 @@ class UnixServer:
                 self._bot_active += 1
                 self._uid_active[uid] = self._uid_active.get(uid, 0) + 1
                 return "bot", False
-            if len(self._allowed) > 1 and self._uid_active.get(uid, 0) >= self._bot_limit:
+            if (
+                len(self._allowed) > 1
+                and self._uid_active.get(uid, 0) >= self._bot_limit
+            ):
                 return None
             if self._app_active < self._app_limit:
                 self._app_active += 1
@@ -161,25 +177,42 @@ class UnixServer:
     def stop(self) -> None:
         self._stop.set()
 
-    def _handle(self, conn: socket.socket, uid: int, pool: str, control_plane_only: bool) -> None:
+    def _handle(
+        self, conn: socket.socket, uid: int, pool: str, control_plane_only: bool
+    ) -> None:
         try:
             with conn:
-                read_deadline = CONTROL_PLANE_READ_DEADLINE if control_plane_only else REQUEST_DEADLINE
+                read_deadline = (
+                    CONTROL_PLANE_READ_DEADLINE
+                    if control_plane_only
+                    else REQUEST_DEADLINE
+                )
                 conn.settimeout(read_deadline)
-                self._respond(conn, uid, read_deadline=read_deadline,
-                              control_plane_only=control_plane_only)
+                self._respond(
+                    conn,
+                    uid,
+                    read_deadline=read_deadline,
+                    control_plane_only=control_plane_only,
+                )
         except OSError as exc:
             log.info("connessione interrotta (%s)", type(exc).__name__)
         finally:
             self._release_slot(pool, uid)
 
-    def _respond(self, conn: socket.socket, uid: int, *,
-                 read_deadline: float = REQUEST_DEADLINE,
-                 control_plane_only: bool = False) -> None:
+    def _respond(
+        self,
+        conn: socket.socket,
+        uid: int,
+        *,
+        read_deadline: float = REQUEST_DEADLINE,
+        control_plane_only: bool = False,
+    ) -> None:
         operation, account, request_id = "?", "-", None
         try:
             request = self._read_request(conn, read_deadline)
-            request_id = request.get("id") if isinstance(request.get("id"), str) else None
+            request_id = (
+                request.get("id") if isinstance(request.get("id"), str) else None
+            )
             request_id = request_id[:64] if request_id else None
             if request.get("v") != 1:
                 raise GatewayError("UNSUPPORTED_VERSION")
@@ -189,7 +222,9 @@ class UnixServer:
             if isinstance(op, str) and (op in SCHEMA or op in APP_OPS):
                 operation = op
             # Nel log entrano solo nomi di account configurati.
-            if isinstance(params, dict) and self._service.has_account(params.get("account_id")):
+            if isinstance(params, dict) and self._service.has_account(
+                params.get("account_id")
+            ):
                 account = params["account_id"]
             if control_plane_only and not (isinstance(op, str) and op in APP_OPS):
                 raise GatewayError("RATE_LIMITED")
@@ -203,19 +238,41 @@ class UnixServer:
             outcome = "ok"
         except GatewayError as exc:
             response, outcome = {"ok": False, "error": exc.as_dict()}, exc.code
-        except Exception as exc:
+        except (
+            OSError,
+            ValueError,
+            KeyError,
+            TypeError,
+            LookupError,
+            RuntimeError,
+        ) as exc:
             # Solo il tipo: il testo dell'eccezione può contenere posta o credenziali.
             log.error("errore interno op=%s tipo=%s", operation, type(exc).__name__)
-            response, outcome = {"ok": False, "error": GatewayError("INTERNAL").as_dict()}, "INTERNAL"
+            response, outcome = (
+                {"ok": False, "error": GatewayError("INTERNAL").as_dict()},
+                "INTERNAL",
+            )
         payload = json.dumps({"v": 1, "id": request_id, **response}).encode()
         if len(payload) > frames.MAX_RESPONSE_BYTES:
             outcome = "LIMIT_EXCEEDED"
-            payload = json.dumps({"v": 1, "id": request_id, "ok": False,
-                                  "error": GatewayError(outcome).as_dict()}).encode()
+            payload = json.dumps(
+                {
+                    "v": 1,
+                    "id": request_id,
+                    "ok": False,
+                    "error": GatewayError(outcome).as_dict(),
+                }
+            ).encode()
         conn.settimeout(RESPONSE_DEADLINE)
         frames.send(conn, payload)
-        log.info("uid=%s op=%s account=%s esito=%s byte=%d",
-                 uid, operation, account, outcome, len(payload))
+        log.info(
+            "uid=%s op=%s account=%s esito=%s byte=%d",
+            uid,
+            operation,
+            account,
+            outcome,
+            len(payload),
+        )
 
     @staticmethod
     def _read_request(conn: socket.socket, deadline: float = REQUEST_DEADLINE) -> dict:

@@ -1,4 +1,5 @@
 """Test per riuso SSLContext e connection pool HTTP/1.1 di HttpTransport."""
+
 import http.client
 import json
 import ssl
@@ -263,7 +264,7 @@ def test_concurrent_gets_thread_safety_and_bounded_pool(keepalive_server):
         try:
             reply = transport.json("GET", f"/items/{idx}")
             results.append((idx, reply["path"]))
-        except Exception as exc:
+        except (GatewayError, OSError, ValueError, RuntimeError, KeyError) as exc:
             errors.append(exc)
 
     try:
@@ -279,7 +280,9 @@ def test_concurrent_gets_thread_safety_and_bounded_pool(keepalive_server):
 
         conns_before = keepalive_server.accepted_connections
         for i in range(4):
-            assert transport.json("GET", f"/items/reuse{i}")["path"] == f"/items/reuse{i}"
+            assert (
+                transport.json("GET", f"/items/reuse{i}")["path"] == f"/items/reuse{i}"
+            )
         assert keepalive_server.accepted_connections == conns_before
     finally:
         transport.close()
@@ -369,7 +372,9 @@ def test_401_refresh_preserves_single_retry_with_keep_alive(keepalive_server):
         tokens[0] = "fresh-token"
         return tokens[0]
 
-    transport = _make_transport(keepalive_server, token=lambda: tokens[0], refresh=refresh)
+    transport = _make_transport(
+        keepalive_server, token=lambda: tokens[0], refresh=refresh
+    )
     try:
         reply = transport.json("GET", "/items/auth")
         assert reply["path"] == "/items/auth"

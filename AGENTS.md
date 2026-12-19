@@ -1,5 +1,24 @@
 # Agent & Contributor Guide
 
+## Static analysis & guardrails
+
+- **Stdlib-only runtime**: Keep `dependencies = []` in `pyproject.toml`. Do not add third-party runtime dependencies.
+- **No suppressed checks**: Do not disable enabled lint rules, add broad `# noqa` or `# type: ignore` suppressions, or skip hooks to make checks pass.
+
+Run these static checks from the repository root before committing or opening a pull request (they match `.github/workflows/ci.yml`):
+
+```bash
+uv run --locked --python 3.12 ruff check src tests tools deploy/launch.py
+uv run --locked --python 3.12 ruff format --check src tests tools deploy/launch.py
+uv run --locked --python 3.12 mypy --python-version 3.12 src
+```
+
+To run the configured git hooks across the whole repository:
+
+```bash
+pre-commit run --all-files
+```
+
 ## Running tests locally
 
 Run the exact commands used in `.github/workflows/ci.yml` before opening a pull request:
@@ -47,7 +66,7 @@ Tests that depend on macOS-only APIs or tools (`LOCAL_PEERCRED` in `src/mailgw/p
 
 - `changes` detects modified paths on pull requests and sets `macos` and `release` outputs (both are always `true` on pushes to `main`).
 - `lint-workflows` runs on `ubuntu-latest` for every pull request and `main` push, validating `.github/workflows/*.yml` with `actionlint` and `shellcheck`.
-- `test-linux` runs on `ubuntu-latest` for every pull request and `main` push.
+- `test-linux` runs on `ubuntu-latest` for every pull request and `main` push (Ruff lint, Ruff format, Mypy, and Linux cross-platform tests).
 - `test-macos` depends on Linux and runs on `macos-15` for every `main` push and for pull requests modifying `src/**`, `app/**`, `tests/**`, `deploy/**`, `pyproject.toml`, `uv.lock`, `.github/workflows/ci.yml`, or `.github/workflows/release.yml`.
 - When `release` is `true` (every `main` push and pull requests modifying `app/**`, `deploy/**`, `src/**`, `.github/workflows/ci.yml`, or `.github/workflows/release.yml`), `test-macos` also verifies a clean git tree across `app`, `deploy`, and `src`, runs `app/release.sh "$RUNNER_TEMP/release"` without a tag argument, verifies `shasum -a 256 -c SHA256SUMS` and the generated artifacts on macOS, and uploads them as `ci-release-dry-run` (`retention-days: 1`).
 - `verify-release-linux` runs on `ubuntu-latest` whenever `release` is `true`, downloads `ci-release-dry-run`, verifies `sha256sum -c SHA256SUMS`, and checks that `IMPRONTE.txt` contains `versione:`, `commit:`, and `impronta-app:` entries.

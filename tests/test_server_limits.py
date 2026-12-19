@@ -1,4 +1,5 @@
 """Regression tests for frame deadlines and UnixServer control-plane slot isolation."""
+
 import json
 import secrets
 import socket
@@ -8,7 +9,8 @@ import time
 
 import pytest
 
-from mailgw import frames, gate as gatemod
+from mailgw import frames
+from mailgw import gate as gatemod
 from mailgw.appapi import AppApi
 from mailgw.gate import Gate
 from mailgw.history import History
@@ -36,38 +38,57 @@ def _raw_call(sock_path: str, payload: dict, timeout: float = 5.0) -> dict:
         return json.loads(frames.receive(client, frames.MAX_RESPONSE_BYTES, timeout))
 
 
-def _channel_call(sock_path: str, channel_key: SoftKey, op: str, args: dict | None = None) -> dict:
+def _channel_call(
+    sock_path: str, channel_key: SoftKey, op: str, args: dict | None = None
+) -> dict:
     text = json.dumps(args or {})
     salt = secrets.token_hex(16)
     ts = int(time.time())
     sig = channel_key.sign(gatemod.channel_message(op, text.encode(), ts, salt))
     return _raw_call(
         sock_path,
-        {"v": 1, "id": "app", "op": op,
-         "params": {"args": text, "ts": ts, "salt": salt, "signature": sig}},
+        {
+            "v": 1,
+            "id": "app",
+            "op": op,
+            "params": {"args": text, "ts": ts, "salt": salt, "signature": sig},
+        },
     )
 
 
-def _admin_call(sock_path: str, approval_key: SoftKey, channel_key: SoftKey,
-                op: str, args: dict) -> dict:
-    challenge = _channel_call(sock_path, channel_key, "app_challenge")["result"]["challenge"]
+def _admin_call(
+    sock_path: str, approval_key: SoftKey, channel_key: SoftKey, op: str, args: dict
+) -> dict:
+    challenge = _channel_call(sock_path, channel_key, "app_challenge")["result"][
+        "challenge"
+    ]
     text = json.dumps(args)
     sig = approval_key.sign(gatemod.admin_message(op, text.encode(), challenge))
     return _raw_call(
         sock_path,
-        {"v": 1, "id": "app", "op": op,
-         "params": {"args": text, "challenge": challenge, "signature": sig}},
+        {
+            "v": 1,
+            "id": "app",
+            "op": op,
+            "params": {"args": text, "challenge": challenge, "signature": sig},
+        },
     )
 
 
-def _start_server(short_dir, app_keys, *, allowed_uids, peer_uid_of, app_uid=None,
-                  event_seconds=0.1):
+def _start_server(
+    short_dir, app_keys, *, allowed_uids, peer_uid_of, app_uid=None, event_seconds=0.1
+):
     approval, channel = app_keys
     state_dir = short_dir / "state"
     state_dir.mkdir(mode=0o700, exist_ok=True)
     service = MailService({})
-    gate = Gate(service, lambda: (approval.pem, channel.pem), History(None),
-                state_dir=str(state_dir), wait=0.2)
+    gate = Gate(
+        service,
+        lambda: (approval.pem, channel.pem),
+        History(None),
+        state_dir=str(state_dir),
+        wait=0.2,
+    )
     app_api = AppApi(gate, accounts=None, event_seconds=event_seconds)
     server = UnixServer(
         str(short_dir / "s"),
@@ -179,13 +200,20 @@ def test_single_uid_control_plane_succeeds_during_bot_flood(short_dir, app_keys)
         events = _channel_call(server.path, channel, "app_events", {"since": -1})
         assert events["ok"] is True
 
-        mode = _admin_call(server.path, approval, channel, "app_set_mode",
-                           {"tool": "read_message", "mode": "off"})
+        mode = _admin_call(
+            server.path,
+            approval,
+            channel,
+            "app_set_mode",
+            {"tool": "read_message", "mode": "off"},
+        )
         assert mode["ok"] is True
         assert mode["result"]["modes"]["read_message"] == "off"
 
         # A bot request hitting the reserved pool is rejected without dispatching.
-        bot_resp = _raw_call(server.path, {"v": 1, "id": "b1", "op": "list_accounts", "params": {}})
+        bot_resp = _raw_call(
+            server.path, {"v": 1, "id": "b1", "op": "list_accounts", "params": {}}
+        )
         assert bot_resp["ok"] is False
         assert bot_resp["error"]["code"] == "RATE_LIMITED"
     finally:
@@ -196,7 +224,9 @@ def test_single_uid_control_plane_succeeds_during_bot_flood(short_dir, app_keys)
 
 
 @pytest.mark.parametrize("explicit_app_uid", [True, False])
-def test_multi_uid_bot_flood_cannot_starve_app_uid(short_dir, app_keys, explicit_app_uid):
+def test_multi_uid_bot_flood_cannot_starve_app_uid(
+    short_dir, app_keys, explicit_app_uid
+):
     _, channel = app_keys
     current_uid = {"value": 501}
     server, thread, _ = _start_server(
@@ -266,10 +296,17 @@ def test_peer_uid_fail_closed_does_not_consume_slots(short_dir, app_keys):
 
 
 def test_respond_uses_bounded_response_deadline(short_dir):
-    server = UnixServer(str(short_dir / "s"), MailService({}), [501], peer_uid_of=lambda _: 501)
+    server = UnixServer(
+        str(short_dir / "s"), MailService({}), [501], peer_uid_of=lambda _: 501
+    )
     s_srv, s_cli = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
     with s_srv, s_cli:
-        frames.send(s_cli, json.dumps({"v": 1, "id": "1", "op": "list_accounts", "params": {}}).encode())
+        frames.send(
+            s_cli,
+            json.dumps(
+                {"v": 1, "id": "1", "op": "list_accounts", "params": {}}
+            ).encode(),
+        )
         server._respond(s_srv, 501)
         assert s_srv.gettimeout() == pytest.approx(RESPONSE_DEADLINE)
         assert RESPONSE_DEADLINE <= 10.0

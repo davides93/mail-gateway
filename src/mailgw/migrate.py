@@ -3,6 +3,7 @@ eventuali `state/settings.json` in `state/modes.json`.
 
 Non tocca account né segreti: aggiunge solo i campi nuovi se mancano. Usato da deploy/upgrade.sh.
 """
+
 import json
 import os
 import sys
@@ -13,7 +14,10 @@ from .gate import DEFAULT_MODES, MODES, MODES_NAME, OFF
 from .service import ALL_TOOLS, parse_enabled_tools
 
 DEFAULT_PROVIDERS = {
-    "google": {"client_id_name": "google-client-id", "client_secret_name": "google-client-secret"},
+    "google": {
+        "client_id_name": "google-client-id",
+        "client_secret_name": "google-client-secret",
+    },
     "microsoft": {"client_id_name": "microsoft-client-id", "tenant": "consumers"},
 }
 # Credenziali OAuth già presenti (v2 con gmail1) riusate come app di Google.
@@ -48,10 +52,13 @@ def migrate_settings(state_dir: str) -> bool:
         if raw_modes is None:
             merged = dict(DEFAULT_MODES)
         else:
-            if (not isinstance(raw_modes, dict) or set(raw_modes) != {"modes"}
-                    or not isinstance(raw_modes["modes"], dict)
-                    or set(raw_modes["modes"]) - set(ALL_TOOLS)
-                    or any(m not in MODES for m in raw_modes["modes"].values())):
+            if (
+                not isinstance(raw_modes, dict)
+                or set(raw_modes) != {"modes"}
+                or not isinstance(raw_modes["modes"], dict)
+                or set(raw_modes["modes"]) - set(ALL_TOOLS)
+                or any(m not in MODES for m in raw_modes["modes"].values())
+            ):
                 raise ConfigError("modes.json: forma non valida")
             merged = {**DEFAULT_MODES, **raw_modes["modes"]}
         for tool in disabled:

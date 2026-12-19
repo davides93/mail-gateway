@@ -18,7 +18,9 @@ from .verify import KeyCache
 HISTORY_NAME = "history.sqlite3"
 
 
-def build_app(config_path: str, cfg, service, load=None, setup_kwargs=None, **gate_kwargs) -> AppApi:
+def build_app(
+    config_path: str, cfg, service, load=None, setup_kwargs=None, **gate_kwargs
+) -> AppApi:
     """Il gate davanti al servizio vero: è l'unica strada dal socket al servizio."""
     load = load or (lambda: config.load(config_path))
     state_dir = os.path.dirname(cfg.accounts_file) if cfg.accounts_file else None
@@ -27,16 +29,27 @@ def build_app(config_path: str, cfg, service, load=None, setup_kwargs=None, **ga
 
     def reload(_state_dir=None):
         key_cache.invalidate()
+
         def fresh():
             current["cfg"] = load()
             return current["cfg"]
+
         return reload_all(service, fresh)
 
     history = History(os.path.join(state_dir, HISTORY_NAME) if state_dir else None)
-    gate = Gate(service, gate_kwargs.pop("load_keys", key_cache), history,
-                state_dir=state_dir, ceiling=lambda: current["cfg"].tools_ceiling, **gate_kwargs)
-    accounts = AccountStore(config_path, reload_service=reload,
-                            **(setup_kwargs or {})) if state_dir else None
+    gate = Gate(
+        service,
+        gate_kwargs.pop("load_keys", key_cache),
+        history,
+        state_dir=state_dir,
+        ceiling=lambda: current["cfg"].tools_ceiling,
+        **gate_kwargs,
+    )
+    accounts = (
+        AccountStore(config_path, reload_service=reload, **(setup_kwargs or {}))
+        if state_dir
+        else None
+    )
     app = AppApi(gate, accounts)
     app.reload = reload
     return app
@@ -48,9 +61,14 @@ def reload_all(service, load) -> bool:
     log = logging.getLogger("mailgw")
     try:
         cfg = load()
-        service.reload(cfg.accounts, sorted(cfg.enabled_tools), cfg.max_attachment_bytes)
-    except Exception as exc:
-        log.error("ricarico fallito (%s): resta la configurazione precedente", type(exc).__name__)
+        service.reload(
+            cfg.accounts, sorted(cfg.enabled_tools), cfg.max_attachment_bytes
+        )
+    except (OSError, ConfigError, GatewayError, KeyError, TypeError, ValueError) as exc:
+        log.error(
+            "ricarico fallito (%s): resta la configurazione precedente",
+            type(exc).__name__,
+        )
         return False
     log.info("configurazione ricaricata, account=%d", len(cfg.accounts))
     return True
@@ -65,20 +83,30 @@ def write_pidfile(accounts_file) -> None:
     try:
         config.write_atomic(path, str(os.getpid()).encode("ascii"), mode=0o600)
     except OSError as exc:
-        logging.getLogger("mailgw").warning("pid file non scritto (%s)", type(exc).__name__)
+        logging.getLogger("mailgw").warning(
+            "pid file non scritto (%s)", type(exc).__name__
+        )
 
 
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(prog="mailgw")
     parser.add_argument("--config", required=True)
     args = parser.parse_args(argv)
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    logging.basicConfig(
+        level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s"
+    )
     log = logging.getLogger("mailgw")
     try:
         cfg = config.load(args.config)
-        service = MailService(cfg.accounts, cfg.max_attachment_bytes, enabled_tools=sorted(cfg.enabled_tools))
+        service = MailService(
+            cfg.accounts,
+            cfg.max_attachment_bytes,
+            enabled_tools=sorted(cfg.enabled_tools),
+        )
         app = build_app(args.config, cfg, service)
-        server = UnixServer(cfg.socket_path, service, cfg.allowed_uids, cfg.socket_gid, app_api=app)
+        server = UnixServer(
+            cfg.socket_path, service, cfg.allowed_uids, cfg.socket_gid, app_api=app
+        )
         server.bind()
         with open(args.config, encoding="utf-8") as handle:
             write_pidfile(json.load(handle).get("accounts_file"))
@@ -88,6 +116,7 @@ def main(argv=None) -> int:
     except (OSError, ValueError, KeyError) as exc:
         log.error("avvio fallito: %s", type(exc).__name__)
         return 2
+
     def reload_tools(*_):
         app.reload()
         app.gate.bump()

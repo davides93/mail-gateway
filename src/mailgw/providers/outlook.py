@@ -1,4 +1,5 @@
 """Microsoft Graph. Nessuna rotta per send, move, delete o PATCH."""
+
 from urllib.parse import parse_qs, quote, urlsplit
 
 from ..sanitize import one_line
@@ -71,8 +72,10 @@ class OutlookProvider:
         self._http.close()
 
     def search(self, criteria: Criteria, limit: int, cursor: str | None):
-        params = {"$top": limit, "$select":
-                  "id,subject,from,toRecipients,receivedDateTime,hasAttachments,isRead,bodyPreview"}
+        params = {
+            "$top": limit,
+            "$select": "id,subject,from,toRecipients,receivedDateTime,hasAttachments,isRead,bodyPreview",
+        }
         if criteria.text or criteria.sender or criteria.subject:
             params["$search"] = build_search(criteria)
         elif odata_filter := build_filter(criteria):
@@ -81,23 +84,39 @@ class OutlookProvider:
             key, _, value = cursor.partition("=")
             params[key] = value
         found = self._http.json(
-            "GET", f"/v1.0/me/mailFolders/{_FOLDERS[criteria.folder]}/messages", params=params)
-        results = [Summary(
-            item["id"], item.get("receivedDateTime"), None, item.get("hasAttachments"),
-            one_line(item.get("subject") or ""), _address(item.get("from")),
-            [_address(r) for r in (item.get("toRecipients") or [])[:50]],
-            one_line(item.get("bodyPreview") or "", 300),
-            is_unread=None if item.get("isRead") is None else not bool(item["isRead"]))
-            for item in found.get("value", [])[:limit]]
+            "GET",
+            f"/v1.0/me/mailFolders/{_FOLDERS[criteria.folder]}/messages",
+            params=params,
+        )
+        results = [
+            Summary(
+                item["id"],
+                item.get("receivedDateTime"),
+                None,
+                item.get("hasAttachments"),
+                one_line(item.get("subject") or ""),
+                _address(item.get("from")),
+                [_address(r) for r in (item.get("toRecipients") or [])[:50]],
+                one_line(item.get("bodyPreview") or "", 300),
+                is_unread=None
+                if item.get("isRead") is None
+                else not bool(item["isRead"]),
+            )
+            for item in found.get("value", [])[:limit]
+        ]
         # Dal nextLink si prende solo il token di pagina, mai l'URL.
         query = parse_qs(urlsplit(found.get("@odata.nextLink", "")).query)
-        more = next((f"{k}={query[k][0]}" for k in ("$skiptoken", "$skip") if k in query), None)
+        more = next(
+            (f"{k}={query[k][0]}" for k in ("$skiptoken", "$skip") if k in query), None
+        )
         return results, more
 
     def fetch(self, native_id: str) -> Fetched:
         path = f"/v1.0/me/messages/{quote(native_id, safe='=')}"
         meta = self._http.json("GET", path, params={"$select": "receivedDateTime"})
-        return Fetched(self._http.request("GET", path + "/$value"), meta.get("receivedDateTime"))
+        return Fetched(
+            self._http.request("GET", path + "/$value"), meta.get("receivedDateTime")
+        )
 
     def create_draft(self, draft: Draft) -> None:
         def recipients(values):

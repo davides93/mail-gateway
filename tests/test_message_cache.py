@@ -1,9 +1,10 @@
 """Test per la cache LRU limitata in byte, TTL monotono e single-flight in MailService."""
-from email.message import EmailMessage
+
 import hashlib
 import logging
 import threading
 import time
+from email.message import EmailMessage
 
 import pytest
 
@@ -107,7 +108,7 @@ def _search_ids(service: MailService, account: str) -> dict[str, str]:
 
 def test_six_step_triage_fetches_and_parses_once(monkeypatch):
     # Fixture ~8.15 MiB: corpo >20k char (2 pagine) + 2 allegati binari da ~3 MiB ciascuno.
-    body = ("Riga di testo triage email.\n" * 1000)  # ~28k char -> 2 pagine da 20k
+    body = "Riga di testo triage email.\n" * 1000  # ~28k char -> 2 pagine da 20k
     att1 = bytes(range(256)) * (12 * 1024)  # 3 MiB
     att2 = bytes(reversed(range(256))) * (12 * 1024)  # 3 MiB
     raw = _build_raw_message(
@@ -120,7 +121,11 @@ def test_six_step_triage_fetches_and_parses_once(monkeypatch):
 
     provider = CountingProvider(
         "user@example.test",
-        {"native-1": Fetched(raw=raw, received_at="2026-12-07T09:00:00Z", thread_id="thr-1")},
+        {
+            "native-1": Fetched(
+                raw=raw, received_at="2026-12-07T09:00:00Z", thread_id="thr-1"
+            )
+        },
     )
     service = MailService({"gmail": provider}, requests=Window(100, 60))
 
@@ -137,35 +142,60 @@ def test_six_step_triage_fetches_and_parses_once(monkeypatch):
     mid = _search_ids(service, "gmail")["native-1"]
 
     # Step 1: read_message pagina 1
-    p1 = service.dispatch("read_message", {"account_id": "gmail", "message_id": mid, "offset": 0, "max_chars": 20_000})
+    p1 = service.dispatch(
+        "read_message",
+        {"account_id": "gmail", "message_id": mid, "offset": 0, "max_chars": 20_000},
+    )
     assert p1["truncated"] is True and p1["next_offset"] == 20_000
     assert p1["received_at"] == "2026-12-07T09:00:00Z"
 
     # Step 2: read_message pagina 2
-    p2 = service.dispatch("read_message", {"account_id": "gmail", "message_id": mid, "offset": 20_000, "max_chars": 20_000})
+    p2 = service.dispatch(
+        "read_message",
+        {
+            "account_id": "gmail",
+            "message_id": mid,
+            "offset": 20_000,
+            "max_chars": 20_000,
+        },
+    )
     assert p2["truncated"] is False and p2["next_offset"] is None
-    assert p1["untrusted_content"]["body_text"] + p2["untrusted_content"]["body_text"] == body
+    assert (
+        p1["untrusted_content"]["body_text"] + p2["untrusted_content"]["body_text"]
+        == body
+    )
 
     # Step 3: list_attachments
-    listed = service.dispatch("list_attachments", {"account_id": "gmail", "message_id": mid})
+    listed = service.dispatch(
+        "list_attachments", {"account_id": "gmail", "message_id": mid}
+    )
     assert len(listed["attachments"]) == 2
     aid1 = listed["attachments"][0]["attachment_id"]
     aid2 = listed["attachments"][1]["attachment_id"]
 
     # Step 4 & 5: fetch_attachment per entrambi gli allegati
-    f1 = service.dispatch("fetch_attachment", {"account_id": "gmail", "message_id": mid, "attachment_id": aid1})
-    f2 = service.dispatch("fetch_attachment", {"account_id": "gmail", "message_id": mid, "attachment_id": aid2})
+    f1 = service.dispatch(
+        "fetch_attachment",
+        {"account_id": "gmail", "message_id": mid, "attachment_id": aid1},
+    )
+    f2 = service.dispatch(
+        "fetch_attachment",
+        {"account_id": "gmail", "message_id": mid, "attachment_id": aid2},
+    )
     assert f1["sha256"] == hashlib.sha256(att1).hexdigest()
     assert f2["sha256"] == hashlib.sha256(att2).hexdigest()
 
     # Step 6: create_draft di risposta
-    draft_res = service.dispatch("create_draft", {
-        "account_id": "gmail",
-        "to": ["reply@example.test"],
-        "subject": "Re: Report trimestrale",
-        "body_text": "Ricevuto, grazie.",
-        "reply_to_message_id": mid,
-    })
+    draft_res = service.dispatch(
+        "create_draft",
+        {
+            "account_id": "gmail",
+            "to": ["reply@example.test"],
+            "subject": "Re: Report trimestrale",
+            "body_text": "Ricevuto, grazie.",
+            "reply_to_message_id": mid,
+        },
+    )
     assert draft_res["draft_id"].startswith("d_")
     assert len(provider.drafts) == 1
     assert provider.drafts[0].in_reply_to == "<triage-8mb@example.test>"
@@ -201,12 +231,21 @@ def test_precheck_and_dispatch_share_cached_message(monkeypatch):
     monkeypatch.setattr(mime, "parse", counting_parse)
 
     mid = _search_ids(service, "gmail")["m1"]
-    listed = service.dispatch("list_attachments", {"account_id": "gmail", "message_id": mid})
+    listed = service.dispatch(
+        "list_attachments", {"account_id": "gmail", "message_id": mid}
+    )
     aid = listed["attachments"][0]["attachment_id"]
 
     # Simula Gate: precheck() seguito da dispatch(..., approved=True)
-    ctx = service.precheck("fetch_attachment", {"account_id": "gmail", "message_id": mid, "attachment_id": aid})
-    res = service.dispatch("fetch_attachment", {"account_id": "gmail", "message_id": mid, "attachment_id": aid}, approved=True)
+    ctx = service.precheck(
+        "fetch_attachment",
+        {"account_id": "gmail", "message_id": mid, "attachment_id": aid},
+    )
+    res = service.dispatch(
+        "fetch_attachment",
+        {"account_id": "gmail", "message_id": mid, "attachment_id": aid},
+        approved=True,
+    )
     assert ctx["sha256"] == res["sha256"]
 
     reply_params = {
@@ -240,11 +279,15 @@ def test_lru_eviction_and_byte_budget():
     }
     # Budget sufficiente per 2 messaggi ma non per 3.
     sample_parsed = mime.parse(messages["m0"].raw)
-    single_size = estimate_size(MessageMeta(received_at="2026-12-07T09:00:00Z"), sample_parsed)
+    single_size = estimate_size(
+        MessageMeta(received_at="2026-12-07T09:00:00Z"), sample_parsed
+    )
     budget = single_size * 2 + 100
 
     provider = CountingProvider("user@example.test", messages)
-    service = MailService({"gmail": provider}, cache_max_bytes=budget, cache_ttl_seconds=180, clock=clock)
+    service = MailService(
+        {"gmail": provider}, cache_max_bytes=budget, cache_ttl_seconds=180, clock=clock
+    )
     ids = _search_ids(service, "gmail")
 
     # Carica m0 e m1
@@ -272,8 +315,12 @@ def test_lru_eviction_and_byte_budget():
 
 
 def test_oversized_message_bypasses_cache_without_evicting_valid_entries():
-    small_raw = _build_raw_message(subject="Piccolo", body="ok", attachments=[("s.bin", b"a" * 200)])
-    big_raw = _build_raw_message(subject="Grande", body="ok", attachments=[("b.bin", b"z" * 4000)])
+    small_raw = _build_raw_message(
+        subject="Piccolo", body="ok", attachments=[("s.bin", b"a" * 200)]
+    )
+    big_raw = _build_raw_message(
+        subject="Grande", body="ok", attachments=[("b.bin", b"z" * 4000)]
+    )
 
     provider = CountingProvider(
         "user@example.test",
@@ -285,19 +332,25 @@ def test_oversized_message_bypasses_cache_without_evicting_valid_entries():
     service = MailService({"gmail": provider}, cache_max_bytes=1000)
     ids = _search_ids(service, "gmail")
 
-    service.dispatch("read_message", {"account_id": "gmail", "message_id": ids["small"]})
+    service.dispatch(
+        "read_message", {"account_id": "gmail", "message_id": ids["small"]}
+    )
     assert len(service._cache) == 1
     bytes_before = service._cache.current_bytes
 
     # Il messaggio grande supera cache_max_bytes: torna normalmente ma non entra in cache
     # e non espelle "small".
-    res = service.dispatch("read_message", {"account_id": "gmail", "message_id": ids["big"]})
+    res = service.dispatch(
+        "read_message", {"account_id": "gmail", "message_id": ids["big"]}
+    )
     assert res["untrusted_content"]["subject"] == "Grande"
     assert len(service._cache) == 1
     assert service._cache.current_bytes == bytes_before
 
     # "small" è ancora caldo
-    service.dispatch("read_message", {"account_id": "gmail", "message_id": ids["small"]})
+    service.dispatch(
+        "read_message", {"account_id": "gmail", "message_id": ids["small"]}
+    )
     assert provider.fetch_calls == ["small", "big"]
 
     # "big" non è in cache: un secondo read esegue un nuovo fetch
@@ -335,7 +388,9 @@ def test_single_flight_deduplicates_concurrent_requests_without_holding_lock():
             entered_m1.set()
             assert release_m1.wait(timeout=5), "timeout attesa rilascio fetch m1"
 
-    raw1 = _build_raw_message(subject="Concorrente", body="corpo 1", attachments=[("a.txt", b"hello")])
+    raw1 = _build_raw_message(
+        subject="Concorrente", body="corpo 1", attachments=[("a.txt", b"hello")]
+    )
     raw2 = _build_raw_message(subject="Altro", body="corpo 2")
     provider = CountingProvider(
         "user@example.test",
@@ -359,8 +414,17 @@ def test_single_flight_deduplicates_concurrent_requests_without_holding_lock():
     def worker(op: str):
         try:
             barrier.wait(timeout=5)
-            results.append(service.dispatch(op, {"account_id": "gmail", "message_id": ids["m1"]}))
-        except BaseException as exc:
+            results.append(
+                service.dispatch(op, {"account_id": "gmail", "message_id": ids["m1"]})
+            )
+        except (
+            GatewayError,
+            OSError,
+            ValueError,
+            RuntimeError,
+            AssertionError,
+            threading.BrokenBarrierError,
+        ) as exc:
             errors.append(exc)
 
     threads = [
@@ -386,7 +450,9 @@ def test_single_flight_deduplicates_concurrent_requests_without_holding_lock():
 
     # Mentre m1 è bloccato in rete, un altro thread DEVE poter leggere m2 dalla cache
     # senza bloccarsi sul lock della cache.
-    m2_res = service.dispatch("read_message", {"account_id": "gmail", "message_id": ids["m2"]})
+    m2_res = service.dispatch(
+        "read_message", {"account_id": "gmail", "message_id": ids["m2"]}
+    )
     assert m2_res["untrusted_content"]["subject"] == "Altro"
 
     release_m1.set()
@@ -409,7 +475,9 @@ def test_single_flight_deduplicates_concurrent_requests_without_holding_lock():
         ("NOT_FOUND", "ready"),
     ],
 )
-def test_errors_are_not_cached_and_propagate_to_single_flight_waiters(error_code, expected_status):
+def test_errors_are_not_cached_and_propagate_to_single_flight_waiters(
+    error_code, expected_status
+):
     entered = threading.Event()
     release = threading.Event()
     should_fail = True
@@ -471,7 +539,9 @@ def test_errors_are_not_cached_and_propagate_to_single_flight_waiters(error_code
     assert provider.fetch_calls == ["m1"]
     assert len(service._cache) == 0
 
-    accounts = {a["account_id"]: a["status"] for a in service.list_accounts()["accounts"]}
+    accounts = {
+        a["account_id"]: a["status"] for a in service.list_accounts()["accounts"]
+    }
     assert accounts["gmail"] == expected_status
 
     # La chiamata successiva non vede l'errore in cache e ritenta con successo
@@ -479,7 +549,9 @@ def test_errors_are_not_cached_and_propagate_to_single_flight_waiters(error_code
     ok = service.dispatch("read_message", {"account_id": "gmail", "message_id": mid})
     assert ok["untrusted_content"]["subject"] == "Recuperato"
     assert provider.fetch_calls == ["m1", "m1"]
-    accounts = {a["account_id"]: a["status"] for a in service.list_accounts()["accounts"]}
+    accounts = {
+        a["account_id"]: a["status"] for a in service.list_accounts()["accounts"]
+    }
     assert accounts["gmail"] == "ready"
 
 
@@ -487,37 +559,56 @@ def test_account_isolation_and_reload_invalidation():
     raw_a = _build_raw_message(subject="Solo Account A", body="segreto A")
     raw_b = _build_raw_message(subject="Solo Account B", body="segreto B")
     # Stesso native_id "shared-1" su due account diversi
-    prov_a = CountingProvider("a@example.test", {"shared-1": Fetched(raw=raw_a, received_at="2026-12-07T09:00:00Z")})
-    prov_b = CountingProvider("b@example.test", {"shared-1": Fetched(raw=raw_b, received_at="2026-12-07T09:00:00Z")})
+    prov_a = CountingProvider(
+        "a@example.test",
+        {"shared-1": Fetched(raw=raw_a, received_at="2026-12-07T09:00:00Z")},
+    )
+    prov_b = CountingProvider(
+        "b@example.test",
+        {"shared-1": Fetched(raw=raw_b, received_at="2026-12-07T09:00:00Z")},
+    )
 
     service = MailService({"account_a": prov_a, "account_b": prov_b})
     mid_a = _search_ids(service, "account_a")["shared-1"]
     mid_b = _search_ids(service, "account_b")["shared-1"]
 
-    res_a = service.dispatch("read_message", {"account_id": "account_a", "message_id": mid_a})
+    res_a = service.dispatch(
+        "read_message", {"account_id": "account_a", "message_id": mid_a}
+    )
     assert res_a["untrusted_content"]["subject"] == "Solo Account A"
 
     # Cross-account handle -> NOT_FOUND prima ancora di consultare la cache
     with pytest.raises(GatewayError) as exc_info:
-        service.dispatch("read_message", {"account_id": "account_b", "message_id": mid_a})
+        service.dispatch(
+            "read_message", {"account_id": "account_b", "message_id": mid_a}
+        )
     assert exc_info.value.code == "NOT_FOUND"
     assert prov_b.fetch_calls == []
 
     # Account B legge il proprio messaggio (nessuna contaminazione da account_a)
-    res_b = service.dispatch("read_message", {"account_id": "account_b", "message_id": mid_b})
+    res_b = service.dispatch(
+        "read_message", {"account_id": "account_b", "message_id": mid_b}
+    )
     assert res_b["untrusted_content"]["subject"] == "Solo Account B"
     assert prov_b.fetch_calls == ["shared-1"]
 
     # reload() che sostituisce account_a invalida solo account_a e lascia caldo account_b
     raw_a2 = _build_raw_message(subject="Nuovo Account A", body="nuovo")
-    prov_a2 = CountingProvider("a2@example.test", {"shared-1": Fetched(raw=raw_a2, received_at="2026-12-07T09:00:00Z")})
+    prov_a2 = CountingProvider(
+        "a2@example.test",
+        {"shared-1": Fetched(raw=raw_a2, received_at="2026-12-07T09:00:00Z")},
+    )
     service.reload({"account_a": prov_a2, "account_b": prov_b}, None, 10 * 1024 * 1024)
 
-    res_b_cached = service.dispatch("read_message", {"account_id": "account_b", "message_id": mid_b})
+    res_b_cached = service.dispatch(
+        "read_message", {"account_id": "account_b", "message_id": mid_b}
+    )
     assert res_b_cached["untrusted_content"]["subject"] == "Solo Account B"
     assert prov_b.fetch_calls == ["shared-1"]
 
-    res_a2 = service.dispatch("read_message", {"account_id": "account_a", "message_id": mid_a})
+    res_a2 = service.dispatch(
+        "read_message", {"account_id": "account_a", "message_id": mid_a}
+    )
     assert res_a2["untrusted_content"]["subject"] == "Nuovo Account A"
     assert prov_a2.fetch_calls == ["shared-1"]
 
@@ -532,7 +623,11 @@ def test_raw_bytes_not_retained_in_cache_and_nothing_logged(caplog):
     )
     provider = CountingProvider(
         "user@example.test",
-        {"native-secret-id": Fetched(raw=raw, received_at="2026-12-07T09:00:00Z", thread_id="thr-9")},
+        {
+            "native-secret-id": Fetched(
+                raw=raw, received_at="2026-12-07T09:00:00Z", thread_id="thr-9"
+            )
+        },
     )
     service = MailService({"gmail": provider})
     mid = _search_ids(service, "gmail")["native-secret-id"]
@@ -550,8 +645,13 @@ def test_raw_bytes_not_retained_in_cache_and_nothing_logged(caplog):
     assert parsed.subject == "OggettoTopSecret"
 
     # Nessun dato privato o native_id nei log
-    for private in ("OggettoTopSecret", "segreto@example.test", "CorpoConfidenziale",
-                    "segreto.txt", "native-secret-id"):
+    for private in (
+        "OggettoTopSecret",
+        "segreto@example.test",
+        "CorpoConfidenziale",
+        "segreto.txt",
+        "native-secret-id",
+    ):
         assert private not in caplog.text
 
 
