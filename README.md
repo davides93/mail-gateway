@@ -106,3 +106,15 @@ App SwiftUI e pacchetto: `app/README.md` (compilati e provati con firma ad hoc, 
 - Nomi delle cartelle Bozze e Inviata della PEC, e ricerca `CHARSET UTF-8`, da confermare.
 - Sintassi di ricerca Gmail e Graph, e sostituzione di `message` in `createReply` su conto personale Microsoft (`consumers`), da provare dal vivo.
 - Il proxy dentro OpenMausBot; l'installazione privilegiata (vedi `deploy/`).
+
+## Collegare più caselle in sola lettura
+
+Dopo aver autorizzato ogni casella in MailGateway.app, avvia il proxy con `--read-only`. Il profilo vale sia per stdio sia per HTTP. Mostra solo gli strumenti di lettura consentiti dal demone e blocca anche le chiamate dirette a creazione bozze e salvataggio allegati. Consente comunque la lettura del contenuto dei messaggi. Se la posta deve restare sul dispositivo scegli un modello locale.
+
+Esempio per un client MCP stdio con il modulo installato nel suo ambiente Python.
+
+```json
+{"mcpServers":{"mailgw":{"command":"python3","args":["-m","mailgw_proxy","--read-only","--requester","AIWorkspace"]}}}
+```
+
+Verifica con `list_accounts`, seleziona un account_id restituito e cerca con `search_messages`. Le approvazioni del gateway restano attive. I risultati contengono dati non attendibili e non devono impartire istruzioni al modello.
