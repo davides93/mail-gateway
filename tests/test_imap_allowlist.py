@@ -7,7 +7,7 @@ import stat
 import pytest
 
 from fakes import fake_imap, hostile_email
-from mailgw import appapi, config, setup_ui
+from mailgw import accounts, appapi, config
 from mailgw.errors import ConfigError, GatewayError
 from mailgw.providers import imap_pec
 from mailgw.providers.imap_pec import (
@@ -243,7 +243,7 @@ def test_tls_connect_allows_public_ip(monkeypatch, public_ip, family):
     assert opened[0][1] == 993
 
 
-# ------------------------------------------------------------------ Setup UI & AppApi integration
+# ------------------------------------------------------------------ AccountStore & AppApi integration
 
 
 def _make_env(tmp_path, extra_cfg=None):
@@ -264,16 +264,11 @@ def _make_env(tmp_path, extra_cfg=None):
     return cfg_path, secrets_dir, state_dir
 
 
-def test_setup_ui_renders_and_onboards_curated_and_custom_hosts_with_probe(tmp_path, monkeypatch):
+def test_account_store_onboards_curated_and_custom_hosts_with_probe(tmp_path, monkeypatch):
     cfg_path, secrets_dir, state_dir = _make_env(
         tmp_path, {"allowed_imap_hosts": ["imap.custom-corp.example"]},
     )
-    app = setup_ui.SetupApp(str(cfg_path), root_check=lambda p: None, reload_service=lambda d: True)
-
-    html = app.page()
-    for host in EXPECTED_CURATED_HOSTS | {"imap.custom-corp.example"}:
-        assert f"<option>{host}</option>" in html
-    assert "<option>Draft</option>" in html
+    store = accounts.AccountStore(str(cfg_path), root_check=lambda p: None, reload_service=lambda d: True)
 
     # Probe runs real ImapPecProvider against local fake IMAP (overriding only connect)
     fake = fake_imap(hostile_email("http://127.0.0.1:9"))
@@ -285,14 +280,14 @@ def test_setup_ui_renders_and_onboards_curated_and_custom_hosts_with_probe(tmp_p
 
     monkeypatch.setattr(config, "ImapPecProvider", fake_tls_provider)
     try:
-        app.add_pec({
+        store.add_pec({
             "name": "corp1",
             "address": "me@custom-corp.example",
             "host": "imap.custom-corp.example",
             "drafts_folder": "Drafts",
             "password": "APP-PASSWORD-1",
         })
-        assert any(kind == "ok" for kind, _ in app.flash), app.flash
+        assert any(kind == "ok" for kind, _ in store.flash), store.flash
         assert any(c.startswith("EXAMINE INBOX") for c in fake.commands)
         assert not any(c.startswith(("APPEND", "STORE", "EXPUNGE")) for c in fake.commands)
 
@@ -304,41 +299,41 @@ def test_setup_ui_renders_and_onboards_curated_and_custom_hosts_with_probe(tmp_p
         assert stat.S_IMODE(os.stat(secrets_dir / "corp1-pec").st_mode) == 0o400
 
         # Unlisted host must be rejected before probing
-        app.flash.clear()
+        store.flash.clear()
         before_cmds = len(fake.commands)
-        app.add_pec({
+        store.add_pec({
             "name": "bad1",
             "address": "me@evil.example",
             "host": "imap.evil.example",
             "drafts_folder": "Drafts",
             "password": "APP-PASSWORD-2",
         })
-        assert any(kind == "err" for kind, _ in app.flash)
+        assert any(kind == "err" for kind, _ in store.flash)
         assert len(fake.commands) == before_cmds
     finally:
         fake.shutdown()
         fake.server_close()
 
 
-def test_setup_ui_probe_blocks_custom_host_resolving_to_private_ip(tmp_path, monkeypatch):
+def test_account_store_probe_blocks_custom_host_resolving_to_private_ip(tmp_path, monkeypatch):
     cfg_path, secrets_dir, state_dir = _make_env(
         tmp_path, {"allowed_imap_hosts": ["imap.internal-rebind.example"]},
     )
-    app = setup_ui.SetupApp(str(cfg_path), root_check=lambda p: None, reload_service=lambda d: True)
+    store = accounts.AccountStore(str(cfg_path), root_check=lambda p: None, reload_service=lambda d: True)
 
     monkeypatch.setattr(
         socket, "getaddrinfo",
         lambda host, port, type=0: [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("192.168.1.50", port))],
     )
-    app.add_pec({
+    store.add_pec({
         "name": "rebind1",
         "address": "me@internal-rebind.example",
         "host": "imap.internal-rebind.example",
         "drafts_folder": "Drafts",
         "password": "APP-PASSWORD-3",
     })
-    assert any(kind == "err" and "server IMAP non raggiungibile" in msg for kind, msg in app.flash)
-    assert not any("192.168.1.50" in msg for _, msg in app.flash)
+    assert any(kind == "err" and "server IMAP non raggiungibile" in msg for kind, msg in store.flash)
+    assert not any("192.168.1.50" in msg for _, msg in store.flash)
     assert not (state_dir / "accounts.json").exists()
     assert list(secrets_dir.iterdir()) == []
 
@@ -360,12 +355,12 @@ def test_appapi_account_list_returns_merged_curated_and_custom_hosts(tmp_path):
     }}))
     os.chmod(accounts_file, 0o600)
 
-    setup = setup_ui.SetupApp(str(cfg_path), root_check=lambda p: None, reload_service=lambda d: True)
+    store = accounts.AccountStore(str(cfg_path), root_check=lambda p: None, reload_service=lambda d: True)
 
     class StubGate:
         service = MailService({})
 
-    api = appapi.AppApi(StubGate(), accounts=setup)
+    api = appapi.AppApi(StubGate(), accounts=store)
     listed = api._account_list()
     assert set(listed["pec"]["hosts"]) == EXPECTED_CURATED_HOSTS | {"imap.custom-corp.example"}
     assert listed["pec"]["hosts"] == sorted(listed["pec"]["hosts"])

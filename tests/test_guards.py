@@ -592,7 +592,7 @@ def test_imap_pool_thread_safety():
 
 
 def test_service_reload_and_pec_check_close_providers(tmp_path, monkeypatch):
-    from mailgw.setup_ui import SetupApp
+    from mailgw.accounts import AccountStore
 
     fake = fake_imap(hostile_email("http://127.0.0.1:9"))
     try:
@@ -611,7 +611,7 @@ def test_service_reload_and_pec_check_close_providers(tmp_path, monkeypatch):
         assert len(p1._idle) == 0
         assert sum(1 for c in fake.commands if c == "LOGOUT") == 1
 
-        # SetupApp._pec_check must close its probe provider
+        # AccountStore._pec_check must close its probe provider
         built = []
 
         def fake_build_account(name, item, secrets_dir):
@@ -620,7 +620,7 @@ def test_service_reload_and_pec_check_close_providers(tmp_path, monkeypatch):
             return prov
 
         monkeypatch.setattr(config, "build_account", fake_build_account)
-        assert SetupApp._pec_check({"type": "pec"}, str(tmp_path), "probe") is True
+        assert AccountStore._pec_check({"type": "pec"}, str(tmp_path), "probe") is True
         assert len(built) == 1
         assert len(built[0]._idle) == 0
         assert sum(1 for c in fake.commands if c == "LOGOUT") == 2
