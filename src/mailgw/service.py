@@ -1,6 +1,7 @@
-"""Le sole sei operazioni (CONTRACT.md §4). Chiavi sconosciute = rifiuto."""
+"""Le sole sette operazioni (CONTRACT.md §4). Chiavi sconosciute = rifiuto."""
 import base64
 import hashlib
+import re
 import secrets
 import time
 from email.utils import getaddresses
@@ -15,16 +16,18 @@ from .cache import (
 from .errors import GatewayError
 from .handles import Handles
 from .limits import Window
-from .providers.base import FOLDERS, MAX_MESSAGE_BYTES, Criteria, Draft, build_quoted_body
+from .providers.base import FOLDERS, MAX_FOLDERS, MAX_MESSAGE_BYTES, Criteria, Draft, build_quoted_body
 from .sanitize import MAX_BODY_CHARS, one_line, untrusted_content
 
 DEFAULT_MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024
 MAX_LISTED_ATTACHMENTS = 50
 MAX_SHOWN = 300     # campi del contesto mostrato dall'app
+_FOLDER_HANDLE = re.compile(r"f_[0-9a-f]{32}")
 
 # operazione -> (obbligatori, facoltativi)
 SCHEMA = {
     "list_accounts": ((), ()),
+    "list_folders": (("account_id",), ()),
     "search_messages": (("account_id",),
                         ("folder", "text", "from", "subject", "after", "before",
                          "unread_only", "has_attachments", "limit", "cursor")),
@@ -37,20 +40,21 @@ SCHEMA = {
     "get_capabilities": ((), ()),
 }
 
-# I sei strumenti MCP di CONTRACT.md. `save_attachment` è servito dall'operazione `fetch_attachment`.
-TOOL_OF_OP = {"list_accounts": "list_accounts", "search_messages": "search_messages",
-              "read_message": "read_message", "list_attachments": "list_attachments",
-              "fetch_attachment": "save_attachment", "create_draft": "create_draft"}
+# I sette strumenti MCP di CONTRACT.md. `save_attachment` è servito dall'operazione `fetch_attachment`.
+TOOL_OF_OP = {"list_accounts": "list_accounts", "list_folders": "list_folders",
+              "search_messages": "search_messages", "read_message": "read_message",
+              "list_attachments": "list_attachments", "fetch_attachment": "save_attachment",
+              "create_draft": "create_draft"}
 ALL_TOOLS = tuple(TOOL_OF_OP.values())
 
 
 def parse_enabled_tools(value) -> frozenset:
-    """None = tutti. Altrimenti una lista senza doppioni di soli nomi tra i sei: il resto è rifiuto."""
+    """None = tutti. Altrimenti una lista senza doppioni di soli nomi tra gli strumenti di CONTRACT.md."""
     if value is None:
         return frozenset(ALL_TOOLS)
     if (not isinstance(value, list) or len(set(map(str, value))) != len(value)
             or any(not isinstance(n, str) or n not in ALL_TOOLS for n in value)):
-        raise ValueError("enabled_tools: solo nomi (senza doppioni) tra i sei strumenti di CONTRACT.md")
+        raise ValueError("enabled_tools: solo nomi (senza doppioni) tra gli strumenti di CONTRACT.md")
     return frozenset(value)
 
 
@@ -111,6 +115,8 @@ class MailService:
         if provider is None:
             raise GatewayError("UNKNOWN_ACCOUNT")
         context = {"account_address": provider.address}
+        if operation == "list_folders":
+            return context
         if operation == "search_messages":
             self._criteria(account, params)
         elif operation in ("read_message", "list_attachments"):
@@ -197,9 +203,39 @@ class MailService:
              "status": self._status.get(name, "ready")}
             for name, p in sorted(self._accounts.items())]}
 
+    def _list_folders(self, account, provider, params):
+        found, truncated = provider.list_folders()
+        if len(found) > MAX_FOLDERS:
+            found = found[:MAX_FOLDERS]
+            truncated = True
+        handles = {
+            folder.native_id: self._handles.issue("f", account, folder.native_id)
+            for folder in found
+        }
+        items = []
+        for folder in found:
+            entry = {
+                "folder_id": handles[folder.native_id],
+                "role": folder.role,
+                "untrusted_content": untrusted_content(display_name=one_line(folder.display_name)),
+            }
+            if folder.parent_native_id and folder.parent_native_id in handles:
+                entry["parent_folder_id"] = handles[folder.parent_native_id]
+            items.append(entry)
+        return {"folders": items, "truncated": truncated}
+
     def _criteria(self, account, params):
-        criteria = Criteria(folder=params.get("folder", "inbox"))
-        if criteria.folder not in FOLDERS:
+        folder = params.get("folder", "inbox")
+        if not isinstance(folder, str):
+            raise GatewayError("INVALID_ARGUMENT", "folder non valida")
+        if folder in FOLDERS:
+            criteria = Criteria(folder=folder)
+        elif _FOLDER_HANDLE.fullmatch(folder):
+            stored = self._handles.resolve("f", folder)
+            if stored is None or stored[0] != account:
+                raise GatewayError("NOT_FOUND")
+            criteria = Criteria(folder="custom", folder_native_id=stored[1])
+        else:
             raise GatewayError("INVALID_ARGUMENT", "folder non valida")
         criteria.text = validate.single_line(params.get("text", ""), "text", 200)
         criteria.sender = validate.single_line(params.get("from", ""), "from", 320)

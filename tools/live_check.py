@@ -12,8 +12,8 @@ import subprocess
 import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-EXPECTED_TOOLS = {"list_accounts", "search_messages", "read_message", "list_attachments",
-                  "save_attachment", "create_draft"}
+EXPECTED_TOOLS = {"list_accounts", "list_folders", "search_messages", "read_message",
+                  "list_attachments", "save_attachment", "create_draft"}
 
 
 def main() -> int:
@@ -47,7 +47,7 @@ def main() -> int:
     check("initialize", "result" in init and "tools" in init["result"].get("capabilities", {}))
     rpc("notifications/initialized", notify=True)
     names = {t["name"] for t in rpc("tools/list")["result"]["tools"]}
-    check(f"tools/list = i 6 tool attesi ({len(names)})", names == EXPECTED_TOOLS)
+    check(f"tools/list = i 7 tool attesi ({len(names)})", names == EXPECTED_TOOLS)
     reply = rpc("tools/call", {"name": "list_accounts", "arguments": {}})["result"]
     body = json.loads(reply["content"][0]["text"])
     check("list_accounts risponde dal servizio", not reply["isError"] and "accounts" in body)
