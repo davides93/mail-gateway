@@ -35,8 +35,14 @@ if [ "$FORMAT_FAILED" -ne 0 ]; then
   exit 1
 fi
 
+ARCH=$(uname -m)
+case "$ARCH" in
+  arm64|x86_64) ;;
+  *) echo "architettura non supportata: $ARCH" >&2; exit 1 ;;
+esac
+
 xcrun swiftc -typecheck -warnings-as-errors -module-cache-path "$TMP/modules" \
-  -parse-as-library -target arm64-apple-macos14.0 "$HERE"/Sources/*.swift
+  -parse-as-library -target "${ARCH}-apple-macos14.0" "$HERE"/Sources/*.swift
 
 xcrun swiftc -typecheck -warnings-as-errors -module-cache-path "$TMP/modules" \
   -parse-as-library \
@@ -44,6 +50,9 @@ xcrun swiftc -typecheck -warnings-as-errors -module-cache-path "$TMP/modules" \
   "$HERE/Sources/Request.swift" \
   "$HERE/Sources/Client.swift" \
   "$HERE/Sources/Service.swift" \
+  "$HERE/Sources/Keys.swift" \
+  "$HERE/Sources/Model.swift" \
+  "$HERE/Sources/AdaptiveLayout.swift" \
   "$HERE/Sources/Accessibility.swift" \
   "$HERE/tests/apptool.swift"
 

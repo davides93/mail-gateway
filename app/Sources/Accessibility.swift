@@ -27,11 +27,11 @@ func disconnectButtonAccessibilityLabel(accountName: String?, address: String? =
 }
 
 /// Testo normalizzato e sanitizzato per l'ultimo esito delle operazioni sulle caselle.
-func accountResultAnnouncement(_ results: [String]?) -> String {
+func accountResultAnnouncement(_ results: [String]?, sanitized: Bool = false) -> String {
     guard let results else { return "" }
     let parts =
         results
-        .map { visible($0).trimmingCharacters(in: .whitespacesAndNewlines) }
+        .map { (sanitized ? $0 : visible($0)).trimmingCharacters(in: .whitespacesAndNewlines) }
         .filter { !$0.isEmpty }
     guard !parts.isEmpty else { return "" }
     return "Ultimo esito: " + parts.joined(separator: " ")
@@ -139,28 +139,34 @@ struct ToolModeRow: View {
     }
 
     var body: some View {
-        HStack {
-            verbatim(visible(label))
-                .frame(width: 180, alignment: .leading)
-                .accessibilityHidden(true)
-            // Il selettore mostra ciò che dice il servizio, mai ciò che si è appena cliccato.
-            Picker(selection: selection) {
-                ForEach(modes, id: \.0) { mode in
-                    verbatim(visible(mode.1)).tag(mode.0)
-                }
-            } label: {
-                verbatim(accessibleLabel)
+        // Il selettore mostra ciò che dice il servizio, mai ciò che si è appena cliccato.
+        let picker = Picker(selection: selection) {
+            ForEach(modes, id: \.0) { mode in
+                verbatim(visible(mode.1)).tag(mode.0)
             }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-            .frame(width: 260)
-            .disabled(disabled)
-            .accessibilityLabel(Text(verbatim: accessibleLabel))
-            .accessibilityHint(Text(verbatim: locked ? "Bloccato dalla configurazione di sistema" : ""))
+        } label: {
+            verbatim(accessibleLabel)
+        }
+        .pickerStyle(.segmented)
+        .labelsHidden()
+        .disabled(disabled)
+        .accessibilityLabel(Text(verbatim: accessibleLabel))
+        .accessibilityHint(Text(verbatim: locked ? "Bloccato dalla configurazione di sistema" : ""))
+
+        AdaptiveLabeledRow(labelWidth: 180) {
+            verbatim(visible(label))
+                .accessibilityHidden(true)
+        } content: {
             if locked {
-                verbatim("bloccato dalla configurazione di sistema")
-                    .font(.caption)
-                    .accessibilityHidden(true)
+                AdaptiveActionRow {
+                    picker
+                    verbatim("bloccato dalla configurazione di sistema")
+                        .font(.caption)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityHidden(true)
+                }
+            } else {
+                picker
             }
         }
     }
@@ -168,24 +174,13 @@ struct ToolModeRow: View {
 
 /// Riga casella in «Caselle» con pulsante «Scollega» dotato di etichetta univoca per VoiceOver.
 struct AccountRow: View {
-    let account: [String: String]
+    let account: AccountItem
     let busy: Bool
     let onReconnect: (String, String, String, String?) -> Void
-    let onDisconnect: (String?) -> Void
-
-    private var summaryText: String {
-        let fields =
-            ["name", "type", "address"]
-            + (account["type"] == "outlook" && !(account["tenant"] ?? "").isEmpty ? ["tenant"] : [])
-            + ["status"]
-        return
-            fields
-            .map { visible(account[$0] ?? "—") }
-            .joined(separator: " · ")
-    }
+    let onDisconnect: (AccountItem) -> Void
 
     private var oauthProvider: String? {
-        switch account["type"] {
+        switch account.type {
         case "gmail": return "google"
         case "outlook": return "microsoft"
         default: return nil
@@ -194,27 +189,22 @@ struct AccountRow: View {
 
     var body: some View {
         HStack {
-            verbatim(summaryText).textSelection(.enabled)
+            verbatim(account.summary).textSelection(.enabled)
             Spacer()
-            if account["managed"] == "yes" {
-                if account["status"] == "needs_reauth",
+            if account.managed {
+                if account.status == "needs_reauth",
                     let provider = oauthProvider,
-                    let name = account["name"], !name.isEmpty,
-                    let address = account["address"], !address.isEmpty
+                    let name = account.name, !name.isEmpty,
+                    let address = account.address, !address.isEmpty
                 {
                     Button("Ricollega (Touch ID)") {
-                        onReconnect(provider, name, address, account["tenant"])
+                        onReconnect(provider, name, address, account.tenant)
                     }
-                    .accessibilityLabel(Text(verbatim: "Ricollega \(visible(name)) con Touch ID"))
+                    .accessibilityLabel(Text(verbatim: account.reconnectAccessibilityLabel))
                     .disabled(busy)
                 }
-                Button("Scollega") { onDisconnect(account["name"]) }
-                    .accessibilityLabel(
-                        Text(
-                            verbatim: disconnectButtonAccessibilityLabel(
-                                accountName: account["name"],
-                                address: account["address"]))
-                    )
+                Button("Scollega") { onDisconnect(account) }
+                    .accessibilityLabel(Text(verbatim: account.disconnectAccessibilityLabel))
                     .disabled(busy)
             }
         }

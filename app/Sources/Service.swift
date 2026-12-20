@@ -117,7 +117,7 @@ struct Api: Sendable {
 }
 
 struct PendingItem: Identifiable, Sendable {
-    let nonce: String, op: String, requester: String, details: String, expires: Int
+    let nonce: String, op: String, requester: String, details: String, expires: Int, extensionsLeft: Int
     let screen: Screen?
     let problem: String?
     var id: String { nonce }
@@ -129,6 +129,7 @@ struct PendingItem: Identifiable, Sendable {
         else { return nil }
         self.nonce = nonce; self.op = op; self.requester = requester
         self.details = details; self.expires = expires
+        self.extensionsLeft = item["extensions_left"] as? Int ?? 0
         do {
             screen = try mailScreen(op: op, requester: requester, details: details)
             problem = nil
@@ -171,7 +172,22 @@ struct ServiceState: Sendable {
         approved = (reply["approved"] as? [[String: Any]] ?? []).compactMap(Summary.init)
         expired = (reply["expired"] as? [[String: Any]] ?? []).compactMap(Summary.init)
         locked = reply["locked"] as? [String] ?? []
-        accountResult = (reply["last_account_result"] as? [String: Any])?["messages"] as? [String] ?? []
+        accountResult = ((reply["last_account_result"] as? [String: Any])?["messages"] as? [String] ?? [])
+            .map { visible($0) }
+    }
+}
+
+enum PollResult: Sendable {
+    case unchanged(version: Int)
+    case state(ServiceState)
+
+    init(_ reply: [String: Any], since: Int? = nil) throws {
+        guard let version = reply["version"] as? Int else { throw ServiceError(code: "stato non valido") }
+        if reply["unchanged"] as? Bool == true || version == since {
+            self = .unchanged(version: version)
+            return
+        }
+        self = .state(try ServiceState(reply))
     }
 }
 

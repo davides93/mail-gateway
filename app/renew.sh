@@ -21,6 +21,13 @@ for _ in 1 2 3 4 5; do pgrep -x MailGateway >/dev/null || break; sleep 1; done
 
 WORK=$(mktemp -d)
 PROFILES="$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles"
+LOG_DIR="$HOME/Library/Logs"
+RENEW_LOG="$LOG_DIR/mailgw-renew.log"
+ARCH=$(uname -m)
+case "$ARCH" in
+  arm64|x86_64) ;;
+  *) fail "architettura non supportata: $ARCH" ;;
+esac
 DONE=0
 finish() {
   # Se qualcosa va storto i profili spostati tornano al loro posto.
@@ -42,10 +49,17 @@ for p in "$PROFILES"/*.provisionprofile; do
   [ "$id" != "$TEAM_ID.$BUNDLE_ID" ] || mv "$p" "$WORK/old/"
 done
 xcodebuild -project "$SRC/profile/Profilo.xcodeproj" -scheme Profilo -configuration Release \
-  -destination 'platform=macOS,arch=arm64' -derivedDataPath "$WORK/dd" \
+  -destination "platform=macOS,arch=$ARCH" -derivedDataPath "$WORK/dd" \
   -allowProvisioningUpdates -allowProvisioningDeviceRegistration \
   DEVELOPMENT_TEAM="$TEAM_ID" build > "$WORK/xcode.log" 2>&1 || {
-  grep -E "error:" "$WORK/xcode.log" | head -5
+  mkdir -p "$LOG_DIR"
+  rm -f "$RENEW_LOG"
+  install -m 0600 "$WORK/xcode.log" "$RENEW_LOG" 2>/dev/null || {
+    (umask 077 && cp "$WORK/xcode.log" "$RENEW_LOG")
+    chmod 0600 "$RENEW_LOG"
+  }
+  grep -E "error:" "$WORK/xcode.log" | head -5 || true
+  echo "Log completo di Xcode salvato in: $RENEW_LOG" >&2
   fail "Xcode non ha creato il profilo. Se parla di account: Xcode > Impostazioni > Account, accedi di nuovo e rilancia."
 }
 PROFILE="$WORK/dd/Build/Products/Release/Profilo.app/Contents/embedded.provisionprofile"

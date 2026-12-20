@@ -60,9 +60,10 @@ Tutto ciò che è scelto da un mittente o dal provider come nome libero (oggetto
 - `folder_id` ha prefisso `f_` ed è legato ad `account_id`. `parent_folder_id` è presente solo se la cartella è annidata dentro una cartella inclusa nell'elenco.
 
 ### 4.2 `search_messages`
-- Input: `account_id`*; `folder` = `inbox` (default) | `sent` | `drafts` | `all` | `folder_id` (emesso da `list_folders` per lo stesso account); `text` (≤200); `from` (≤320); `subject` (≤200); `after`, `before` (`YYYY-MM-DD`); `unread_only` (booleano, default `false`); `has_attachments` (booleano, default `false`); `limit` 1-50 (default 20); `cursor`.
+- Input: `account_id`*; `folder` = `inbox` (default) | `sent` | `drafts` | `all` | `folder_id` (emesso da `list_folders` per lo stesso account); `text` (≤200); `from` (≤320); `to` (≤320); `subject` (≤200); `after`, `before` (`YYYY-MM-DD` interpretato come mezzanotte UTC oppure timestamp ISO-8601 con `Z` o offset `±HH:MM`, normalizzato in UTC; `after` inclusivo, `before` esclusivo); `order` = `desc` (default) | `asc`; `unread_only` (booleano, default `false`); `has_attachments` (booleano, default `false`); `limit` 1-50 (default 20); `cursor`.
 - `folder="all"` cerca in tutta la posta non-cestino e non-spam (inclusi messaggi archiviati e cartelle personalizzate). Nomi grezzi o percorsi di cartella sono rifiutati con `INVALID_ARGUMENT`; un `folder_id` inesistente o di un altro account dà `NOT_FOUND`.
-- I filtri sono testo letterale: il servizio fa l'escape degli operatori Gmail/Graph e usa stringhe letterali IMAP; CR/LF/NUL rifiutati. I filtri booleani `unread_only` e `has_attachments` sono tradotti dal servizio con predicati fissi del provider.
+- I filtri sono testo letterale: il servizio fa l'escape degli operatori Gmail/Graph e usa stringhe letterali IMAP; CR/LF/NUL rifiutati. I timestamp privi di fuso orario sono rifiutati con `INVALID_ARGUMENT`. I filtri booleani `unread_only` e `has_attachments` sono tradotti dal servizio con predicati fissi del provider.
+- Ordinamento `asc`: su PEC ordina gli UID in senso crescente; su Outlook senza filtri KQL (`text`, `from`, `to`, `subject`) usa `$filter` e `$orderby=receivedDateTime asc`; su Gmail e su Outlook con filtri KQL raccoglie gli elementi fino a un tetto fisso di scansione (1000 messaggi), li inverte e li pagina tramite cursori locali opachi (se i risultati superano il tetto risponde `LIMIT_EXCEEDED`).
 - Output: `{"messages":[{"message_id","received_at","size_bytes","has_attachments","is_unread","untrusted_content":{source,notice,subject,from,to,snippet}}],"next_cursor":null}`
 - `size_bytes` (intero), `has_attachments` (booleano) e `is_unread` (booleano) possono essere `null` se il provider non li fornisce (`null` significa «sconosciuto», non `0` né `false`). Per i messaggi PEC oltre 256 KiB, `has_attachments` è ricavato da `BODYSTRUCTURE` senza scaricare il corpo (anteprima vuota).
 - PEC: in ricerca mittente e oggetto sono quelli della busta.
@@ -184,7 +185,7 @@ La richiesta può avere `"requester": "[a-z0-9_-]{1,32}"` (proxy: `--requester` 
 1. La richiesta è validata come per l'esecuzione (una richiesta non valida non arriva all'utente) e mostrata all'app con il contesto letto dal provider.
 2. La chiamata del bot resta aperta al massimo **50 s** in tutto (validazione, attesa e provider compresi; il client scade a 60), poi risponde `APPROVAL_PENDING`. Il lavoro sul provider continua nel servizio.
 3. L'approvazione vale **una volta**, per la stessa terna richiedente, operazione, parametri. Si esegue quando il bot ripete la richiesta. L'esito (riuscito o errore) resta fino alla scadenza della richiesta e chi ripete la richiesta identica, anche dopo essersi scollegato, riceve quello stesso esito: nessuna nuova approvazione né nuova bozza (quindi anche una seconda bozza identica voluta entro la scadenza restituisce la prima). Una richiesta già in esecuzione o eseguita non viene rifatta, anche se intanto il modo diventa `free`. L'esecuzione di una richiesta approvata non è fermata dal limite di 60 al minuto (resta quello delle bozze).
-4. Validità 5 minuti (orologio di sistema e monotono). Rifiuto: `APPROVAL_DENIED` fino alla scadenza.
+4. Validità 5 minuti (orologio di sistema e monotono), estendibile dall'app con `app_extend` di altri 5 minuti per volta fino a un massimo di 10 estensioni. Rifiuto: `APPROVAL_DENIED` fino alla scadenza.
 5. Prima di consegnare: stesso indirizzo della casella e stesso SHA-256 dell'allegato, altrimenti `CONTENT_CHANGED`.
 6. Spegnere uno strumento o cambiare/scollegare una casella annulla le richieste non ancora in esecuzione. Un riavvio del servizio le annulla tutte.
 7. Limiti: 2 richieste aperte per richiedente e 6 in tutto; 10 nuove ogni 10 minuti per richiedente e 20 in tutto; 30 chiamate al minuto per richiedente (oltre al limite del servizio di 60 al minuto, comune a tutti); 60 messaggi letti al minuto per richiedente e 120 al minuto in tutto (pesati per `len(message_ids)` su `read_messages`); ritirare una richiesta già esistente non ne consuma. Gli esiti conclusi non occupano posti tra le richieste aperte.
@@ -208,8 +209,9 @@ L'app deve verificare, prima di scrivere sul socket, che l'altro capo sia `_mail
 | Op | Firma | `args` → risultato |
 |---|---|---|
 | `app_status` | canale | `{}` → stato |
-| `app_events` | canale | `{since}` → stato, appena `version != since` o dopo 25 s. Massimo 2 insieme. Il timeout di lettura dell'app deve superare 25 s |
+| `app_events` | canale | `{since}` → stato appena `version != since`, oppure `{version, unchanged: true}` se allo scadere dei 25 s la versione è invariata. Massimo 2 insieme. Il timeout di lettura dell'app deve superare 25 s |
 | `app_deny` | canale | `{nonce}` |
+| `app_extend` | canale | `{nonce}` → `{expires, extensions_left}` (massimo 10 estensioni; oltre: `LIMIT_EXCEEDED`) |
 | `app_history` | canale | `{limit?≤200, before_id?}` → `{entries}`, dalla più recente |
 | `app_accounts` | canale | `{}` → `{accounts:[{name,type,address,managed,status,tenant?}], providers:[{provider,configured,needs_secret}], pec:{hosts,drafts_folders}}` (`tenant` presente per le caselle `outlook`) |
 | `app_challenge` | canale | `{}` → `{challenge}` |
@@ -220,7 +222,7 @@ L'app deve verificare, prima di scrivere sul socket, che l'altro capo sia `_mail
 | `app_pec_add` | approvatore | `{name, address, host, drafts_folder, password}` |
 | `app_account_remove` | approvatore | `{name}` |
 
-**Stato:** `{version, pending:[{nonce,op,requester,expires,details}], approved:[{nonce,op,requester,expires}], expired:[{nonce,op,requester,expires,approved}], modes, locked, last_account_result}`. `approved` = approvate e non ancora ripetute dal bot; `expired` = le ultime 20 scadute. `details` è la stringa JSON `{"context","params"}` da mostrare e firmare. `version` riparte da 0 al riavvio. La risposta può arrivare a qualche MiB: il limite di lettura dell'app deve essere almeno 2 MiB.
+**Stato:** `{version, pending:[{nonce,op,requester,expires,extensions_left,details}], approved:[{nonce,op,requester,expires}], expired:[{nonce,op,requester,expires,approved}], modes, locked, last_account_result}`. `approved` = approvate e non ancora ripetute dal bot; `expired` = le ultime 20 scadute. `details` è la stringa JSON `{"context","params"}` da mostrare e firmare. `version` riparte da 0 al riavvio. La risposta può arrivare a qualche MiB: il limite di lettura dell'app deve essere almeno 2 MiB.
 
 Le operazioni sulle caselle rispondono `{ok, messages}` (frasi per l'utente); un errore di contenuto è `ok:false` nel risultato, non un errore di protocollo.
 
