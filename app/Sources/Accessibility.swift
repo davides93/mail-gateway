@@ -137,28 +137,34 @@ struct ToolModeRow: View {
     }
 
     var body: some View {
-        HStack {
-            verbatim(visible(label))
-                .frame(width: 180, alignment: .leading)
-                .accessibilityHidden(true)
-            // Il selettore mostra ciò che dice il servizio, mai ciò che si è appena cliccato.
-            Picker(selection: selection) {
-                ForEach(modes, id: \.0) { mode in
-                    verbatim(visible(mode.1)).tag(mode.0)
-                }
-            } label: {
-                verbatim(accessibleLabel)
+        // Il selettore mostra ciò che dice il servizio, mai ciò che si è appena cliccato.
+        let picker = Picker(selection: selection) {
+            ForEach(modes, id: \.0) { mode in
+                verbatim(visible(mode.1)).tag(mode.0)
             }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-            .frame(width: 260)
-            .disabled(disabled)
-            .accessibilityLabel(Text(verbatim: accessibleLabel))
-            .accessibilityHint(Text(verbatim: locked ? "Bloccato dalla configurazione di sistema" : ""))
+        } label: {
+            verbatim(accessibleLabel)
+        }
+        .pickerStyle(.segmented)
+        .labelsHidden()
+        .disabled(disabled)
+        .accessibilityLabel(Text(verbatim: accessibleLabel))
+        .accessibilityHint(Text(verbatim: locked ? "Bloccato dalla configurazione di sistema" : ""))
+
+        AdaptiveLabeledRow(labelWidth: 180) {
+            verbatim(visible(label))
+                .accessibilityHidden(true)
+        } content: {
             if locked {
-                verbatim("bloccato dalla configurazione di sistema")
-                    .font(.caption)
-                    .accessibilityHidden(true)
+                AdaptiveActionRow {
+                    picker
+                    verbatim("bloccato dalla configurazione di sistema")
+                        .font(.caption)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityHidden(true)
+                }
+            } else {
+                picker
             }
         }
     }
