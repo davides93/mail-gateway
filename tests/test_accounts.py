@@ -956,6 +956,188 @@ def test_appapi_oauth_start_tenant_signature_validation_and_account_list(env, to
     assert "tenant" not in listed["g1"]
     assert listed["work1"]["tenant"] == "organizations"
     assert listed["legacy_o"]["tenant"] == "consumers"
+
+
+def _get_css_timed(port: int, timeout: float = 5.0) -> tuple[int, float]:
+    import http.client
+    import time
+
+    t0 = time.monotonic()
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
+    try:
+        conn.request("GET", "/style.css", headers={"Host": f"127.0.0.1:{port}"})
+        resp = conn.getresponse()
+        resp.read()
+        return resp.status, time.monotonic() - t0
+    finally:
+        conn.close()
+
+
+def test_appapi_server_not_blocked_by_idle_socket_or_slow_callback(env):
+    import http.client
+    import socket
+    import time
+    from mailgw import appapi
+
+    root, cfg, _ = env
+    put(root, "google-client-id", CLIENT_ID)
+    put(root, "google-client-secret", CLIENT_SECRET)
+
+    exchange_started = threading.Event()
+
+    class SlowTokenHandler(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_POST(self):
+            self.rfile.read(int(self.headers["Content-Length"]))
+            exchange_started.set()
+            time.sleep(1.5)
+            data = json.dumps({
+                "refresh_token": REFRESH,
+                "scope": G_SCOPE,
+                "id_token": id_token("me@gmail.com"),
+            }).encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+    tok = TokenServer(("127.0.0.1", 0), SlowTokenHandler)
+    threading.Thread(target=tok.serve_forever, daemon=True).start()
+    tok_port = tok.server_address[1]
+    hosts = frozenset({("127.0.0.1", tok_port)})
+
+    class DummyHistory:
+        def add(self, *a):
+            pass
+
+    class DummyGate:
+        def __init__(self):
+            self.history = DummyHistory()
+
+        def drop_account(self, name):
+            pass
+
+        def bump(self):
+            pass
+
+    account_store = accounts_mod.AccountStore(
+        str(cfg), root_check=lambda p: None, reload_service=lambda d: True,
+        google_kwargs=dict(url=f"http://127.0.0.1:{tok_port}/g", hosts=hosts, loopback=True),
+    )
+    api = appapi.AppApi(DummyGate(), accounts=account_store)
+
+    try:
+        res = api._oauth_start({"provider": "google", "name": "g_slow", "address": "me@gmail.com"})
+        assert res["ok"] and "auth_url" in res
+        q = parse_qs(urlsplit(res["auth_url"]).query)
+        cb_port = urlsplit(q["redirect_uri"][0]).port
+        state = q["state"][0]
+
+        # 1. Idle socket does not block GET /style.css
+        idle = socket.create_connection(("127.0.0.1", cb_port))
+        try:
+            time.sleep(0.05)
+            status, elapsed = _get_css_timed(cb_port)
+            assert status == 200
+            assert elapsed < 0.25, f"appapi._Server GET /style.css stalled {elapsed:.3f}s behind idle socket"
+        finally:
+            idle.close()
+
+        # 2. Slow GET /oauth/callback (1.5s) does not block GET /style.css and does not close prematurely
+        cb_result = []
+
+        def call_cb():
+            conn = http.client.HTTPConnection("127.0.0.1", cb_port, timeout=5)
+            try:
+                conn.request("GET", f"/oauth/callback?state={state}&code=x",
+                             headers={"Host": f"127.0.0.1:{cb_port}"})
+                resp = conn.getresponse()
+                cb_result.append((resp.status, resp.read().decode()))
+            finally:
+                conn.close()
+
+        cb_thread = threading.Thread(target=call_cb)
+        cb_thread.start()
+        assert exchange_started.wait(timeout=5)
+        # app.flows is already popped during token exchange, yet _Server stays open and serves /style.css fast
+        with api._admin:
+            assert state not in account_store.flows
+        status, elapsed = _get_css_timed(cb_port)
+        assert status == 200
+        assert elapsed < 0.25, f"appapi._Server GET /style.css stalled {elapsed:.3f}s behind slow callback"
+
+        cb_thread.join(timeout=5)
+        assert cb_result and cb_result[0][0] == 200
+        assert "Casella collegata" in cb_result[0][1]
+
+        # 3. Stylesheet request immediately after callback finishes still succeeds
+        status, elapsed = _get_css_timed(cb_port)
+        assert status == 200 and elapsed < 0.25
+
+        # 4. Listener closes cleanly after css_served
+        deadline = time.monotonic() + 2.0
+        while api._listener is not None and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert api._listener is None
+    finally:
+        tok.shutdown()
+        tok.server_close()
+
+
+def test_appapi_server_bounded_workers_rejects_excess_without_stalling():
+    import http.client
+    import socket
+    import time
+    from mailgw import appapi
+
+    server = appapi._Server(("127.0.0.1", 0), appapi._Callback, max_workers=2)
+    server.timeout = 0.25
+    stop = threading.Event()
+
+    def serve():
+        while not stop.is_set():
+            server.handle_request()
+        server.server_close()
+
+    srv_thread = threading.Thread(target=serve, daemon=True)
+    srv_thread.start()
+    port = server.server_address[1]
+
+    idle_sockets = []
+    try:
+        for _ in range(2):
+            idle_sockets.append(socket.create_connection(("127.0.0.1", port)))
+        time.sleep(0.05)
+
+        t0 = time.monotonic()
+        with pytest.raises((http.client.HTTPException, OSError)):
+            _get_css_timed(port, timeout=2.0)
+        assert time.monotonic() - t0 < 0.5
+
+        for s in idle_sockets:
+            s.close()
+        idle_sockets.clear()
+
+        deadline = time.monotonic() + 2.0
+        recovered = False
+        while time.monotonic() < deadline:
+            try:
+                status, _ = _get_css_timed(port, timeout=1.0)
+                if status == 200:
+                    recovered = True
+                    break
+            except (http.client.HTTPException, OSError):
+                time.sleep(0.02)
+        assert recovered
+    finally:
+        for s in idle_sockets:
+            s.close()
+        stop.set()
+        srv_thread.join(timeout=5)
+
+
 def _contrast_ratio(hex_a: str, hex_b: str) -> float:
     def lum(h: str) -> float:
         h = h.lstrip("#")

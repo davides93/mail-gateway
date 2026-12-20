@@ -166,6 +166,7 @@ class _BoundedThreadingHTTPServer(ThreadingHTTPServer):
             super().process_request(request, client_address)
         except BaseException:
             self._workers.release()
+            self.shutdown_request(request)
             raise
 
     def process_request_thread(self, request, client_address):
@@ -418,19 +419,25 @@ class AppApi:
         started = app.clock()
         while True:
             server.handle_request()
-            with self._admin:
+            if not self._admin.acquire(blocking=False):
+                continue
+            try:
                 now = app.clock()
                 app.flows = {s: f for s, f in app.flows.items() if now - f.created < FLOW_SECONDS}
-                if not app.flows and self._active_callbacks == 0:
+                with server._state_lock:
+                    if app.flows or self._active_callbacks or server.callbacks_in_flight:
+                        continue
                     if server.handled:
                         if server.handled_at is None:
                             server.handled_at = now
-                        if server.css_served or now - server.handled_at >= 0.5:
-                            self._listener = None
-                            break
-                    elif now - started > 1:
+                        finished = server.css_served or now - server.handled_at >= 0.5
+                    else:
+                        finished = now - started > 1
+                    if finished:
                         self._listener = None
                         break
+            finally:
+                self._admin.release()
         server.server_close()
 
     def finish_callback(self, query: dict) -> tuple[bool, bool]:
@@ -461,14 +468,22 @@ class AppApi:
         finally:
             with self._admin:
                 if self._listener is not None:
-                    self._listener.handled = True
+                    with self._listener._state_lock:
+                        self._listener.handled = True
                 self._active_callbacks -= 1
 
 
 class _Server(_BoundedThreadingHTTPServer):
-    handled = False
-    handled_at = None
-    css_served = False
+    def __init__(self, server_address, RequestHandlerClass, bind_and_activate=True, *,
+                 max_workers: int | None = None):
+        if max_workers is not None:
+            self.max_workers = max_workers
+        self._state_lock = threading.Lock()
+        self.handled = False
+        self.handled_at = None
+        self.css_served = False
+        self.callbacks_in_flight = 0
+        super().__init__(server_address, RequestHandlerClass, bind_and_activate=bind_and_activate)
 
     def handle_error(self, request, client_address):  # il traceback potrebbe citare dati dell'accesso
         log.error("errore interno nel callback OAuth (%s)", type(sys.exc_info()[1]).__name__)
@@ -503,31 +518,39 @@ class _Callback(_HardenedRequestHandler):
             try:
                 self._send(200, CSS, "text/css; charset=utf-8")
             finally:
-                if self.server.handled:
-                    self.server.css_served = True
+                with self.server._state_lock:
+                    if self.server.handled:
+                        self.server.css_served = True
             return
         status, title, kind, text = 404, "Non trovato", "err", "Non trovato."
         known = False
-        if host_ok and parts.path == "/oauth/callback":
-            try:
-                query = {k: v[0] for k, v in parse_qs(parts.query, max_num_fields=20).items()}
-                known, ok = self.server.api.finish_callback(query)
-            except (ValueError, consent.ConsentError, GatewayError):
-                known, ok = False, False
-            if known and ok:
-                status, title, kind = 200, "Casella collegata", "ok"
-                text = "Casella collegata: torna all'app."
-            elif known:
-                status, title, kind = 400, "Collegamento non riuscito", "err"
-                text = "Collegamento non riuscito: torna all'app per i dettagli."
-            else:
-                status, title, kind = 400, "Accesso non riconosciuto", "err"
-                text = "Accesso scaduto o non riconosciuto: ricomincia dall'app."
+        is_callback = host_ok and parts.path == "/oauth/callback"
+        if is_callback:
+            with self.server._state_lock:
+                self.server.callbacks_in_flight += 1
         try:
+            if is_callback:
+                try:
+                    query = {k: v[0] for k, v in parse_qs(parts.query, max_num_fields=20).items()}
+                    known, ok = self.server.api.finish_callback(query)
+                except (ValueError, consent.ConsentError, GatewayError):
+                    known, ok = False, False
+                if known and ok:
+                    status, title, kind = 200, "Casella collegata", "ok"
+                    text = "Casella collegata: torna all'app."
+                elif known:
+                    status, title, kind = 400, "Collegamento non riuscito", "err"
+                    text = "Collegamento non riuscito: torna all'app per i dettagli."
+                else:
+                    status, title, kind = 400, "Accesso non riconosciuto", "err"
+                    text = "Accesso scaduto o non riconosciuto: ricomincia dall'app."
             self._send(status, _status_page(title, text, kind=kind))
         finally:
-            if known:
-                self.server.handled = True
+            if is_callback:
+                with self.server._state_lock:
+                    if known:
+                        self.server.handled = True
+                    self.server.callbacks_in_flight -= 1
 
 
 def _exact(params: dict, keys) -> None:
