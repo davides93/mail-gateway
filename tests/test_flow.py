@@ -61,6 +61,11 @@ def test_mcp_schema_english_and_reply_capability_contract():
         mcp._INSTRUCTIONS,
         *mcp._DESCRIPTIONS.values(),
         *(prop["description"] for prop in mcp._PROPERTIES.values()),
+        *(
+            prop["description"]
+            for overrides in mcp._TOOL_PROPERTIES.values()
+            for prop in overrides.values()
+        ),
     ]
     italian_markers = (
         "Elenca", "casella", "bozza", "caratteri", "opaco", "vietati",
