@@ -7,7 +7,7 @@ Stato (2026-12-08): scheletro implementato e provato solo contro server finti; n
 Il **servizio** è il confine di sicurezza: rivalida tutto. Il proxy gira con l'utente del bot e va considerato non fidato.
 
 ## 1. Esclusioni rigide
-- Esistono solo i 6 tool della sezione 4. Nessun invio, risposta, inoltro, cancellazione, cestino, spostamento, etichette, flag, modifica o invio di bozze.
+- Esistono solo i 8 tool della sezione 4. Nessun invio, risposta, inoltro, cancellazione, cestino, spostamento, creazione/rinomina/rimozione di cartelle o etichette, flag, modifica o invio di bozze.
 - Nessuna API generica: niente comandi IMAP, query native del provider, URL, intestazioni, path, SQL, shell.
 - `save_attachment`: nessun path, cartella, nome file o flag di sovrascrittura negli argomenti.
 - `create_draft`: solo `text/plain`. Niente HTML, MIME grezzo, allegati, file locali, intestazioni libere, `from`, `bcc`; niente CR/LF/NUL in destinatari e oggetto.
@@ -21,14 +21,14 @@ Il **servizio** è il confine di sicurezza: rivalida tutto. Il proxy gira con l'
 - Una richiesta per connessione. Frame: lunghezza 4 byte big-endian + JSON UTF-8. Richiesta massimo 256 KiB, risposta massimo 15 MiB.
 - Richiesta: `{"v":1,"id":"<uuid>","op":"<nome>","params":{}}`
 - Risposta: `{"v":1,"id":"<uuid>","ok":true,"result":{}}` oppure `{"v":1,"id":"<uuid>","ok":false,"error":{"code":"...","message":"...","retryable":false}}`
-- `op` ammesse: `list_accounts`, `search_messages`, `read_message`, `list_attachments`, `fetch_attachment`, `create_draft`. `fetch_attachment` è interna (usata da `save_attachment`) e non è un tool MCP.
+- `op` ammesse: `list_accounts`, `list_folders`, `search_messages`, `read_message`, `read_messages`, `list_attachments`, `fetch_attachment`, `create_draft`. `fetch_attachment` è interna (usata da `save_attachment`) e non è un tool MCP.
 - Timeout: 60 s per richiesta.
 
 ## 3. Tipi comuni e dati non fidati
 - `account_id`: `^[a-z0-9_-]{1,32}$` (es. `gmail1`, `gmail2`, `outlook1`, `pec1`).
-- `message_id`, `attachment_id`, `cursor`: opachi, `^[A-Za-z0-9_-]{1,512}$`, emessi dal servizio e legati ad account (e messaggio). Mai costruiti dal modello; non contengono path. Se il provider usa ID più lunghi, il servizio li mappa.
+- `folder_id`, `message_id`, `attachment_id`, `cursor`: opachi, `^[A-Za-z0-9_-]{1,512}$`, emessi dal servizio e legati ad account (e messaggio). Mai costruiti dal modello; non contengono path. Se il provider usa ID più lunghi, il servizio li mappa.
 
-Tutto ciò che è scelto da un mittente (oggetto, indirizzi, nomi, data dichiarata, corpo, nome e tipo allegato) sta **solo** dentro `untrusted_content`:
+Tutto ciò che è scelto da un mittente o dal provider come nome libero (oggetto, indirizzi, nomi, data dichiarata, corpo, nome e tipo allegato, nome visualizzato di cartella/etichetta) sta **solo** dentro `untrusted_content`:
 
 ```json
 {
@@ -53,18 +53,33 @@ Tutto ciò che è scelto da un mittente (oggetto, indirizzi, nomi, data dichiara
 - Input: `{}`
 - Output: `{"accounts":[{"account_id","provider":"gmail|outlook|pec","address","status":"ready|needs_reauth|unavailable"}]}`
 
+### 4.1b `list_folders`
+- Input: `account_id`*
+- Output: `{"folders":[{"folder_id","role","parent_folder_id"?,"untrusted_content":{source,notice,display_name}}],"truncated":false}` (massimo 200 cartelle/etichette per account; su Outlook attraversamento cartelle figlie fino a profondità 3).
+- Esclude Cestino/Deleted Items e Spam/Junk (e cartelle `\Noselect` su IMAP).
+- `folder_id` ha prefisso `f_` ed è legato ad `account_id`. `parent_folder_id` è presente solo se la cartella è annidata dentro una cartella inclusa nell'elenco.
+
 ### 4.2 `search_messages`
-- Input: `account_id`*; `folder` = `inbox` (default) | `sent` | `drafts`; `text` (≤200); `from` (≤320); `subject` (≤200); `after`, `before` (`YYYY-MM-DD`); `unread_only` (booleano, default `false`); `has_attachments` (booleano, default `false`); `limit` 1-50 (default 20); `cursor`.
-- I filtri sono testo letterale: il servizio fa l'escape degli operatori Gmail/Graph e usa stringhe letterali IMAP; CR/LF/NUL rifiutati. I filtri booleani `unread_only` e `has_attachments` sono tradotti dal servizio con predicati fissi del provider.
+- Input: `account_id`*; `folder` = `inbox` (default) | `sent` | `drafts` | `all` | `folder_id` (emesso da `list_folders` per lo stesso account); `text` (≤200); `from` (≤320); `to` (≤320); `subject` (≤200); `after`, `before` (`YYYY-MM-DD` interpretato come mezzanotte UTC oppure timestamp ISO-8601 con `Z` o offset `±HH:MM`, normalizzato in UTC; `after` inclusivo, `before` esclusivo); `order` = `desc` (default) | `asc`; `unread_only` (booleano, default `false`); `has_attachments` (booleano, default `false`); `limit` 1-50 (default 20); `cursor`.
+- `folder="all"` cerca in tutta la posta non-cestino e non-spam (inclusi messaggi archiviati e cartelle personalizzate). Nomi grezzi o percorsi di cartella sono rifiutati con `INVALID_ARGUMENT`; un `folder_id` inesistente o di un altro account dà `NOT_FOUND`.
+- I filtri sono testo letterale: il servizio fa l'escape degli operatori Gmail/Graph e usa stringhe letterali IMAP; CR/LF/NUL rifiutati. I timestamp privi di fuso orario sono rifiutati con `INVALID_ARGUMENT`. I filtri booleani `unread_only` e `has_attachments` sono tradotti dal servizio con predicati fissi del provider.
+- Ordinamento `asc`: su PEC ordina gli UID in senso crescente; su Outlook senza filtri KQL (`text`, `from`, `to`, `subject`) usa `$filter` e `$orderby=receivedDateTime asc`; su Gmail e su Outlook con filtri KQL raccoglie gli elementi fino a un tetto fisso di scansione (1000 messaggi), li inverte e li pagina tramite cursori locali opachi (se i risultati superano il tetto risponde `LIMIT_EXCEEDED`).
 - Output: `{"messages":[{"message_id","received_at","size_bytes","has_attachments","is_unread","untrusted_content":{source,notice,subject,from,to,snippet}}],"next_cursor":null}`
 - `size_bytes` (intero), `has_attachments` (booleano) e `is_unread` (booleano) possono essere `null` se il provider non li fornisce (`null` significa «sconosciuto», non `0` né `false`). Per i messaggi PEC oltre 256 KiB, `has_attachments` è ricavato da `BODYSTRUCTURE` senza scaricare il corpo (anteprima vuota).
 - PEC: in ricerca mittente e oggetto sono quelli della busta.
 
 ### 4.3 `read_message`
 - Input: `account_id`*, `message_id`*; `offset` 0-200000 (default 0); `max_chars` 1-20000 (default 20000).
-- Output: `{"message_id","received_at","total_chars","truncated","next_offset","body_source":"message|pec_inner","attachments":[{"attachment_id","size_bytes","downloadable","untrusted_content":{source,notice,filename,mime_type}}],"attachments_truncated":false,"untrusted_content":{source,notice,subject,from,to,cc,date_header,body_text}}`
+- Output: `{"message_id","received_at","total_chars","truncated","next_offset","body_source":"message|pec_inner","attachments":[{"attachment_id","size_bytes","downloadable","untrusted_content":{source,notice,filename,mime_type}}],"attachments_truncated":false,"untrusted_content":{source,notice,subject,from,to,cc,reply_to,date_header,body_text,links}}`
 - `attachments` elenca fino a 50 allegati con gli stessi campi e handle di `list_attachments`; `attachments_truncated` indica se ce ne sono altri (indipendente da `truncated`, che riguarda il corpo).
 - Non cambia lo stato di lettura. PEC: il messaggio interno `postacert.eml` è usato (`body_source: pec_inner`) solo se la busta ha `X-Trasporto: posta-certificata`; in quel caso `untrusted_content` porta anche `envelope_from`, il mittente della busta, distinto dal `from` interno. Firma e validità legale **non** vengono verificate: intestazione e busta sono falsificabili, `pec_inner` non prova l'autenticità.
+
+### 4.3bis `read_messages`
+- Input: `account_id`*, `message_ids`* (array di 1-10 ID opachi univoci); `max_chars` 1-20000 (default 2000); `max_total_chars` 1-20000 (default 8000).
+- Output: `{"requested_count","retrieved_count","failed_count","messages":[...]}` nello stesso ordine di `message_ids`.
+- Ogni elemento riuscito ha `ok: true` e gli stessi campi di `read_message` (`message_id`, `received_at`, `total_chars`, `truncated`, `next_offset`, `body_source`, `untrusted_content` con eventuale `envelope_from` su PEC). `max_total_chars` limita i caratteri totali di `body_text` nell'intero batch: esaurito il budget, i messaggi successivi restituiscono `body_text: ""`, `truncated: true` e `next_offset: 0` (se il corpo non è vuoto) per consentire la paginazione con `read_message`.
+- Gli errori per singolo messaggio (`NOT_FOUND`, `LIMIT_EXCEEDED`, `PROVIDER_UNAVAILABLE`) sono isolati come `{"ok":false,"message_id","error":{"code","message","retryable"}}`; `UNKNOWN_ACCOUNT` e `AUTH_REQUIRED` interrompono subito l'intera chiamata.
+- Non usa endpoint HTTP batch generici (`POST /$batch`, `/batch/gmail/v1`) e mantiene `_CommandGuard` su singoli `UID FETCH` con `BODY.PEEK` (riutilizzando una sessione IMAP e un solo `EXAMINE` per cartella per batch). Scadenza interna di 45 s per batch: oltre il limite gli elementi residui ricevono `PROVIDER_UNAVAILABLE` senza raggiungere il timeout socket di 60 s.
 
 ### 4.4 `list_attachments`
 - Input: `account_id`*, `message_id`*.
@@ -100,7 +115,7 @@ Tutto ciò che è scelto da un mittente (oggetto, indirizzi, nomi, data dichiara
 | `NOT_FOUND` | Messaggio o allegato assente, o ID di altro account | no |
 | `CURSOR_EXPIRED` | Ripetere la ricerca (anche per cambio UIDVALIDITY) | no |
 | `LIMIT_EXCEEDED` | Dimensione o lunghezza oltre il limite | no |
-| `RATE_LIMITED` | Oltre 60 richieste/min o 10 bozze/ora (totali) | sì |
+| `RATE_LIMITED` | Oltre 60 richieste/min, 60/120 messaggi letti/min o 10 bozze/ora | sì |
 | `AUTH_REQUIRED` | Ricollegare l'account (lo fa Davide) | no |
 | `PROVIDER_UNAVAILABLE` | Rete o provider | sì |
 | `ATTACHMENTS_DISABLED` | Cartella del task non fissata o non sicura | no |
@@ -145,20 +160,20 @@ Analisi su OpenMausBot 0.1.199 (documentazione e codice del server), 2026-12-08.
 - Limite: `config.json` è scrivibile da un bot con shell. Un blocco non riattivabile richiede `managed-settings.json` di proprietà di root con `permissions.deny` (vale anche per il Claude Code personale di Davide).
 - Istanze non Claude: non coperte da queste voci, da verificare a parte.
 
-**Criterio di accettazione (Rigel), prima di collegare caselle reali:** in una sessione nuova il bot Posta vede esattamente i 6 tool `mailgw` e nient'altro; nessun altro bot li vede. Se compare altro, o se `tools: []` non viene applicato, si ripiega su un motore con selezione nativa (Pi o API), che va installato e può avere costi.
+**Criterio di accettazione (Rigel), prima di collegare caselle reali:** in una sessione nuova il bot Posta vede esattamente i 8 tool `mailgw` e nient'altro; nessun altro bot li vede. Se compare altro, o se `tools: []` non viene applicato, si ripiega su un motore con selezione nativa (Pi o API), che va installato e può avere costi.
 
 ## 8. Non coperto
 - Il servizio non distingue un bot dall'altro (il richiedente di §9 è dichiarato, non provato): un bot con shell e lo stesso utente parla al socket senza proxy (restano le sole operazioni della sezione 2, ma `fetch_attachment` gli dà i byte).
 - OpenMausBot taglia o riassume i risultati dei server stdio oltre 8000 caratteri (`OMB_MCP_RESULT_BUDGET`), meno del `max_chars` di 20000: da provare con `read_message`; se disturba, abbassare `max_chars`. Il bot vedrebbe anche lo strumento di sola interrogazione `query_result`, da ammettere nel criterio sopra.
 
 ## Strumenti attivi (`enabled_tools`)
-`config.json` (root, 0644) può contenere `"enabled_tools": [...]`, lista senza doppioni di nomi tra i sei strumenti; assente = tutti. Qualunque altro nome fa rifiutare la configurazione. È il tetto massimo (`tools_ceiling`) imposto da root. Il servizio rifiuta con `TOOL_DISABLED` l'operazione di uno strumento spento (per `save_attachment` l'operazione socket è `fetch_attachment`). L'operazione interna di sola lettura `get_capabilities` restituisce `{"enabled_tools": [...]}`: non è uno strumento MCP, e il proxy la usa per mostrare in `tools/list` solo gli strumenti utilizzabili (omette anche gli strumenti `ask` finché `keys.json` non è registrato). `SIGHUP` al servizio rilegge `config.json` e `accounts.json`. I modi di §9 si combinano con questo tetto: ciò che qui è escluso resta spento.
+`config.json` (root, 0644) può contenere `"enabled_tools": [...]`, lista senza doppioni di nomi tra i otto strumenti; assente = tutti. Qualunque altro nome fa rifiutare la configurazione. È il tetto massimo (`tools_ceiling`) imposto da root. Il servizio rifiuta con `TOOL_DISABLED` l'operazione di uno strumento spento (per `save_attachment` l'operazione socket è `fetch_attachment`). L'operazione interna di sola lettura `get_capabilities` restituisce `{"enabled_tools": [...]}`: non è uno strumento MCP, e il proxy la usa per mostrare in `tools/list` solo gli strumenti utilizzabili (omette anche gli strumenti `ask` finché `keys.json` non è registrato). `SIGHUP` al servizio rilegge `config.json` e `accounts.json`. I modi di §9 si combinano con questo tetto: ciò che qui è escluso resta spento.
 
 ## 9. Gate: modi, approvazioni, cronologia
 Il gate sta davanti a `MailService.dispatch`: dal socket non c'è un'altra strada.
 
 ### 9.1 Modi
-Per ognuno dei sei strumenti: `off` (Spento), `free` (Libero), `ask` (Chiedi). Predefiniti: `ask` per `create_draft` e `save_attachment` (operazione `fetch_attachment`), `free` per gli altri.
+Per ognuno dei otto strumenti: `off` (Spento), `free` (Libero), `ask` (Chiedi). Predefiniti: `ask` per `create_draft` e `save_attachment` (operazione `fetch_attachment`), `free` per gli altri (`list_folders` e `read_messages` inclusi).
 - Stato in `modes.json`, nella cartella di stato di `_mailgw` (0700; file 0600). Assente = predefiniti. Illeggibile, con permessi larghi, link o forma sbagliata = **tutto spento**.
 - Modo effettivo = `off` se lo strumento non è nel tetto `enabled_tools` di `config.json` (di root), altrimenti quello salvato in `state/modes.json`. Uno strumento escluso dal `config.json` di root è bloccato (`locked`) senza modificare `modes.json`.
 - Cambia solo dall'app con firma dell'approvatore (§10).
@@ -170,10 +185,10 @@ La richiesta può avere `"requester": "[a-z0-9_-]{1,32}"` (proxy: `--requester` 
 1. La richiesta è validata come per l'esecuzione (una richiesta non valida non arriva all'utente) e mostrata all'app con il contesto letto dal provider.
 2. La chiamata del bot resta aperta al massimo **50 s** in tutto (validazione, attesa e provider compresi; il client scade a 60), poi risponde `APPROVAL_PENDING`. Il lavoro sul provider continua nel servizio.
 3. L'approvazione vale **una volta**, per la stessa terna richiedente, operazione, parametri. Si esegue quando il bot ripete la richiesta. L'esito (riuscito o errore) resta fino alla scadenza della richiesta e chi ripete la richiesta identica, anche dopo essersi scollegato, riceve quello stesso esito: nessuna nuova approvazione né nuova bozza (quindi anche una seconda bozza identica voluta entro la scadenza restituisce la prima). Una richiesta già in esecuzione o eseguita non viene rifatta, anche se intanto il modo diventa `free`. L'esecuzione di una richiesta approvata non è fermata dal limite di 60 al minuto (resta quello delle bozze).
-4. Validità 5 minuti (orologio di sistema e monotono). Rifiuto: `APPROVAL_DENIED` fino alla scadenza.
+4. Validità 5 minuti (orologio di sistema e monotono), estendibile dall'app con `app_extend` di altri 5 minuti per volta fino a un massimo di 10 estensioni. Rifiuto: `APPROVAL_DENIED` fino alla scadenza.
 5. Prima di consegnare: stesso indirizzo della casella e stesso SHA-256 dell'allegato, altrimenti `CONTENT_CHANGED`.
 6. Spegnere uno strumento o cambiare/scollegare una casella annulla le richieste non ancora in esecuzione. Un riavvio del servizio le annulla tutte.
-7. Limiti: 2 richieste aperte per richiedente e 6 in tutto; 10 nuove ogni 10 minuti per richiedente e 20 in tutto; 30 chiamate al minuto per richiedente (oltre al limite del servizio di 60 al minuto, comune a tutti); ritirare una richiesta già esistente non ne consuma. Gli esiti conclusi non occupano posti tra le richieste aperte.
+7. Limiti: 2 richieste aperte per richiedente e 6 in tutto; 10 nuove ogni 10 minuti per richiedente e 20 in tutto; 30 chiamate al minuto per richiedente (oltre al limite del servizio di 60 al minuto, comune a tutti); 60 messaggi letti al minuto per richiedente e 120 al minuto in tutto (pesati per `len(message_ids)` su `read_messages`); ritirare una richiesta già esistente non ne consuma. Gli esiti conclusi non occupano posti tra le richieste aperte.
 
 ### 9.4 Cronologia
 `history.sqlite3` (0600) nella cartella di stato: `ts`, `account` (`-` se nessuna o sconosciuta), `tool`, `requester`, `outcome`. Nient'altro. 90 giorni. Tre classi con tetti separati, così una non espelle le altre: **decisioni** (50 000: approvazioni eseguite, `APPROVAL_DENIED`, `APPROVAL_UNUSED` = approvata e mai ripetuta, scritture in Libero riuscite o `DRAFT_STATE_UNKNOWN`, `MODE_OFF|MODE_FREE|MODE_ASK`, `PROVIDER_SAVED`, `ACCOUNT_SAVED`, `ACCOUNT_REMOVED`), **richieste** (10 000: `APPROVAL_PENDING`, `APPROVAL_EXPIRED`), **ordinarie** (30 000: letture, errori, rifiuti dei limiti del servizio). Le righe dell'app hanno richiedente `app`; per le caselle `tool` è `account`. `get_capabilities` e le chiamate fermate dai limiti per richiedente non sono registrate. Se il database è guasto il servizio continua e `app_history` risponde `INTERNAL`.
@@ -194,8 +209,9 @@ L'app deve verificare, prima di scrivere sul socket, che l'altro capo sia `_mail
 | Op | Firma | `args` → risultato |
 |---|---|---|
 | `app_status` | canale | `{}` → stato |
-| `app_events` | canale | `{since}` → stato, appena `version != since` o dopo 25 s. Massimo 2 insieme. Il timeout di lettura dell'app deve superare 25 s |
+| `app_events` | canale | `{since}` → stato appena `version != since`, oppure `{version, unchanged: true}` se allo scadere dei 25 s la versione è invariata. Massimo 2 insieme. Il timeout di lettura dell'app deve superare 25 s |
 | `app_deny` | canale | `{nonce}` |
+| `app_extend` | canale | `{nonce}` → `{expires, extensions_left}` (massimo 10 estensioni; oltre: `LIMIT_EXCEEDED`) |
 | `app_history` | canale | `{limit?≤200, before_id?}` → `{entries}`, dalla più recente |
 | `app_accounts` | canale | `{}` → `{accounts:[{name,type,address,managed,status,tenant?}], providers:[{provider,configured,needs_secret}], pec:{hosts,drafts_folders}}` (`tenant` presente per le caselle `outlook`) |
 | `app_challenge` | canale | `{}` → `{challenge}` |
@@ -206,7 +222,7 @@ L'app deve verificare, prima di scrivere sul socket, che l'altro capo sia `_mail
 | `app_pec_add` | approvatore | `{name, address, host, drafts_folder, password}` |
 | `app_account_remove` | approvatore | `{name}` |
 
-**Stato:** `{version, pending:[{nonce,op,requester,expires,details}], approved:[{nonce,op,requester,expires}], expired:[{nonce,op,requester,expires,approved}], modes, locked, last_account_result}`. `approved` = approvate e non ancora ripetute dal bot; `expired` = le ultime 20 scadute. `details` è la stringa JSON `{"context","params"}` da mostrare e firmare. `version` riparte da 0 al riavvio. La risposta può arrivare a qualche MiB: il limite di lettura dell'app deve essere almeno 2 MiB.
+**Stato:** `{version, pending:[{nonce,op,requester,expires,extensions_left,details}], approved:[{nonce,op,requester,expires}], expired:[{nonce,op,requester,expires,approved}], modes, locked, last_account_result}`. `approved` = approvate e non ancora ripetute dal bot; `expired` = le ultime 20 scadute. `details` è la stringa JSON `{"context","params"}` da mostrare e firmare. `version` riparte da 0 al riavvio. La risposta può arrivare a qualche MiB: il limite di lettura dell'app deve essere almeno 2 MiB.
 
 Le operazioni sulle caselle rispondono `{ok, messages}` (frasi per l'utente); un errore di contenuto è `ok:false` nel risultato, non un errore di protocollo.
 
