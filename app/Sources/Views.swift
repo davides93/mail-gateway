@@ -145,14 +145,8 @@ private struct RequestsTab: View {
                     verbatim(item.problem ?? "Richiesta non leggibile").foregroundStyle(StatusColor.error)
                         .fixedSize(horizontal: false, vertical: true)
                 }
-<<<<<<< HEAD
                 ExpiryCountdownView(item: item)
-                HStack {
-=======
-                verbatim("Scade alle \(clock(item.expires)).").font(.caption)
-                    .fixedSize(horizontal: false, vertical: true)
                 AdaptiveActionRow {
->>>>>>> pr88
                     // Nessun tasto predefinito: Invio non approva. Nessun «consenti sempre».
                     Button("Approva con Touch ID") { model.approve(item) }
                         .disabled(item.screen == nil || model.busy || armed != item.nonce)
