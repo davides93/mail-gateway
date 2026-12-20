@@ -1,9 +1,10 @@
 #!/bin/bash
 # Rimuove l'installazione di mailgw (anche la v1 con Portachiavi). Solo i percorsi elencati.
-#   sudo /var/root/mailgw-deploy/uninstall.sh --esegui
+#   sudo /var/root/mailgw-deploy/uninstall.sh --execute
+#   (alias italiano: --esegui)
 set -uo pipefail
 export PATH=/usr/bin:/bin:/usr/sbin:/sbin
-[ "${1:-}" = "--esegui" ] && [ "$(id -u)" -eq 0 ] || { sed -n '2,4p' "$0"; exit 2; }
+{ [ "${1:-}" = "--execute" ] || [ "${1:-}" = "--esegui" ]; } && [ "$(id -u)" -eq 0 ] || { sed -n '2,4p' "$0"; exit 2; }
 [ "$(stat -f '%u' "$0")" = 0 ] && [ "$(stat -f '%u' "$(dirname "$0")")" = 0 ] \
   || { echo "esegui la copia di root verificata (deploy/README.md)" >&2; exit 1; }
 launchctl bootout system/it.mailgw 2>/dev/null
