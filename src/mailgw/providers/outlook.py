@@ -1,10 +1,12 @@
 """Microsoft Graph. Nessuna rotta per send, move, delete o PATCH."""
+import collections
+import secrets
 import threading
 from urllib.parse import parse_qs, quote, urlsplit
 
 from ..errors import GatewayError
 from ..sanitize import one_line
-from .base import MAX_FOLDERS, Criteria, Draft, Fetched, Folder, Summary
+from .base import MAX_FOLDERS, Criteria, Draft, Fetched, Folder, Summary, in_range, iso_utc
 from .http import HttpTransport
 
 ALLOWED_HOSTS = frozenset({("graph.microsoft.com", 443)})
@@ -36,11 +38,18 @@ ROUTES = (
     ("POST", r"/v1\.0/me/messages/[A-Za-z0-9_%=-]+/createReply"),
     ("POST", r"/v1\.0/me/messages/[A-Za-z0-9_%=-]+/createReplyAll"),
 )
+_SELECT = "id,subject,from,toRecipients,receivedDateTime,hasAttachments,isRead,bodyPreview"
+MAX_ASC_SCAN = 1000
+_MAX_ASC_CURSORS = 64
 
 
 def _term(value: str) -> str:
     # Frase tra virgolette con escape: niente operatori KQL dal chiamante.
     return '\\"' + value.replace('"', " ").replace("\\", " ") + '\\"'
+
+
+def _has_kql(criteria: Criteria) -> bool:
+    return bool(criteria.text or criteria.sender or criteria.recipient or criteria.subject)
 
 
 def build_search(criteria: Criteria) -> str:
@@ -49,12 +58,14 @@ def build_search(criteria: Criteria) -> str:
         terms.append(_term(criteria.text))
     if criteria.sender:
         terms.append("from:" + _term(criteria.sender))
+    if criteria.recipient:
+        terms.append("to:" + _term(criteria.recipient))
     if criteria.subject:
         terms.append("subject:" + _term(criteria.subject))
     if criteria.after:
-        terms.append(f"received>={criteria.after.isoformat()}")
+        terms.append(f"received>={iso_utc(criteria.after)}")
     if criteria.before:
-        terms.append(f"received<{criteria.before.isoformat()}")
+        terms.append(f"received<{iso_utc(criteria.before)}")
     if criteria.unread_only:
         terms.append("isRead:false")
     if criteria.has_attachments:
@@ -69,14 +80,23 @@ def build_filter(criteria: Criteria) -> str:
     if criteria.has_attachments:
         clauses.append("hasAttachments eq true")
     if criteria.after:
-        clauses.append(f"receivedDateTime ge {criteria.after.isoformat()}T00:00:00Z")
+        clauses.append(f"receivedDateTime ge {iso_utc(criteria.after)}")
     if criteria.before:
-        clauses.append(f"receivedDateTime lt {criteria.before.isoformat()}T00:00:00Z")
+        clauses.append(f"receivedDateTime lt {iso_utc(criteria.before)}")
     return " and ".join(clauses)
 
 
 def _address(entry) -> str:
     return one_line(((entry or {}).get("emailAddress") or {}).get("address") or "", 320)
+
+
+def _summary(item: dict) -> Summary:
+    return Summary(
+        item["id"], item.get("receivedDateTime"), None, item.get("hasAttachments"),
+        one_line(item.get("subject") or ""), _address(item.get("from")),
+        [_address(r) for r in (item.get("toRecipients") or [])[:50]],
+        one_line(item.get("bodyPreview") or "", 300),
+        is_unread=None if item.get("isRead") is None else not bool(item["isRead"]))
 
 
 def _next_page_token(found: dict) -> str | None:
@@ -110,9 +130,12 @@ def _folder_role(item: dict) -> str:
 class OutlookProvider:
     kind = "outlook"
 
-    def __init__(self, address: str, transport: HttpTransport):
+    def __init__(self, address: str, transport: HttpTransport, max_asc_scan: int = MAX_ASC_SCAN):
         self.address = address
         self._http = transport
+        self._max_asc_scan = max_asc_scan
+        self._asc_cursors: collections.OrderedDict[str, list[Summary]] = collections.OrderedDict()
+        self._asc_lock = threading.Lock()
         self._lock = threading.Lock()
         self._excluded_ids: set[str] = set()
         self._excluded_loaded = False
@@ -180,8 +203,29 @@ class OutlookProvider:
     def close(self) -> None:
         self._http.close()
 
-    def search(self, criteria: Criteria, limit: int, cursor: str | None):
-        select = "id,subject,from,toRecipients,receivedDateTime,hasAttachments,isRead,bodyPreview"
+    def _store_asc(self, summaries: list[Summary]) -> str:
+        scan_id = secrets.token_hex(12)
+        with self._asc_lock:
+            self._asc_cursors[scan_id] = summaries
+            self._asc_cursors.move_to_end(scan_id)
+            while len(self._asc_cursors) > _MAX_ASC_CURSORS:
+                self._asc_cursors.popitem(last=False)
+        return scan_id
+
+    def _load_asc(self, cursor: str) -> tuple[str, list[Summary], int]:
+        parts = cursor.split(":")
+        if len(parts) != 3 or parts[0] != "asc" or not parts[2].isdigit():
+            raise GatewayError("CURSOR_EXPIRED")
+        scan_id, offset = parts[1], int(parts[2])
+        with self._asc_lock:
+            summaries = self._asc_cursors.get(scan_id)
+            if summaries is None:
+                raise GatewayError("CURSOR_EXPIRED")
+            self._asc_cursors.move_to_end(scan_id)
+        return scan_id, summaries, offset
+
+    def _search_target(self, criteria: Criteria) -> tuple[str, str, frozenset[str]]:
+        select = _SELECT
         excluded_ids: frozenset[str] = frozenset()
         if criteria.folder_native_id is not None:
             path = f"/v1.0/me/mailFolders/{quote(criteria.folder_native_id, safe='=')}/messages"
@@ -191,11 +235,71 @@ class OutlookProvider:
             excluded_ids = self._ensure_excluded_ids()
         else:
             path = f"/v1.0/me/mailFolders/{_FOLDERS[criteria.folder]}/messages"
+        return path, select, excluded_ids
+
+    def _search_kql_asc(self, criteria: Criteria, limit: int, cursor: str | None):
+        if cursor:
+            scan_id, summaries, offset = self._load_asc(cursor)
+        else:
+            collected: list[Summary] = []
+            search = build_search(criteria)
+            token = None
+            path, select, excluded_ids = self._search_target(criteria)
+            for _ in range(self._max_asc_scan + 2):
+                remaining = self._max_asc_scan - len(collected)
+                params: dict = {"$top": min(250, remaining + 1), "$select": select, "$search": search}
+                if token:
+                    key, _, value = token.partition("=")
+                    params[key] = value
+                found = self._http.json("GET", path, params=params)
+                items = found.get("value", [])
+                if criteria.folder == "all":
+                    items = [
+                        item for item in items
+                        if (item.get("parentFolderId") or "") not in excluded_ids
+                        and (item.get("parentFolderId") or "").strip().lower() not in _EXCLUDED_WELL_KNOWN
+                    ]
+                collected.extend(_summary(item) for item in items)
+                if len(collected) > self._max_asc_scan:
+                    raise GatewayError(
+                        "LIMIT_EXCEEDED",
+                        "troppi messaggi per l'ordinamento crescente: restringere l'intervallo di date",
+                    )
+                token = _next_page_token(found)
+                if not token:
+                    break
+                if len(collected) >= self._max_asc_scan:
+                    raise GatewayError(
+                        "LIMIT_EXCEEDED",
+                        "troppi messaggi per l'ordinamento crescente: restringere l'intervallo di date",
+                    )
+            else:
+                raise GatewayError(
+                    "LIMIT_EXCEEDED",
+                    "troppi messaggi per l'ordinamento crescente: restringere l'intervallo di date",
+                )
+            summaries = [s for s in collected if in_range(s.received_at, criteria.after, criteria.before)]
+            summaries.reverse()
+            scan_id, offset = self._store_asc(summaries), 0
+
+        page = summaries[offset:offset + limit]
+        next_offset = offset + len(page)
+        more = f"asc:{scan_id}:{next_offset}" if next_offset < len(summaries) else None
+        return page, more
+
+    def search(self, criteria: Criteria, limit: int, cursor: str | None):
+        use_kql = _has_kql(criteria)
+        if use_kql and criteria.order == "asc":
+            return self._search_kql_asc(criteria, limit, cursor)
+        path, select, excluded_ids = self._search_target(criteria)
         params: dict = {"$top": limit, "$select": select}
-        if criteria.text or criteria.sender or criteria.subject:
+        if use_kql:
             params["$search"] = build_search(criteria)
-        elif odata_filter := build_filter(criteria):
-            params["$filter"] = odata_filter
+        else:
+            if filt := build_filter(criteria):
+                params["$filter"] = filt
+            if criteria.order == "asc":
+                params["$orderby"] = "receivedDateTime asc"
         if cursor:
             key, _, value = cursor.partition("=")
             params[key] = value
@@ -207,13 +311,10 @@ class OutlookProvider:
                 if (item.get("parentFolderId") or "") not in excluded_ids
                 and (item.get("parentFolderId") or "").strip().lower() not in _EXCLUDED_WELL_KNOWN
             ]
-        results = [Summary(
-            item["id"], item.get("receivedDateTime"), None, item.get("hasAttachments"),
-            one_line(item.get("subject") or ""), _address(item.get("from")),
-            [_address(r) for r in (item.get("toRecipients") or [])[:50]],
-            one_line(item.get("bodyPreview") or "", 300),
-            is_unread=None if item.get("isRead") is None else not bool(item["isRead"]))
-            for item in items[:limit]]
+        results = [
+            s for s in (_summary(item) for item in items[:limit])
+            if in_range(s.received_at, criteria.after, criteria.before)
+        ]
         return results, _next_page_token(found)
 
     def fetch(self, native_id: str) -> Fetched:
