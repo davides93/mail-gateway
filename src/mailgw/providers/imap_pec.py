@@ -9,7 +9,9 @@ import heapq
 import imaplib
 import ipaddress
 import json
+import queue
 import re
+import select
 import socket
 import ssl
 import threading
@@ -383,6 +385,7 @@ class ImapPecProvider:
                  connect: Callable[[str, int], imaplib.IMAP4] = tls_connect,
                  max_idle: int = 4, idle_ttl: float = 60.0,
                  clock: Callable[[], float] = time.monotonic,
+                 probe_after: float = 5.0, logout_timeout: float = 2.0,
                  max_bodystructure_scan: int = MAX_BODYSTRUCTURE_SCAN):
         if (host, port) not in allowed_endpoints:
             raise ConfigError("host IMAP non in allowlist")
@@ -399,10 +402,17 @@ class ImapPecProvider:
         self._max_idle = max_idle
         self._idle_ttl = idle_ttl
         self._clock = clock
+        self._probe_after = probe_after
+        self._logout_timeout = logout_timeout
         self._max_bodystructure_scan = max_bodystructure_scan
         self._idle: collections.deque[tuple[imaplib.IMAP4, float]] = collections.deque()
         self._pool_lock = threading.Lock()
         self._closed = False
+        self._teardown_queue: queue.Queue[imaplib.IMAP4 | None] = queue.Queue(
+            maxsize=max(max_idle * 4, 16))
+        self._teardown_lock = threading.Lock()
+        self._teardown_thread: threading.Thread | None = None
+        self._teardown_closed = False
 
     def _current_verified(self) -> frozenset[str]:
         with self._pool_lock:
@@ -415,9 +425,74 @@ class ImapPecProvider:
         conn.folders = verified
 
     @staticmethod
-    def _logout(conn: imaplib.IMAP4) -> None:
+    def _shutdown(conn: imaplib.IMAP4) -> None:
         with contextlib.suppress(Exception):
-            conn.logout()  # mai CLOSE: eseguirebbe EXPUNGE
+            conn.shutdown()
+
+    def _logout(self, conn: imaplib.IMAP4) -> None:
+        try:
+            sock = getattr(conn, "sock", None)
+            if sock is not None:
+                with contextlib.suppress(OSError):
+                    sock.settimeout(self._logout_timeout)
+            with contextlib.suppress(Exception):
+                conn.logout()  # mai CLOSE: eseguirebbe EXPUNGE
+        finally:
+            self._shutdown(conn)
+
+    def _teardown_worker(self) -> None:
+        while True:
+            conn = self._teardown_queue.get()
+            try:
+                if conn is None:
+                    return
+                if self._teardown_closed:
+                    self._shutdown(conn)
+                else:
+                    self._logout(conn)
+            finally:
+                self._teardown_queue.task_done()
+
+    def _enqueue_logout(self, conn: imaplib.IMAP4) -> None:
+        drop_locally = False
+        with self._teardown_lock:
+            if self._teardown_closed:
+                drop_locally = True
+            else:
+                try:
+                    self._teardown_queue.put_nowait(conn)
+                except queue.Full:
+                    drop_locally = True
+                else:
+                    if self._teardown_thread is None or not self._teardown_thread.is_alive():
+                        worker = threading.Thread(
+                            target=self._teardown_worker,
+                            name="imap-pec-teardown",
+                            daemon=True,
+                        )
+                        self._teardown_thread = worker
+                        worker.start()
+        if drop_locally:
+            self._shutdown(conn)
+
+    @staticmethod
+    def _socket_healthy(conn: imaplib.IMAP4) -> bool:
+        sock = getattr(conn, "sock", None)
+        if sock is None:
+            return False
+        try:
+            if sock.fileno() < 0:
+                return False
+            pending = getattr(sock, "pending", None)
+            if pending is not None and pending() > 0:
+                return False
+            getsockopt = getattr(sock, "getsockopt", None)
+            if getsockopt is not None and getsockopt(socket.SOL_SOCKET, socket.SO_ERROR) != 0:
+                return False
+            readable, _, errored = select.select([sock], [], [sock], 0)
+            return not (readable or errored)
+        except (OSError, ValueError):
+            return False
 
     def _open(self) -> imaplib.IMAP4:
         try:
@@ -438,13 +513,14 @@ class ImapPecProvider:
                 raise GatewayError("AUTH_REQUIRED") from None
             return conn
         except BaseException:
-            self._logout(conn)
+            self._enqueue_logout(conn)
             raise
 
-    def _checkout(self) -> imaplib.IMAP4:
+    def _checkout_conn(self) -> tuple[imaplib.IMAP4, bool]:
         while True:
             expired: list[imaplib.IMAP4] = []
             conn = None
+            last_used = 0.0
             now = self._clock()
             with self._pool_lock:
                 while self._idle and now - self._idle[0][1] >= self._idle_ttl:
@@ -456,17 +532,26 @@ class ImapPecProvider:
                     else:
                         conn = candidate
             for old in expired:
-                self._logout(old)
+                self._enqueue_logout(old)
             if conn is None:
-                return self._open()
+                return self._open(), False
+            if not self._socket_healthy(conn):
+                self._enqueue_logout(conn)
+                continue
+            if now - last_used < self._probe_after:
+                conn.folders = self._current_verified()
+                return conn, True
             try:
                 status, _ = conn.capability()
                 if status == "OK":
                     conn.folders = self._current_verified()
-                    return conn
+                    return conn, False
             except (OSError, imaplib.IMAP4.error):
                 pass
-            self._logout(conn)
+            self._enqueue_logout(conn)
+
+    def _checkout(self) -> imaplib.IMAP4:
+        return self._checkout_conn()[0]
 
     def _release(self, conn: imaplib.IMAP4) -> None:
         discard: list[imaplib.IMAP4] = []
@@ -481,15 +566,37 @@ class ImapPecProvider:
                     discard.append(self._idle.popleft()[0])
                 self._idle.append((conn, now))
         for old in discard:
-            self._logout(old)
+            self._enqueue_logout(old)
 
     def close(self) -> None:
         with self._pool_lock:
             self._closed = True
             idle = list(self._idle)
             self._idle.clear()
+        to_shutdown: list[imaplib.IMAP4] = []
+        with self._teardown_lock:
+            self._teardown_closed = True
+            worker = self._teardown_thread
+            self._teardown_thread = None
+            if worker is not None and worker.is_alive():
+                while True:
+                    try:
+                        self._teardown_queue.put_nowait(None)
+                        break
+                    except queue.Full:
+                        try:
+                            item = self._teardown_queue.get_nowait()
+                        except queue.Empty:
+                            continue
+                        self._teardown_queue.task_done()
+                        if item is not None:
+                            to_shutdown.append(item)
+        for conn in to_shutdown:
+            self._shutdown(conn)
         for conn, _ in idle:
             self._logout(conn)
+        if worker is not None and worker.is_alive():
+            worker.join(timeout=self._logout_timeout + 1.0)
 
     @contextlib.contextmanager
     def _session(self):
@@ -505,7 +612,34 @@ class ImapPecProvider:
             if healthy:
                 self._release(conn)
             else:
-                self._logout(conn)
+                self._enqueue_logout(conn)
+
+    @contextlib.contextmanager
+    def _read_session(self, mailbox: str):
+        conn, unprobed = self._checkout_conn()
+        healthy = False
+        try:
+            try:
+                try:
+                    validity = self._examine_mailbox(conn, mailbox)
+                except (OSError, imaplib.IMAP4.error):
+                    if not unprobed:
+                        raise
+                    old = conn
+                    conn = None
+                    self._enqueue_logout(old)
+                    conn = self._open()
+                    validity = self._examine_mailbox(conn, mailbox)
+                yield conn, validity
+            except (OSError, imaplib.IMAP4.error):
+                raise GatewayError("PROVIDER_UNAVAILABLE") from None
+            healthy = True
+        finally:
+            if conn is not None:
+                if healthy:
+                    self._release(conn)
+                else:
+                    self._enqueue_logout(conn)
 
     def _list_mailboxes(self, conn) -> tuple[list[Folder], bool]:
         status, data = conn.list('""', "*")
@@ -744,13 +878,13 @@ class ImapPecProvider:
         return results, None
 
     def search(self, criteria: Criteria, limit: int, cursor: str | None):
-        with self._session() as conn:
-            if criteria.folder == "all" and criteria.folder_native_id is None:
+        if criteria.folder == "all" and criteria.folder_native_id is None:
+            with self._session() as conn:
                 return self._search_all(conn, criteria, limit, cursor)
-            mailbox = (criteria.folder_native_id
-                       if criteria.folder_native_id is not None
-                       else self._folders[criteria.folder])
-            validity = self._examine_mailbox(conn, mailbox)
+        mailbox = (criteria.folder_native_id
+                   if criteria.folder_native_id is not None
+                   else self._folders[criteria.folder])
+        with self._read_session(mailbox) as (conn, validity):
             max_uid = None
             if cursor:
                 previous, _, last = cursor.partition(":")
@@ -786,8 +920,8 @@ class ImapPecProvider:
 
     def fetch(self, native_id: str) -> Fetched:
         mailbox, validity, uid = native_id.rsplit(":", 2)
-        with self._session() as conn:
-            if self._examine_mailbox(conn, mailbox) != validity:
+        with self._read_session(mailbox) as (conn, current_validity):
+            if current_validity != validity:
                 raise GatewayError("NOT_FOUND")
             size, received, _ = self._meta(conn, uid)
             if size is not None and size > MAX_MESSAGE_BYTES:
@@ -812,8 +946,7 @@ class ImapPecProvider:
                     results[native_id] = GatewayError("PROVIDER_UNAVAILABLE")
                 continue
             try:
-                with self._session() as conn:
-                    current_validity = self._examine_mailbox(conn, folder)
+                with self._read_session(folder) as (conn, current_validity):
                     for native_id, validity, uid in items:
                         if deadline is not None and now() >= deadline:
                             results[native_id] = GatewayError("PROVIDER_UNAVAILABLE")
