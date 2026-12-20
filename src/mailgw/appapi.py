@@ -183,6 +183,7 @@ log = logging.getLogger("mailgw")
 # op -> chiavi ammesse in args: (obbligatorie, facoltative)
 CHANNEL_OPS = {
     "app_status": ((), ()), "app_events": (("since",), ()), "app_deny": (("nonce",), ()),
+    "app_extend": (("nonce",), ()),
     "app_history": ((), ("limit", "before_id")), "app_accounts": ((), ()),
     "app_challenge": ((), ()),
 }
@@ -205,6 +206,7 @@ class AppApi:
         self._pollers = threading.BoundedSemaphore(MAX_POLLERS)
         self._admin = threading.Lock()
         self._listener = None
+        self._active_callbacks = 0
         self._last_result = None  # esito dell'ultima operazione sulle caselle
         if accounts is not None:
             accounts.require_identity = True
@@ -258,13 +260,19 @@ class AppApi:
         if not self._pollers.acquire(blocking=False):
             raise GatewayError("RATE_LIMITED")
         try:
-            return self._state(self.gate.wait_version(since, self._event_seconds))
+            version = self.gate.wait_version(since, self._event_seconds)
+            if version == since:
+                return {"version": version, "unchanged": True}
+            return self._state(version)
         finally:
             self._pollers.release()
 
     def _deny(self, args):
         self.gate.deny(args["nonce"])
         return {}
+
+    def _extend(self, args):
+        return self.gate.extend(args["nonce"])
 
     def _history(self, args):
         before = args.get("before_id")
@@ -306,21 +314,24 @@ class AppApi:
                     "drafts_folders": sorted(ALLOWED_DRAFTS)},
         }
 
-    def _run(self, action) -> dict:
+    def _run(self, action, *, lock: bool = True) -> dict:
         """Esegue un'azione di AccountStore (che parla con messaggi `say`) e ne raccoglie l'esito."""
         app = self._setup()
-        with self._admin:
-            app.flash.clear()
+        with app.collect_messages() as messages:
             try:
-                value = action(app)
+                if lock:
+                    with self._admin:
+                        value = action(app)
+                else:
+                    value = action(app)
             except (ConfigError, OSError, ValueError, KeyError) as exc:
                 log.error("operazione caselle fallita (%s)", type(exc).__name__)
                 app.say("Operazione non riuscita (configurazione non leggibile).", "err")
                 value = None
-            result = {"ok": not any(kind == "err" for kind, _ in app.flash),
-                      "messages": [text for _, text in app.flash]}
-            app.flash.clear()
-        self._last_result = result
+            result = {"ok": not any(kind == "err" for kind, _ in messages),
+                      "messages": [text for _, text in messages]}
+        with self._admin:
+            self._last_result = result
         self.gate.bump()
         return result if value is None else {**result, "auth_url": value}
 
@@ -347,7 +358,16 @@ class AppApi:
 
     def _pec_add(self, args):
         form = _strings(args)
-        result = self._run(lambda app: app.add_pec(form))
+
+        def run(app):
+            with self._admin:
+                prepared = app.prepare_pec(form)
+            if prepared is None or not app.probe_pec(prepared):
+                return
+            with self._admin:
+                app.commit_account(*prepared)
+
+        result = self._run(run, lock=False)
         self.gate.drop_account(form["name"])
         self._record(form["name"], "ACCOUNT_SAVED", result)
         return result
@@ -355,7 +375,17 @@ class AppApi:
     def _account_remove(self, args):
         form = {**_strings(args), "confirm": "yes"}  # la conferma è la firma dell'approvatore
         self.gate.drop_account(form["name"])
-        result = self._run(lambda app: app.remove_account(form))
+
+        def run(app):
+            with self._admin:
+                prepared = app.prepare_remove(form)
+            if prepared is None:
+                return
+            note = app.revoke_account(prepared)
+            with self._admin:
+                app.commit_remove(prepared, note)
+
+        result = self._run(run, lock=False)
         self._record(form["name"], "ACCOUNT_REMOVED", result)
         return result
 
@@ -391,7 +421,7 @@ class AppApi:
             with self._admin:
                 now = app.clock()
                 app.flows = {s: f for s, f in app.flows.items() if now - f.created < FLOW_SECONDS}
-                if not app.flows:
+                if not app.flows and self._active_callbacks == 0:
                     if server.handled:
                         if server.handled_at is None:
                             server.handled_at = now
@@ -407,23 +437,32 @@ class AppApi:
         """(known, ok): known=False significa richiesta sconosciuta (nessun effetto)."""
         app = self._setup()
         with self._admin:
-            flow = app.flows.get(query.get("state", ""))
+            flow = app.flows.pop(query.get("state", ""), None)
             if flow is None:
                 return False, False
+            self._active_callbacks += 1
+        try:
             self.gate.drop_account(flow.name)
-            app.flash.clear()
-            try:
-                app.finish_oauth(query)
-            except (ConfigError, OSError, ValueError, KeyError) as exc:
-                log.error("operazione caselle fallita (%s)", type(exc).__name__)
-                app.say("Operazione non riuscita (configurazione non leggibile).", "err")
-            result = {"ok": not any(kind == "err" for kind, _ in app.flash),
-                      "messages": [text for _, text in app.flash]}
-            app.flash.clear()
-        self._last_result = result
-        self.gate.bump()
-        self._record(flow.name, "ACCOUNT_SAVED", result)
-        return True, bool(result["ok"])
+
+            def run(a):
+                with self._admin:
+                    prepared = a.prepare_oauth_exchange(flow, query)
+                if prepared is None:
+                    return
+                ready = a.exchange_oauth(prepared)
+                if ready is None:
+                    return
+                with self._admin:
+                    a.commit_account(*ready)
+
+            result = self._run(run, lock=False)
+            self._record(flow.name, "ACCOUNT_SAVED", result)
+            return True, bool(result["ok"])
+        finally:
+            with self._admin:
+                if self._listener is not None:
+                    self._listener.handled = True
+                self._active_callbacks -= 1
 
 
 class _Server(_BoundedThreadingHTTPServer):

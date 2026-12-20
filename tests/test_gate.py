@@ -700,6 +700,81 @@ def test_windows_evicts_expired_and_caps_keys():
     assert len(win._times) == 0
 
 
+def _app_channel_direct(w, op, args=None, key=None, salt=None, ts=None):
+    text = json.dumps(args or {})
+    salt = salt or secrets.token_hex(16)
+    ts = int(time.time()) if ts is None else ts
+    message = gatemod.channel_message(op, text.encode(), ts, salt)
+    return w.app.handle(op, {"args": text, "ts": ts, "salt": salt,
+                             "signature": (key or w.channel).sign(message)})
+
+
+def test_app_events_unchanged_heartbeat_skips_state_and_stays_81_bytes(make, monkeypatch):
+    w = make(wait=0.2)
+    w.app._event_seconds = 0.05
+
+    def framed_size(result):
+        payload = json.dumps({"v": 1, "id": "app", "ok": True, "result": result}).encode()
+        return 4 + len(payload)
+
+    # 0 pending drafts: idle timeout returns compact 81-byte unchanged frame without modes()/pending()
+    calls = {"modes": 0, "pending": 0}
+    orig_modes, orig_pending = w.gate.modes, w.gate.pending
+    monkeypatch.setattr(w.gate, "modes", lambda: (calls.__setitem__("modes", calls["modes"] + 1), orig_modes())[1])
+    monkeypatch.setattr(w.gate, "pending", lambda: (calls.__setitem__("pending", calls["pending"] + 1), orig_pending())[1])
+
+    status = _app_channel_direct(w, "app_status")
+    version = status["version"]
+    assert version == 0 and calls == {"modes": 1, "pending": 1}
+
+    calls["modes"] = calls["pending"] = 0
+    heartbeat = _app_channel_direct(w, "app_events", {"since": version})
+    assert heartbeat == {"version": version, "unchanged": True}
+    assert framed_size(heartbeat) == 82
+    assert calls == {"modes": 0, "pending": 0}
+
+    # Add up to MAX_PENDING_TOTAL (6) 20 KB pending drafts; idle heartbeat stays 82 bytes
+    big_body = "a" * 20_000
+    for i in range(gatemod.MAX_PENDING_TOTAL):
+        with pytest.raises(GatewayError) as exc:
+            w.gate.dispatch("create_draft", {**DRAFT, "subject": f"draft-{i}", "body_text": big_body},
+                            requester=f"bot-{i // 2}")
+        assert exc.value.code == "APPROVAL_PENDING"
+        # Wait until _prepare moves the job to pending and bumps version
+        deadline = time.monotonic() + 5
+        while len(orig_pending()) <= i and time.monotonic() < deadline:
+            time.sleep(0.02)
+
+    status = _app_channel_direct(w, "app_status")
+    assert len(status["pending"]) == gatemod.MAX_PENDING_TOTAL
+    assert framed_size(status) > 120_000
+    version = status["version"]
+
+    calls["modes"] = calls["pending"] = 0
+    heartbeat = _app_channel_direct(w, "app_events", {"since": version})
+    assert heartbeat == {"version": version, "unchanged": True}
+    assert framed_size(heartbeat) == 82
+    assert calls == {"modes": 0, "pending": 0}
+
+    # Version bump still returns full state immediately
+    w.app._event_seconds = 2.0
+    timer = threading.Timer(0.05, w.gate.bump)
+    timer.start()
+    started = time.monotonic()
+    bumped = _app_channel_direct(w, "app_events", {"since": version})
+    timer.join()
+    assert time.monotonic() - started < 1.5
+    assert "unchanged" not in bumped
+    assert bumped["version"] == version + 1
+    assert len(bumped["pending"]) == gatemod.MAX_PENDING_TOTAL
+    assert calls == {"modes": 1, "pending": 1}
+
+    # Channel ECDSA auth is still enforced
+    with pytest.raises(GatewayError) as exc:
+        _app_channel_direct(w, "app_events", {"since": bumped["version"]}, key=w.approval)
+    assert exc.value.code == "UNAUTHORIZED"
+
+
 def _make_callback_api(tmp_path):
     from mailgw import accounts, appapi
 
@@ -887,6 +962,184 @@ def test_appapi_callback_request_line_and_header_limits(tmp_path):
         while api._listener is not None and time.monotonic() < deadline:
             time.sleep(0.05)
         assert api._listener is None
+
+class _StubService:
+    enabled = frozenset(ALL_TOOLS)
+
+    def has_account(self, name):
+        return name == "pec"
+
+    def address_of(self, name):
+        return "me@pec.example.test"
+
+    def precheck(self, op, params):
+        return {"account_address": "me@pec.example.test"}
+
+    def dispatch(self, op, params, *, approved=False):
+        return {"draft_id": "d_test", "account_id": params["account_id"],
+                "to": params["to"], "cc": params.get("cc", []), "note": "ok"}
+
+
+def _unit_gate(tmp_path, keys, *, ttl=gatemod.TTL_SECONDS):
+    from mailgw.appapi import AppApi
+
+    approval, channel_key = keys
+    wall = [1_700_000_000.0]
+    mono = [100.0]
+    history_log = History(str(tmp_path / "history.sqlite3"), clock=lambda: wall[0])
+    gate = gatemod.Gate(
+        _StubService(),
+        lambda: (approval.pem, channel_key.pem),
+        history_log,
+        state_dir=None,
+        wait=0,
+        ttl=ttl,
+        clock=lambda: wall[0],
+        monotonic=lambda: mono[0],
+    )
+    app_api = AppApi(gate)
+    return gate, app_api, wall, mono, approval, channel_key
+
+
+def _open_pending(gate, params=DRAFT, requester="bot-a"):
+    with pytest.raises(GatewayError) as exc:
+        gate.dispatch("create_draft", params, requester=requester)
+    assert exc.value.code == "APPROVAL_PENDING"
+    deadline = time.monotonic() + 2.0
+    while not gate.pending() and time.monotonic() < deadline:
+        time.sleep(0.01)
+    items = gate.pending()
+    assert len(items) == 1
+    return items[0]
+
+
+def test_gate_extend_renews_dual_clocks_and_invalidates_stale_signature(tmp_path, keys):
+    gate, _, wall, mono, approval, _ = _unit_gate(tmp_path, keys, ttl=300)
+    item = _open_pending(gate)
+    assert item["extensions_left"] == gatemod.MAX_EXTENSIONS
+    orig_expires = item["expires"]
+    stale_sig = base64.b64decode(approval.sign(
+        gatemod.approval_message(item["requester"], item["op"], item["details"].encode(),
+                                 item["nonce"], orig_expires)
+    ))
+
+    # Avanza di 250s (oltre metà TTL) ed estende
+    wall[0] += 250
+    mono[0] += 250
+    version_before = gate._version
+    res = gate.extend(item["nonce"])
+    assert res == {"expires": int(wall[0]) + 300, "extensions_left": gatemod.MAX_EXTENSIONS - 1}
+    assert gate._version > version_before
+    [updated] = gate.pending()
+    assert updated["expires"] == res["expires"]
+    assert updated["extensions_left"] == gatemod.MAX_EXTENSIONS - 1
+
+    # Oltre la scadenza originale (350s totali), ma entro la nuova: ancora pendente
+    wall[0] += 100
+    mono[0] += 100
+    assert len(gate.pending()) == 1
+
+    # Firma calcolata sul vecchio expires: rifiutata con BAD_SIGNATURE
+    with pytest.raises(GatewayError) as exc:
+        gate.approve(item["nonce"], stale_sig)
+    assert exc.value.code == "BAD_SIGNATURE"
+
+    # Firma calcolata sul nuovo expires: accettata
+    fresh_sig = base64.b64decode(approval.sign(
+        gatemod.approval_message(updated["requester"], updated["op"], updated["details"].encode(),
+                                 updated["nonce"], updated["expires"])
+    ))
+    gate.approve(updated["nonce"], fresh_sig)
+    assert gate.pending() == []
+    assert [a["nonce"] for a in gate.approved()] == [updated["nonce"]]
+
+
+def test_gate_extend_enforces_monotonic_clock_on_wall_rollback(tmp_path, keys):
+    gate, _, wall, mono, _, _ = _unit_gate(tmp_path, keys, ttl=300)
+    item = _open_pending(gate)
+    wall[0] += 100
+    mono[0] += 100
+    gate.extend(item["nonce"])
+    # Orologio di sistema fermo, ma il monotono supera il TTL esteso -> scade
+    mono[0] += 300
+    with pytest.raises(GatewayError) as exc:
+        gate.extend(item["nonce"])
+    assert exc.value.code == "UNKNOWN_REQUEST"
+    assert gate.pending() == []
+
+
+def test_gate_extend_cap_and_non_pending_errors(tmp_path, keys):
+    gate, _, wall, mono, approval, _ = _unit_gate(tmp_path, keys, ttl=300)
+    item = _open_pending(gate)
+
+    for i in range(1, gatemod.MAX_EXTENSIONS + 1):
+        wall[0] += 10
+        mono[0] += 10
+        res = gate.extend(item["nonce"])
+        assert res["extensions_left"] == gatemod.MAX_EXTENSIONS - i
+        assert res["expires"] == int(wall[0]) + 300
+
+    with pytest.raises(GatewayError) as exc:
+        gate.extend(item["nonce"])
+    assert exc.value.code == "LIMIT_EXCEEDED"
+    assert gate.pending()[0]["extensions_left"] == 0
+
+    # Nonce malformati o sconosciuti
+    for bad in ("not-hex", "a" * 31, "A" * 32, 123, None):
+        with pytest.raises(GatewayError) as exc:
+            gate.extend(bad)
+        assert exc.value.code == "INVALID_ARGUMENT"
+    with pytest.raises(GatewayError) as exc:
+        gate.extend("0" * 32)
+    assert exc.value.code == "UNKNOWN_REQUEST"
+
+    # Richiesta già rifiutata -> ALREADY_DECIDED
+    gate.deny(item["nonce"])
+    with pytest.raises(GatewayError) as exc:
+        gate.extend(item["nonce"])
+    assert exc.value.code == "ALREADY_DECIDED"
+
+    # Richiesta già approvata -> ALREADY_DECIDED
+    item2 = _open_pending(gate, params={**DRAFT, "subject": "seconda"})
+    sig2 = base64.b64decode(approval.sign(
+        gatemod.approval_message(item2["requester"], item2["op"], item2["details"].encode(),
+                                 item2["nonce"], item2["expires"])
+    ))
+    gate.approve(item2["nonce"], sig2)
+    with pytest.raises(GatewayError) as exc:
+        gate.extend(item2["nonce"])
+    assert exc.value.code == "ALREADY_DECIDED"
+
+
+def test_appapi_extend_uses_channel_key(tmp_path, keys):
+    gate, app_api, wall, mono, approval, channel_key = _unit_gate(tmp_path, keys, ttl=300)
+    item = _open_pending(gate)
+
+    def send_channel(args, *, key=channel_key):
+        raw = json.dumps(args)
+        ts = int(wall[0])
+        salt = secrets.token_hex(16)
+        sig = key.sign(gatemod.channel_message("app_extend", raw.encode(), ts, salt))
+        return app_api.handle("app_extend", {"args": raw, "ts": ts, "salt": salt, "signature": sig})
+
+    # Chiave di approvazione rifiutata sul canale
+    with pytest.raises(GatewayError) as exc:
+        send_channel({"nonce": item["nonce"]}, key=approval)
+    assert exc.value.code == "UNAUTHORIZED"
+
+    # Argomenti extra o mancanti rifiutati
+    with pytest.raises(GatewayError) as exc:
+        send_channel({"nonce": item["nonce"], "extra": 1})
+    assert exc.value.code == "INVALID_ARGUMENT"
+    with pytest.raises(GatewayError) as exc:
+        send_channel({})
+    assert exc.value.code == "INVALID_ARGUMENT"
+
+    # Estensione valida con chiave di canale
+    wall[0] += 5
+    mono[0] += 5
+    res = send_channel({"nonce": item["nonce"]})
+    assert res == {"expires": int(wall[0]) + 300, "extensions_left": gatemod.MAX_EXTENSIONS - 1}
 
 
 def test_channel_auth_rate_limits_invalid_signatures_and_stops_verify(short_dir, keys, monkeypatch):
@@ -1200,3 +1453,98 @@ def test_gate_releases_lock_before_history_add(short_dir):
     assert ("APPROVAL_EXPIRED", history_mod.REQUEST) in outcomes
     assert ("APPROVAL_UNUSED", history_mod.DECISION) in outcomes
     assert all(lock_held is False for _, _, lock_held in spy.calls), spy.calls
+
+
+def test_gateway_error_as_dict_metadata_and_approval_expired():
+    base = GatewayError("INTERNAL").as_dict()
+    assert base == {"code": "INTERNAL", "message": "errore interno", "retryable": False}
+
+    pending_err = GatewayError("APPROVAL_PENDING", retry_after=5, expires_at=1_700_000_300).as_dict()
+    assert pending_err["code"] == "APPROVAL_PENDING"
+    assert pending_err["retryable"] is True
+    assert pending_err["retry_after"] == 5
+    assert pending_err["expires_at"] == 1_700_000_300
+
+    expired_err = GatewayError("APPROVAL_EXPIRED").as_dict()
+    assert expired_err["code"] == "APPROVAL_EXPIRED"
+    assert expired_err["retryable"] is False
+    assert "retry_after" not in expired_err and "expires_at" not in expired_err
+
+
+def test_gate_ask_returns_retry_metadata_and_terminal_approval_expired(short_dir):
+    now = [1_700_000_000.0]
+    mono = [100.0]
+
+    class _StubService:
+        enabled = frozenset(ALL_TOOLS)
+
+        def has_account(self, name):
+            return name == "pec"
+
+        def precheck(self, op, params):
+            return {"account_address": "io@pec.example.test"}
+
+        def address_of(self, name):
+            return "io@pec.example.test"
+
+    gate = gatemod.Gate(
+        _StubService(),
+        lambda: (b"k1", b"k2"),
+        History(str(short_dir / "h.sqlite3"), clock=lambda: int(now[0])),
+        state_dir=None,
+        wait=0.05,
+        ttl=30,
+        clock=lambda: now[0],
+        monotonic=lambda: mono[0],
+    )
+
+    # First call: wait expires while pending -> APPROVAL_PENDING with retry_after and expires_at
+    def _advance_short():
+        time.sleep(0.02)
+        mono[0] += 0.1
+        gate.bump()
+
+    t = threading.Thread(target=_advance_short)
+    t.start()
+    with pytest.raises(GatewayError) as exc:
+        gate.dispatch("create_draft", DRAFT, requester="bot-a")
+    t.join()
+    err = exc.value.as_dict()
+    assert err["code"] == "APPROVAL_PENDING"
+    assert err["retryable"] is True
+    assert isinstance(err["retry_after"], int) and 1 <= err["retry_after"] <= 5
+    assert isinstance(err["expires_at"], int) and err["expires_at"] == int(now[0]) + 30
+    assert len(gate.pending()) == 1
+
+    # Second call: job expires mid-wait -> non-retryable APPROVAL_EXPIRED without opening a new job
+    def _expire_mid_wait():
+        time.sleep(0.02)
+        now[0] += 35.0
+        mono[0] += 35.0
+        gate.bump()
+
+    gate._wait = 2.0
+    t2 = threading.Thread(target=_expire_mid_wait)
+    t2.start()
+    with pytest.raises(GatewayError) as exc2:
+        gate.dispatch("create_draft", DRAFT, requester="bot-a")
+    t2.join()
+    err2 = exc2.value.as_dict()
+    assert err2["code"] == "APPROVAL_EXPIRED"
+    assert err2["retryable"] is False
+    assert gate.pending() == []
+
+    # Third case: job cancelled mid-wait via drop_account -> non-retryable APPROVAL_EXPIRED
+    def _cancel_mid_wait():
+        time.sleep(0.05)
+        gate.drop_account("pec")
+
+    t3 = threading.Thread(target=_cancel_mid_wait)
+    t3.start()
+    with pytest.raises(GatewayError) as exc3:
+        gate.dispatch("create_draft", DRAFT, requester="bot-a")
+    t3.join()
+    err3 = exc3.value.as_dict()
+    assert err3["code"] == "APPROVAL_EXPIRED"
+    assert err3["retryable"] is False
+    assert gate.pending() == []
