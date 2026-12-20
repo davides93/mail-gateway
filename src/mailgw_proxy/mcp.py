@@ -162,7 +162,9 @@ class McpProxy:
         if method == "tools/list":
             try:
                 enabled = set(self._client.call("get_capabilities", {})["enabled_tools"])
-            except (GatewayError, KeyError, TypeError):
+            except GatewayError as exc:
+                return _error(request_id, -32000, exc.message)
+            except (KeyError, TypeError):
                 return _error(request_id, -32000, "servizio di posta non disponibile")
             if self._read_only:
                 enabled.intersection_update(READ_ONLY_TOOLS)
