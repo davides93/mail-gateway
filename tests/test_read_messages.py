@@ -162,23 +162,23 @@ class _MultiImapHandler(socketserver.StreamRequestHandler):
                 uids = sorted(self.server.folders.get(current_folder, {}).keys())
                 self.send("* SEARCH " + " ".join(str(u) for u in uids))
             elif command.startswith("UID FETCH"):
-                uid = int(command.split()[2])
                 folder_msgs = self.server.folders.get(current_folder, {})
-                if uid in folder_msgs:
-                    raw = folder_msgs[uid]
-                    if isinstance(raw, int):
-                        # Simulate oversized RFC822.SIZE without allocating huge bytes
-                        if "RFC822.SIZE" in command:
-                            self.send(f'* 1 FETCH (UID {uid} RFC822.SIZE {raw} '
+                for seq, uid in enumerate((int(u) for u in command.split()[2].split(",")), 1):
+                    if uid in folder_msgs:
+                        raw = folder_msgs[uid]
+                        if isinstance(raw, int):
+                            # Simulate oversized RFC822.SIZE without allocating huge bytes
+                            if "RFC822.SIZE" in command:
+                                self.send(f'* {seq} FETCH (UID {uid} RFC822.SIZE {raw} '
+                                          'INTERNALDATE " 7-Dec-2026 10:00:00 +0100")')
+                        elif "RFC822.SIZE" in command:
+                            self.send(f'* {seq} FETCH (UID {uid} RFC822.SIZE {len(raw)} '
                                       'INTERNALDATE " 7-Dec-2026 10:00:00 +0100")')
-                    elif "RFC822.SIZE" in command:
-                        self.send(f'* 1 FETCH (UID {uid} RFC822.SIZE {len(raw)} '
-                                  'INTERNALDATE " 7-Dec-2026 10:00:00 +0100")')
-                    else:
-                        data = raw if "BODY.PEEK[]" in command else raw.split(b"\n\n")[0] + b"\n\n"
-                        self.wfile.write(
-                            (f"* 1 FETCH (UID {uid} BODY[] {{{len(data)}}}\r\n").encode()
-                            + data + b")\r\n")
+                        else:
+                            data = raw if "BODY.PEEK[]" in command else raw.split(b"\n\n")[0] + b"\n\n"
+                            self.wfile.write(
+                                (f"* {seq} FETCH (UID {uid} BODY[] {{{len(data)}}}\r\n").encode()
+                                + data + b")\r\n")
             elif verb == "LOGOUT":
                 self.send("* BYE")
                 self.send(f"{tag} OK")

@@ -201,14 +201,15 @@ class _RichImapHandler(socketserver.StreamRequestHandler):
                 self.send("* SEARCH " + " ".join(str(u) for u in uids))
             elif command.startswith("UID FETCH"):
                 parts = command.split()
-                uid = int(parts[2])
-                raw = self.server.mailboxes[selected]["messages"][uid]
-                if "RFC822.SIZE" in command:
-                    self.send(f'* 1 FETCH (UID {uid} RFC822.SIZE {len(raw)} '
-                              'INTERNALDATE " 7-Dec-2026 10:00:00 +0100")')
-                else:
-                    data = raw if "BODY.PEEK[]" in command else raw.split(b"\r\n\r\n")[0] + b"\r\n\r\n"
-                    self.wfile.write(b"* 1 FETCH (UID %d BODY[] {%d}\r\n" % (uid, len(data)) + data + b")\r\n")
+                for seq, uid in enumerate((int(u) for u in parts[2].split(",")), 1):
+                    raw = self.server.mailboxes[selected]["messages"][uid]
+                    if "RFC822.SIZE" in command:
+                        self.send(f'* {seq} FETCH (UID {uid} RFC822.SIZE {len(raw)} '
+                                  'INTERNALDATE " 7-Dec-2026 10:00:00 +0100")')
+                    else:
+                        data = raw if "BODY.PEEK[]" in command else raw.split(b"\r\n\r\n")[0] + b"\r\n\r\n"
+                        self.wfile.write(
+                            b"* %d FETCH (UID %d BODY[] {%d}\r\n" % (seq, uid, len(data)) + data + b")\r\n")
             elif verb == "LOGOUT":
                 self.send("* BYE")
                 self.send(f"{tag} OK")

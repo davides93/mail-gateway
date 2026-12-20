@@ -76,6 +76,8 @@ _SEARCH = re.compile(
     rf"|UNSEEN"
     rf"|CHARSET UTF-8 (?:{_UID_RANGE} )?(?:{_DATES} )?(?:UNSEEN )?(?:TEXT|FROM|TO|SUBJECT)"
 )
+_UID_SET = re.compile(r"[0-9]+(?:,[0-9]+){0,49}")
+_UID_RE = re.compile(rb"\bUID (\d+)\b")
 
 
 def _plain(arg) -> str:
@@ -103,7 +105,7 @@ class _CommandGuard:
             if plain[0] == "SEARCH":
                 allowed = bool(_SEARCH.fullmatch(" ".join(plain[1:])))
             elif plain[0] == "FETCH":
-                allowed = (len(plain) == 3 and plain[1].isdigit()
+                allowed = (len(plain) == 3 and bool(_UID_SET.fullmatch(plain[1]))
                            and plain[2] in (FETCH_META, FETCH_BODYSTRUCTURE, FETCH_HEADERS, FETCH_FULL))
         if not allowed:
             raise GatewayError("INTERNAL", "comando IMAP non consentito")
@@ -716,8 +718,8 @@ class ImapPecProvider:
                 return part[1]
         raise GatewayError("NOT_FOUND")
 
-    def _meta(self, conn, uid: str) -> tuple[int | None, str | None, bool | None]:
-        line = b" ".join(p[0] if isinstance(p, tuple) else p for p in self._fetch(conn, uid, FETCH_META))
+    @staticmethod
+    def _parse_meta(line: bytes) -> tuple[int | None, str | None, bool | None]:
         size = re.search(rb"RFC822\.SIZE (\d+)", line)
         date = re.search(rb'INTERNALDATE "([^"]{1,40})"', line)
         flags = re.search(rb"FLAGS\s*\(([^)]*)\)", line, re.IGNORECASE)
@@ -735,11 +737,85 @@ class ImapPecProvider:
     def _has_attachments(self, conn, uid: str) -> bool | None:
         return _bodystructure_has_attachments(self._fetch(conn, uid, FETCH_BODYSTRUCTURE))
 
+    def _has_attachments_batch(self, conn, uids: list[str]) -> dict[str, bool | None]:
+        result: dict[str, bool | None] = {}
+        data = self._fetch(conn, ",".join(uids), FETCH_BODYSTRUCTURE)
+        i = 0
+        while i < len(data):
+            part = data[i]
+            if isinstance(part, tuple):
+                chunk: list = []
+                while i < len(data) and isinstance(data[i], tuple):
+                    chunk.append(data[i])
+                    i += 1
+                if i < len(data) and isinstance(data[i], bytes):
+                    chunk.append(data[i])
+                    i += 1
+            elif isinstance(part, bytes):
+                chunk = [part]
+                i += 1
+            else:
+                i += 1
+                continue
+            header = b" ".join(p[0] if isinstance(p, tuple) else p for p in chunk)
+            match = _UID_RE.search(header)
+            if match:
+                result[match[1].decode("ascii")] = _bodystructure_has_attachments(chunk)
+        if any(uid not in result for uid in uids):
+            raise GatewayError("NOT_FOUND")
+        return result
+
+    def _meta(self, conn, uid: str) -> tuple[int | None, str | None, bool | None]:
+        line = b" ".join(p[0] if isinstance(p, tuple) else p for p in self._fetch(conn, uid, FETCH_META))
+        return self._parse_meta(line)
+
+    def _metas(self, conn, uids: list[str]) -> dict[str, tuple[int | None, str | None, bool | None]]:
+        result: dict[str, tuple[int | None, str | None, bool | None]] = {}
+        data = self._fetch(conn, ",".join(uids), FETCH_META)
+        i = 0
+        while i < len(data):
+            part = data[i]
+            if isinstance(part, tuple):
+                line = part[0]
+                if i + 1 < len(data) and isinstance(data[i + 1], bytes):
+                    line = line + b" " + data[i + 1]
+                    i += 1
+            elif isinstance(part, bytes):
+                line = part
+            else:
+                i += 1
+                continue
+            match = _UID_RE.search(line)
+            if match:
+                result[match[1].decode("ascii")] = self._parse_meta(line)
+            i += 1
+        if any(uid not in result for uid in uids):
+            raise GatewayError("NOT_FOUND")
+        return result
+
+    def _literals(self, conn, uids: list[str], item: str) -> dict[str, bytes]:
+        result: dict[str, bytes] = {}
+        data = self._fetch(conn, ",".join(uids), item)
+        i = 0
+        while i < len(data):
+            part = data[i]
+            if isinstance(part, tuple):
+                header, payload = part
+                match = _UID_RE.search(header)
+                if match is None and i + 1 < len(data) and isinstance(data[i + 1], bytes):
+                    match = _UID_RE.search(data[i + 1])
+                    i += 1
+                if match:
+                    result[match[1].decode("ascii")] = payload
+            i += 1
+        if any(uid not in result for uid in uids):
+            raise GatewayError("NOT_FOUND")
+        return result
+
     def _uids(self, conn, criteria: Criteria, limit: int | None = None,
               max_uid: int | None = None, min_uid: int | None = None) -> list[int]:
         if max_uid is not None and max_uid < 1:
             return []
-
         def run(*args, literal=None):
             if literal is not None:
                 conn.literal = literal.encode("utf-8")  # letterale: nessuna iniezione
@@ -802,24 +878,42 @@ class ImapPecProvider:
             return heapq.nsmallest(limit + 1, found)
         return heapq.nlargest(limit + 1, found)
 
-    def _build_summary(self, conn, folder: str, validity: str, uid: str,
-                       known_has_attachments: bool | None = None,
-                       meta: tuple[int | None, str | None, bool | None] | None = None) -> Summary:
-        size, received, is_unread = meta if meta is not None else self._meta(conn, uid)
-        small = size is not None and size <= SNIPPET_MAX_BYTES
-        # In elenco mittente e oggetto sono sempre quelli della busta ricevuta.
-        parsed = mime.parse(self._literal(conn, uid, FETCH_FULL if small else FETCH_HEADERS))
-        if known_has_attachments is not None:
-            has_att: bool | None = known_has_attachments
-        elif small:
-            has_att = bool(parsed.attachments)
-        else:
-            has_att = self._has_attachments(conn, uid)
-        return Summary(
-            f"{folder}:{validity}:{uid}", received, size, has_att,
-            parsed.subject, parsed.sender, parsed.to,
-            one_line(parsed.body, 300) if small else "",
-            is_unread=is_unread)
+    def _build_summaries(self, conn, mailbox: str, validity: str, page_uids: list[str],
+                         known_has_attachments: bool | None = None,
+                         preloaded_meta: dict[str, tuple[int | None, str | None, bool | None]] | None = None) -> list[Summary]:
+        if not page_uids:
+            return []
+        metas = preloaded_meta if preloaded_meta is not None else self._metas(conn, page_uids)
+        small_uids = [u for u in page_uids
+                      if metas[u][0] is not None and metas[u][0] <= SNIPPET_MAX_BYTES]
+        large_uids = [u for u in page_uids
+                      if metas[u][0] is None or metas[u][0] > SNIPPET_MAX_BYTES]
+        raws: dict[str, bytes] = {}
+        if small_uids:
+            raws.update(self._literals(conn, small_uids, FETCH_FULL))
+        large_has_att: dict[str, bool | None] = {}
+        if large_uids:
+            raws.update(self._literals(conn, large_uids, FETCH_HEADERS))
+            if known_has_attachments is None:
+                large_has_att = self._has_attachments_batch(conn, large_uids)
+        results = []
+        for uid in page_uids:
+            size, received, is_unread = metas[uid]
+            small = size is not None and size <= SNIPPET_MAX_BYTES
+            # In elenco mittente e oggetto sono sempre quelli della busta ricevuta.
+            parsed = mime.parse(raws[uid])
+            if known_has_attachments is not None:
+                has_att: bool | None = known_has_attachments
+            elif small:
+                has_att = bool(parsed.attachments)
+            else:
+                has_att = large_has_att[uid]
+            results.append(Summary(
+                f"{mailbox}:{validity}:{uid}", received, size, has_att,
+                parsed.subject, parsed.sender, parsed.to,
+                one_line(parsed.body, 300) if small else "",
+                is_unread=is_unread))
+        return results
 
     def _ordered_mailboxes(self, conn) -> list[str]:
         folders, _ = self._list_mailboxes(conn)
@@ -879,8 +973,7 @@ class ImapPecProvider:
                     if not uids:
                         continue
                     taken = uids[:remaining]
-                    for uid in taken:
-                        results.append(self._build_summary(conn, mailbox, validity, str(uid)))
+                    results.extend(self._build_summaries(conn, mailbox, validity, [str(uid) for uid in taken]))
                     if len(uids) > len(taken):
                         return results, json.dumps({"m": mailbox, "v": validity, "u": taken[-1]})
                     continue
@@ -898,8 +991,8 @@ class ImapPecProvider:
                     else:
                         has_more = True
                         break
-                for uid, meta in metas:
-                    results.append(self._build_summary(conn, mailbox, validity, str(uid), meta=meta))
+                page_meta = {str(uid): meta for uid, meta in metas}
+                results.extend(self._build_summaries(conn, mailbox, validity, list(page_meta), preloaded_meta=page_meta))
                 if has_more and metas:
                     return results, json.dumps({"m": mailbox, "v": validity, "u": metas[-1][0]})
             else:
@@ -915,9 +1008,14 @@ class ImapPecProvider:
                 )
                 if not uids:
                     continue
+                matched_uids: list[str] = []
+                matched_meta: dict[str, tuple[int | None, str | None, bool | None]] = {}
                 last_scanned = None
                 for uid in uids:
-                    if len(results) >= limit or scanned >= self._max_bodystructure_scan:
+                    if len(results) + len(matched_uids) >= limit or scanned >= self._max_bodystructure_scan:
+                        results.extend(self._build_summaries(
+                            conn, mailbox, validity, matched_uids, known_has_attachments=True,
+                            preloaded_meta=matched_meta if has_date_bounds else None))
                         return results, json.dumps({"m": mailbox, "v": validity, "u": last_scanned})
                     scanned += 1
                     last_scanned = uid
@@ -927,9 +1025,12 @@ class ImapPecProvider:
                         if not in_range(meta[1], criteria.after, criteria.before):
                             continue
                     if self._has_attachments(conn, str(uid)) is True:
-                        results.append(self._build_summary(
-                            conn, mailbox, validity, str(uid),
-                            known_has_attachments=True, meta=meta))
+                        matched_uids.append(str(uid))
+                        if meta is not None:
+                            matched_meta[str(uid)] = meta
+                results.extend(self._build_summaries(
+                    conn, mailbox, validity, matched_uids, known_has_attachments=True,
+                preloaded_meta=matched_meta if has_date_bounds else None))
         return results, None
 
     def search(self, criteria: Criteria, limit: int, cursor: str | None):
@@ -958,8 +1059,7 @@ class ImapPecProvider:
                 if not has_date_bounds:
                     uids = self._uids(conn, criteria, limit=limit, max_uid=max_uid, min_uid=min_uid)
                     page = uids[:limit]
-                    results = [self._build_summary(conn, mailbox, validity, str(uid))
-                               for uid in page]
+                    results = self._build_summaries(conn, mailbox, validity, [str(uid) for uid in page])
                     more = f"{validity}:{page[-1]}" if len(uids) > limit else None
                     return results, more
                 uids = self._uids(conn, criteria, limit=None, max_uid=max_uid, min_uid=min_uid)
@@ -974,10 +1074,8 @@ class ImapPecProvider:
                     else:
                         has_more = True
                         break
-                results = [
-                    self._build_summary(conn, mailbox, validity, str(uid), meta=meta)
-                    for uid, meta in metas
-                ]
+                page_meta = {str(uid): meta for uid, meta in metas}
+                results = self._build_summaries(conn, mailbox, validity, list(page_meta), preloaded_meta=page_meta)
                 more = f"{validity}:{metas[-1][0]}" if has_more and metas else None
                 return results, more
 
@@ -986,12 +1084,13 @@ class ImapPecProvider:
                 limit=None if has_date_bounds else self._max_bodystructure_scan,
                 max_uid=max_uid, min_uid=min_uid,
             )
-            results = []
+            matched_uids: list[str] = []
+            matched_meta: dict[str, tuple[int | None, str | None, bool | None]] = {}
             scanned = 0
             last_scanned = None
             more = None
             for uid in uids:
-                if len(results) >= limit or scanned >= self._max_bodystructure_scan:
+                if len(matched_uids) >= limit or scanned >= self._max_bodystructure_scan:
                     if last_scanned is not None:
                         more = f"{validity}:{last_scanned}"
                     break
@@ -1003,9 +1102,12 @@ class ImapPecProvider:
                     if not in_range(meta[1], criteria.after, criteria.before):
                         continue
                 if self._has_attachments(conn, str(uid)) is True:
-                    results.append(self._build_summary(
-                        conn, mailbox, validity, str(uid),
-                        known_has_attachments=True, meta=meta))
+                    matched_uids.append(str(uid))
+                    if meta is not None:
+                        matched_meta[str(uid)] = meta
+            results = self._build_summaries(
+                conn, mailbox, validity, matched_uids, known_has_attachments=True,
+                preloaded_meta=matched_meta if has_date_bounds else None)
             return results, more
 
     def fetch(self, native_id: str) -> Fetched:

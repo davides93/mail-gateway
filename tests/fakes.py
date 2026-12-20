@@ -45,7 +45,16 @@ class _ImapHandler(socketserver.StreamRequestHandler):
 
     def _messages(self) -> dict[int, dict]:
         if self.server.messages is not None:
-            return self.server.messages
+            normalized: dict[int, dict] = {}
+            for uid, entry in self.server.messages.items():
+                if isinstance(entry, bytes):
+                    normalized[uid] = {
+                        "raw": entry, "size": len(entry), "flags": (),
+                        "bodystructure": _default_bodystructure(entry),
+                    }
+                else:
+                    normalized[uid] = entry
+            return normalized
         raw = self.server.raw
         default_msg = {"raw": raw, "size": len(raw), "flags": (),
                        "bodystructure": _default_bodystructure(raw)}
@@ -85,32 +94,53 @@ class _ImapHandler(socketserver.StreamRequestHandler):
                         matched = [u for u in matched if u <= hi]
                 self.send("* SEARCH " + " ".join(map(str, matched)) if matched else "* SEARCH")
             elif command.startswith("UID FETCH"):
-                parts = command.split()
-                uid = int(parts[2])
-                msg = messages.get(uid)
-                if msg is None and self.server.messages is None:
-                    raw = self.server.raw
-                    msg = {"raw": raw, "size": len(raw), "flags": (),
-                           "bodystructure": _default_bodystructure(raw)}
-                if msg is None:
-                    self.send(f"{tag} OK fatto")
-                    continue
-                raw = msg["raw"]
-                if "RFC822.SIZE" in command:
-                    size = msg.get("size", len(raw))
-                    date = msg.get("date", " 7-Dec-2026 10:00:00 +0100")
-                    flags = " ".join(msg.get("flags", ()))
-                    self.send(f'* 1 FETCH (UID {uid} RFC822.SIZE {size} '
-                              f'INTERNALDATE "{date}" FLAGS ({flags}))')
-                elif "BODYSTRUCTURE" in command:
-                    bs = msg.get("bodystructure") or _default_bodystructure(raw)
-                    self.send(f"* 1 FETCH (UID {uid} BODYSTRUCTURE {bs})")
-                else:
-                    data = (raw if "BODY.PEEK[]" in command
-                            else raw.replace(b"\r\n", b"\n").split(b"\n\n", 1)[0] + b"\n\n")
-                    self.wfile.write(
-                        f"* 1 FETCH (UID {uid} BODY[] {{{len(data)}}}\r\n".encode("ascii")
-                        + data + b")\r\n")
+                parts = command.split(" ", 3)
+                requested = [int(u) for u in parts[2].split(",") if u.isdigit()]
+                if self.server.reverse_fetch:
+                    requested = list(reversed(requested))
+                for seq, uid in enumerate(requested, 1):
+                    msg = messages.get(uid)
+                    if msg is None and self.server.messages is None:
+                        raw = self.server.raw
+                        msg = {"raw": raw, "size": len(raw), "flags": (),
+                               "bodystructure": _default_bodystructure(raw)}
+                    if msg is None:
+                        continue
+                    raw = msg["raw"]
+                    if "RFC822.SIZE" in command:
+                        size = msg.get("size", len(raw))
+                        date = msg.get("date", " 7-Dec-2026 10:00:00 +0100")
+                        flags = " ".join(msg.get("flags", ()))
+                        if self.server.uid_after_literal:
+                            self.send(f'* {seq} FETCH (RFC822.SIZE {size} '
+                                      f'INTERNALDATE "{date}" FLAGS ({flags}) UID {uid})')
+                        else:
+                            self.send(f'* {seq} FETCH (UID {uid} RFC822.SIZE {size} '
+                                      f'INTERNALDATE "{date}" FLAGS ({flags}))')
+                    elif "BODYSTRUCTURE" in command:
+                        bs = msg.get("bodystructure") or _default_bodystructure(raw)
+                        if self.server.uid_after_literal:
+                            self.send(f"* {seq} FETCH (BODYSTRUCTURE {bs} UID {uid})")
+                        else:
+                            self.send(f"* {seq} FETCH (UID {uid} BODYSTRUCTURE {bs})")
+                    else:
+                        if "BODY.PEEK[]" in command:
+                            data = raw
+                            section = b"BODY[]"
+                        else:
+                            if b"\r\n\r\n" in raw:
+                                data = raw.split(b"\r\n\r\n", 1)[0] + b"\r\n\r\n"
+                            else:
+                                data = raw.split(b"\n\n", 1)[0] + b"\n\n"
+                            section = b"BODY[HEADER]"
+                        if self.server.uid_after_literal:
+                            self.wfile.write(
+                                b"* %d FETCH (%s {%d}\r\n" % (seq, section, len(data))
+                                + data + b" UID %d)\r\n" % uid)
+                        else:
+                            self.wfile.write(
+                                b"* %d FETCH (UID %d %s {%d}\r\n" % (seq, uid, section, len(data))
+                                + data + b")\r\n")
             elif verb == "LOGOUT":
                 self.send("* BYE")
                 self.send(f"{tag} OK")
@@ -118,14 +148,19 @@ class _ImapHandler(socketserver.StreamRequestHandler):
             self.send(f"{tag} OK fatto")
 
 
-def fake_imap(raw: bytes = b"", messages: dict[int, dict] | None = None,
-              uids=(5,), search_handler=None, uidvalidity: int = 77):
+def fake_imap(raw: bytes = b"", messages: dict[int, dict | bytes] | None = None,
+              uids=(5,), search_handler=None, uidvalidity: int = 77, *,
+              uid_after_literal: bool = False, reverse_fetch: bool = False):
     server = socketserver.ThreadingTCPServer(("127.0.0.1", 0), _ImapHandler)
     server.daemon_threads = True
-    server.raw, server.messages, server.commands, server.literals = raw, messages, [], []
+    server.raw = raw
+    server.messages = None if messages is None else dict(messages)
+    server.commands, server.literals = [], []
     server.uids = tuple(uids)
     server.search_handler = search_handler
     server.uidvalidity = uidvalidity
+    server.uid_after_literal = uid_after_literal
+    server.reverse_fetch = reverse_fetch
     return _serve(server)
 
 

@@ -33,6 +33,20 @@ from mailgw_proxy.attachments import AttachmentStore, safe_name
     lambda c: c.uid("MOVE", "5", "Trash"),
     lambda c: c.uid("FETCH", "5", "(BODY[])"),
     lambda c: c.uid("FETCH", "5", "(RFC822)"),
+    lambda c: c.uid("FETCH", "1,2", "(BODY[])"),
+    lambda c: c.uid("FETCH", "1,2", "(RFC822)"),
+    lambda c: c.uid("FETCH", "1:50", "(RFC822.SIZE INTERNALDATE FLAGS)"),
+    lambda c: c.uid("FETCH", "1:*", "(RFC822.SIZE INTERNALDATE FLAGS)"),
+    lambda c: c.uid("FETCH", "*", "(RFC822.SIZE INTERNALDATE FLAGS)"),
+    lambda c: c.uid("FETCH", "", "(RFC822.SIZE INTERNALDATE FLAGS)"),
+    lambda c: c.uid("FETCH", "1,", "(RFC822.SIZE INTERNALDATE FLAGS)"),
+    lambda c: c.uid("FETCH", ",1", "(RFC822.SIZE INTERNALDATE FLAGS)"),
+    lambda c: c.uid("FETCH", "1,,2", "(RFC822.SIZE INTERNALDATE FLAGS)"),
+    lambda c: c.uid("FETCH", "1, 2", "(RFC822.SIZE INTERNALDATE FLAGS)"),
+    lambda c: c.uid("FETCH", " 1", "(RFC822.SIZE INTERNALDATE FLAGS)"),
+    lambda c: c.uid("FETCH", "1,abc", "(RFC822.SIZE INTERNALDATE FLAGS)"),
+    lambda c: c.uid("FETCH", "\u0662", "(RFC822.SIZE INTERNALDATE FLAGS)"),
+    lambda c: c.uid("FETCH", ",".join(str(i) for i in range(1, 52)), "(RFC822.SIZE INTERNALDATE FLAGS)"),
     lambda c: c.uid("SEARCH", "SEEN"),
     lambda c: c.uid("SEARCH", "UNSEEN", "DELETED"),
     lambda c: c.uid("SEARCH", "ALL", "OR", "UNSEEN", "SEEN"),
@@ -1642,3 +1656,187 @@ def test_read_message_exposes_reply_to_and_links_in_untrusted_content():
         canary.shutdown()
         canary.server_close()
 
+
+def _make_email(subject: str, body: str, *, attachment: bytes | None = None) -> bytes:
+    msg = EmailMessage()
+    msg["From"] = "mittente@example.test"
+    msg["To"] = "destinatario@pec.example.test"
+    msg["Subject"] = subject
+    msg["Date"] = "Mon, 07 Dec 2026 10:00:00 +0100"
+    msg.set_content(body)
+    if attachment is not None:
+        msg.add_attachment(attachment, maintype="application", subtype="octet-stream",
+                           filename="doc.bin")
+    return msg.as_bytes()
+
+
+def test_imap_search_batches_50_small_messages_in_two_fetches():
+    messages = {uid: _make_email(f"Oggetto {uid}", f"Corpo {uid} con UID 999 nel testo")
+                for uid in range(1, 51)}
+    fake = fake_imap(messages=messages)
+    provider = imap_provider(fake)
+    try:
+        summaries, more = provider.search(Criteria(folder="inbox"), 50, None)
+        assert more is None
+        assert len(summaries) == 50
+        assert [s.native_id for s in summaries] == [f"INBOX:77:{u}" for u in range(50, 0, -1)]
+        assert [s.subject for s in summaries] == [f"Oggetto {u}" for u in range(50, 0, -1)]
+        assert all(s.has_attachments is False for s in summaries)
+        assert summaries[0].snippet.startswith("Corpo 50")
+
+        fetches = [c for c in fake.commands if c.startswith("UID FETCH")]
+        assert len(fetches) == 2
+        assert "(RFC822.SIZE INTERNALDATE FLAGS)" in fetches[0]
+        assert "(BODY.PEEK[])" in fetches[1]
+    finally:
+        provider.close()
+        fake.shutdown()
+        fake.server_close()
+
+
+def test_imap_search_mixed_small_and_large_messages_uses_batched_fetches():
+    from mailgw.providers.imap_pec import SNIPPET_MAX_BYTES
+
+    messages = {
+        1: _make_email("Piccolo 1", "Testo breve 1", attachment=b"abc"),
+        2: _make_email("Grande 2", "x" * (SNIPPET_MAX_BYTES + 1024)),
+        3: _make_email("Piccolo 3", "Testo breve 3"),
+        4: _make_email("Grande 4", "y" * (SNIPPET_MAX_BYTES + 2048), attachment=b"def"),
+    }
+    fake = fake_imap(messages=messages)
+    provider = imap_provider(fake)
+    try:
+        summaries, more = provider.search(Criteria(folder="inbox"), 20, None)
+        assert more is None
+        assert [s.native_id for s in summaries] == [f"INBOX:77:{u}" for u in (4, 3, 2, 1)]
+        by_uid = {s.native_id.split(":")[2]: s for s in summaries}
+
+        assert by_uid["4"].subject == "Grande 4"
+        assert by_uid["4"].has_attachments is True
+        assert by_uid["4"].snippet == ""
+        assert by_uid["4"].size_bytes > SNIPPET_MAX_BYTES
+
+        assert by_uid["2"].subject == "Grande 2"
+        assert by_uid["2"].has_attachments is False
+        assert by_uid["2"].snippet == ""
+
+        assert by_uid["3"].subject == "Piccolo 3"
+        assert by_uid["3"].has_attachments is False
+        assert "Testo breve 3" in by_uid["3"].snippet
+
+        assert by_uid["1"].subject == "Piccolo 1"
+        assert by_uid["1"].has_attachments is True
+        assert "Testo breve 1" in by_uid["1"].snippet
+
+        fetches = [c for c in fake.commands if c.startswith("UID FETCH")]
+        assert len(fetches) == 4
+        assert "(RFC822.SIZE INTERNALDATE FLAGS)" in fetches[0]
+        assert "(BODY.PEEK[])" in fetches[1]
+        assert "(BODY.PEEK[HEADER])" in fetches[2]
+        assert "(BODYSTRUCTURE)" in fetches[3]
+    finally:
+        provider.close()
+        fake.shutdown()
+        fake.server_close()
+
+
+@pytest.mark.parametrize("uid_after_literal", [False, True])
+@pytest.mark.parametrize("reverse_fetch", [False, True])
+def test_imap_search_handles_uid_placement_and_out_of_order_responses(
+    uid_after_literal, reverse_fetch
+):
+    messages = {
+        10: _make_email("Dieci", "Body 10 with fake UID 20 inside"),
+        20: _make_email("Venti", "Body 20 with fake UID 30 inside"),
+        30: _make_email("Trenta", "Body 30 with fake UID 10 inside"),
+    }
+    fake = fake_imap(messages=messages, uid_after_literal=uid_after_literal,
+                     reverse_fetch=reverse_fetch)
+    provider = imap_provider(fake)
+    try:
+        summaries, more = provider.search(Criteria(folder="inbox"), 10, None)
+        assert more is None
+        assert [s.native_id for s in summaries] == ["INBOX:77:30", "INBOX:77:20", "INBOX:77:10"]
+        assert [s.subject for s in summaries] == ["Trenta", "Venti", "Dieci"]
+        assert [s.snippet for s in summaries] == [
+            "Body 30 with fake UID 10 inside",
+            "Body 20 with fake UID 30 inside",
+            "Body 10 with fake UID 20 inside",
+        ]
+    finally:
+        provider.close()
+        fake.shutdown()
+        fake.server_close()
+
+
+def test_imap_search_empty_page_issues_zero_fetches():
+    fake = fake_imap(messages={})
+    provider = imap_provider(fake)
+    try:
+        summaries, more = provider.search(Criteria(folder="inbox"), 20, None)
+        assert summaries == []
+        assert more is None
+        assert not any(c.startswith("UID FETCH") for c in fake.commands)
+    finally:
+        provider.close()
+        fake.shutdown()
+        fake.server_close()
+
+
+def test_imap_search_missing_uid_mid_search_raises_not_found():
+    messages = {
+        1: _make_email("Uno", "Body 1"),
+        2: _make_email("Due", "Body 2"),
+    }
+    fake = fake_imap(messages=messages)
+    provider = imap_provider(fake)
+    try:
+        # Phase 1: UID 3 disappears between UID SEARCH and UID FETCH (FETCH_META)
+        orig_uids = provider._uids
+
+        def uids_with_ghost(conn, criteria, *args, **kwargs):
+            return [3, *orig_uids(conn, criteria, *args, **kwargs)]
+
+        provider._uids = uids_with_ghost
+        with pytest.raises(GatewayError) as caught:
+            provider.search(Criteria(folder="inbox"), 10, None)
+        assert caught.value.code == "NOT_FOUND"
+
+        # Phase 2: UID 2 disappears between FETCH_META and FETCH_FULL
+        provider._uids = orig_uids
+        orig_metas = provider._metas
+
+        def metas_then_expunge(conn, uids):
+            res = orig_metas(conn, uids)
+            fake.messages.pop(2, None)
+            return res
+
+        provider._metas = metas_then_expunge
+        with pytest.raises(GatewayError) as caught:
+            provider.search(Criteria(folder="inbox"), 10, None)
+        assert caught.value.code == "NOT_FOUND"
+    finally:
+        provider.close()
+        fake.shutdown()
+        fake.server_close()
+
+
+def test_imap_single_fetch_remains_single_uid():
+    messages = {
+        1: _make_email("Uno", "Body 1"),
+        2: _make_email("Due", "Body 2"),
+    }
+    fake = fake_imap(messages=messages)
+    provider = imap_provider(fake)
+    try:
+        fetched = provider.fetch("INBOX:77:2")
+        assert b"Body 2" in fetched.raw
+        fetches = [c for c in fake.commands if c.startswith("UID FETCH")]
+        assert fetches == [
+            "UID FETCH 2 (RFC822.SIZE INTERNALDATE FLAGS)",
+            "UID FETCH 2 (BODY.PEEK[])",
+        ]
+    finally:
+        provider.close()
+        fake.shutdown()
+        fake.server_close()
