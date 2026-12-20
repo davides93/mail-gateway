@@ -43,7 +43,6 @@ def _build_raw_message(
 
 class CountingProvider:
     kind = "gmail"
-    supports_reply = True
 
     def __init__(self, address: str, messages: dict[str, Fetched], *, fetch_hook=None):
         self.address = address

@@ -12,10 +12,12 @@ from conftest import Proxy
 from mailgw import frames
 
 ACCOUNTS = ["pec", "gmail", "outlook"]
-SIX = [
+EXPECTED_TOOLS = [
     "list_accounts",
+    "list_folders",
     "search_messages",
     "read_message",
+    "read_messages",
     "list_attachments",
     "save_attachment",
     "create_draft",
@@ -55,7 +57,7 @@ def raw_call(w, payload):
         return json.loads(frames.receive(sock, frames.MAX_RESPONSE_BYTES, 5))
 
 
-def test_handshake_and_only_six_tools(world):
+def test_handshake_and_only_declared_tools(world):
     init = world.proxy.rpc("initialize", {"protocolVersion": "2025-06-18"})
     assert init["result"]["serverInfo"]["name"] == "mailgw"
     assert init["result"]["protocolVersion"] == "2025-06-18"
@@ -69,7 +71,7 @@ def test_handshake_and_only_six_tools(world):
     assert legacy_init["result"]["instructions"] == instructions
 
     tools = world.proxy.rpc("tools/list")["result"]["tools"]
-    assert [t["name"] for t in tools] == SIX
+    assert [t["name"] for t in tools] == EXPECTED_TOOLS
     assert all(t["inputSchema"]["additionalProperties"] is False for t in tools)
 
     expected_annotations = {
@@ -79,6 +81,12 @@ def test_handshake_and_only_six_tools(world):
             "idempotentHint": True,
             "openWorldHint": False,
         },
+        "list_folders": {
+            "readOnlyHint": True,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": True,
+        },
         "search_messages": {
             "readOnlyHint": True,
             "destructiveHint": False,
@@ -86,6 +94,12 @@ def test_handshake_and_only_six_tools(world):
             "openWorldHint": True,
         },
         "read_message": {
+            "readOnlyHint": True,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": True,
+        },
+        "read_messages": {
             "readOnlyHint": True,
             "destructiveHint": False,
             "idempotentHint": True,
@@ -121,8 +135,8 @@ def test_handshake_and_only_six_tools(world):
             assert isinstance(desc, str) and desc.strip(), (name, prop_name)
             seen_properties[prop_name] = desc
 
-    assert len(seen_properties) == 21
-    assert len(set(seen_properties.values())) == 21
+    assert len(seen_properties) == 24
+    assert len(set(seen_properties.values())) == 24
     assert (
         "YYYY-MM-DD" in seen_properties["after"]
         and "YYYY-MM-DD" in seen_properties["before"]
@@ -141,6 +155,15 @@ def test_handshake_and_only_six_tools(world):
         == "boolean"
     )
     assert "ASCII" in seen_properties["to"] and "ASCII" in seen_properties["cc"]
+    assert (
+        by_name["search_messages"]["inputSchema"]["properties"]["to"]["type"]
+        == "string"
+    )
+    assert by_name["create_draft"]["inputSchema"]["properties"]["to"]["type"] == "array"
+    assert by_name["search_messages"]["inputSchema"]["properties"]["order"]["enum"] == [
+        "desc",
+        "asc",
+    ]
     assert "allegati" in by_name["read_message"]["description"].lower()
     assert "read_message" in seen_properties["attachment_id"]
 

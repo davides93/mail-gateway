@@ -17,6 +17,7 @@ MESSAGES = {
     "UNSUPPORTED_VERSION": "versione del protocollo non supportata",
     "TOOL_DISABLED": "strumento disattivato da Davide",
     "APPROVAL_PENDING": "in attesa di approvazione: ripetere la stessa identica richiesta",
+    "APPROVAL_EXPIRED": "richiesta di approvazione scaduta o annullata: ripeti l'operazione se ancora necessaria",
     "APPROVAL_DENIED": "richiesta rifiutata dall'utente",
     "APPROVAL_UNAVAILABLE": "approvazione non disponibile: app non registrata",
     "CONTENT_CHANGED": "il contenuto è cambiato dopo l'approvazione: nulla consegnato",
@@ -33,17 +34,31 @@ RETRYABLE = frozenset(
 
 
 class GatewayError(Exception):
-    def __init__(self, code: str, message: str | None = None):
+    def __init__(
+        self,
+        code: str,
+        message: str | None = None,
+        *,
+        retry_after: int | None = None,
+        expires_at: int | None = None,
+    ):
         self.code = code
         self.message = message or MESSAGES[code]
+        self.retry_after = retry_after
+        self.expires_at = expires_at
         super().__init__(self.message)
 
     def as_dict(self) -> dict:
-        return {
+        data = {
             "code": self.code,
             "message": self.message,
             "retryable": self.code in RETRYABLE,
         }
+        if self.retry_after is not None:
+            data["retry_after"] = int(self.retry_after)
+        if self.expires_at is not None:
+            data["expires_at"] = int(self.expires_at)
+        return data
 
 
 class ConfigError(Exception):

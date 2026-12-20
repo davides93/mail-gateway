@@ -30,7 +30,7 @@ from mailgw.server import UnixServer
 from mailgw.service import ALL_TOOLS, MailService
 from mailgw.verify import KeyError_
 from test_accounts import CLIENT_ID, CLIENT_SECRET, REFRESH, put, token_server  # noqa: F401
-from test_flow import DRAFT, SIX, attachment_args, first_message, raw_call
+from test_flow import DRAFT, EXPECTED_TOOLS, attachment_args, first_message, raw_call
 
 
 class SoftKey:
@@ -256,7 +256,9 @@ def writes(w):
 
 def test_defaults_reads_free_writes_ask(w):
     assert channel(w, "app_status")["result"]["modes"] == gatemod.DEFAULT_MODES
-    assert [t["name"] for t in w.proxy.rpc("tools/list")["result"]["tools"]] == SIX
+    assert [
+        t["name"] for t in w.proxy.rpc("tools/list")["result"]["tools"]
+    ] == EXPECTED_TOOLS
     first_message(w, "pec")  # lettura libera
     assert pending(w) == []
 
@@ -425,7 +427,7 @@ def test_set_mode_requires_approver_and_fresh_challenge(w):
         == "INVALID_ARGUMENT"
     )
     assert [t["name"] for t in w.proxy.rpc("tools/list")["result"]["tools"]] == [
-        t for t in SIX if t != "read_message"
+        t for t in EXPECTED_TOOLS if t != "read_message"
     ]
     response = call(w, "read_message", {"account_id": "pec", "message_id": "x"})
     assert response["error"]["code"] == "TOOL_DISABLED"
@@ -535,8 +537,10 @@ def test_without_registered_keys_ask_and_app_are_closed(make):
     w = make(registered=False)
     free_tools = [
         "list_accounts",
+        "list_folders",
         "search_messages",
         "read_message",
+        "read_messages",
         "list_attachments",
     ]
     assert [
@@ -918,6 +922,556 @@ def test_windows_evicts_expired_and_caps_keys():
     now[0] += 10.0
     assert not win.full("k6")
     assert len(win._times) == 0
+
+
+def _app_channel_direct(w, op, args=None, key=None, salt=None, ts=None):
+    text = json.dumps(args or {})
+    salt = salt or secrets.token_hex(16)
+    ts = int(time.time()) if ts is None else ts
+    message = gatemod.channel_message(op, text.encode(), ts, salt)
+    return w.app.handle(
+        op,
+        {
+            "args": text,
+            "ts": ts,
+            "salt": salt,
+            "signature": (key or w.channel).sign(message),
+        },
+    )
+
+
+def test_app_events_unchanged_heartbeat_skips_state_and_stays_81_bytes(
+    make, monkeypatch
+):
+    w = make(wait=0.2)
+    w.app._event_seconds = 0.05
+
+    def framed_size(result):
+        payload = json.dumps(
+            {"v": 1, "id": "app", "ok": True, "result": result}
+        ).encode()
+        return 4 + len(payload)
+
+    # 0 pending drafts: idle timeout returns compact 81-byte unchanged frame without modes()/pending()
+    calls = {"modes": 0, "pending": 0}
+    orig_modes, orig_pending = w.gate.modes, w.gate.pending
+    monkeypatch.setattr(
+        w.gate,
+        "modes",
+        lambda: (calls.__setitem__("modes", calls["modes"] + 1), orig_modes())[1],
+    )
+    monkeypatch.setattr(
+        w.gate,
+        "pending",
+        lambda: (calls.__setitem__("pending", calls["pending"] + 1), orig_pending())[1],
+    )
+
+    status = _app_channel_direct(w, "app_status")
+    version = status["version"]
+    assert version == 0 and calls == {"modes": 1, "pending": 1}
+
+    calls["modes"] = calls["pending"] = 0
+    heartbeat = _app_channel_direct(w, "app_events", {"since": version})
+    assert heartbeat == {"version": version, "unchanged": True}
+    assert framed_size(heartbeat) == 82
+    assert calls == {"modes": 0, "pending": 0}
+
+    # Add up to MAX_PENDING_TOTAL (6) 20 KB pending drafts; idle heartbeat stays 82 bytes
+    big_body = "a" * 20_000
+    for i in range(gatemod.MAX_PENDING_TOTAL):
+        with pytest.raises(GatewayError) as exc:
+            w.gate.dispatch(
+                "create_draft",
+                {**DRAFT, "subject": f"draft-{i}", "body_text": big_body},
+                requester=f"bot-{i // 2}",
+            )
+        assert exc.value.code == "APPROVAL_PENDING"
+        # Wait until _prepare moves the job to pending and bumps version
+        deadline = time.monotonic() + 5
+        while len(orig_pending()) <= i and time.monotonic() < deadline:
+            time.sleep(0.02)
+
+    status = _app_channel_direct(w, "app_status")
+    assert len(status["pending"]) == gatemod.MAX_PENDING_TOTAL
+    assert framed_size(status) > 120_000
+    version = status["version"]
+
+    calls["modes"] = calls["pending"] = 0
+    heartbeat = _app_channel_direct(w, "app_events", {"since": version})
+    assert heartbeat == {"version": version, "unchanged": True}
+    assert framed_size(heartbeat) == 82
+    assert calls == {"modes": 0, "pending": 0}
+
+    # Version bump still returns full state immediately
+    w.app._event_seconds = 2.0
+    timer = threading.Timer(0.05, w.gate.bump)
+    timer.start()
+    started = time.monotonic()
+    bumped = _app_channel_direct(w, "app_events", {"since": version})
+    timer.join()
+    assert time.monotonic() - started < 1.5
+    assert "unchanged" not in bumped
+    assert bumped["version"] == version + 1
+    assert len(bumped["pending"]) == gatemod.MAX_PENDING_TOTAL
+    assert calls == {"modes": 1, "pending": 1}
+
+    # Channel ECDSA auth is still enforced
+    with pytest.raises(GatewayError) as exc:
+        _app_channel_direct(
+            w, "app_events", {"since": bumped["version"]}, key=w.approval
+        )
+    assert exc.value.code == "UNAUTHORIZED"
+
+
+def _make_callback_api(tmp_path):
+    from mailgw import accounts, appapi
+
+    for d in ("secrets", "state", "etc"):
+        (tmp_path / d).mkdir(mode=0o700, exist_ok=True)
+        os.chmod(tmp_path / d, 0o700)
+    raw = {
+        "socket_path": "/x/s",
+        "allowed_uids": [os.getuid()],
+        "secrets_dir": str(tmp_path / "secrets"),
+        "accounts_file": str(tmp_path / "state" / "accounts.json"),
+        "accounts": {},
+        "providers": {
+            "google": {
+                "client_id_name": "google-client-id",
+                "client_secret_name": "google-client-secret",
+            }
+        },
+    }
+    cfg = tmp_path / "etc" / "config.json"
+    cfg.write_text(json.dumps(raw))
+    store = accounts.AccountStore(
+        str(cfg), root_check=lambda p: None, reload_service=lambda d: True
+    )
+
+    class _DummyGate:
+        def drop_account(self, name):
+            pass
+
+        def bump(self):
+            pass
+
+    return appapi.AppApi(_DummyGate(), accounts=store), store
+
+
+def _drip_until_closed(sock, interval=0.35, max_wait=5.0):
+    sock.settimeout(interval)
+    started = time.monotonic()
+    while time.monotonic() - started < max_wait:
+        try:
+            sock.sendall(b"a")
+        except OSError:
+            return time.monotonic() - started
+        try:
+            if sock.recv(1024) == b"":
+                return time.monotonic() - started
+        except TimeoutError:
+            pass
+        except OSError:
+            return time.monotonic() - started
+    return None
+
+
+def test_appapi_callback_slowloris_does_not_block_and_hits_total_deadline(
+    tmp_path, monkeypatch
+):
+    from mailgw import accounts, appapi
+
+    assert appapi._Callback.timeout == 5
+    assert appapi._Server.max_workers == 8
+    monkeypatch.setattr(appapi._Callback, "timeout", 1.8)
+    api, store = _make_callback_api(tmp_path)
+    store.flows["pending-state"] = accounts.Flow(
+        "google",
+        "g1",
+        "me@gmail.com",
+        "consumers",
+        "v",
+        "http://127.0.0.1/oauth/callback",
+        store.clock(),
+    )
+    with api._admin:
+        port = api._listen()
+    sock = None
+    try:
+        sock = socket.create_connection(("127.0.0.1", port), timeout=5.0)
+        sock.sendall(b"GET /oauth/callback?")
+
+        # Concurrent legitimate callback probe must return 400 immediately, not time out.
+        t0 = time.monotonic()
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=2.0)
+        conn.request(
+            "GET",
+            "/oauth/callback?state=unknown",
+            headers={"Host": f"127.0.0.1:{port}"},
+        )
+        resp = conn.getresponse()
+        resp.read()
+        conn.close()
+        assert resp.status == 400
+        assert time.monotonic() - t0 < 1.0
+
+        elapsed = _drip_until_closed(sock, interval=0.35, max_wait=5.0)
+        assert elapsed is not None, (
+            "slow callback connection was not closed at total deadline"
+        )
+        assert elapsed < 4.0
+    finally:
+        if sock is not None:
+            sock.close()
+        with api._admin:
+            store.flows.clear()
+            if api._listener is not None:
+                api._listener.handled = True
+        deadline = time.monotonic() + 3.0
+        while api._listener is not None and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert api._listener is None
+
+
+def test_appapi_callback_bounded_workers_and_clean_shutdown(tmp_path, monkeypatch):
+    from mailgw import accounts, appapi
+
+    monkeypatch.setattr(appapi._Callback, "timeout", 2.0)
+    monkeypatch.setattr(appapi._Server, "max_workers", 3)
+    api, store = _make_callback_api(tmp_path)
+    store.flows["pending-state"] = accounts.Flow(
+        "google",
+        "g1",
+        "me@gmail.com",
+        "consumers",
+        "v",
+        "http://127.0.0.1/oauth/callback",
+        store.clock(),
+    )
+    with api._admin:
+        port = api._listen()
+        server = api._listener
+    stalled = []
+    try:
+        for _ in range(3):
+            s = socket.create_connection(("127.0.0.1", port), timeout=2.0)
+            s.sendall(b"GET /")
+            stalled.append(s)
+        deadline = time.monotonic() + 2.0
+        while server._workers._value > 0 and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert server._workers._value == 0
+
+        # Excess connection closes immediately instead of hanging.
+        t0 = time.monotonic()
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=2.0)
+        with pytest.raises((http.client.HTTPException, OSError)):
+            conn.request(
+                "GET",
+                "/oauth/callback?state=unknown",
+                headers={"Host": f"127.0.0.1:{port}"},
+            )
+            conn.getresponse()
+        conn.close()
+        assert time.monotonic() - t0 < 1.0
+
+        for s in stalled:
+            s.close()
+        stalled.clear()
+
+        deadline = time.monotonic() + 2.0
+        while server._workers._value < 3 and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert server._workers._value == 3
+
+        # Even with a stalled client still connected, _serve_callbacks must exit cleanly once flows clear.
+        stalled.append(socket.create_connection(("127.0.0.1", port), timeout=2.0))
+        stalled[-1].sendall(b"GET /")
+        with api._admin:
+            store.flows.clear()
+            server.handled = True
+        t0 = time.monotonic()
+        while api._listener is not None and time.monotonic() - t0 < 2.0:
+            time.sleep(0.05)
+        assert api._listener is None and time.monotonic() - t0 < 1.5
+    finally:
+        for s in stalled:
+            s.close()
+
+
+def test_appapi_callback_request_line_and_header_limits(tmp_path):
+    from mailgw import accounts, appapi
+
+    api, store = _make_callback_api(tmp_path)
+    store.flows["pending-state"] = accounts.Flow(
+        "google",
+        "g1",
+        "me@gmail.com",
+        "consumers",
+        "v",
+        "http://127.0.0.1/oauth/callback",
+        store.clock(),
+    )
+    with api._admin:
+        port = api._listen()
+    try:
+        # Request line > MAX_REQUEST_LINE -> 414
+        with socket.create_connection(("127.0.0.1", port), timeout=2.0) as s:
+            s.sendall(
+                b"GET /" + b"a" * (appapi.MAX_REQUEST_LINE + 16) + b" HTTP/1.0\r\n\r\n"
+            )
+            resp = s.recv(4096)
+        assert b"414" in resp
+
+        # Header line > MAX_HEADER_LINE -> 431
+        with socket.create_connection(("127.0.0.1", port), timeout=2.0) as s:
+            s.sendall(
+                b"GET /style.css HTTP/1.0\r\n"
+                + f"Host: 127.0.0.1:{port}\r\n".encode("ascii")
+                + b"X-Big: "
+                + b"b" * (appapi.MAX_HEADER_LINE + 16)
+                + b"\r\n\r\n"
+            )
+            resp = s.recv(4096)
+        assert b"431" in resp
+
+        # Header count > MAX_HEADERS -> 431
+        headers = "".join(
+            f"X-H-{i}: v\r\n" for i in range(appapi.MAX_HEADERS + 2)
+        ).encode("ascii")
+        with socket.create_connection(("127.0.0.1", port), timeout=2.0) as s:
+            s.sendall(
+                b"GET /style.css HTTP/1.0\r\n"
+                + f"Host: 127.0.0.1:{port}\r\n".encode("ascii")
+                + headers
+                + b"\r\n"
+            )
+            resp = s.recv(4096)
+        assert b"431" in resp
+    finally:
+        with api._admin:
+            store.flows.clear()
+            if api._listener is not None:
+                api._listener.handled = True
+        deadline = time.monotonic() + 3.0
+        while api._listener is not None and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert api._listener is None
+
+
+class _StubService:
+    enabled = frozenset(ALL_TOOLS)
+
+    def has_account(self, name):
+        return name == "pec"
+
+    def address_of(self, name):
+        return "me@pec.example.test"
+
+    def precheck(self, op, params):
+        return {"account_address": "me@pec.example.test"}
+
+    def dispatch(self, op, params, *, approved=False):
+        return {
+            "draft_id": "d_test",
+            "account_id": params["account_id"],
+            "to": params["to"],
+            "cc": params.get("cc", []),
+            "note": "ok",
+        }
+
+
+def _unit_gate(tmp_path, keys, *, ttl=gatemod.TTL_SECONDS):
+    from mailgw.appapi import AppApi
+
+    approval, channel_key = keys
+    wall = [1_700_000_000.0]
+    mono = [100.0]
+    history_log = History(str(tmp_path / "history.sqlite3"), clock=lambda: wall[0])
+    gate = gatemod.Gate(
+        _StubService(),
+        lambda: (approval.pem, channel_key.pem),
+        history_log,
+        state_dir=None,
+        wait=0,
+        ttl=ttl,
+        clock=lambda: wall[0],
+        monotonic=lambda: mono[0],
+    )
+    app_api = AppApi(gate)
+    return gate, app_api, wall, mono, approval, channel_key
+
+
+def _open_pending(gate, params=DRAFT, requester="bot-a"):
+    with pytest.raises(GatewayError) as exc:
+        gate.dispatch("create_draft", params, requester=requester)
+    assert exc.value.code == "APPROVAL_PENDING"
+    deadline = time.monotonic() + 2.0
+    while not gate.pending() and time.monotonic() < deadline:
+        time.sleep(0.01)
+    items = gate.pending()
+    assert len(items) == 1
+    return items[0]
+
+
+def test_gate_extend_renews_dual_clocks_and_invalidates_stale_signature(tmp_path, keys):
+    gate, _, wall, mono, approval, _ = _unit_gate(tmp_path, keys, ttl=300)
+    item = _open_pending(gate)
+    assert item["extensions_left"] == gatemod.MAX_EXTENSIONS
+    orig_expires = item["expires"]
+    stale_sig = base64.b64decode(
+        approval.sign(
+            gatemod.approval_message(
+                item["requester"],
+                item["op"],
+                item["details"].encode(),
+                item["nonce"],
+                orig_expires,
+            )
+        )
+    )
+
+    # Avanza di 250s (oltre metà TTL) ed estende
+    wall[0] += 250
+    mono[0] += 250
+    version_before = gate._version
+    res = gate.extend(item["nonce"])
+    assert res == {
+        "expires": int(wall[0]) + 300,
+        "extensions_left": gatemod.MAX_EXTENSIONS - 1,
+    }
+    assert gate._version > version_before
+    [updated] = gate.pending()
+    assert updated["expires"] == res["expires"]
+    assert updated["extensions_left"] == gatemod.MAX_EXTENSIONS - 1
+
+    # Oltre la scadenza originale (350s totali), ma entro la nuova: ancora pendente
+    wall[0] += 100
+    mono[0] += 100
+    assert len(gate.pending()) == 1
+
+    # Firma calcolata sul vecchio expires: rifiutata con BAD_SIGNATURE
+    with pytest.raises(GatewayError) as exc:
+        gate.approve(item["nonce"], stale_sig)
+    assert exc.value.code == "BAD_SIGNATURE"
+
+    # Firma calcolata sul nuovo expires: accettata
+    fresh_sig = base64.b64decode(
+        approval.sign(
+            gatemod.approval_message(
+                updated["requester"],
+                updated["op"],
+                updated["details"].encode(),
+                updated["nonce"],
+                updated["expires"],
+            )
+        )
+    )
+    gate.approve(updated["nonce"], fresh_sig)
+    assert gate.pending() == []
+    assert [a["nonce"] for a in gate.approved()] == [updated["nonce"]]
+
+
+def test_gate_extend_enforces_monotonic_clock_on_wall_rollback(tmp_path, keys):
+    gate, _, wall, mono, _, _ = _unit_gate(tmp_path, keys, ttl=300)
+    item = _open_pending(gate)
+    wall[0] += 100
+    mono[0] += 100
+    gate.extend(item["nonce"])
+    # Orologio di sistema fermo, ma il monotono supera il TTL esteso -> scade
+    mono[0] += 300
+    with pytest.raises(GatewayError) as exc:
+        gate.extend(item["nonce"])
+    assert exc.value.code == "UNKNOWN_REQUEST"
+    assert gate.pending() == []
+
+
+def test_gate_extend_cap_and_non_pending_errors(tmp_path, keys):
+    gate, _, wall, mono, approval, _ = _unit_gate(tmp_path, keys, ttl=300)
+    item = _open_pending(gate)
+
+    for i in range(1, gatemod.MAX_EXTENSIONS + 1):
+        wall[0] += 10
+        mono[0] += 10
+        res = gate.extend(item["nonce"])
+        assert res["extensions_left"] == gatemod.MAX_EXTENSIONS - i
+        assert res["expires"] == int(wall[0]) + 300
+
+    with pytest.raises(GatewayError) as exc:
+        gate.extend(item["nonce"])
+    assert exc.value.code == "LIMIT_EXCEEDED"
+    assert gate.pending()[0]["extensions_left"] == 0
+
+    # Nonce malformati o sconosciuti
+    for bad in ("not-hex", "a" * 31, "A" * 32, 123, None):
+        with pytest.raises(GatewayError) as exc:
+            gate.extend(bad)
+        assert exc.value.code == "INVALID_ARGUMENT"
+    with pytest.raises(GatewayError) as exc:
+        gate.extend("0" * 32)
+    assert exc.value.code == "UNKNOWN_REQUEST"
+
+    # Richiesta già rifiutata -> ALREADY_DECIDED
+    gate.deny(item["nonce"])
+    with pytest.raises(GatewayError) as exc:
+        gate.extend(item["nonce"])
+    assert exc.value.code == "ALREADY_DECIDED"
+
+    # Richiesta già approvata -> ALREADY_DECIDED
+    item2 = _open_pending(gate, params={**DRAFT, "subject": "seconda"})
+    sig2 = base64.b64decode(
+        approval.sign(
+            gatemod.approval_message(
+                item2["requester"],
+                item2["op"],
+                item2["details"].encode(),
+                item2["nonce"],
+                item2["expires"],
+            )
+        )
+    )
+    gate.approve(item2["nonce"], sig2)
+    with pytest.raises(GatewayError) as exc:
+        gate.extend(item2["nonce"])
+    assert exc.value.code == "ALREADY_DECIDED"
+
+
+def test_appapi_extend_uses_channel_key(tmp_path, keys):
+    gate, app_api, wall, mono, approval, channel_key = _unit_gate(
+        tmp_path, keys, ttl=300
+    )
+    item = _open_pending(gate)
+
+    def send_channel(args, *, key=channel_key):
+        raw = json.dumps(args)
+        ts = int(wall[0])
+        salt = secrets.token_hex(16)
+        sig = key.sign(gatemod.channel_message("app_extend", raw.encode(), ts, salt))
+        return app_api.handle(
+            "app_extend", {"args": raw, "ts": ts, "salt": salt, "signature": sig}
+        )
+
+    # Chiave di approvazione rifiutata sul canale
+    with pytest.raises(GatewayError) as exc:
+        send_channel({"nonce": item["nonce"]}, key=approval)
+    assert exc.value.code == "UNAUTHORIZED"
+
+    # Argomenti extra o mancanti rifiutati
+    with pytest.raises(GatewayError) as exc:
+        send_channel({"nonce": item["nonce"], "extra": 1})
+    assert exc.value.code == "INVALID_ARGUMENT"
+    with pytest.raises(GatewayError) as exc:
+        send_channel({})
+    assert exc.value.code == "INVALID_ARGUMENT"
+
+    # Estensione valida con chiave di canale
+    wall[0] += 5
+    mono[0] += 5
+    res = send_channel({"nonce": item["nonce"]})
+    assert res == {
+        "expires": int(wall[0]) + 300,
+        "extensions_left": gatemod.MAX_EXTENSIONS - 1,
+    }
 
 
 def test_channel_auth_rate_limits_invalid_signatures_and_stops_verify(
@@ -1305,3 +1859,100 @@ def test_gate_releases_lock_before_history_add(short_dir):
     assert ("APPROVAL_EXPIRED", history_mod.REQUEST) in outcomes
     assert ("APPROVAL_UNUSED", history_mod.DECISION) in outcomes
     assert all(lock_held is False for _, _, lock_held in spy.calls), spy.calls
+
+
+def test_gateway_error_as_dict_metadata_and_approval_expired():
+    base = GatewayError("INTERNAL").as_dict()
+    assert base == {"code": "INTERNAL", "message": "errore interno", "retryable": False}
+
+    pending_err = GatewayError(
+        "APPROVAL_PENDING", retry_after=5, expires_at=1_700_000_300
+    ).as_dict()
+    assert pending_err["code"] == "APPROVAL_PENDING"
+    assert pending_err["retryable"] is True
+    assert pending_err["retry_after"] == 5
+    assert pending_err["expires_at"] == 1_700_000_300
+
+    expired_err = GatewayError("APPROVAL_EXPIRED").as_dict()
+    assert expired_err["code"] == "APPROVAL_EXPIRED"
+    assert expired_err["retryable"] is False
+    assert "retry_after" not in expired_err and "expires_at" not in expired_err
+
+
+def test_gate_ask_returns_retry_metadata_and_terminal_approval_expired(short_dir):
+    now = [1_700_000_000.0]
+    mono = [100.0]
+
+    class _StubService:
+        enabled = frozenset(ALL_TOOLS)
+
+        def has_account(self, name):
+            return name == "pec"
+
+        def precheck(self, op, params):
+            return {"account_address": "io@pec.example.test"}
+
+        def address_of(self, name):
+            return "io@pec.example.test"
+
+    gate = gatemod.Gate(
+        _StubService(),
+        lambda: (b"k1", b"k2"),
+        History(str(short_dir / "h.sqlite3"), clock=lambda: int(now[0])),
+        state_dir=None,
+        wait=0.05,
+        ttl=30,
+        clock=lambda: now[0],
+        monotonic=lambda: mono[0],
+    )
+
+    # First call: wait expires while pending -> APPROVAL_PENDING with retry_after and expires_at
+    def _advance_short():
+        time.sleep(0.02)
+        mono[0] += 0.1
+        gate.bump()
+
+    t = threading.Thread(target=_advance_short)
+    t.start()
+    with pytest.raises(GatewayError) as exc:
+        gate.dispatch("create_draft", DRAFT, requester="bot-a")
+    t.join()
+    err = exc.value.as_dict()
+    assert err["code"] == "APPROVAL_PENDING"
+    assert err["retryable"] is True
+    assert isinstance(err["retry_after"], int) and 1 <= err["retry_after"] <= 5
+    assert isinstance(err["expires_at"], int) and err["expires_at"] == int(now[0]) + 30
+    assert len(gate.pending()) == 1
+
+    # Second call: job expires mid-wait -> non-retryable APPROVAL_EXPIRED without opening a new job
+    def _expire_mid_wait():
+        time.sleep(0.02)
+        now[0] += 35.0
+        mono[0] += 35.0
+        gate.bump()
+
+    gate._wait = 2.0
+    t2 = threading.Thread(target=_expire_mid_wait)
+    t2.start()
+    with pytest.raises(GatewayError) as exc2:
+        gate.dispatch("create_draft", DRAFT, requester="bot-a")
+    t2.join()
+    err2 = exc2.value.as_dict()
+    assert err2["code"] == "APPROVAL_EXPIRED"
+    assert err2["retryable"] is False
+    assert gate.pending() == []
+
+    # Third case: job cancelled mid-wait via drop_account -> non-retryable APPROVAL_EXPIRED
+    def _cancel_mid_wait():
+        time.sleep(0.05)
+        gate.drop_account("pec")
+
+    t3 = threading.Thread(target=_cancel_mid_wait)
+    t3.start()
+    with pytest.raises(GatewayError) as exc3:
+        gate.dispatch("create_draft", DRAFT, requester="bot-a")
+    t3.join()
+    err3 = exc3.value.as_dict()
+    assert err3["code"] == "APPROVAL_EXPIRED"
+    assert err3["retryable"] is False
+    assert gate.pending() == []

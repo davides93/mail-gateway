@@ -7,18 +7,19 @@ Gira dentro il servizio come utente `_mailgw`:
 Nessun segreto in log, argv, env o risposte.
 """
 
+import contextlib
 import json
 import os
 import re
 import secrets
 import stat
+import threading
 import time
 
 from . import config, consent, validate
 from .config import write_json_atomic, write_secret
 from .errors import ConfigError, GatewayError
 from .providers import oauth
-from .providers.base import Criteria
 from .providers.imap_pec import ALLOWED_DRAFTS, ALLOWED_ENDPOINTS
 
 FLOW_SECONDS = 300
@@ -71,7 +72,7 @@ class AccountStore:
         root_check=None,
     ):
         self.config_path = config_path
-        self.root_check = root_check or self._default_root_check
+        self.root_check = root_check or config.require_root_owned
         self.clock = clock
         self.reload_service = reload_service or (lambda _state_dir: False)
         self.google_kwargs = google_kwargs or {}
@@ -80,13 +81,10 @@ class AccountStore:
         self.pec_check = pec_check or self._pec_check
         self.flows: dict[str, Flow] = {}
         self.flash: list[tuple[str, str]] = []
+        self._local = threading.local()
         self.port = 0
         # Senza l'indirizzo confermato dal provider non si salva.
         self.require_identity = True
-
-    @staticmethod
-    def _default_root_check(path: str) -> None:
-        config.require_root_owned(path)
 
     # ---- configurazione (sola lettura di root + file di stato del servizio) ----
     def raw(self) -> dict:
@@ -132,8 +130,21 @@ class AccountStore:
             else "Salvato, ma il servizio non ha risposto: riavvialo (launchctl kickstart -k system/it.mailgw)."
         )
 
+    @contextlib.contextmanager
+    def collect_messages(self):
+        messages: list[tuple[str, str]] = []
+        previous = getattr(self._local, "flash", None)
+        self._local.flash = messages
+        try:
+            yield messages
+        finally:
+            self._local.flash = previous
+
     def say(self, text: str, kind: str = "ok") -> None:
-        self.flash.append((kind, text))
+        target = getattr(self._local, "flash", None)
+        if target is None:
+            target = self.flash
+        target.append((kind, text))
 
     # ---- azioni ----
     def save_provider(self, form):
@@ -227,16 +238,16 @@ class AccountStore:
             client_id, redirect, state, challenge, tenant, address
         )
 
-    def finish_oauth(self, query: dict) -> bool:
-        flow = self.flows.pop(query.get("state", ""), None)
+    def prepare_oauth_exchange(self, flow: Flow | None, query: dict):
         if flow is None or self.clock() - flow.created >= FLOW_SECONDS:
             self.say("Accesso scaduto o non riconosciuto: ricomincia.", "err")
-            return False
+            return None
         if "error" in query or not query.get("code"):
             self.say("Consenso negato o incompleto.", "err")
-            return False
+            return None
         try:
             raw, secrets_dir, accounts_file, state_dir, providers = self.ctx()
+            allowed_endpoints = self.allowed_imap_endpoints(raw)
             app = providers[flow.provider]
             client_id = config.file_secret(secrets_dir, app["client_id_name"])()
             client_secret = (
@@ -244,9 +255,35 @@ class AccountStore:
                 if "client_secret_name" in app
                 else None
             )
+        except (GatewayError, ConfigError, OSError, KeyError):
+            self.say("Configurazione non leggibile: il provider è configurato?", "err")
+            return None
+        return (
+            flow,
+            query["code"],
+            client_id,
+            client_secret,
+            secrets_dir,
+            accounts_file,
+            state_dir,
+            allowed_endpoints,
+        )
+
+    def exchange_oauth(self, prepared):
+        (
+            flow,
+            code,
+            client_id,
+            client_secret,
+            secrets_dir,
+            accounts_file,
+            state_dir,
+            allowed_endpoints,
+        ) = prepared
+        try:
             if flow.provider == "google":
                 token, found = consent.exchange_google(
-                    query["code"],
+                    code,
                     flow.verifier,
                     flow.redirect_uri,
                     client_id,
@@ -255,7 +292,7 @@ class AccountStore:
                 )
             else:
                 token, found = consent.exchange_microsoft(
-                    query["code"],
+                    code,
                     flow.verifier,
                     flow.redirect_uri,
                     client_id,
@@ -265,28 +302,28 @@ class AccountStore:
                 )
         except consent.ConsentError as exc:
             self.say(str(exc), "err")
-            return False
+            return None
         except (GatewayError, ConfigError, OSError, KeyError):
             self.say("Configurazione non leggibile: il provider è configurato?", "err")
-            return False
+            return None
         if self.require_identity and not found:
             self.say("Il provider non ha confermato l'indirizzo: nulla salvato.", "err")
-            return False
+            return None
         address = found or flow.address
         if not address:
             self.say(
                 "Il provider non ha comunicato l'indirizzo: indicalo nel modulo.", "err"
             )
-            return False
+            return None
         if flow.address and found and found != flow.address:
             self.say(
                 f"Hai fatto il login con {found}, non con {flow.address}: nulla salvato.",
                 "err",
             )
-            return False
+            return None
         if not validate.ADDRESS.fullmatch(address):
             self.say("Indirizzo non valido.", "err")
-            return False
+            return None
         kind = "gmail" if flow.provider == "google" else "outlook"
         item = {
             "type": kind,
@@ -295,16 +332,25 @@ class AccountStore:
         }
         if kind == "outlook":
             item["tenant"] = flow.tenant
-        allowed_endpoints = self.allowed_imap_endpoints(raw)
-        return self.commit_account(
+        return (
             flow.name,
             item,
             token,
             secrets_dir,
             accounts_file,
             state_dir,
-            allowed_endpoints=allowed_endpoints,
+            allowed_endpoints,
         )
+
+    def finish_oauth(self, query: dict) -> bool:
+        flow = self.flows.pop(query.get("state", ""), None)
+        prepared = self.prepare_oauth_exchange(flow, query)
+        if prepared is None:
+            return False
+        ready = self.exchange_oauth(prepared)
+        if ready is None:
+            return False
+        return self.commit_account(*ready)
 
     def commit_account(
         self,
@@ -317,10 +363,16 @@ class AccountStore:
         allowed_endpoints=ALLOWED_ENDPOINTS,
     ) -> bool:
         with config.secrets_lock(secrets_dir):
+            raw = self.raw()
+            accounts = self._load_accounts(accounts_file, allowed_endpoints)
+            if name in raw.get("accounts", {}) or (
+                name in accounts and accounts[name]["type"] != item["type"]
+            ):
+                self.say("Nome già usato da un'altra casella.", "err")
+                return False
             secret_name = item.get("refresh_token_name") or item["secret_name"]
             had_secret = secret_exists(secrets_dir, secret_name)
             old_secret = None
-            accounts = self._load_accounts(accounts_file, allowed_endpoints)
             previous = dict(accounts)
             try:
                 if had_secret:
@@ -346,7 +398,7 @@ class AccountStore:
         )
         return True
 
-    def add_pec(self, form):
+    def prepare_pec(self, form):
         raw, secrets_dir, accounts_file, state_dir, _providers = self.ctx()
         allowed_endpoints = self.allowed_imap_endpoints(raw)
         name, address = form.get("name", ""), form.get("address", "").strip()
@@ -371,6 +423,18 @@ class AccountStore:
             "drafts_folder": drafts,
             "secret_name": f"{name}-pec",
         }
+        return (
+            name,
+            item,
+            password,
+            secrets_dir,
+            accounts_file,
+            state_dir,
+            allowed_endpoints,
+        )
+
+    def probe_pec(self, prepared) -> bool:
+        _, item, password, secrets_dir, _, _, allowed_endpoints = prepared
         # La password si prova (sola lettura) PRIMA di collegare la casella.
         probe = f"probe-{secrets.token_hex(6)}"
         err_code = None
@@ -394,28 +458,28 @@ class AccountStore:
             err_code = result if isinstance(result, str) else "UNKNOWN"
         if err_code is not None:
             if err_code == "AUTH_REQUIRED":
-                return self.say(
+                self.say(
                     "PEC: credenziali non valide. Controlla indirizzo e password. Nulla salvato.",
                     "err",
                 )
-            if err_code == "PROVIDER_UNAVAILABLE":
-                return self.say(
+            elif err_code == "PROVIDER_UNAVAILABLE":
+                self.say(
                     "PEC: server IMAP non raggiungibile o connessione TLS fallita. Riprova tra poco. Nulla salvato.",
                     "err",
                 )
-            return self.say(
-                "PEC: login non riuscito o server non raggiungibile. Nulla salvato.",
-                "err",
-            )
-        self.commit_account(
-            name,
-            item,
-            password,
-            secrets_dir,
-            accounts_file,
-            state_dir,
-            allowed_endpoints=allowed_endpoints,
-        )
+            else:
+                self.say(
+                    "PEC: login non riuscito o server non raggiungibile. Nulla salvato.",
+                    "err",
+                )
+            return False
+        return True
+
+    def add_pec(self, form):
+        prepared = self.prepare_pec(form)
+        if prepared is None or not self.probe_pec(prepared):
+            return
+        self.commit_account(*prepared)
 
     @staticmethod
     def _pec_check(item, secrets_dir, probe, allowed_endpoints=None):
@@ -432,7 +496,7 @@ class AccountStore:
                     secrets_dir,
                     allowed_endpoints=allowed_endpoints,
                 )
-            provider.search(Criteria(folder="inbox"), 1, None)
+            provider.probe()
             return True
         except GatewayError as exc:
             return (
@@ -446,7 +510,7 @@ class AccountStore:
             if provider is not None and hasattr(provider, "close"):
                 provider.close()
 
-    def remove_account(self, form):
+    def prepare_remove(self, form):
         raw, secrets_dir, accounts_file, state_dir, _providers = self.ctx()
         allowed_endpoints = self.allowed_imap_endpoints(raw)
         name = form.get("name", "")
@@ -457,25 +521,62 @@ class AccountStore:
                 "Spunta la conferma per scollegare (solo caselle di questa app).", "err"
             )
         secret_name = item.get("refresh_token_name") or item["secret_name"]
-        note = ""
+        token = None
         if item["type"] == "gmail":
             try:
                 token = config.file_secret(secrets_dir, secret_name)()
-                note = (
+            except GatewayError:
+                token = None
+        return (
+            name,
+            item,
+            secret_name,
+            token,
+            secrets_dir,
+            accounts_file,
+            state_dir,
+            allowed_endpoints,
+        )
+
+    def revoke_account(self, prepared) -> str:
+        _, item, _, token, _, _, _, _ = prepared
+        if item["type"] == "gmail" and token is not None:
+            try:
+                return (
                     " Accesso revocato presso Google."
                     if consent.revoke_google(token, **self.revoke_kwargs)
                     else " Revoca presso Google non riuscita: toglila da myaccount.google.com/permissions."
                 )
             except GatewayError:
-                pass
-        elif item["type"] == "outlook":
-            note = (
+                return ""
+        if item["type"] == "outlook":
+            return (
                 " Revoca l'app anche da account.microsoft.com/privacy/app-access "
                 "(conti personali) o myapplications.microsoft.com (conti aziendali/scolastici Entra ID)."
             )
+        return ""
+
+    def commit_remove(self, prepared, note: str) -> None:
+        (
+            name,
+            _,
+            secret_name,
+            _,
+            secrets_dir,
+            accounts_file,
+            state_dir,
+            allowed_endpoints,
+        ) = prepared
         with config.secrets_lock(secrets_dir):
             accounts = self._load_accounts(accounts_file, allowed_endpoints)
             accounts.pop(name, None)
             write_json_atomic(accounts_file, {"accounts": accounts})
             remove_secret(secrets_dir, secret_name)
         self.say(f"Casella {name} scollegata." + note + " " + self.reload(state_dir))
+
+    def remove_account(self, form):
+        prepared = self.prepare_remove(form)
+        if prepared is None:
+            return
+        note = self.revoke_account(prepared)
+        self.commit_remove(prepared, note)

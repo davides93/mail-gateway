@@ -22,7 +22,7 @@ from . import config
 from .errors import ConfigError, GatewayError
 from .history import DECISION, REQUEST, ROUTINE
 from .limits import Window
-from .service import ALL_TOOLS, SCHEMA, TOOL_OF_OP, check_keys
+from .service import ALL_TOOLS, SCHEMA, TOOL_OF_OP, MailService, check_keys
 from .verify import KeyError_, verify
 
 APPROVAL_PREFIX = (
@@ -40,6 +40,7 @@ MODES_NAME = "modes.json"
 
 WAIT_SECONDS = 50  # sotto i 60 s del client
 TTL_SECONDS = 300
+MAX_EXTENSIONS = 10
 CHANNEL_SKEW_SECONDS = 30
 CHALLENGE_SECONDS = 120
 MAX_CHALLENGES = 8
@@ -52,6 +53,8 @@ OPEN_LIMIT = (10, 600)
 OPEN_LIMIT_TOTAL = (20, 600)
 CALL_LIMIT = (30, 60)  # per richiedente (MailService ne ammette 60 in tutto)
 CALL_LIMIT_TOTAL = (120, 60)  # in tutto: ruotare il nome non aggira il limite
+FETCH_LIMIT = (60, 60)  # messaggi letti al minuto per richiedente
+FETCH_LIMIT_TOTAL = (120, 60)  # messaggi letti al minuto in tutto
 CHANNEL_AUTH_LIMIT = (120, 60)  # chiamate canale al minuto (burst legittimi dell'app)
 CHANNEL_AUTH_FAIL_LIMIT = (20, 60)  # verifiche canale fallite al minuto
 MAX_WINDOW_KEYS = 256  # tetto di chiavi attive in `_Windows`
@@ -124,17 +127,21 @@ class _Windows:
             return None
         return times
 
-    def full(self, key) -> bool:
+    def full(self, key, cost: int = 1) -> bool:
         now = self._monotonic()
         self._evict_expired(now)
         times = self._recent(key, now)
-        return self._count <= 0 or (times is not None and len(times) >= self._count)
+        used = len(times) if times is not None else 0
+        return self._count <= 0 or used + cost > self._count
 
-    def take(self, key) -> None:
+    def take(self, key, cost: int = 1) -> None:
+        if cost <= 0:
+            return
         now = self._monotonic()
         self._evict_expired(now)
         times = self._recent(key, now)
-        if self._count <= 0 or (times is not None and len(times) >= self._count):
+        used = len(times) if times is not None else 0
+        if self._count <= 0 or used + cost > self._count:
             raise GatewayError("RATE_LIMITED")
         if times is None:
             while len(self._times) >= self._max_keys and self._times:
@@ -143,7 +150,7 @@ class _Windows:
             self._times[key] = times
         else:
             self._times.move_to_end(key)
-        times.append(now)
+        times.extend([now] * cost)
 
 
 class Gate:
@@ -169,6 +176,8 @@ class Gate:
         self._clock, self._monotonic = clock, monotonic
         self._calls = _Windows(CALL_LIMIT, monotonic)
         self._all_calls = _Windows(CALL_LIMIT_TOTAL, monotonic)
+        self._fetches = _Windows(FETCH_LIMIT, monotonic)
+        self._all_fetches = _Windows(FETCH_LIMIT_TOTAL, monotonic)
         self._opens = _Windows(OPEN_LIMIT, monotonic)
         self._all_opens = _Windows(OPEN_LIMIT_TOTAL, monotonic)
         self._channel_auth = Window(*CHANNEL_AUTH_LIMIT, clock=monotonic)
@@ -285,6 +294,22 @@ class Gate:
         account = params.get("account_id")
         account = account if self.service.has_account(account) else "-"
         mode = self.modes()[tool]
+        if op == "read_messages" and mode != OFF:
+            ids, _, _ = MailService._batch_of(params)
+            with self.changed:
+                if (requester, op, frozen) not in self._jobs:
+                    cost = len(ids)
+                    if self._all_fetches.full("*", cost):
+                        raise GatewayError("RATE_LIMITED")
+                    self._fetches.take(requester, cost)
+                    self._all_fetches.take("*", cost)
+        elif op == "read_message" and mode != OFF:
+            with self.changed:
+                if (requester, op, frozen) not in self._jobs:
+                    if self._all_fetches.full("*", 1):
+                        raise GatewayError("RATE_LIMITED")
+                    self._fetches.take(requester, 1)
+                    self._all_fetches.take("*", 1)
         with (
             self.changed
         ):  # già approvata ed eseguita, o in corso: si ritira, non si rifà
@@ -348,36 +373,53 @@ class Gate:
                                 if (
                                     current is None or current is not record
                                 ):  # scaduta, annullata o ritirata
-                                    raise GatewayError("APPROVAL_PENDING")
-                                state = current["state"]
+                                    raise GatewayError("APPROVAL_EXPIRED")
+                                state = record["state"]
                                 if state == "approved":
                                     if self.modes()[tool] == OFF:
                                         del self._jobs[identity]
                                         raise GatewayError("TOOL_DISABLED")
-                                    current["state"] = "running"  # una sola esecuzione
+                                    record["state"] = "running"  # una sola esecuzione
                                     threading.Thread(
                                         target=self._run,
-                                        args=(identity, current),
+                                        args=(identity, record),
                                         daemon=True,
                                     ).start()
                                 elif state in ("done", "failed"):
                                     # resta fino alla scadenza: una risposta persa non rifà la bozza
-                                    context = current.get("context", {})
+                                    context = record.get("context", {})
                                     if (
                                         "account_address" in context
-                                        and self.service.address_of(current["account"])
+                                        and self.service.address_of(record["account"])
                                         != context["account_address"]
                                     ):
                                         del self._jobs[identity]
                                         raise GatewayError("CONTENT_CHANGED")
                                     if state == "failed":
-                                        raise current["error"]
-                                    return current["result"]
+                                        raise record["error"]
+                                    return record["result"]
                                 elif state == "denied":
                                     raise GatewayError("APPROVAL_DENIED")
                                 left = until - self._monotonic()
                                 if left <= 0:
-                                    raise GatewayError("APPROVAL_PENDING")
+                                    remaining_mono = (
+                                        record["deadline"] - self._monotonic()
+                                    )
+                                    if (
+                                        remaining_mono <= 0
+                                        or self._clock() >= record["expires"]
+                                    ):
+                                        expired.extend(self._purge())
+                                        current = self._jobs.get(identity)
+                                        if current is None or current is not record:
+                                            raise GatewayError("APPROVAL_EXPIRED")
+                                    remaining = max(1, int(remaining_mono))
+                                    retry_after = min(5, remaining)
+                                    raise GatewayError(
+                                        "APPROVAL_PENDING",
+                                        retry_after=retry_after,
+                                        expires_at=int(record["expires"]),
+                                    )
                                 self.changed.wait(min(left, 0.2))
                         finally:
                             if waiting:
@@ -412,6 +454,7 @@ class Gate:
             "account": account,
             "state": "preparing",
             "nonce": secrets.token_hex(16),
+            "extensions": 0,
         }
         self._renew(record)
         self._jobs[identity] = record
@@ -583,6 +626,7 @@ class Gate:
                     "op": r["op"],
                     "requester": r["requester"],
                     "expires": r["expires"],
+                    "extensions_left": MAX_EXTENSIONS - r["extensions"],
                     "details": r["details"].decode("utf-8"),
                 }
                 for r in self._jobs.values()
@@ -667,6 +711,27 @@ class Gate:
                 self.bump()
         finally:
             self._flush_history(entries)
+
+    def extend(self, nonce) -> dict:
+        """Solo da AppApi, dopo la prova della chiave di canale."""
+        if not isinstance(nonce, str) or not _HEX32.fullmatch(nonce):
+            raise GatewayError("INVALID_ARGUMENT")
+        expired = []
+        try:
+            with self.changed:
+                expired.extend(self._purge())
+                record = self._find(nonce)
+                if record["extensions"] >= MAX_EXTENSIONS:
+                    raise GatewayError("LIMIT_EXCEEDED")
+                record["extensions"] += 1
+                self._renew(record)
+                self.bump()
+                return {
+                    "expires": record["expires"],
+                    "extensions_left": MAX_EXTENSIONS - record["extensions"],
+                }
+        finally:
+            self._flush_history(expired)
 
     def _has_keys(self) -> bool:
         try:

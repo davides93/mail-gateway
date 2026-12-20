@@ -90,35 +90,44 @@ class _GmailStubHandler(BaseHTTPRequestHandler):
                 with s.lock:
                     valid_token = s.valid_token
                 if valid_token is not None and token != valid_token:
-                    return self._reply(401, {})
-                if msg_id in s.fail_status:
-                    return self._reply(s.fail_status[msg_id], {})
-                meta = s.metadata.get(
-                    msg_id,
-                    {
-                        "internalDate": "1796634000000",
-                        "sizeEstimate": 1024,
-                        "snippet": f"Snippet {msg_id}",
-                        "payload": {
-                            "headers": [
-                                {"name": "Subject", "value": f"Subject {msg_id}"},
-                                {
-                                    "name": "From",
-                                    "value": f"Sender <{msg_id}@example.test>",
+                    status, payload = 401, {}
+                elif msg_id in s.fail_status:
+                    status, payload = s.fail_status[msg_id], {}
+                else:
+                    status, payload = (
+                        200,
+                        s.metadata.get(
+                            msg_id,
+                            {
+                                "internalDate": "1796634000000",
+                                "sizeEstimate": 1024,
+                                "snippet": f"Snippet {msg_id}",
+                                "payload": {
+                                    "headers": [
+                                        {
+                                            "name": "Subject",
+                                            "value": f"Subject {msg_id}",
+                                        },
+                                        {
+                                            "name": "From",
+                                            "value": f"Sender <{msg_id}@example.test>",
+                                        },
+                                        {"name": "To", "value": "io@example.test"},
+                                        {
+                                            "name": "Date",
+                                            "value": "Mon, 07 Dec 2026 10:00:00 +0000",
+                                        },
+                                    ]
                                 },
-                                {"name": "To", "value": "io@example.test"},
-                                {
-                                    "name": "Date",
-                                    "value": "Mon, 07 Dec 2026 10:00:00 +0000",
-                                },
-                            ]
-                        },
-                    },
-                )
-                return self._reply(200, meta)
+                            },
+                        ),
+                    )
             finally:
+                # A client may schedule its next request as soon as it receives
+                # the body. End the work measurement before sending that body.
                 with s.lock:
                     s.in_flight -= 1
+            return self._reply(status, payload)
 
         self._reply(404, {})
 
