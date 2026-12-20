@@ -5,6 +5,7 @@ import Foundation
 /// l'a capo resta tale ma è preceduto da ⏎.
 func visible(_ text: String, multiline: Bool = false) -> String {
     var out = ""
+    out.reserveCapacity(text.utf8.count)
     for scalar in text.unicodeScalars {
         if multiline && scalar == "\n" { out += "⏎\n"; continue }
         var hidden: Bool
