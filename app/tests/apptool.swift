@@ -104,7 +104,8 @@ enum AppTool {
             return ["version": now.version, "modes": now.modes, "approved": now.approved.map(\.nonce),
                     "expired": now.expired.map { [$0.nonce, $0.approved ? "approvata" : "in attesa"] },
                     "pending": try now.pending.map { item -> [String: Any] in
-                        ["nonce": item.nonce, "problem": item.problem ?? "",
+                        ["nonce": item.nonce, "expires": item.expires, "extensions_left": item.extensionsLeft,
+                         "problem": item.problem ?? "",
                          "screen": try item.screen.map(json) ?? NSNull()]
                     }]
         case "poll":
@@ -118,6 +119,7 @@ enum AppTool {
             }
         case "approve": try api.approve(item(rest[0]))
         case "deny": try api.channel("app_deny", ["nonce": rest[0]])
+        case "extend": return try api.channel("app_extend", ["nonce": rest[0]])
         case "mode": try api.admin("app_set_mode", ["tool": rest[0], "mode": rest[1]], reason: "prova")
         case "admin":
             let args = try JSONSerialization.jsonObject(with: Data(rest[1].utf8)) as! [String: Any]

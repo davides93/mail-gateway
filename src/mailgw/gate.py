@@ -35,6 +35,7 @@ MODES_NAME = "modes.json"
 
 WAIT_SECONDS = 50            # sotto i 60 s del client
 TTL_SECONDS = 300
+MAX_EXTENSIONS = 10
 CHANNEL_SKEW_SECONDS = 30
 CHALLENGE_SECONDS = 120
 MAX_CHALLENGES = 8
@@ -365,7 +366,7 @@ class Gate:
         self._opens.take(requester)
         self._all_opens.take("*")
         record = {"requester": requester, "op": identity[1], "tool": tool, "account": account,
-                  "state": "preparing", "nonce": secrets.token_hex(16)}
+                  "state": "preparing", "nonce": secrets.token_hex(16), "extensions": 0}
         self._renew(record)
         self._jobs[identity] = record
         threading.Thread(target=self._prepare, args=(identity, record), daemon=True).start()
@@ -480,7 +481,8 @@ class Gate:
         with self.changed:
             expired = self._purge()
             items = [{"nonce": r["nonce"], "op": r["op"], "requester": r["requester"],
-                      "expires": r["expires"], "details": r["details"].decode("utf-8")}
+                      "expires": r["expires"], "extensions_left": MAX_EXTENSIONS - r["extensions"],
+                      "details": r["details"].decode("utf-8")}
                      for r in self._jobs.values() if r["state"] == "pending"]
         self._flush_history(expired)
         return items
@@ -547,6 +549,25 @@ class Gate:
                 self.bump()
         finally:
             self._flush_history(entries)
+
+    def extend(self, nonce) -> dict:
+        """Solo da AppApi, dopo la prova della chiave di canale."""
+        if not isinstance(nonce, str) or not _HEX32.fullmatch(nonce):
+            raise GatewayError("INVALID_ARGUMENT")
+        expired = []
+        try:
+            with self.changed:
+                expired.extend(self._purge())
+                record = self._find(nonce)
+                if record["extensions"] >= MAX_EXTENSIONS:
+                    raise GatewayError("LIMIT_EXCEEDED")
+                record["extensions"] += 1
+                self._renew(record)
+                self.bump()
+                return {"expires": record["expires"],
+                        "extensions_left": MAX_EXTENSIONS - record["extensions"]}
+        finally:
+            self._flush_history(expired)
 
     def _has_keys(self) -> bool:
         try:

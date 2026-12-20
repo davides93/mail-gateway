@@ -185,7 +185,7 @@ La richiesta può avere `"requester": "[a-z0-9_-]{1,32}"` (proxy: `--requester` 
 1. La richiesta è validata come per l'esecuzione (una richiesta non valida non arriva all'utente) e mostrata all'app con il contesto letto dal provider.
 2. La chiamata del bot resta aperta al massimo **50 s** in tutto (validazione, attesa e provider compresi; il client scade a 60), poi risponde `APPROVAL_PENDING`. Il lavoro sul provider continua nel servizio.
 3. L'approvazione vale **una volta**, per la stessa terna richiedente, operazione, parametri. Si esegue quando il bot ripete la richiesta. L'esito (riuscito o errore) resta fino alla scadenza della richiesta e chi ripete la richiesta identica, anche dopo essersi scollegato, riceve quello stesso esito: nessuna nuova approvazione né nuova bozza (quindi anche una seconda bozza identica voluta entro la scadenza restituisce la prima). Una richiesta già in esecuzione o eseguita non viene rifatta, anche se intanto il modo diventa `free`. L'esecuzione di una richiesta approvata non è fermata dal limite di 60 al minuto (resta quello delle bozze).
-4. Validità 5 minuti (orologio di sistema e monotono). Rifiuto: `APPROVAL_DENIED` fino alla scadenza.
+4. Validità 5 minuti (orologio di sistema e monotono), estendibile dall'app con `app_extend` di altri 5 minuti per volta fino a un massimo di 10 estensioni. Rifiuto: `APPROVAL_DENIED` fino alla scadenza.
 5. Prima di consegnare: stesso indirizzo della casella e stesso SHA-256 dell'allegato, altrimenti `CONTENT_CHANGED`.
 6. Spegnere uno strumento o cambiare/scollegare una casella annulla le richieste non ancora in esecuzione. Un riavvio del servizio le annulla tutte.
 7. Limiti: 2 richieste aperte per richiedente e 6 in tutto; 10 nuove ogni 10 minuti per richiedente e 20 in tutto; 30 chiamate al minuto per richiedente (oltre al limite del servizio di 60 al minuto, comune a tutti); 60 messaggi letti al minuto per richiedente e 120 al minuto in tutto (pesati per `len(message_ids)` su `read_messages`); ritirare una richiesta già esistente non ne consuma. Gli esiti conclusi non occupano posti tra le richieste aperte.
@@ -211,6 +211,7 @@ L'app deve verificare, prima di scrivere sul socket, che l'altro capo sia `_mail
 | `app_status` | canale | `{}` → stato |
 | `app_events` | canale | `{since}` → stato appena `version != since`, oppure `{version, unchanged: true}` se allo scadere dei 25 s la versione è invariata. Massimo 2 insieme. Il timeout di lettura dell'app deve superare 25 s |
 | `app_deny` | canale | `{nonce}` |
+| `app_extend` | canale | `{nonce}` → `{expires, extensions_left}` (massimo 10 estensioni; oltre: `LIMIT_EXCEEDED`) |
 | `app_history` | canale | `{limit?≤200, before_id?}` → `{entries}`, dalla più recente |
 | `app_accounts` | canale | `{}` → `{accounts:[{name,type,address,managed,status,tenant?}], providers:[{provider,configured,needs_secret}], pec:{hosts,drafts_folders}}` (`tenant` presente per le caselle `outlook`) |
 | `app_challenge` | canale | `{}` → `{challenge}` |
@@ -221,7 +222,7 @@ L'app deve verificare, prima di scrivere sul socket, che l'altro capo sia `_mail
 | `app_pec_add` | approvatore | `{name, address, host, drafts_folder, password}` |
 | `app_account_remove` | approvatore | `{name}` |
 
-**Stato:** `{version, pending:[{nonce,op,requester,expires,details}], approved:[{nonce,op,requester,expires}], expired:[{nonce,op,requester,expires,approved}], modes, locked, last_account_result}`. `approved` = approvate e non ancora ripetute dal bot; `expired` = le ultime 20 scadute. `details` è la stringa JSON `{"context","params"}` da mostrare e firmare. `version` riparte da 0 al riavvio. La risposta può arrivare a qualche MiB: il limite di lettura dell'app deve essere almeno 2 MiB.
+**Stato:** `{version, pending:[{nonce,op,requester,expires,extensions_left,details}], approved:[{nonce,op,requester,expires}], expired:[{nonce,op,requester,expires,approved}], modes, locked, last_account_result}`. `approved` = approvate e non ancora ripetute dal bot; `expired` = le ultime 20 scadute. `details` è la stringa JSON `{"context","params"}` da mostrare e firmare. `version` riparte da 0 al riavvio. La risposta può arrivare a qualche MiB: il limite di lettura dell'app deve essere almeno 2 MiB.
 
 Le operazioni sulle caselle rispondono `{ok, messages}` (frasi per l'utente); un errore di contenuto è `ok:false` nel risultato, non un errore di protocollo.
 

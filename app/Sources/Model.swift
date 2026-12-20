@@ -202,6 +202,12 @@ final class Model {
         run({ api -> Void in try await api.channelAsync("app_deny", ["nonce": item.nonce]) }) { self.message = "Rifiutata." }
     }
 
+    func extend(_ item: PendingItem) {
+        run({ api -> Void in try await api.channelAsync("app_extend", ["nonce": item.nonce]) }) {
+            self.message = "Scadenza estesa di 5 minuti."
+        }
+    }
+
     func setMode(_ tool: String, _ mode: String) {
         let label = modeNames.first { $0.0 == mode }?.1 ?? mode
         run({ api -> Void in
