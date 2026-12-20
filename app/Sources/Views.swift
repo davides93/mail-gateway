@@ -60,13 +60,17 @@ private func clock(_ epoch: Int) -> String {
 private let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "sconosciuta"
 
 struct ContentView: View {
-    @ObservedObject var model: Model
+    @Bindable var model: Model
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            verbatim(model.status).font(.headline)
+            verbatim(model.status).font(.headline).fixedSize(horizontal: false, vertical: true)
             verbatim("Versione \(appVersion)").font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
-            if !model.message.isEmpty { verbatim(model.message).foregroundStyle(StatusColor.warning).textSelection(.enabled) }
+                .fixedSize(horizontal: false, vertical: true)
+            if !model.message.isEmpty {
+                verbatim(model.message).foregroundStyle(StatusColor.warning).textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             TabView(selection: $model.activeTab) {
                 RequestsTab(model: model).tabItem { verbatim("Richieste") }.tag(AppTab.requests)
                 ToolsTab(model: model).tabItem { verbatim("Strumenti") }.tag(AppTab.tools)
@@ -76,14 +80,14 @@ struct ContentView: View {
             }
         }
         .padding(16)
-        .frame(minWidth: 760, minHeight: 760)
+        .frame(minWidth: 420, minHeight: 480)
         .task { await model.start() }
         .announceOnChange(of: model.message) { $0 }
     }
 }
 
 private struct ConnectionStatusView: View {
-    @ObservedObject var model: Model
+    let model: Model
 
     var body: some View {
         if model.connectionProblem == .unregisteredKey {
@@ -95,7 +99,7 @@ private struct ConnectionStatusView: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
-                    HStack {
+                    AdaptiveActionRow {
                         Button("Copia comando di registrazione") { model.copyRegisterCommand() }
                             .disabled(model.registerCommand.isEmpty)
                         Button("Apri scheda Chiave") { model.activeTab = .key }
@@ -131,11 +135,11 @@ private struct ConnectionStatusView: View {
 }
 
 private struct RequestsTab: View {
-    @ObservedObject var model: Model
+    @Bindable var model: Model
     @State private var armed: String?   // si può approvare solo ciò che è a video da almeno un secondo
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        AdaptiveScrollContainer {
             if let state = model.state {
                 let pending = state.pending
                 let approved = state.approved
@@ -158,13 +162,16 @@ private struct RequestsTab: View {
                 if let item = pending.first(where: { $0.nonce == model.selected }) {
                     if let shown = item.screen { RequestView(shown: shown).id(item.nonce) } else {
                         verbatim(item.problem ?? "Richiesta non leggibile").foregroundStyle(StatusColor.error)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
-                    verbatim("Scade alle \(clock(item.expires)).").font(.caption)
-                    HStack {
+                    ExpiryCountdownView(item: item)
+                    AdaptiveActionRow {
                         // Nessun tasto predefinito: Invio non approva. Nessun «consenti sempre».
                         Button("Approva con Touch ID") { model.approve(item) }
                             .disabled(item.screen == nil || model.busy || armed != item.nonce)
                         Button("Rifiuta") { model.deny(item) }.disabled(model.busy)
+                        Button("Estendi (+5 min)") { model.extend(item) }
+                            .disabled(model.busy || item.extensionsLeft <= 0)
                     }
                     .task(id: item.nonce) {
                         armed = nil
@@ -172,13 +179,11 @@ private struct RequestsTab: View {
                         if !Task.isCancelled { armed = item.nonce }
                     }
                 }
-                Spacer(minLength: 0)
                 events
             } else {
                 ConnectionStatusView(model: model)
-                Spacer(minLength: 0)
             }
-        }.padding(8)
+        }
     }
 
     @ViewBuilder private var events: some View {
@@ -188,28 +193,79 @@ private struct RequestsTab: View {
             ForEach(approved) { item in
                 verbatim("Approvata, il bot non l'ha ancora ripetuta: \(toolName(item.op)) · \(item.requester) · "
                     + "entro le \(clock(item.expires))").font(.caption)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             ForEach(expired.suffix(5).reversed()) { item in
                 verbatim((item.approved ? "Scaduta SENZA essere eseguita (era approvata): " : "Scaduta senza risposta: ")
                     + "\(toolName(item.op)) · \(item.requester) · \(clock(item.expires))")
                     .font(.caption).foregroundStyle(item.approved ? StatusColor.warning : .secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
     }
 }
 
+private struct ExpiryCountdownView: View {
+    let item: PendingItem
+    @State private var announced: Set<String> = []
+
+    var body: some View {
+        TimelineView(.periodic(from: .now, by: 1)) { context in
+            let remaining = Int(ceil(TimeInterval(item.expires) - context.date.timeIntervalSince1970))
+            let warningActive = (1...60).contains(remaining)
+            let cycleKey = "\(item.nonce):\(item.expires)"
+            VStack(alignment: .leading, spacing: 4) {
+                verbatim("Scade alle \(clock(item.expires)).").font(.caption)
+                if warningActive {
+                    let suffix = item.extensionsLeft > 0
+                        ? "Usa «Estendi (+5 min)» per avere più tempo (estensioni rimaste: \(item.extensionsLeft))."
+                        : "Nessuna ulteriore estensione disponibile."
+                    verbatim("⚠️ La richiesta scade tra \(remaining) s. \(suffix)")
+                        .foregroundStyle(StatusColor.warning)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .onAppear {
+                announceIfNeeded(warningActive: warningActive, remaining: remaining, cycleKey: cycleKey)
+            }
+            .onChange(of: warningActive) { _, active in
+                announceIfNeeded(warningActive: active, remaining: remaining, cycleKey: cycleKey)
+            }
+            .onChange(of: cycleKey) { _, key in
+                announceIfNeeded(warningActive: warningActive, remaining: remaining, cycleKey: key)
+            }
+        }
+    }
+
+    private func announceIfNeeded(warningActive: Bool, remaining: Int, cycleKey: String) {
+        guard warningActive, announced.insert(cycleKey).inserted else { return }
+        let text = item.extensionsLeft > 0
+            ? "Attenzione: la richiesta di approvazione scade tra \(remaining) secondi. Puoi usare Estendi per aggiungere 5 minuti."
+            : "Attenzione: la richiesta di approvazione scade tra \(remaining) secondi. Nessuna ulteriore estensione disponibile."
+        AccessibilityNotification.Announcement(text).post()
+    }
+}
+
 private struct RequestView: View {
     let shown: Screen
+    @ScaledMetric(relativeTo: .body) private var longListMinHeight: CGFloat = 180
+    @ScaledMetric(relativeTo: .body) private var longListIdealHeight: CGFloat = 260
+    @ScaledMetric(relativeTo: .body) private var longListMaxHeight: CGFloat = 340
+    @ScaledMetric(relativeTo: .body) private var bodyMinHeight: CGFloat = 160
+    @ScaledMetric(relativeTo: .body) private var bodyIdealHeight: CGFloat = 220
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             verbatim(shown.operation).font(.title.bold())
+                .fixedSize(horizontal: false, vertical: true)
             verbatim("Richiedente: \(requesterLabel(shown.requester))").font(.title3.bold())
+                .fixedSize(horizontal: false, vertical: true)
             // Campi fissi: stanno sopra il corpo e il corpo non può spostarli.
             let list = VStack(alignment: .leading, spacing: 4) {
                 ForEach(shown.fields, id: \.label) { field in
-                    HStack(alignment: .top) {
-                        verbatim(field.label).bold().frame(width: 130, alignment: .leading)
+                    AdaptiveLabeledRow(labelWidth: 130, alignment: .top, minContentWidth: 240) {
+                        verbatim(field.label).bold()
+                    } content: {
                         verbatim(field.values.isEmpty ? "—" : field.values.joined(separator: "\n"))
                             .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
                     }
@@ -217,28 +273,38 @@ private struct RequestView: View {
             }.frame(maxWidth: .infinity, alignment: .leading)
             if shown.fields.reduce(0, { $0 + max(1, $1.values.count) }) > 12 {
                 verbatim("⚠️ Elenco lungo: scorri per vedere tutti i campi e i destinatari.").foregroundStyle(StatusColor.warning)
-                ScrollView { list }.frame(height: 260).border(StatusColor.warning)
+                    .fixedSize(horizontal: false, vertical: true)
+                ScrollView { list }
+                    .frame(minHeight: longListMinHeight, idealHeight: longListIdealHeight, maxHeight: longListMaxHeight)
+                    .border(StatusColor.warning)
             } else {
                 list
             }
             if let body = shown.body {
                 verbatim("Corpo del messaggio (testo non fidato)").font(.caption)
+                    .fixedSize(horizontal: false, vertical: true)
                 ScrollView {
-                    verbatim(body).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+                    verbatim(body).textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                .padding(8).frame(maxHeight: .infinity).background(.quaternary).border(.secondary)
+                .padding(8)
+                .frame(minHeight: bodyMinHeight, idealHeight: bodyIdealHeight, maxHeight: .infinity)
+                .background(.quaternary)
+                .border(.secondary)
             }
         }
     }
 }
 
 private struct ToolsTab: View {
-    @ObservedObject var model: Model
+    let model: Model
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        AdaptiveScrollContainer {
             if let state = model.state {
                 verbatim("Ogni cambio richiede il Touch ID.").font(.caption)
+                    .fixedSize(horizontal: false, vertical: true)
                 ForEach(toolNames, id: \.0) { tool, label in
                     let locked = state.locked.contains(tool)
                     ToolModeRow(
@@ -253,8 +319,7 @@ private struct ToolsTab: View {
             } else {
                 ConnectionStatusView(model: model)
             }
-            Spacer()
-        }.padding(8)
+        }
     }
 }
 
@@ -291,8 +356,8 @@ private struct LabeledInputRow<Content: View>: View {
 }
 
 private struct AccountsTab: View {
-    @ObservedObject var model: Model
-    @State private var removing: String?
+    let model: Model
+    @State private var removing: AccountItem?
     @State private var provider = "google"
     @State private var clientID = ""
     @State private var clientSecret = ""
@@ -325,14 +390,14 @@ private struct AccountsTab: View {
                             .padding(6)
                         }
                     }
-                    ForEach(model.accounts, id: \.self) { account in
+                    ForEach(model.accounts) { account in
                         AccountRow(
                             account: account,
                             busy: model.state == nil || model.busy,
                             onReconnect: { provider, name, address, tenant in
                                 model.connect(provider, name: name, address: address, tenant: tenant)
                             },
-                            onDisconnect: { removing = $0 })
+                            onDisconnect: { removing = $0.name == nil ? nil : $0 })
                     }
                     if model.accountsError == nil && model.accounts.isEmpty {
                         if model.accountsLoaded {
@@ -344,7 +409,7 @@ private struct AccountsTab: View {
                                 .foregroundStyle(.secondary)
                         }
                     }
-                    let accountResultText = accountResultAnnouncement(model.state?.accountResult)
+                    let accountResultText = accountResultAnnouncement(model.state?.accountResult, sanitized: true)
                     if !accountResultText.isEmpty {
                         verbatim(accountResultText).font(.caption)
                     }
@@ -360,11 +425,11 @@ private struct AccountsTab: View {
         .onAppear { if model.state != nil { model.loadAccounts() } }
         .onChange(of: model.state?.version) { if model.state != nil { model.loadAccounts() } }
         .announceOnChange(of: model.state?.accountResult ?? [], sanitized: true) {
-            accountResultAnnouncement($0)
+            accountResultAnnouncement($0, sanitized: true)
         }
-        .confirmationDialog("Scollegare la casella \(visible(removing ?? ""))?", isPresented: Binding(
+        .confirmationDialog("Scollegare la casella \(removing?.displayName ?? "")?", isPresented: Binding(
             get: { removing != nil }, set: { if !$0 { removing = nil } })) {
-            Button("Scollega", role: .destructive) { if let removing, model.state != nil { model.remove(removing) } }
+            Button("Scollega", role: .destructive) { if let name = removing?.name, model.state != nil { model.remove(name) } }
         }
     }
 
@@ -487,16 +552,8 @@ private struct AccountsTab: View {
     }
 }
 
-private let outcomeNames = [
-    "ok": "eseguita", "APPROVAL_PENDING": "in attesa di approvazione", "APPROVAL_DENIED": "rifiutata",
-    "APPROVAL_EXPIRED": "scaduta senza risposta", "APPROVAL_UNUSED": "approvata ma mai eseguita",
-    "MODE_OFF": "impostato su Spento", "MODE_FREE": "impostato su Libero", "MODE_ASK": "impostato su Chiedi",
-    "PROVIDER_SAVED": "app del fornitore salvata", "ACCOUNT_SAVED": "casella collegata",
-    "ACCOUNT_REMOVED": "casella scollegata",
-]
-
 private struct HistoryTab: View {
-    @ObservedObject var model: Model
+    let model: Model
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -527,12 +584,8 @@ private struct HistoryTab: View {
                     }
                     Spacer(minLength: 0)
                 } else {
-                    List(model.history, id: \.self) { row in
-                        let outcome = row["outcome"] ?? ""
-                        verbatim([row["when"] ?? "", visible(row["requester"] ?? ""),
-                                  row["tool"] == "account" ? "Caselle" : toolName(row["tool"] ?? ""),
-                                  visible(row["account"] ?? ""), outcomeNames[outcome] ?? visible(outcome)]
-                            .joined(separator: " · ")).textSelection(.enabled)
+                    List(model.history) { row in
+                        verbatim(row.summary).textSelection(.enabled)
                     }
                 }
                 HStack {
@@ -553,22 +606,27 @@ private struct HistoryTab: View {
 }
 
 private struct KeyTab: View {
-    @ObservedObject var model: Model
+    let model: Model
     @State private var confirmDelete = false
+    @ScaledMetric(relativeTo: .subheadline) private var statusDotSize: CGFloat = 9
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        AdaptiveScrollContainer {
             HStack(spacing: 8) {
                 Circle()
                     .fill(connectionColor)
-                    .frame(width: 9, height: 9)
+                    .frame(width: statusDotSize, height: statusDotSize)
                 verbatim(connectionLabel).font(.subheadline.weight(.medium))
+                    .fixedSize(horizontal: false, vertical: true)
             }
             GroupBox("Come registrare la chiave (una sola volta)") {
                 VStack(alignment: .leading, spacing: 4) {
                     verbatim("1. Copia il comando di registrazione con il pulsante qui sotto.")
+                        .fixedSize(horizontal: false, vertical: true)
                     verbatim("2. Incollalo in Terminale ed eseguilo con la password di amministratore.")
+                        .fixedSize(horizontal: false, vertical: true)
                     verbatim("3. Torna qui: l'app verifica la connessione ogni 3 secondi e si attiva automaticamente.")
+                        .fixedSize(horizontal: false, vertical: true)
                 }
                 .font(.caption)
                 .foregroundStyle(.secondary)
@@ -577,7 +635,8 @@ private struct KeyTab: View {
             }
             verbatim("Impronta: \(model.fingerprintText)")
                 .font(.system(.body, design: .monospaced)).textSelection(.enabled)
-            HStack {
+                .fixedSize(horizontal: false, vertical: true)
+            AdaptiveActionRow {
                 Button("Copia comando di registrazione") { model.copyRegisterCommand() }
                     .disabled(model.registerCommand.isEmpty)
                 Button("Prova la chiave") { model.testKey() }.disabled(model.busy)
@@ -595,9 +654,7 @@ private struct KeyTab: View {
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            Spacer()
         }
-        .padding(8)
         .confirmationDialog("Eliminare le chiavi?", isPresented: $confirmDelete) {
             Button("Elimina", role: .destructive) { model.deleteKeys() }
         }

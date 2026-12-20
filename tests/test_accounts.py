@@ -347,7 +347,7 @@ def test_gate_modes_and_get_capabilities_without_keys(env):
     gate = gatemod.Gate(service, load_keys, History(None), state_dir=str(state),
                         ceiling=lambda: ceiling[0])
     # Senza keys.json: get_capabilities e tools/list omettono gli strumenti in modo ask
-    expected_free = ["list_accounts", "search_messages", "read_message", "list_attachments"]
+    expected_free = ["list_accounts", "list_folders", "search_messages", "read_message", "read_messages", "list_attachments"]
     assert gate.dispatch("get_capabilities", {}) == {"enabled_tools": expected_free}
     from mailgw_proxy.mcp import McpProxy
 
@@ -739,7 +739,7 @@ def test_pec_probe_distinguishes_auth_required_and_provider_unavailable(store, m
         def __init__(self, code):
             self.code = code
 
-        def search(self, *a):
+        def probe(self):
             raise GatewayError(self.code, "PROVIDER-SECRET-DETAIL")
 
     monkeypatch.setattr(config, "build_account", lambda *a, **k: FakeProvider("AUTH_REQUIRED"))
@@ -818,6 +818,7 @@ def test_appapi_callback_truthful_status_codes_and_stylesheet(env, token_server)
     assert status == 400
     assert headers["Content-Security-Policy"] == "default-src 'none'; style-src 'self'"
     assert_styled_status(body)
+    assert "<div role='alert' aria-live='assertive'>" in body
     assert "Collegamento non riuscito: torna all&#x27;app per i dettagli." in body
     assert "Fatto" not in body
     assert not (root / "secrets" / "g_fail-refresh").exists()
@@ -831,6 +832,7 @@ def test_appapi_callback_truthful_status_codes_and_stylesheet(env, token_server)
     assert status == 200
     assert headers["Content-Security-Policy"] == "default-src 'none'; style-src 'self'"
     assert_styled_status(body)
+    assert "<div role='status' aria-live='polite'>" in body
     assert "Casella collegata: torna all&#x27;app." in body
     assert (root / "secrets" / "g_ok-refresh").read_text() == REFRESH
 
