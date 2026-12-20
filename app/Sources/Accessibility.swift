@@ -27,10 +27,10 @@ func disconnectButtonAccessibilityLabel(accountName: String?, address: String? =
 }
 
 /// Testo normalizzato e sanitizzato per l'ultimo esito delle operazioni sulle caselle.
-func accountResultAnnouncement(_ results: [String]?) -> String {
+func accountResultAnnouncement(_ results: [String]?, sanitized: Bool = false) -> String {
     guard let results else { return "" }
     let parts = results
-        .map { visible($0).trimmingCharacters(in: .whitespacesAndNewlines) }
+        .map { (sanitized ? $0 : visible($0)).trimmingCharacters(in: .whitespacesAndNewlines) }
         .filter { !$0.isEmpty }
     guard !parts.isEmpty else { return "" }
     return "Ultimo esito: " + parts.joined(separator: " ")
@@ -137,28 +137,34 @@ struct ToolModeRow: View {
     }
 
     var body: some View {
-        HStack {
-            verbatim(visible(label))
-                .frame(width: 180, alignment: .leading)
-                .accessibilityHidden(true)
-            // Il selettore mostra ciò che dice il servizio, mai ciò che si è appena cliccato.
-            Picker(selection: selection) {
-                ForEach(modes, id: \.0) { mode in
-                    verbatim(visible(mode.1)).tag(mode.0)
-                }
-            } label: {
-                verbatim(accessibleLabel)
+        // Il selettore mostra ciò che dice il servizio, mai ciò che si è appena cliccato.
+        let picker = Picker(selection: selection) {
+            ForEach(modes, id: \.0) { mode in
+                verbatim(visible(mode.1)).tag(mode.0)
             }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-            .frame(width: 260)
-            .disabled(disabled)
-            .accessibilityLabel(Text(verbatim: accessibleLabel))
-            .accessibilityHint(Text(verbatim: locked ? "Bloccato dalla configurazione di sistema" : ""))
+        } label: {
+            verbatim(accessibleLabel)
+        }
+        .pickerStyle(.segmented)
+        .labelsHidden()
+        .disabled(disabled)
+        .accessibilityLabel(Text(verbatim: accessibleLabel))
+        .accessibilityHint(Text(verbatim: locked ? "Bloccato dalla configurazione di sistema" : ""))
+
+        AdaptiveLabeledRow(labelWidth: 180) {
+            verbatim(visible(label))
+                .accessibilityHidden(true)
+        } content: {
             if locked {
-                verbatim("bloccato dalla configurazione di sistema")
-                    .font(.caption)
-                    .accessibilityHidden(true)
+                AdaptiveActionRow {
+                    picker
+                    verbatim("bloccato dalla configurazione di sistema")
+                        .font(.caption)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityHidden(true)
+                }
+            } else {
+                picker
             }
         }
     }
@@ -166,7 +172,7 @@ struct ToolModeRow: View {
 
 /// Riga casella in «Caselle» con azioni di ripristino e pulsante «Scollega» dotato di etichetta univoca per VoiceOver.
 struct AccountRow: View {
-    let account: [String: String]
+    let account: AccountItem
     let busy: Bool
     var statusColor: Color = .secondary
     var isUpdatingPEC: Bool = false
@@ -174,22 +180,10 @@ struct AccountRow: View {
     let onReconnect: (String, String, String, String?) -> Void
     var onTogglePECUpdate: ((String) -> Void)? = nil
     var onSavePECPassword: ((String, String, String, String, String) -> Void)? = nil
-    let onDisconnect: (String?) -> Void
-
-    private var summaryText: String {
-        let fields = ["name", "type", "address"]
-            + (account["type"] == "outlook" && !(account["tenant"] ?? "").isEmpty ? ["tenant"] : [])
-        return fields
-            .map { visible(account[$0] ?? "—") }
-            .joined(separator: " · ")
-    }
-
-    private var accountStatus: String {
-        account["status"] ?? "—"
-    }
+    let onDisconnect: (AccountItem) -> Void
 
     private var oauthProvider: String? {
-        switch account["type"] {
+        switch account.type {
         case "gmail": return "google"
         case "outlook": return "microsoft"
         default: return nil
@@ -197,60 +191,60 @@ struct AccountRow: View {
     }
 
     var body: some View {
-        let accountName = account["name"] ?? ""
-        let accountAddress = account["address"] ?? ""
         VStack(alignment: .leading, spacing: 6) {
             HStack {
-                verbatim(summaryText).textSelection(.enabled)
-                verbatim(visible(accountStatus))
+                verbatim(account.detailsSummary).textSelection(.enabled)
+                verbatim(account.displayStatus)
                     .font(.caption.weight(.medium))
                     .foregroundStyle(statusColor)
                     .textSelection(.enabled)
                 Spacer()
-                if account["managed"] == "yes" {
+                if account.managed {
                     if let provider = oauthProvider,
-                       !accountName.isEmpty, !accountAddress.isEmpty {
+                       let name = account.name, !name.isEmpty,
+                       let address = account.address, !address.isEmpty {
                         Button("Ricollega (Touch ID)") {
-                            onReconnect(provider, accountName, accountAddress, account["tenant"])
+                            onReconnect(provider, name, address, account.tenant)
                         }
-                        .accessibilityLabel(Text(verbatim: "Ricollega \(visible(accountName)) con Touch ID"))
+                        .accessibilityLabel(Text(verbatim: account.reconnectAccessibilityLabel))
                         .disabled(busy)
-                    } else if account["type"] == "pec",
-                              !accountName.isEmpty, !accountAddress.isEmpty,
-                              let pecHost = account["host"], !pecHost.isEmpty,
-                              let pecFolder = account["drafts_folder"], !pecFolder.isEmpty,
+                    } else if account.type == "pec",
+                              let name = account.name, !name.isEmpty,
+                              !(account.address ?? "").isEmpty,
+                              !(account.host ?? "").isEmpty,
+                              !(account.draftsFolder ?? "").isEmpty,
                               let onTogglePECUpdate {
                         Button(isUpdatingPEC ? "Annulla" : "Aggiorna password") {
-                            onTogglePECUpdate(accountName)
+                            onTogglePECUpdate(name)
                         }
                         .accessibilityLabel(Text(verbatim: isUpdatingPEC
-                            ? "Annulla aggiornamento password \(visible(accountName))"
-                            : "Aggiorna password \(visible(accountName))"))
+                            ? account.cancelPECAccessibilityLabel
+                            : account.updatePECAccessibilityLabel))
                         .disabled(busy)
                     }
-                    Button("Scollega") { onDisconnect(account["name"]) }
-                        .accessibilityLabel(Text(verbatim: disconnectButtonAccessibilityLabel(
-                            accountName: account["name"],
-                            address: account["address"])))
+                    Button("Scollega") { onDisconnect(account) }
+                        .accessibilityLabel(Text(verbatim: account.disconnectAccessibilityLabel))
                         .disabled(busy)
                 }
             }
-            if account["managed"] == "yes",
-               account["type"] == "pec",
+            if account.managed,
+               account.type == "pec",
                isUpdatingPEC,
-               let pecHost = account["host"], !pecHost.isEmpty,
-               let pecFolder = account["drafts_folder"], !pecFolder.isEmpty,
+               let name = account.name, !name.isEmpty,
+               let address = account.address, !address.isEmpty,
+               let pecHost = account.host, !pecHost.isEmpty,
+               let pecFolder = account.draftsFolder, !pecFolder.isEmpty,
                let passwordBinding = reconnectPassword,
                let onSavePECPassword {
                 HStack {
-                    verbatim("\(visible(pecHost)) · \(visible(pecFolder))")
+                    verbatim("\(account.displayHost) · \(account.displayDraftsFolder)")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     SecureField("Nuova password PEC", text: passwordBinding)
                     Button("Salva password (Touch ID)") {
-                        onSavePECPassword(accountName, accountAddress, pecHost, pecFolder, passwordBinding.wrappedValue)
+                        onSavePECPassword(name, address, pecHost, pecFolder, passwordBinding.wrappedValue)
                     }
-                    .accessibilityLabel(Text(verbatim: "Salva password \(visible(accountName)) con Touch ID"))
+                    .accessibilityLabel(Text(verbatim: account.savePECAccessibilityLabel))
                     .disabled(busy || passwordBinding.wrappedValue.isEmpty)
                 }
                 .padding(.leading, 8)

@@ -739,7 +739,7 @@ def test_pec_probe_distinguishes_auth_required_and_provider_unavailable(store, m
         def __init__(self, code):
             self.code = code
 
-        def search(self, *a):
+        def probe(self):
             raise GatewayError(self.code, "PROVIDER-SECRET-DETAIL")
 
     monkeypatch.setattr(config, "build_account", lambda *a, **k: FakeProvider("AUTH_REQUIRED"))

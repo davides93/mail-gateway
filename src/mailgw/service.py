@@ -17,7 +17,7 @@ from .cache import (
 from .errors import ConfigError, GatewayError
 from .handles import Handles
 from .limits import Window
-from .providers.base import FOLDERS, MAX_FOLDERS, MAX_MESSAGE_BYTES, Criteria, Draft, build_quoted_body
+from .providers.base import FOLDERS, MAX_FOLDERS, MAX_MESSAGE_BYTES, ORDERS, Criteria, Draft, build_quoted_body
 from .sanitize import MAX_BODY_CHARS, one_line, untrusted_content
 
 log = logging.getLogger("mailgw")
@@ -36,8 +36,8 @@ SCHEMA = {
     "list_accounts": ((), ()),
     "list_folders": (("account_id",), ()),
     "search_messages": (("account_id",),
-                        ("folder", "text", "from", "subject", "after", "before",
-                         "unread_only", "has_attachments", "limit", "cursor")),
+                        ("folder", "text", "from", "to", "subject", "after", "before",
+                         "order", "unread_only", "has_attachments", "limit", "cursor")),
     "read_message": (("account_id", "message_id"), ("offset", "max_chars")),
     "read_messages": (("account_id", "message_ids"), ("max_chars", "max_total_chars")),
     "list_attachments": (("account_id", "message_id"), ()),
@@ -330,10 +330,14 @@ class MailService:
             raise GatewayError("INVALID_ARGUMENT", "folder non valida")
         criteria.text = validate.single_line(params.get("text", ""), "text", 200)
         criteria.sender = validate.single_line(params.get("from", ""), "from", 320)
+        criteria.recipient = validate.single_line(params.get("to", ""), "to", 320)
         criteria.subject = validate.single_line(params.get("subject", ""), "subject", 200)
         for name in ("after", "before"):
             if name in params:
                 setattr(criteria, name, validate.date(params[name], name))
+        criteria.order = params.get("order", "desc")
+        if not isinstance(criteria.order, str) or criteria.order not in ORDERS:
+            raise GatewayError("INVALID_ARGUMENT", "order non valido")
         for name in ("unread_only", "has_attachments"):
             if name in params:
                 setattr(criteria, name, validate.boolean(params[name], name))
