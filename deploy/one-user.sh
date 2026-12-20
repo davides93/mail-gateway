@@ -13,6 +13,7 @@ umask 022
 fail() { echo "$1" >&2; exit 1; }
 BASE="/Library/Application Support/mailgw"
 APPDIR="/Library/Application Support/mailgw-app"
+PLIST=/Library/LaunchDaemons/it.mailgw.plist
 BACKUP=/var/root/mailgw-backup
 STAGE=""
 trap '[ -z "$STAGE" ] || rm -rf "$STAGE"' EXIT
@@ -66,24 +67,40 @@ case "${1:-}" in
     echo "PRONTO: $APPDIR/Rinnova.command" ;;
   upgrade|aggiorna)
     [ $# -eq 3 ] || fail "upgrade PROJECT MANIFEST_SHA256"
-    if [ ! -e "$BACKUP" ]; then
-      STAGE=$(mktemp -d /var/root/mailgw-backup-new.XXXXXX)
-      cp -Rp "$BASE/app" "$STAGE/app"
-      cp -p "$BASE/etc/config.json" "$STAGE/config.json"
-      mv "$STAGE" "$BACKUP"; STAGE=""
-      echo "Servizio attuale salvato in $BACKUP"
-    else
-      echo "Salvataggio già presente in $BACKUP: lo tengo."
-    fi
+    STAGE=$(mktemp -d /var/root/mailgw-backup-new.XXXXXX)
+    cp -Rp "$BASE/app" "$STAGE/app"
+    cp -p "$BASE/etc/config.json" "$STAGE/config.json"
+    [ -f "$PLIST" ] && cp -p "$PLIST" "$STAGE/it.mailgw.plist"
+    [ -d "$BASE/Configura Mail Gateway.app" ] && cp -Rp "$BASE/Configura Mail Gateway.app" "$STAGE/Configura Mail Gateway.app"
+    rm -rf "$BACKUP.prev"
+    [ -e "$BACKUP" ] && mv "$BACKUP" "$BACKUP.prev"
+    mv "$STAGE" "$BACKUP"; STAGE=""
+    rm -rf "$BACKUP.prev"
+    echo "Servizio attuale salvato in $BACKUP"
     "$HERE/upgrade.sh" --execute "$2" "$3" ;;
   restore|ripristina)
     [ -d "$BACKUP/app" ] && [ -f "$BACKUP/config.json" ] || fail "salvataggio mancante"
     rm -rf "$BASE/app"
     cp -Rp "$BACKUP/app" "$BASE/app"
     cp -p "$BACKUP/config.json" "$BASE/etc/config.json"
-    rm -rf "$BASE/Configura Mail Gateway.app"
+    if [ -d "$BACKUP/Configura Mail Gateway.app" ]; then
+      rm -rf "$BASE/Configura Mail Gateway.app"
+      cp -Rp "$BACKUP/Configura Mail Gateway.app" "$BASE/Configura Mail Gateway.app"
+    fi
+    PLIST_RESTORED=0
+    if [ -f "$BACKUP/it.mailgw.plist" ]; then
+      if [ ! -f "$PLIST" ] || ! cmp -s "$BACKUP/it.mailgw.plist" "$PLIST"; then
+        install -o root -g wheel -m 0644 "$BACKUP/it.mailgw.plist" "$PLIST"
+        PLIST_RESTORED=1
+      fi
+    fi
     sudo -u _mailgw rm -f "$BASE/state/mailgw.pid"
-    launchctl kickstart -k system/it.mailgw
+    if [ "$PLIST_RESTORED" = 1 ]; then
+      launchctl bootout system/it.mailgw 2>/dev/null || true
+      launchctl bootstrap system "$PLIST"
+    else
+      launchctl kickstart -k system/it.mailgw
+    fi
     sleep 2
     launchctl print system/it.mailgw | grep "state =" ;;
   remove-app|rimuovi-app)
