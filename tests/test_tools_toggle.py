@@ -10,7 +10,7 @@ import pytest
 from mailgw import config
 from mailgw.errors import ConfigError
 from mailgw.service import ALL_TOOLS, MailService, parse_enabled_tools
-from test_flow import DRAFT, SIX, attachment_args, first_message, raw_call
+from test_flow import DRAFT, EXPECTED_TOOLS, attachment_args, first_message, raw_call
 
 SCRIPT = Path(__file__).resolve().parents[1] / "deploy" / "set-tools.sh"
 
@@ -24,12 +24,12 @@ def socket_op(w, op, params):
 
 
 def test_default_is_all_six_and_contract_names(world):
-    assert listed(world) == SIX and tuple(SIX) == ALL_TOOLS
+    assert listed(world) == EXPECTED_TOOLS and tuple(EXPECTED_TOOLS) == ALL_TOOLS
 
 
 def test_get_capabilities_is_internal_not_a_tool(world):
     reply = socket_op(world, "get_capabilities", {})
-    assert reply["ok"] and reply["result"] == {"enabled_tools": SIX}
+    assert reply["ok"] and reply["result"] == {"enabled_tools": EXPECTED_TOOLS}
     assert "get_capabilities" not in listed(world)
     assert "error" in world.proxy.rpc("tools/call", {"name": "get_capabilities", "arguments": {}})
     assert not socket_op(world, "get_capabilities", {"x": 1})["ok"]
@@ -60,7 +60,7 @@ def test_read_only_pure_and_reenable(world):
                                              "list_attachments"])
     assert socket_op(world, "create_draft", DRAFT)["error"]["code"] == "TOOL_DISABLED"
     world.server._service.set_enabled_tools(None)
-    assert listed(world) == SIX
+    assert listed(world) == EXPECTED_TOOLS
     assert world.proxy.tool("create_draft", **DRAFT)[0] is False
 
 

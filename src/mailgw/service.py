@@ -1,4 +1,4 @@
-"""Gli otto strumenti MCP (CONTRACT.md §4). Chiavi sconosciute = rifiuto."""
+"""I nove strumenti MCP (CONTRACT.md §4). Chiavi sconosciute = rifiuto."""
 import base64
 import hashlib
 import re
@@ -16,7 +16,7 @@ from .cache import (
 from .errors import GatewayError
 from .handles import Handles
 from .limits import Window
-from .providers.base import FOLDERS, MAX_FOLDERS, MAX_MESSAGE_BYTES, Criteria, Draft, build_quoted_body
+from .providers.base import FOLDERS, MAX_FOLDERS, MAX_MESSAGE_BYTES, ORDERS, Criteria, Draft, build_quoted_body
 from .sanitize import MAX_BODY_CHARS, one_line, untrusted_content
 
 DEFAULT_MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024
@@ -25,15 +25,20 @@ MAX_SHOWN = 300     # campi del contesto mostrato dall'app
 MAX_THREAD_PAGE = 20
 MAX_THREAD_MESSAGES = 100
 _FOLDER_HANDLE = re.compile(r"f_[0-9a-f]{32}")
+MAX_BATCH_MESSAGES = 10
+DEFAULT_BATCH_MAX_CHARS = 2_000
+DEFAULT_BATCH_MAX_TOTAL_CHARS = 8_000
+BATCH_DEADLINE_SECONDS = 45.0
 
 # operazione -> (obbligatori, facoltativi)
 SCHEMA = {
     "list_accounts": ((), ()),
     "list_folders": (("account_id",), ()),
     "search_messages": (("account_id",),
-                        ("folder", "text", "from", "subject", "after", "before",
-                         "unread_only", "has_attachments", "limit", "cursor")),
+                        ("folder", "text", "from", "to", "subject", "after", "before",
+                         "order", "unread_only", "has_attachments", "limit", "cursor")),
     "read_message": (("account_id", "message_id"), ("offset", "max_chars")),
+    "read_messages": (("account_id", "message_ids"), ("max_chars", "max_total_chars")),
     "read_thread": (("account_id", "thread_id"), ("max_messages", "max_chars", "cursor")),
     "list_attachments": (("account_id", "message_id"), ()),
     "fetch_attachment": (("account_id", "message_id", "attachment_id"), ()),
@@ -43,11 +48,12 @@ SCHEMA = {
     "get_capabilities": ((), ()),
 }
 
-# Gli otto strumenti MCP di CONTRACT.md. `save_attachment` è servito dall'operazione `fetch_attachment`.
+# I nove strumenti MCP di CONTRACT.md. `save_attachment` è servito dall'operazione `fetch_attachment`.
 TOOL_OF_OP = {"list_accounts": "list_accounts", "list_folders": "list_folders",
               "search_messages": "search_messages", "read_message": "read_message",
-              "read_thread": "read_thread", "list_attachments": "list_attachments",
-              "fetch_attachment": "save_attachment", "create_draft": "create_draft"}
+              "read_messages": "read_messages", "read_thread": "read_thread",
+              "list_attachments": "list_attachments", "fetch_attachment": "save_attachment",
+              "create_draft": "create_draft"}
 ALL_TOOLS = tuple(TOOL_OF_OP.values())
 
 
@@ -74,14 +80,21 @@ def check_keys(schema: tuple, params) -> None:
 class MailService:
     def __init__(self, accounts: dict, max_attachment_bytes: int = DEFAULT_MAX_ATTACHMENT_BYTES,
                  requests: Window | None = None, drafts: Window | None = None,
-                 enabled_tools=None, cache_max_bytes: int = DEFAULT_CACHE_MAX_BYTES,
+                 enabled_tools=None, fetches: Window | None = None,
+                 cache_max_bytes: int = DEFAULT_CACHE_MAX_BYTES,
                  cache_ttl_seconds: float = DEFAULT_CACHE_TTL_SECONDS,
-                 clock=time.monotonic):
+                 clock=None, monotonic=None):
+        if monotonic is None:
+            monotonic = clock or time.monotonic
+        if clock is None:
+            clock = monotonic
         self._accounts = accounts
         self._enabled = parse_enabled_tools(enabled_tools)
         self._max_attachment = max_attachment_bytes
-        self._requests = requests or Window(60, 60)
-        self._drafts = drafts or Window(10, 3600)
+        self._monotonic = monotonic
+        self._requests = requests or Window(60, 60, clock=monotonic)
+        self._fetches = fetches or Window(120, 60, clock=monotonic)
+        self._drafts = drafts or Window(10, 3600, clock=monotonic)
         self._handles = Handles()
         self._cache = MessageCache(
             max_bytes=cache_max_bytes,
@@ -128,6 +141,23 @@ class MailService:
             _, original = self._load(account, provider, params["message_id"])
             context.update(message_from=one_line(original.sender)[:MAX_SHOWN],
                            message_subject=one_line(original.subject)[:MAX_SHOWN])
+        elif operation == "read_messages":
+            ids, _, _ = self._batch_of(params)
+            deadline = self._monotonic() + BATCH_DEADLINE_SECONDS
+            loaded = self._load_batch(account, provider, ids, deadline)
+            summaries = []
+            for mid in ids:
+                item = loaded[mid]
+                if isinstance(item, GatewayError):
+                    summaries.append({"message_id": mid, "from": "", "subject": f"({item.code})"})
+                else:
+                    _, original = item
+                    summaries.append({
+                        "message_id": mid,
+                        "from": one_line(original.sender)[:MAX_SHOWN],
+                        "subject": one_line(original.subject)[:MAX_SHOWN],
+                    })
+            context.update(messages=summaries)
         elif operation == "read_thread":
             _, native_thread_id, _, _, _ = self._thread_params(account, params)
             fetched_list = provider.fetch_thread(native_thread_id, 1)
@@ -198,6 +228,12 @@ class MailService:
         provider = self._accounts.get(account)
         if provider is None:
             raise GatewayError("UNKNOWN_ACCOUNT")
+        if not approved:
+            if operation == "read_messages":
+                ids, _, _ = self._batch_of(params)
+                self._fetches.take(len(ids))
+            elif operation == "read_message":
+                self._fetches.take(1)
         try:
             result = getattr(self, "_" + operation)(account, provider, params)
         except GatewayError as exc:
@@ -251,10 +287,14 @@ class MailService:
             raise GatewayError("INVALID_ARGUMENT", "folder non valida")
         criteria.text = validate.single_line(params.get("text", ""), "text", 200)
         criteria.sender = validate.single_line(params.get("from", ""), "from", 320)
+        criteria.recipient = validate.single_line(params.get("to", ""), "to", 320)
         criteria.subject = validate.single_line(params.get("subject", ""), "subject", 200)
         for name in ("after", "before"):
             if name in params:
                 setattr(criteria, name, validate.date(params[name], name))
+        criteria.order = params.get("order", "desc")
+        if not isinstance(criteria.order, str) or criteria.order not in ORDERS:
+            raise GatewayError("INVALID_ARGUMENT", "order non valido")
         for name in ("unread_only", "has_attachments"):
             if name in params:
                 setattr(criteria, name, validate.boolean(params[name], name))
@@ -305,6 +345,56 @@ class MailService:
         return (validate.integer(params.get("offset", 0), "offset", 0, MAX_BODY_CHARS),
                 validate.integer(params.get("max_chars", 20_000), "max_chars", 1, 20_000))
 
+    @staticmethod
+    def _batch_of(params):
+        return (validate.message_ids(params["message_ids"], MAX_BATCH_MESSAGES),
+                validate.integer(params.get("max_chars", DEFAULT_BATCH_MAX_CHARS),
+                                 "max_chars", 1, 20_000),
+                validate.integer(params.get("max_total_chars", DEFAULT_BATCH_MAX_TOTAL_CHARS),
+                                 "max_total_chars", 1, 20_000))
+
+    def _load_batch(self, account, provider, ids: list[str], deadline: float):
+        resolved: dict[str, str] = {}
+        outcomes: dict[str, tuple | GatewayError] = {}
+        for mid in ids:
+            try:
+                resolved[mid] = self._resolve_message(account, mid)
+            except GatewayError as exc:
+                outcomes[mid] = GatewayError(exc.code)
+        if not resolved:
+            return outcomes
+        if hasattr(provider, "fetch_many"):
+            raw_map = provider.fetch_many(list(resolved.values()), deadline=deadline, clock=self._monotonic)
+            for mid, native_id in resolved.items():
+                fetched = raw_map.get(native_id)
+                if fetched is None:
+                    outcomes[mid] = GatewayError("PROVIDER_UNAVAILABLE")
+                elif isinstance(fetched, GatewayError):
+                    outcomes[mid] = GatewayError(fetched.code)
+                elif len(fetched.raw) > MAX_MESSAGE_BYTES:
+                    outcomes[mid] = GatewayError("LIMIT_EXCEEDED")
+                else:
+                    outcomes[mid] = (fetched, mime.parse(fetched.raw, pec=provider.kind == "pec"))
+            return outcomes
+        for mid, native_id in resolved.items():
+            if self._monotonic() >= deadline:
+                outcomes[mid] = GatewayError("PROVIDER_UNAVAILABLE")
+                continue
+            try:
+                fetched = provider.fetch(native_id)
+            except GatewayError as exc:
+                if exc.code == "AUTH_REQUIRED":
+                    raise
+                if exc.code in ("NOT_FOUND", "LIMIT_EXCEEDED", "PROVIDER_UNAVAILABLE"):
+                    outcomes[mid] = GatewayError(exc.code)
+                    continue
+                raise
+            if len(fetched.raw) > MAX_MESSAGE_BYTES:
+                outcomes[mid] = GatewayError("LIMIT_EXCEEDED")
+                continue
+            outcomes[mid] = (fetched, mime.parse(fetched.raw, pec=provider.kind == "pec"))
+        return outcomes
+
     def _format_attachments(self, account, message_id, attachments):
         items = [
             {"attachment_id": self._handles.issue("a", account, message_id, index),
@@ -333,6 +423,46 @@ class MailService:
                     subject=msg.subject, **{"from": msg.sender}, to=msg.to, cc=msg.cc,
                     reply_to=msg.reply_to, date_header=msg.date,
                     body_text=msg.body[offset:end], links=msg.links, **envelope)}
+
+    def _read_messages(self, account, provider, params):
+        ids, max_chars, max_total_chars = self._batch_of(params)
+        deadline = self._monotonic() + BATCH_DEADLINE_SECONDS
+        loaded = self._load_batch(account, provider, ids, deadline)
+        remaining = max_total_chars
+        items = []
+        retrieved_count = 0
+        failed_count = 0
+        for mid in ids:
+            outcome = loaded[mid]
+            if isinstance(outcome, GatewayError):
+                items.append({"ok": False, "message_id": mid, "error": outcome.as_dict()})
+                failed_count += 1
+                continue
+            fetched, msg = outcome
+            allowed = min(max_chars, remaining)
+            body_slice = msg.body[:allowed]
+            remaining -= len(body_slice)
+            more = len(body_slice) < len(msg.body)
+            envelope = {"envelope_from": msg.envelope_from} if msg.envelope_from else {}
+            items.append({
+                "ok": True,
+                "message_id": mid,
+                "received_at": fetched.received_at,
+                "total_chars": len(msg.body),
+                "truncated": more,
+                "next_offset": len(body_slice) if more else None,
+                "body_source": msg.body_source,
+                "untrusted_content": untrusted_content(
+                    subject=msg.subject, **{"from": msg.sender}, to=msg.to, cc=msg.cc,
+                    date_header=msg.date, body_text=body_slice, **envelope),
+            })
+            retrieved_count += 1
+        return {
+            "requested_count": len(ids),
+            "retrieved_count": retrieved_count,
+            "failed_count": failed_count,
+            "messages": items,
+        }
 
     def _thread_params(self, account, params):
         thread_id = validate.opaque(params["thread_id"], "thread_id")
