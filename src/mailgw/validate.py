@@ -34,6 +34,15 @@ def opaque(value, name: str) -> str:
     return value
 
 
+def message_ids(value, max_items: int = 10) -> list[str]:
+    if not isinstance(value, list) or not 1 <= len(value) <= max_items:
+        raise _bad(f"message_ids: servono da 1 a {max_items} ID")
+    ids = [opaque(item, "message_ids") for item in value]
+    if len(set(ids)) != len(ids):
+        raise _bad("message_ids non può contenere duplicati")
+    return ids
+
+
 def single_line(value, name: str, limit: int) -> str:
     """Rifiuta (non ripulisce) CR, LF, NUL e ogni altro separatore o controllo."""
     if len(_string(value, name)) > limit:
@@ -55,13 +64,26 @@ def boolean(value, name: str) -> bool:
     return value
 
 
-def date(value, name: str) -> datetime.date:
-    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", _string(value, name)):
+_DATE_ONLY = re.compile(r"\d{4}-\d{2}-\d{2}")
+_ISO_TS = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}:\d{2})")
+
+
+def date(value, name: str) -> datetime.datetime:
+    text = _string(value, name)
+    if _DATE_ONLY.fullmatch(text):
         try:
-            return datetime.date.fromisoformat(value)
+            day = datetime.date.fromisoformat(text)
+            return datetime.datetime(day.year, day.month, day.day, tzinfo=datetime.timezone.utc)
         except ValueError:
             pass
-    raise _bad(f"{name} deve essere nel formato YYYY-MM-DD")
+    elif _ISO_TS.fullmatch(text):
+        try:
+            parsed = datetime.datetime.fromisoformat(text)
+            if parsed.tzinfo is not None:
+                return parsed.astimezone(datetime.timezone.utc)
+        except ValueError:
+            pass
+    raise _bad(f"{name} deve essere YYYY-MM-DD o ISO-8601 con Z o offset ±HH:MM")
 
 
 def recipients(value, name: str, minimum: int) -> list[str]:

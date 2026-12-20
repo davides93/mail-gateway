@@ -1,4 +1,5 @@
 @preconcurrency import LocalAuthentication
+import Observation
 import SwiftUI
 
 /// Il servizio installato. Nessun argomento o variabile d'ambiente può indicarne un altro.
@@ -8,9 +9,11 @@ func installedServer() -> Server? {
 }
 
 let toolNames = [
-    ("list_accounts", "Elenco caselle"), ("search_messages", "Cerca messaggi"),
-    ("read_message", "Leggi messaggio"), ("list_attachments", "Elenco allegati"),
-    ("save_attachment", "Salva allegato"), ("create_draft", "Crea bozza"),
+    ("list_accounts", "Elenco caselle"), ("list_folders", "Elenco cartelle"),
+    ("search_messages", "Cerca messaggi"), ("read_message", "Leggi messaggio"),
+    ("read_messages", "Leggi più messaggi"),
+    ("list_attachments", "Elenco allegati"), ("save_attachment", "Salva allegato"),
+    ("create_draft", "Crea bozza"),
 ]
 let modeNames = [("off", "Spento"), ("free", "Libero"), ("ask", "Chiedi")]
 /// L'operazione `fetch_attachment` è lo strumento `save_attachment`.
@@ -30,29 +33,30 @@ enum ConnectionProblem: Equatable {
 }
 
 @MainActor
-final class Model: ObservableObject {
-    @Published var status = "Avvio…"
-    @Published var activeTab: AppTab = .requests
-    @Published var connectionProblem: ConnectionProblem?
-    @Published var state: ServiceState?
-    @Published var selected: String?
-    @Published var message = ""            // esito dell'ultima azione
-    @Published var busy = false
-    @Published var accounts: [[String: String]] = []
-    @Published var providers: [(name: String, configured: Bool, needsSecret: Bool)] = []
-    @Published var pecHosts: [String] = []
-    @Published var draftFolders: [String] = []
-    @Published var history: [[String: String]] = []
-    @Published var fingerprintText = ""
-    @Published var registerCommand = ""
-    private var historyEnd: Int?
+@Observable
+final class Model {
+    var status = "Avvio…"
+    var activeTab: AppTab = .requests
+    var connectionProblem: ConnectionProblem?
+    var state: ServiceState?
+    var selected: String?
+    var message = ""            // esito dell'ultima azione
+    var busy = false
+    var accounts: [AccountItem] = []
+    var providers: [(name: String, configured: Bool, needsSecret: Bool)] = []
+    var pecHosts: [String] = []
+    var draftFolders: [String] = []
+    var history: [HistoryRow] = []
+    var fingerprintText = ""
+    var registerCommand = ""
+    @ObservationIgnored private var historyEnd: Int?
     private let keys: KeyStore = KeychainKeys()
-    private var api: Api?
-    private var listenTask: Task<Void, Never>?
-    private var accountsTask: Task<Void, Never>?
-    private var accountsGeneration = 0
-    private var historyTask: Task<Void, Never>?
-    private var historyGeneration = 0
+    @ObservationIgnored private var api: Api?
+    @ObservationIgnored private var listenTask: Task<Void, Never>?
+    @ObservationIgnored private var accountsTask: Task<Void, Never>?
+    @ObservationIgnored private var accountsGeneration = 0
+    @ObservationIgnored private var historyTask: Task<Void, Never>?
+    @ObservationIgnored private var historyGeneration = 0
 
     func start() async {
         guard listenTask == nil else { return }
@@ -106,33 +110,45 @@ final class Model: ObservableObject {
         var version: Int?
         while !Task.isCancelled {
             do {
-                let reply: [String: Any]
+                let polled: PollResult
                 if let since = version {
-                    reply = try await api.channelAsync("app_events", ["since": since], seconds: 45)
+                    let reply = try await api.channelAsync("app_events", ["since": since], seconds: 45)
+                    polled = try PollResult(reply, since: since)
                 } else {
-                    reply = try await api.channelAsync("app_status")
+                    let reply = try await api.channelAsync("app_status")
+                    polled = .state(try ServiceState(reply))
                 }
-                let fresh = try ServiceState(reply)
                 if Task.isCancelled { return }
-                version = fresh.version
-                apply(fresh)
+                switch polled {
+                case .unchanged(let polledVersion):
+                    version = polledVersion
+                case .state(let fresh):
+                    version = fresh.version
+                    if fresh.version != state?.version {
+                        apply(fresh)
+                    }
+                }
             } catch is CancellationError {
                 return
             } catch {
                 if Task.isCancelled { return }
                 version = nil
-                state = nil
+                if state != nil { state = nil }
+                let nextProblem: ConnectionProblem?
+                let nextStatus: String
                 switch (error as? ServiceError)?.errorCode {
                 case "APPROVAL_UNAVAILABLE":
-                    connectionProblem = .unregisteredKey
-                    status = "Chiave dell'app non ancora registrata nel servizio."
+                    nextProblem = .unregisteredKey
+                    nextStatus = "Chiave dell'app non ancora registrata nel servizio."
                 case "SERVICE_UNAVAILABLE":
-                    connectionProblem = .serviceUnavailable
-                    status = "Servizio _mailgw non raggiungibile."
+                    nextProblem = .serviceUnavailable
+                    nextStatus = "Servizio _mailgw non raggiungibile."
                 default:
-                    connectionProblem = nil
-                    status = "Servizio: \(error.localizedDescription)"
+                    nextProblem = nil
+                    nextStatus = "Servizio: \(error.localizedDescription)"
                 }
+                if connectionProblem != nextProblem { connectionProblem = nextProblem }
+                if status != nextStatus { status = nextStatus }
                 do {
                     try await Task.sleep(for: .seconds(3))
                 } catch {
@@ -143,13 +159,19 @@ final class Model: ObservableObject {
     }
 
     private func apply(_ fresh: ServiceState) {
-        connectionProblem = nil
-        let arrived = fresh.pending.contains { item in !(state?.pending.contains { $0.nonce == item.nonce } ?? false) }
+        if connectionProblem != nil { connectionProblem = nil }
+        let previousNonces = Set(state?.pending.map(\.nonce) ?? [])
+        let arrived = fresh.pending.contains { !previousNonces.contains($0.nonce) }
         state = fresh
         // La richiesta mostrata resta ferma finché è in attesa: nessuno scambio sotto il dito.
-        if !fresh.pending.contains(where: { $0.nonce == selected }) { selected = fresh.pending.first?.nonce }
-        status = fresh.pending.isEmpty ? "Nessuna richiesta in attesa." : "Richieste in attesa: \(fresh.pending.count)."
-        NSApplication.shared.dockTile.badgeLabel = fresh.pending.isEmpty ? nil : "\(fresh.pending.count)"
+        let nextSelected = fresh.pending.contains(where: { $0.nonce == selected }) ? selected : fresh.pending.first?.nonce
+        if selected != nextSelected { selected = nextSelected }
+        let nextStatus = fresh.pending.isEmpty ? "Nessuna richiesta in attesa." : "Richieste in attesa: \(fresh.pending.count)."
+        if status != nextStatus { status = nextStatus }
+        let nextBadge = fresh.pending.isEmpty ? nil : "\(fresh.pending.count)"
+        if NSApplication.shared.dockTile.badgeLabel != nextBadge {
+            NSApplication.shared.dockTile.badgeLabel = nextBadge
+        }
         if arrived { NSApplication.shared.requestUserAttention(.informationalRequest) }
     }
 
@@ -178,6 +200,12 @@ final class Model: ObservableObject {
 
     func deny(_ item: PendingItem) {
         run({ api -> Void in try await api.channelAsync("app_deny", ["nonce": item.nonce]) }) { self.message = "Rifiutata." }
+    }
+
+    func extend(_ item: PendingItem) {
+        run({ api -> Void in try await api.channelAsync("app_extend", ["nonce": item.nonce]) }) {
+            self.message = "Scadenza estesa di 5 minuti."
+        }
     }
 
     func setMode(_ tool: String, _ mode: String) {
@@ -308,16 +336,61 @@ final class Model: ObservableObject {
 
 // Le risposte del servizio ridotte a valori che possono passare tra thread.
 
-private struct AccountList: Sendable {
-    let accounts: [[String: String]]
+private let outcomeNames = [
+    "ok": "eseguita", "APPROVAL_PENDING": "in attesa di approvazione", "APPROVAL_DENIED": "rifiutata",
+    "APPROVAL_EXPIRED": "scaduta senza risposta", "APPROVAL_UNUSED": "approvata ma mai eseguita",
+    "MODE_OFF": "impostato su Spento", "MODE_FREE": "impostato su Libero", "MODE_ASK": "impostato su Chiedi",
+    "PROVIDER_SAVED": "app del fornitore salvata", "ACCOUNT_SAVED": "casella collegata",
+    "ACCOUNT_REMOVED": "casella scollegata",
+]
+
+struct AccountItem: Identifiable, Sendable {
+    let id: String
+    let name: String?
+    let displayName: String
+    let type: String?
+    let address: String?
+    let tenant: String?
+    let status: String?
+    let managed: Bool
+    let summary: String
+    let reconnectAccessibilityLabel: String
+    let disconnectAccessibilityLabel: String
+}
+
+struct AccountList: Sendable {
+    let accounts: [AccountItem]
     let providers: [(name: String, configured: Bool, needsSecret: Bool)]
     let hosts: [String], folders: [String]
 
     init(_ reply: [String: Any]) {
-        accounts = (reply["accounts"] as? [[String: Any]] ?? []).map { item in
-            var row = item.compactMapValues { $0 as? String }
-            row["managed"] = item["managed"] as? Bool == true ? "yes" : "no"
-            return row
+        accounts = (reply["accounts"] as? [[String: Any]] ?? []).enumerated().map { index, item in
+            let name = item["name"] as? String
+            let type = item["type"] as? String
+            let address = item["address"] as? String
+            let tenant = item["tenant"] as? String
+            let status = item["status"] as? String
+            let managed = item["managed"] as? Bool == true
+            let fields: [String?] = [name, type, address]
+                + (type == "outlook" && !(tenant ?? "").isEmpty ? [tenant] : [])
+                + [status]
+            let summary = fields.map { visible($0 ?? "—") }.joined(separator: " · ")
+            let displayName = visible(name ?? "")
+            let reconnectLabel = "Ricollega \(displayName) con Touch ID"
+            let disconnectLabel = disconnectButtonAccessibilityLabel(accountName: name, address: address)
+            return AccountItem(
+                id: name ?? "#\(index)",
+                name: name,
+                displayName: displayName,
+                type: type,
+                address: address,
+                tenant: tenant,
+                status: status,
+                managed: managed,
+                summary: summary,
+                reconnectAccessibilityLabel: reconnectLabel,
+                disconnectAccessibilityLabel: disconnectLabel
+            )
         }
         providers = (reply["providers"] as? [[String: Any]] ?? []).compactMap { item in
             guard let name = item["provider"] as? String else { return nil }
@@ -340,19 +413,29 @@ private struct AccountOutcome: Sendable {
     }
 }
 
-private struct HistoryPage: Sendable {
-    let rows: [[String: String]], last: Int?
+struct HistoryRow: Identifiable, Sendable {
+    let id: Int
+    let summary: String
+}
+
+struct HistoryPage: Sendable {
+    let rows: [HistoryRow], last: Int?
 
     init(_ reply: [String: Any]) {
         let entries = reply["entries"] as? [[String: Any]] ?? []
         let format = DateFormatter()
         format.dateStyle = .short
         format.timeStyle = .medium
-        rows = entries.map { entry in
-            var row = entry.compactMapValues { $0 as? String }
-            row["id"] = "\(entry["id"] as? Int ?? 0)"
-            row["when"] = format.string(from: Date(timeIntervalSince1970: TimeInterval(entry["ts"] as? Int ?? 0)))
-            return row
+        rows = entries.enumerated().map { index, entry in
+            let id = entry["id"] as? Int ?? -(index + 1)
+            let when = format.string(from: Date(timeIntervalSince1970: TimeInterval(entry["ts"] as? Int ?? 0)))
+            let requester = visible(entry["requester"] as? String ?? "")
+            let toolID = entry["tool"] as? String ?? ""
+            let tool = toolID == "account" ? "Caselle" : toolName(toolID)
+            let account = visible(entry["account"] as? String ?? "")
+            let outcome = entry["outcome"] as? String ?? ""
+            let outcomeLabel = outcomeNames[outcome] ?? visible(outcome)
+            return HistoryRow(id: id, summary: [when, requester, tool, account, outcomeLabel].joined(separator: " · "))
         }
         last = entries.last?["id"] as? Int
     }

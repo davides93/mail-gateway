@@ -525,6 +525,7 @@ def test_imap_pool_ttl_expiry_and_max_idle():
         now[0] = 60.0
         provider.search(Criteria(folder="inbox"), 10, None)
         assert connects == 2
+        provider._teardown_queue.join()
         assert sum(1 for c in fake.commands if c == "LOGOUT") == 1
 
         # Two simultaneous sessions returning to max_idle=1 must log out the excess one
@@ -532,6 +533,7 @@ def test_imap_pool_ttl_expiry_and_max_idle():
             with provider._session():
                 assert connects == 3
         assert len(provider._idle) == 1
+        provider._teardown_queue.join()
         assert sum(1 for c in fake.commands if c == "LOGOUT") == 2
     finally:
         provider.close()
@@ -678,6 +680,212 @@ def test_service_reload_and_pec_check_close_providers(tmp_path, monkeypatch):
         assert sum(1 for c in fake.commands if c == "LOGOUT") == 2
         p2.close()
     finally:
+        fake.shutdown()
+        fake.server_close()
+
+
+def _half_open_imap(raw: bytes):
+    """Fake IMAP server that drops LOGOUT responses to simulate half-open peers."""
+    import re
+    import socketserver
+    import threading
+
+    unblock = threading.Event()
+
+    class Handler(socketserver.StreamRequestHandler):
+        def send(self, line):
+            self.wfile.write(line.encode() + b"\r\n")
+            self.wfile.flush()
+
+        def handle(self):
+            self.send("* OK half-open")
+            while line := self.rfile.readline():
+                text = line.decode().rstrip("\r\n")
+                if match := re.search(r" \{(\d+)\}$", text):
+                    self.send("+ ok")
+                    self.rfile.read(int(match[1]))
+                    self.rfile.readline()
+                    text = text[: match.start()]
+                tag, command = text.split(" ", 1)
+                self.server.commands.append(command)
+                verb = command.split()[0]
+                if verb == "LOGOUT":
+                    unblock.wait(timeout=5.0)
+                    return
+                if verb == "CAPABILITY":
+                    self.send("* CAPABILITY IMAP4rev1")
+                elif verb == "EXAMINE":
+                    self.send("* 1 EXISTS")
+                    self.send("* OK [UIDVALIDITY 77] ok")
+                elif command.startswith("UID SEARCH"):
+                    self.send("* SEARCH 5")
+                elif command.startswith("UID FETCH"):
+                    if "RFC822.SIZE" in command:
+                        self.send(f'* 1 FETCH (UID 5 RFC822.SIZE {len(raw)} '
+                                  'INTERNALDATE " 7-Dec-2026 10:00:00 +0100")')
+                    else:
+                        data = raw if "BODY.PEEK[]" in command else raw.split(b"\n\n")[0] + b"\n\n"
+                        self.wfile.write(
+                            b"* 1 FETCH (UID 5 BODY[] {%d}\r\n" % len(data) + data + b")\r\n")
+                        self.wfile.flush()
+                self.send(f"{tag} OK fatto")
+
+    server = socketserver.ThreadingTCPServer(("127.0.0.1", 0), Handler)
+    server.daemon_threads = True
+    server.commands = []
+    server.unblock = unblock
+    threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
+    return server
+
+
+@pytest.mark.parametrize("count", [1, 2, 4])
+def test_imap_pool_expired_half_open_sockets_do_not_stall_checkout_or_release(count):
+    import time
+
+    fake = _half_open_imap(hostile_email("http://127.0.0.1:9"))
+    now = [0.0]
+    endpoint = ("127.0.0.1", fake.server_address[1])
+    provider = ImapPecProvider("io@pec.example.test", *endpoint, "Bozze", lambda: "pw",
+                               allowed_endpoints=frozenset({endpoint}),
+                               connect=lambda h, p: GuardedIMAP4(h, p, timeout=2.0),
+                               max_idle=4, idle_ttl=60.0, clock=lambda: now[0],
+                               logout_timeout=0.15)
+    try:
+        conns = [provider._open() for _ in range(count)]
+        for c in conns:
+            provider._release(c)
+
+        # Advance past TTL: _checkout must evict all expired sockets off the caller thread
+        now[0] = 61.0
+        t0 = time.monotonic()
+        fresh = provider._checkout()
+        checkout_elapsed = time.monotonic() - t0
+        assert checkout_elapsed < 0.2
+
+        # Populate an expired socket and release `fresh` to verify _release does not stall either
+        stale = provider._open()
+        now[0] = 61.0
+        provider._release(stale)
+        now[0] = 122.0
+        t1 = time.monotonic()
+        provider._release(fresh)
+        release_elapsed = time.monotonic() - t1
+        assert release_elapsed < 0.2
+
+        # Explicit close() must finish within bounded logout_timeout even when peer drops LOGOUT
+        t2 = time.monotonic()
+        provider.close()
+        close_elapsed = time.monotonic() - t2
+        assert close_elapsed < 0.6
+    finally:
+        fake.unblock.set()
+        provider.close()
+        fake.shutdown()
+        fake.server_close()
+
+
+def test_imap_pool_warm_read_skips_capability_and_retries_once_on_examine_failure():
+    fake = fake_imap(hostile_email("http://127.0.0.1:9"))
+    now = [0.0]
+    created = []
+
+    def connect(host, port):
+        conn = GuardedIMAP4(host, port, timeout=5)
+        created.append(conn)
+        return conn
+
+    endpoint = ("127.0.0.1", fake.server_address[1])
+    provider = ImapPecProvider("io@pec.example.test", *endpoint, "Bozze", lambda: "pw",
+                               allowed_endpoints=frozenset({endpoint}), connect=connect,
+                               clock=lambda: now[0], probe_after=5.0)
+    try:
+        summaries, _ = provider.search(Criteria(folder="inbox"), 10, None)
+        nid = summaries[0].native_id
+        assert len(created) == 1
+
+        # Warm search and fetch within probe_after send zero CAPABILITY commands
+        now[0] = 2.0
+        fake.commands.clear()
+        provider.search(Criteria(folder="inbox"), 10, None)
+        provider.fetch(nid)
+        assert len(created) == 1
+        assert sum(1 for c in fake.commands if c == "CAPABILITY") == 0
+
+        # Simulate EXAMINE failure on the unprobed pooled socket -> discard and retry once on fresh _open()
+        def fail_examine(*args, **kwargs):
+            raise imaplib.IMAP4.abort("connection reset during EXAMINE")
+
+        created[0].select = fail_examine
+        fetched = provider.fetch(nid)
+        assert fetched.raw
+        assert len(created) == 2
+
+        # Same single-retry behavior for search()
+        created[1].select = fail_examine
+        summaries2, _ = provider.search(Criteria(folder="inbox"), 10, None)
+        assert len(summaries2) == 1
+        assert len(created) == 3
+    finally:
+        provider.close()
+        fake.shutdown()
+        fake.server_close()
+
+
+def test_imap_pool_warm_draft_skips_capability_and_probes_after_threshold():
+    from mailgw.providers.base import Draft
+
+    fake = fake_imap(hostile_email("http://127.0.0.1:9"))
+    now = [0.0]
+    endpoint = ("127.0.0.1", fake.server_address[1])
+    provider = ImapPecProvider("io@pec.example.test", *endpoint, "Bozze", lambda: "pw",
+                               allowed_endpoints=frozenset({endpoint}),
+                               connect=lambda h, p: GuardedIMAP4(h, p, timeout=5),
+                               clock=lambda: now[0], probe_after=5.0)
+    try:
+        provider.search(Criteria(folder="inbox"), 10, None)
+
+        # Within probe_after: zero CAPABILITY commands
+        now[0] = 4.9
+        fake.commands.clear()
+        provider.create_draft(Draft(to=["a@example.test"], cc=[], subject="s", body="b"))
+        assert sum(1 for c in fake.commands if c == "CAPABILITY") == 0
+
+        # At/past probe_after: CAPABILITY probe runs before APPEND
+        now[0] = 10.0
+        fake.commands.clear()
+        provider.create_draft(Draft(to=["a@example.test"], cc=[], subject="s", body="b"))
+        assert sum(1 for c in fake.commands if c == "CAPABILITY") == 1
+    finally:
+        provider.close()
+        fake.shutdown()
+        fake.server_close()
+
+
+def test_imap_pool_teardown_queue_overflow_shuts_down_locally():
+    import queue
+
+    fake = fake_imap(hostile_email("http://127.0.0.1:9"))
+    endpoint = ("127.0.0.1", fake.server_address[1])
+    provider = ImapPecProvider("io@pec.example.test", *endpoint, "Bozze", lambda: "pw",
+                               allowed_endpoints=frozenset({endpoint}),
+                               connect=lambda h, p: GuardedIMAP4(h, p, timeout=5))
+    try:
+        # Replace with a full 1-slot queue so _enqueue_logout hits queue.Full immediately
+        full_q: queue.Queue = queue.Queue(maxsize=1)
+        full_q.put_nowait(object())
+        provider._teardown_queue = full_q
+
+        shutdown_calls = []
+
+        class DummyConn:
+            def shutdown(self):
+                shutdown_calls.append(True)
+
+        provider._enqueue_logout(DummyConn())
+        assert shutdown_calls == [True]
+        assert provider._teardown_thread is None
+    finally:
+        provider.close()
         fake.shutdown()
         fake.server_close()
 
@@ -836,8 +1044,8 @@ def test_mcp_schema_advertises_outlook_reply_quote_original_and_reply_all():
         for t in TOOLS
         for k, v in t["inputSchema"]["properties"].items()
     }
-    assert len(all_descs) == 21
-    assert len(set(all_descs.values())) == 21
+    assert len(all_descs) == 24
+    assert len(set(all_descs.values())) == 24
 
 
 def test_quote_original_and_reply_all_validation_rejects_bad_inputs_before_provider():
@@ -1138,7 +1346,7 @@ def test_pec_filtered_search_without_dates_skips_uid_search_all():
             assert search_cmds == [expected_cmd]
             assert "UID SEARCH ALL" not in search_cmds
             assert expected_lit in fake.literals
-            assert [s.native_id for s in summaries] == ["inbox:77:10", "inbox:77:5"]
+            assert [s.native_id for s in summaries] == ["INBOX:77:10", "INBOX:77:5"]
             assert cursor is None
 
         # Unfiltered first page still uses UID SEARCH ALL
@@ -1209,7 +1417,7 @@ def test_pec_multi_filter_selectivity_order_and_empty_short_circuit():
         fake.commands.clear()
         summaries, cursor = provider.search(crit, 20, None)
         search_cmds = [c for c in fake.commands if c.startswith("UID SEARCH")]
-        assert [s.native_id for s in summaries] == ["inbox:77:20"]
+        assert [s.native_id for s in summaries] == ["INBOX:77:20"]
         assert cursor is None
         assert search_cmds == [
             "UID SEARCH CHARSET UTF-8 SINCE 01-Jan-2026 BEFORE 31-Dec-2026 FROM",
@@ -1228,21 +1436,21 @@ def test_pec_cursor_pagination_pushdown_validity_and_last_le_1():
     try:
         # Page 1: descending UID order, lookahead sets cursor to 77:4
         p1, c1 = provider.search(Criteria(folder="inbox"), 2, None)
-        assert [s.native_id for s in p1] == ["inbox:77:5", "inbox:77:4"]
+        assert [s.native_id for s in p1] == ["INBOX:77:5", "INBOX:77:4"]
         assert c1 == "77:4"
         assert [c for c in fake.commands if c.startswith("UID SEARCH")] == ["UID SEARCH ALL"]
 
         # Page 2: pushes UID 1:3 to the server
         fake.commands.clear()
         p2, c2 = provider.search(Criteria(folder="inbox"), 2, c1)
-        assert [s.native_id for s in p2] == ["inbox:77:3", "inbox:77:2"]
+        assert [s.native_id for s in p2] == ["INBOX:77:3", "INBOX:77:2"]
         assert c2 == "77:2"
         assert [c for c in fake.commands if c.startswith("UID SEARCH")] == ["UID SEARCH UID 1:3"]
 
         # Page 3: pushes UID 1:1 to the server, no more pages
         fake.commands.clear()
         p3, c3 = provider.search(Criteria(folder="inbox"), 2, c2)
-        assert [s.native_id for s in p3] == ["inbox:77:1"]
+        assert [s.native_id for s in p3] == ["INBOX:77:1"]
         assert c3 is None
         assert [c for c in fake.commands if c.startswith("UID SEARCH")] == ["UID SEARCH UID 1:1"]
 
@@ -1250,7 +1458,7 @@ def test_pec_cursor_pagination_pushdown_validity_and_last_le_1():
         fake.commands.clear()
         pf, cf = provider.search(
             Criteria(folder="inbox", sender="alice@pec.example.it", subject="fattura"), 2, "77:4")
-        assert [s.native_id for s in pf] == ["inbox:77:3", "inbox:77:2"]
+        assert [s.native_id for s in pf] == ["INBOX:77:3", "INBOX:77:2"]
         assert cf == "77:2"
         assert [c for c in fake.commands if c.startswith("UID SEARCH")] == [
             "UID SEARCH CHARSET UTF-8 UID 1:3 FROM",
