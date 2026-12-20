@@ -11,21 +11,9 @@ from pathlib import Path
 
 import pytest
 
-from test_accounts import token_server as _token_server_fixture
+from test_accounts import token_server  # noqa: F401
 from test_flow import attachment_args
-from test_gate import DRAFT, call
-from test_gate import channel as _channel_fixture
-from test_gate import keys as _keys_fixture
-from test_gate import make as _make_fixture
-from test_gate import w as _w_fixture
-
-__all__ = [
-    "_channel_fixture",
-    "_keys_fixture",
-    "_make_fixture",
-    "_token_server_fixture",
-    "_w_fixture",
-]
+from test_gate import DRAFT, call, channel, keys, make, w  # noqa: F401
 
 APP = Path(__file__).resolve().parent.parent / "app"
 PARAMS = {
@@ -107,7 +95,7 @@ def asynctool(tmp_path_factory):
 
 
 @pytest.fixture
-def tool(apptool, w):
+def tool(apptool, w):  # noqa: F811
     def run(*command, uid=None):
         out = subprocess.run(
             [
@@ -128,7 +116,7 @@ def tool(apptool, w):
 
 
 @pytest.fixture
-def async_tool(asynctool, w):
+def async_tool(asynctool, w):  # noqa: F811
     def run(*command, uid=None):
         out = subprocess.run(
             [
@@ -156,7 +144,7 @@ def values(screen):
 EXOTIC = '\u00e9 e\u0301 \U0001f469\u200d\U0001f467 \\ " /  fine'
 
 
-def test_app_shows_and_signs_exactly_what_the_service_asks(w, tool):
+def test_app_shows_and_signs_exactly_what_the_service_asks(w, tool):  # noqa: F811
     draft = {
         **DRAFT,
         "subject": EXOTIC.replace("\u200d", ""),
@@ -201,7 +189,7 @@ def test_app_shows_and_signs_exactly_what_the_service_asks(w, tool):
     assert call(w, "create_draft", reply_draft, requester="bot-a")["ok"]
 
 
-def test_app_deny_modes_accounts_and_wrong_peer(w, tool):
+def test_app_deny_modes_accounts_and_wrong_peer(w, tool):  # noqa: F811
     w.proxy.tool("save_attachment", **attachment_args(w, "pec"))
     [item] = tool("state")["pending"]
     shown = values(item["screen"])
@@ -229,7 +217,7 @@ def test_app_deny_modes_accounts_and_wrong_peer(w, tool):
     assert "non è il servizio" in tool("state", uid=os.getuid() + 1)["error"]
 
 
-def test_app_shows_and_approves_read_messages_batch(w, tool):
+def test_app_shows_and_approves_read_messages_batch(w, tool):  # noqa: F811
     assert tool("mode", "read_messages", "ask") == {}
     assert tool("state")["modes"]["read_messages"] == "ask"
     failed, found = w.proxy.tool("search_messages", account_id="pec")
@@ -257,19 +245,19 @@ def test_app_shows_and_approves_read_messages_batch(w, tool):
     assert approved["ok"] and approved["result"]["retrieved_count"] == 1
 
 
-def test_app_reports_expired_approvals(make, apptool):
-    w = make(ttl=4)
-    call(w, "create_draft", DRAFT, requester="bot-a")
+def test_app_reports_expired_approvals(make, apptool):  # noqa: F811
+    world = make(ttl=4)
+    call(world, "create_draft", DRAFT, requester="bot-a")
 
     def run(*c):
         return json.loads(
             subprocess.run(
                 [
                     apptool,
-                    w.server.path,
+                    world.server.path,
                     str(os.getuid()),
-                    w.approval.private,
-                    w.channel.private,
+                    world.approval.private,
+                    world.channel.private,
                     *c,
                 ],
                 check=True,
@@ -284,13 +272,13 @@ def test_app_reports_expired_approvals(make, apptool):
     assert run("state")["expired"] == [[item["nonce"], "approvata"]]
 
 
-def test_app_extend_updates_expiry_and_allows_approval(make, apptool):
+def test_app_extend_updates_expiry_and_allows_approval(make, apptool):  # noqa: F811
     offset = [0.0]
-    w = make(
+    world = make(
         clock=lambda: time.time() + offset[0],
         monotonic=lambda: time.monotonic() + offset[0],
     )
-    reply = call(w, "create_draft", DRAFT, requester="bot-a")
+    reply = call(world, "create_draft", DRAFT, requester="bot-a")
     assert reply["error"]["code"] == "APPROVAL_PENDING", reply
 
     def run(*c):
@@ -298,10 +286,10 @@ def test_app_extend_updates_expiry_and_allows_approval(make, apptool):
             subprocess.run(
                 [
                     apptool,
-                    w.server.path,
+                    world.server.path,
                     str(os.getuid()),
-                    w.approval.private,
-                    w.channel.private,
+                    world.approval.private,
+                    world.channel.private,
                     *c,
                 ],
                 check=True,
@@ -319,16 +307,16 @@ def test_app_extend_updates_expiry_and_allows_approval(make, apptool):
     [after] = run("state")["pending"]
     assert after["expires"] == extended["expires"] and after["extensions_left"] == 9
     assert run("approve", item["nonce"]) == {}
-    assert call(w, "create_draft", DRAFT, requester="bot-a")["ok"]
+    assert call(world, "create_draft", DRAFT, requester="bot-a")["ok"]
 
 
-def test_app_cancels_in_flight_events_under_100ms(w, async_tool):
+def test_app_cancels_in_flight_events_under_100ms(w, async_tool):  # noqa: F811
     result = async_tool("cancel-events")
     assert result["cancelled"] is True, result
     assert result["elapsed_ms"] < 100.0, result
 
 
-def test_app_single_flight_accounts_cancels_prior_loads(w, async_tool):
+def test_app_single_flight_accounts_cancels_prior_loads(w, async_tool):  # noqa: F811
     result = async_tool("single-flight-accounts")
     assert result["ok"] is True, result
     assert result["latest_generation"] == 5, result
@@ -588,7 +576,9 @@ def test_build_rejects_unsafe_parameters(tmp_path, name, value):
 
 
 def test_poll_result_ignores_unchanged_without_mail_screen_and_rows_pre_sanitize(
-    apptool, w, tool
+    apptool,
+    w,  # noqa: F811
+    tool,
 ):
     out = subprocess.run([apptool, "poll-unchanged"], check=True, capture_output=True)
     assert json.loads(out.stdout) == {
