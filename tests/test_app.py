@@ -5,6 +5,7 @@ import os
 import plistlib
 import shutil
 import subprocess
+import time
 from pathlib import Path
 
 import pytest
@@ -30,7 +31,7 @@ def apptool(tmp_path_factory):
     folder = tmp_path_factory.mktemp("apptool")
     binary = folder / "apptool"
     sources = [APP / "Sources" / f"{name}.swift"
-               for name in ("Messages", "Request", "Client", "Service", "Accessibility")]
+               for name in ("Messages", "Request", "Client", "Service", "Keys", "Model", "AdaptiveLayout", "Accessibility")]
     subprocess.run(["xcrun", "swiftc", "-parse-as-library", "-module-cache-path", str(folder / "modules"),
                     *map(str, sources), str(APP / "tests" / "apptool.swift"), "-o", str(binary)], check=True)
     return str(binary)
@@ -128,6 +129,29 @@ def test_app_deny_modes_accounts_and_wrong_peer(w, tool):
     assert "non è il servizio" in tool("state", uid=os.getuid() + 1)["error"]
 
 
+def test_app_shows_and_approves_read_messages_batch(w, tool):
+    assert tool("mode", "read_messages", "ask") == {}
+    assert tool("state")["modes"]["read_messages"] == "ask"
+    failed, found = w.proxy.tool("search_messages", account_id="pec")
+    assert not failed and found["messages"]
+    mid = found["messages"][0]["message_id"]
+    params = {"account_id": "pec", "message_ids": [mid], "max_chars": 500, "max_total_chars": 1000}
+    reply = call(w, "read_messages", params, requester="bot-a")
+    assert reply["error"]["code"] == "APPROVAL_PENDING", reply
+    [item] = tool("state")["pending"]
+    screen = item["screen"]
+    assert item["problem"] == ""
+    assert screen["operation"] == "LEGGERE PIÙ MESSAGGI"
+    shown = values(screen)
+    assert "Account" in shown and "pec" in shown["Account"][0]
+    assert "Messaggi (1)" in shown and mid in shown["Messaggi (1)"][0]
+    assert shown["Caratteri/msg"] == ["500"]
+    assert shown["Caratteri totali"] == ["1000"]
+    assert tool("approve", item["nonce"]) == {}
+    approved = call(w, "read_messages", params, requester="bot-a")
+    assert approved["ok"] and approved["result"]["retrieved_count"] == 1
+
+
 def test_app_reports_expired_approvals(make, apptool):
     w = make(ttl=4)
     call(w, "create_draft", DRAFT, requester="bot-a")
@@ -138,6 +162,26 @@ def test_app_reports_expired_approvals(make, apptool):
     run("approve", item["nonce"])
     subprocess.run(["sleep", "4.5"], check=True)
     assert run("state")["expired"] == [[item["nonce"], "approvata"]]
+
+
+def test_app_extend_updates_expiry_and_allows_approval(make, apptool):
+    offset = [0.0]
+    w = make(clock=lambda: time.time() + offset[0], monotonic=lambda: time.monotonic() + offset[0])
+    reply = call(w, "create_draft", DRAFT, requester="bot-a")
+    assert reply["error"]["code"] == "APPROVAL_PENDING", reply
+    run = lambda *c: json.loads(subprocess.run(
+        [apptool, w.server.path, str(os.getuid()), w.approval.private, w.channel.private, *c],
+        check=True, capture_output=True, timeout=60).stdout)
+    [item] = run("state")["pending"]
+    assert item["extensions_left"] == 10
+    offset[0] = 5.0
+    extended = run("extend", item["nonce"])
+    assert extended["expires"] > item["expires"]
+    assert extended["extensions_left"] == 9
+    [after] = run("state")["pending"]
+    assert after["expires"] == extended["expires"] and after["extensions_left"] == 9
+    assert run("approve", item["nonce"]) == {}
+    assert call(w, "create_draft", DRAFT, requester="bot-a")["ok"]
 
 
 def test_app_cancels_in_flight_events_under_100ms(w, async_tool):
@@ -309,3 +353,31 @@ def test_build_rejects_unsafe_parameters(tmp_path, name, value):
     done = subprocess.run([str(APP / "build-app.sh"), str(tmp_path / "x.app")], capture_output=True,
                           env=environment(**{name: value}))
     assert done.returncode != 0 and not (tmp_path / "x.app").exists()
+
+
+def test_poll_result_ignores_unchanged_without_mail_screen_and_rows_pre_sanitize(apptool, w, tool):
+    out = subprocess.run([apptool, "poll-unchanged"], check=True, capture_output=True)
+    assert json.loads(out.stdout) == {"unchanged_flag": 7, "same_version": 7, "bumped_version": 8}
+
+    w.app._event_seconds = 0.05
+    version = tool("state")["version"]
+    assert tool("poll", str(version)) == {"unchanged": True, "version": version}
+    w.gate.bump()
+    assert tool("poll", str(version)) == {"unchanged": False, "version": version + 1, "pending_count": 0}
+
+    rows = json.loads(subprocess.run([apptool, "rows"], check=True, capture_output=True).stdout)
+    assert rows["account_id"] == "pec\u200d1"
+    assert "\u200d" not in rows["account_display"] and "‹U+200D›" in rows["account_display"]
+    assert "\u200d" not in rows["account_summary"] and "‹U+200D›" in rows["account_summary"]
+    assert rows["history_id"] == 42
+    assert "\u200d" not in rows["history_summary"] and "‹U+200D›" in rows["history_summary"]
+    assert "Crea bozza" in rows["history_summary"] and "eseguita" in rows["history_summary"]
+
+    views_src = (APP / "Sources" / "Views.swift").read_text()
+    accounts_section = views_src.split("private struct AccountsTab: View")[1].split("private struct HistoryTab: View")[0]
+    history_section = views_src.split("private struct HistoryTab: View")[1].split("private struct KeyTab: View")[0]
+    assert "visible(" not in accounts_section
+    assert "visible(" not in history_section
+    assert "ForEach(model.accounts)" in accounts_section
+    assert "List(model.history)" in history_section
+

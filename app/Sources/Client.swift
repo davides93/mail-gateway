@@ -24,6 +24,7 @@ let contractErrorMessages: [String: String] = [
     "UNSUPPORTED_VERSION": "versione del protocollo non supportata",
     "TOOL_DISABLED": "strumento disattivato dall'amministratore",
     "APPROVAL_PENDING": "in attesa di approvazione: ripetere la stessa identica richiesta",
+    "APPROVAL_EXPIRED": "richiesta di approvazione scaduta o annullata: ripeti l'operazione se ancora necessaria",
     "APPROVAL_DENIED": "richiesta rifiutata dall'utente",
     "APPROVAL_UNAVAILABLE": "approvazione non disponibile: app non registrata",
     "CONTENT_CHANGED": "il contenuto è cambiato dopo l'approvazione: nulla consegnato",

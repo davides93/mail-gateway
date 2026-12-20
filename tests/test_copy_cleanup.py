@@ -42,9 +42,9 @@ def test_errors_messages_are_neutral_and_preserve_contract_codes():
         "INVALID_ARGUMENT", "UNKNOWN_ACCOUNT", "NOT_FOUND", "CURSOR_EXPIRED",
         "LIMIT_EXCEEDED", "RATE_LIMITED", "AUTH_REQUIRED", "PROVIDER_UNAVAILABLE",
         "ATTACHMENTS_DISABLED", "FILE_EXISTS", "DRAFT_STATE_UNKNOWN", "SERVICE_UNAVAILABLE",
-        "UNSUPPORTED_VERSION", "TOOL_DISABLED", "APPROVAL_PENDING", "APPROVAL_DENIED",
-        "APPROVAL_UNAVAILABLE", "CONTENT_CHANGED", "UNAUTHORIZED", "BAD_SIGNATURE",
-        "UNKNOWN_REQUEST", "ALREADY_DECIDED", "TOOL_LOCKED", "INTERNAL",
+        "UNSUPPORTED_VERSION", "TOOL_DISABLED", "APPROVAL_PENDING", "APPROVAL_EXPIRED",
+        "APPROVAL_DENIED", "APPROVAL_UNAVAILABLE", "CONTENT_CHANGED", "UNAUTHORIZED",
+        "BAD_SIGNATURE", "UNKNOWN_REQUEST", "ALREADY_DECIDED", "TOOL_LOCKED", "INTERNAL",
     }
     assert set(errors.MESSAGES) == expected_codes
     assert errors.MESSAGES["AUTH_REQUIRED"] == "l'account va ricollegato dall'amministratore"
@@ -65,11 +65,12 @@ def test_microsoft_missing_scope_error_uses_plain_italian(monkeypatch):
 
 def test_swift_outcome_names_and_error_fallbacks_cover_all_contract_codes():
     views_swift = (ROOT / "app" / "Sources" / "Views.swift").read_text(encoding="utf-8")
+    model_swift = (ROOT / "app" / "Sources" / "Model.swift").read_text(encoding="utf-8")
     accessibility_swift = (ROOT / "app" / "Sources" / "Accessibility.swift").read_text(encoding="utf-8")
     client_swift = (ROOT / "app" / "Sources" / "Client.swift").read_text(encoding="utf-8")
     keys_swift = (ROOT / "app" / "Sources" / "Keys.swift").read_text(encoding="utf-8")
 
-    outcome_keys = _extract_swift_dict_keys(views_swift, "outcomeNames")
+    outcome_keys = _extract_swift_dict_keys(model_swift, "outcomeNames")
     fallback_keys = _extract_swift_dict_keys(client_swift, "contractErrorMessages")
     contract_codes = set(errors.MESSAGES)
     gate_outcomes = {
