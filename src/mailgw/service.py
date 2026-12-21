@@ -34,7 +34,7 @@ SCHEMA = {
     "list_folders": (("account_id",), ()),
     "search_messages": (("account_id",),
                         ("folder", "text", "from", "to", "subject", "after", "before",
-                         "order", "unread_only", "has_attachments", "limit", "cursor")),
+                         "order", "unread_only", "flagged_only", "has_attachments", "limit", "cursor")),
     "read_message": (("account_id", "message_id"), ("offset", "max_chars")),
     "read_messages": (("account_id", "message_ids"), ("max_chars", "max_total_chars")),
     "list_attachments": (("account_id", "message_id"), ()),
@@ -282,7 +282,7 @@ class MailService:
         criteria.order = params.get("order", "desc")
         if not isinstance(criteria.order, str) or criteria.order not in ORDERS:
             raise GatewayError("INVALID_ARGUMENT", "order non valido")
-        for name in ("unread_only", "has_attachments"):
+        for name in ("unread_only", "flagged_only", "has_attachments"):
             if name in params:
                 setattr(criteria, name, validate.boolean(params[name], name))
         limit = validate.integer(params.get("limit", 20), "limit", 1, 50)
@@ -302,6 +302,7 @@ class MailService:
             {"message_id": self._handles.issue("m", account, s.native_id),
              "received_at": s.received_at, "size_bytes": s.size_bytes,
              "has_attachments": s.has_attachments, "is_unread": s.is_unread,
+             "is_flagged": s.is_flagged,
              "untrusted_content": untrusted_content(
                  subject=s.subject, **{"from": s.sender}, to=s.to, snippet=s.snippet)}
             for s in found],

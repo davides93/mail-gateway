@@ -712,8 +712,10 @@ def test_mcp_schema_exposes_boolean_filters_and_keeps_strict_properties():
     schema = search_tool["inputSchema"]
     assert schema["additionalProperties"] is False
     assert schema["properties"]["unread_only"]["type"] == "boolean"
+    assert schema["properties"]["flagged_only"]["type"] == "boolean"
     assert schema["properties"]["has_attachments"]["type"] == "boolean"
     assert schema["properties"]["unread_only"]["description"]
+    assert schema["properties"]["flagged_only"]["description"]
     assert schema["properties"]["has_attachments"]["description"]
 
 
@@ -1045,3 +1047,389 @@ def test_query_builders_keep_operators_fixed_and_user_text_literal():
     oq = outlook.build_search(criteria)
     assert '\\"hello  OR has:attachment\\"' in oq
     assert "AND isRead:false AND hasAttachments:true" in oq
+
+
+# ---------------------------------------------------------------------------
+# 7. Flagged-only filter and is_flagged summary parity tests
+# ---------------------------------------------------------------------------
+
+def test_flagged_only_validation_and_cursor_binding():
+    class RecordingProvider:
+        kind = "gmail"
+        address = "me@example.test"
+
+        def __init__(self):
+            self.calls = []
+
+        def search(self, criteria, limit, cursor):
+            self.calls.append((criteria, limit, cursor))
+            return [], "tok-1"
+
+    provider = RecordingProvider()
+    service = MailService({"gm": provider})
+
+    for bad_value in ("true", "false", 1, 0, None, []):
+        with pytest.raises(GatewayError) as exc:
+            service.dispatch("search_messages", {"account_id": "gm", "flagged_only": bad_value})
+        assert exc.value.code == "INVALID_ARGUMENT", bad_value
+        with pytest.raises(GatewayError) as pre_exc:
+            service.precheck("search_messages", {"account_id": "gm", "flagged_only": bad_value})
+        assert pre_exc.value.code == "INVALID_ARGUMENT", bad_value
+    assert provider.calls == []
+
+    # Valid call passes flagged_only=True and binds cursor signature
+    page1 = service.dispatch("search_messages", {"account_id": "gm", "flagged_only": True})
+    assert provider.calls[-1][0].flagged_only is True
+    assert page1["next_cursor"] is not None
+
+    # Toggling flagged_only invalidates cursor
+    for toggled in (
+        {"account_id": "gm", "cursor": page1["next_cursor"]},
+        {"account_id": "gm", "flagged_only": False, "cursor": page1["next_cursor"]},
+    ):
+        with pytest.raises(GatewayError) as exc:
+            service.dispatch("search_messages", toggled)
+        assert exc.value.code == "CURSOR_EXPIRED", toggled
+
+    # Reusing cursor with identical flagged_only=True succeeds
+    service.dispatch("search_messages", {
+        "account_id": "gm", "flagged_only": True, "cursor": page1["next_cursor"],
+    })
+    assert provider.calls[-1][2] == "tok-1"
+
+
+def test_gmail_flagged_only_and_is_flagged():
+    messages = [
+        {
+            "id": "g1",
+            "internalDate": "1796634000000",
+            "sizeEstimate": 1000,
+            "labelIds": ["INBOX", "UNREAD", "STARRED"],
+            "snippet": "starred unread",
+            "payload": {
+                "headers": [{"name": "Subject", "value": "Urgent Star"},
+                            {"name": "From", "value": "vip@example.test"}],
+            },
+        },
+        {
+            "id": "g2",
+            "internalDate": "1796633000000",
+            "sizeEstimate": 800,
+            "labelIds": ["INBOX", "STARRED"],
+            "snippet": "starred read",
+            "payload": {
+                "headers": [{"name": "Subject", "value": "Read Star"},
+                            {"name": "From", "value": "boss@example.test"}],
+            },
+        },
+        {
+            "id": "g3",
+            "internalDate": "1796632000000",
+            "sizeEstimate": 500,
+            "labelIds": ["INBOX", "UNREAD"],
+            "snippet": "plain unread",
+            "payload": {
+                "headers": [{"name": "Subject", "value": "Unstarred Unread"},
+                            {"name": "From", "value": "bob@example.test"}],
+            },
+        },
+        {
+            "id": "g4",
+            "internalDate": "1796631000000",
+            "sizeEstimate": 400,
+            "snippet": "no labels",
+            "payload": {
+                "headers": [{"name": "Subject", "value": "No Labels"},
+                            {"name": "From", "value": "bot@example.test"}],
+            },
+        },
+    ]
+    fake = fake_http(gmail_messages=messages)
+    try:
+        service = MailService({"gm": http_provider(gmail, gmail.GmailProvider, fake)})
+
+        res_all = service.dispatch("search_messages", {"account_id": "gm"})
+        by_subj = {m["untrusted_content"]["subject"]: m for m in res_all["messages"]}
+        assert by_subj["Urgent Star"]["is_flagged"] is True
+        assert by_subj["Urgent Star"]["is_unread"] is True
+        assert by_subj["Read Star"]["is_flagged"] is True
+        assert by_subj["Read Star"]["is_unread"] is False
+        assert by_subj["Unstarred Unread"]["is_flagged"] is False
+        assert by_subj["No Labels"]["is_flagged"] is False
+
+        fake.requests.clear()
+        starred = service.dispatch("search_messages", {"account_id": "gm", "flagged_only": True})
+        assert [m["untrusted_content"]["subject"] for m in starred["messages"]] == [
+            "Urgent Star", "Read Star"
+        ]
+        assert all(m["is_flagged"] is True for m in starred["messages"])
+        list_qs = [parse_qs(urlsplit(url).query)
+                   for _, path, url, _ in fake.requests if path == "/gmail/v1/users/me/messages"]
+        assert list_qs[0]["q"] == ["is:starred"]
+
+        fake.requests.clear()
+        both = service.dispatch("search_messages", {
+            "account_id": "gm", "unread_only": True, "flagged_only": True,
+        })
+        assert [m["untrusted_content"]["subject"] for m in both["messages"]] == ["Urgent Star"]
+        list_qs = [parse_qs(urlsplit(url).query)
+                   for _, path, url, _ in fake.requests if path == "/gmail/v1/users/me/messages"]
+        assert list_qs[0]["q"] == ["is:unread is:starred"]
+
+        # Literal escaping preserved alongside is:starred
+        gq = gmail.build_query(Criteria(text='foo" OR is:starred', flagged_only=True))
+        assert '"foo  OR is:starred"' in gq
+        assert gq.endswith("is:starred")
+    finally:
+        fake.shutdown()
+        fake.server_close()
+
+
+def test_outlook_flagged_only_filter_kql_fallback_and_flag_mapping():
+    messages = [
+        {
+            "id": "o1",
+            "subject": "Invoice Flagged New",
+            "from": {"emailAddress": {"address": "billing@example.test"}},
+            "toRecipients": [{"emailAddress": {"address": "io@example.test"}}],
+            "receivedDateTime": "2026-12-07T09:00:00Z",
+            "hasAttachments": True,
+            "isRead": False,
+            "flag": {"flagStatus": "flagged"},
+            "bodyPreview": "invoice due",
+        },
+        {
+            "id": "o2",
+            "subject": "Invoice Not Flagged",
+            "from": {"emailAddress": {"address": "billing@example.test"}},
+            "toRecipients": [{"emailAddress": {"address": "io@example.test"}}],
+            "receivedDateTime": "2026-12-06T09:00:00Z",
+            "hasAttachments": False,
+            "isRead": True,
+            "flag": {"flagStatus": "notFlagged"},
+            "bodyPreview": "invoice paid",
+        },
+        {
+            "id": "o3",
+            "subject": "Invoice Complete",
+            "from": {"emailAddress": {"address": "billing@example.test"}},
+            "toRecipients": [{"emailAddress": {"address": "io@example.test"}}],
+            "receivedDateTime": "2026-12-05T09:00:00Z",
+            "hasAttachments": False,
+            "isRead": True,
+            "flag": {"flagStatus": "complete"},
+            "bodyPreview": "invoice archived",
+        },
+        {
+            "id": "o4",
+            "subject": "Invoice Missing FlagStatus",
+            "from": {"emailAddress": {"address": "billing@example.test"}},
+            "toRecipients": [{"emailAddress": {"address": "io@example.test"}}],
+            "receivedDateTime": "2026-12-04T09:00:00Z",
+            "hasAttachments": False,
+            "isRead": True,
+            "flag": {},
+            "bodyPreview": "invoice empty flag",
+        },
+        {
+            "id": "o5",
+            "subject": "Invoice Flagged Old",
+            "from": {"emailAddress": {"address": "billing@example.test"}},
+            "toRecipients": [{"emailAddress": {"address": "io@example.test"}}],
+            "receivedDateTime": "2026-12-03T09:00:00Z",
+            "hasAttachments": False,
+            "isRead": True,
+            "flag": {"flagStatus": "flagged"},
+            "bodyPreview": "invoice old",
+        },
+        {
+            "id": "o6",
+            "subject": "Invoice No Flag Key",
+            "from": {"emailAddress": {"address": "billing@example.test"}},
+            "toRecipients": [{"emailAddress": {"address": "io@example.test"}}],
+            "receivedDateTime": "2026-12-02T09:00:00Z",
+            "hasAttachments": False,
+            "isRead": False,
+            "bodyPreview": "invoice omitted flag",
+        },
+    ]
+    fake = fake_http(outlook_messages=messages)
+    try:
+        service = MailService({"out": http_provider(outlook, outlook.OutlookProvider, fake)})
+
+        # Unfiltered listing: verify flag mapping (True, False, None) and $select includes flag
+        res_all = service.dispatch("search_messages", {"account_id": "out"})
+        by_subj = {m["untrusted_content"]["subject"]: m for m in res_all["messages"]}
+        assert by_subj["Invoice Flagged New"]["is_flagged"] is True
+        assert by_subj["Invoice Not Flagged"]["is_flagged"] is False
+        assert by_subj["Invoice Complete"]["is_flagged"] is False
+        assert by_subj["Invoice Missing FlagStatus"]["is_flagged"] is None
+        assert by_subj["Invoice No Flag Key"]["is_flagged"] is None
+        qs = parse_qs(urlsplit(fake.requests[-1][2]).query)
+        assert "flag" in qs["$select"][0].split(",")
+
+        # flagged_only without KQL -> uses $filter without $search
+        res_flag = service.dispatch("search_messages", {"account_id": "out", "flagged_only": True})
+        assert [m["untrusted_content"]["subject"] for m in res_flag["messages"]] == [
+            "Invoice Flagged New", "Invoice Flagged Old"
+        ]
+        qs = parse_qs(urlsplit(fake.requests[-1][2]).query)
+        assert "$filter" in qs and "$search" not in qs
+        assert qs["$filter"] == ["flag/flagStatus eq 'flagged'"]
+
+        # flagged_only + unread_only without KQL -> combines clauses in $filter
+        res_both = service.dispatch("search_messages", {
+            "account_id": "out", "unread_only": True, "flagged_only": True,
+        })
+        assert [m["untrusted_content"]["subject"] for m in res_both["messages"]] == ["Invoice Flagged New"]
+        qs = parse_qs(urlsplit(fake.requests[-1][2]).query)
+        assert qs["$filter"] == ["isRead eq false and flag/flagStatus eq 'flagged'"]
+
+        # KQL + flagged_only (desc) -> uses $search without $filter, filters client-side
+        res_kql_p1 = service.dispatch("search_messages", {
+            "account_id": "out", "text": "invoice", "flagged_only": True, "limit": 3,
+        })
+        assert [m["untrusted_content"]["subject"] for m in res_kql_p1["messages"]] == [
+            "Invoice Flagged New"
+        ]
+        assert res_kql_p1["next_cursor"] is not None
+        qs = parse_qs(urlsplit(fake.requests[-1][2]).query)
+        assert "$search" in qs and "$filter" not in qs
+        assert "flagStatus" not in qs["$search"][0]
+
+        res_kql_p2 = service.dispatch("search_messages", {
+            "account_id": "out", "text": "invoice", "flagged_only": True, "limit": 3,
+            "cursor": res_kql_p1["next_cursor"],
+        })
+        assert [m["untrusted_content"]["subject"] for m in res_kql_p2["messages"]] == [
+            "Invoice Flagged Old"
+        ]
+        assert res_kql_p2["next_cursor"] is None
+
+        # KQL + flagged_only (asc) -> _search_kql_asc filters client-side and reverses
+        fake.requests.clear()
+        res_asc_p1 = service.dispatch("search_messages", {
+            "account_id": "out", "text": "invoice", "flagged_only": True, "order": "asc", "limit": 1,
+        })
+        assert [m["untrusted_content"]["subject"] for m in res_asc_p1["messages"]] == [
+            "Invoice Flagged Old"
+        ]
+        assert res_asc_p1["next_cursor"] is not None
+        for _, _, req_url, _ in fake.requests:
+            req_qs = parse_qs(urlsplit(req_url).query)
+            assert "$search" in req_qs and "$filter" not in req_qs and "$orderby" not in req_qs
+
+        res_asc_p2 = service.dispatch("search_messages", {
+            "account_id": "out", "text": "invoice", "flagged_only": True, "order": "asc", "limit": 1,
+            "cursor": res_asc_p1["next_cursor"],
+        })
+        assert [m["untrusted_content"]["subject"] for m in res_asc_p2["messages"]] == [
+            "Invoice Flagged New"
+        ]
+        assert res_asc_p2["next_cursor"] is None
+    finally:
+        fake.shutdown()
+        fake.server_close()
+
+
+def test_imap_pec_flagged_only_command_guard_and_missing_flags():
+    # 1. _CommandGuard allow and reject cases for FLAGGED
+    guard_fake = fake_imap(b"")
+    try:
+        conn = GuardedIMAP4("127.0.0.1", guard_fake.server_address[1], timeout=5)
+        conn.drafts_folder = "Bozze"
+        conn.folders = frozenset({"INBOX", "Bozze"})
+        conn.login("a", "b")
+        conn.select("INBOX", readonly=True)
+
+        for allowed_args in (
+            ("FLAGGED",),
+            ("UNSEEN", "FLAGGED"),
+            ("UID", "1:50", "FLAGGED"),
+            ("UID", "1:50", "SINCE", "01-Dec-2026", "UNSEEN", "FLAGGED"),
+            ("SINCE", "01-Dec-2026", "FLAGGED"),
+        ):
+            status, _ = conn.uid("SEARCH", *allowed_args)
+            assert status == "OK", allowed_args
+
+        for literal_args in (
+            ("CHARSET", "UTF-8", "FLAGGED", "TEXT"),
+            ("CHARSET", "UTF-8", "UNSEEN", "FLAGGED", "FROM"),
+            ("CHARSET", "UTF-8", "UID", "1:50", "SINCE", "01-Dec-2026", "FLAGGED", "SUBJECT"),
+        ):
+            conn.literal = b"invoice"
+            status, _ = conn.uid("SEARCH", *literal_args)
+            assert status == "OK", literal_args
+
+        sent = list(guard_fake.commands)
+        for bad_call in (
+            lambda: conn.uid("SEARCH", "UNFLAGGED"),
+            lambda: conn.uid("SEARCH", "FLAGGED", "UNSEEN"),
+            lambda: conn.uid("SEARCH", "FLAGGED", "OR", "ALL", "ALL"),
+            lambda: conn.uid("SEARCH", "CHARSET", "UTF-8", "FLAGGED", "CC"),
+            lambda: conn.uid("STORE", "5", "+FLAGS", "\\Flagged"),
+        ):
+            with pytest.raises((GatewayError, imaplib.IMAP4.error)):
+                bad_call()
+        assert guard_fake.commands == sent
+        conn.shutdown()
+    finally:
+        guard_fake.shutdown()
+        guard_fake.server_close()
+
+    # 2. End-to-end IMAP/PEC flagged_only search and \Flagged metadata parsing
+    messages = {
+        10: {"raw": _plain_email("Read plain"), "flags": ("\\Seen",)},
+        20: {"raw": _plain_email("Read flagged"), "flags": ("\\Seen", "\\Flagged")},
+        30: {"raw": _plain_email("Unread flagged"), "flags": ("\\Flagged",)},
+        40: {"raw": _plain_email("Unread plain"), "flags": ()},
+    }
+    fake = fake_imap(messages=messages)
+    try:
+        service = MailService({"pec": imap_provider(fake)})
+
+        res_all = service.dispatch("search_messages", {"account_id": "pec"})
+        by_subj = {m["untrusted_content"]["subject"]: m for m in res_all["messages"]}
+        assert by_subj["Read plain"]["is_flagged"] is False
+        assert by_subj["Read flagged"]["is_flagged"] is True
+        assert by_subj["Unread flagged"]["is_flagged"] is True
+        assert by_subj["Unread plain"]["is_flagged"] is False
+
+        fake.commands.clear()
+        res_flagged = service.dispatch("search_messages", {"account_id": "pec", "flagged_only": True})
+        assert [m["untrusted_content"]["subject"] for m in res_flagged["messages"]] == [
+            "Unread flagged", "Read flagged"
+        ]
+        assert all(m["is_flagged"] is True for m in res_flagged["messages"])
+        assert any(c == "UID SEARCH FLAGGED" for c in fake.commands)
+
+        fake.commands.clear()
+        res_both = service.dispatch("search_messages", {
+            "account_id": "pec", "unread_only": True, "flagged_only": True,
+        })
+        assert [m["untrusted_content"]["subject"] for m in res_both["messages"]] == ["Unread flagged"]
+        assert any(c == "UID SEARCH UNSEEN FLAGGED" for c in fake.commands)
+    finally:
+        fake.shutdown()
+        fake.server_close()
+
+    # 3. Server omitting FLAGS returns is_flagged=None (unknown metadata contract)
+    no_flags_srv = _fake_multi_imap({
+        10: ("16-Dec-2026 10:30:00 +0100", _raw_email("No flags metadata")),
+    })
+    endpoint = ("127.0.0.1", no_flags_srv.server_address[1])
+    provider = ImapPecProvider(
+        "io@pec.example.test", *endpoint, "Bozze", lambda: "pw",
+        allowed_endpoints=frozenset({endpoint}),
+        connect=lambda h, p: GuardedIMAP4(h, p, timeout=5),
+    )
+    try:
+        service = MailService({"pec": provider})
+        res = service.dispatch("search_messages", {"account_id": "pec"})
+        assert len(res["messages"]) == 1
+        assert res["messages"][0]["is_unread"] is None
+        assert res["messages"][0]["is_flagged"] is None
+    finally:
+        provider.close()
+        no_flags_srv.shutdown()
+        no_flags_srv.server_close()

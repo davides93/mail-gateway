@@ -65,6 +65,8 @@ def build_query(criteria: Criteria) -> str:
             terms.append(f"before:{criteria.before:%Y/%m/%d}")
     if criteria.unread_only:
         terms.append("is:unread")
+    if criteria.flagged_only:
+        terms.append("is:starred")
     if criteria.has_attachments:
         terms.append("has:attachment")
     return " ".join(terms)
@@ -207,14 +209,17 @@ class GmailProvider:
         payload = meta.get("payload") or {}
         headers = {h["name"].lower(): h["value"]
                    for h in payload.get("headers", [])}
-        is_unread = "UNREAD" in (meta.get("labelIds") or ())
+        labels = meta.get("labelIds") or ()
+        is_unread = "UNREAD" in labels
+        is_flagged = "STARRED" in labels
         return Summary(
             message_id, _when(meta.get("internalDate")), meta.get("sizeEstimate"),
             _has_attachments(payload),
             decode_words(headers.get("subject", "")),
             one_line(decode_words(headers.get("from", "")), 320),
             addresses(headers.get("to", "")), one_line(meta.get("snippet", ""), 300),
-            is_unread=is_unread)
+            is_unread=is_unread,
+            is_flagged=is_flagged)
 
     def close(self) -> None:
         self._http.close()

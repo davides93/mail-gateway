@@ -40,6 +40,8 @@ _PROPERTIES = {
     "before": {**_DATE, "description": "Data o timestamp UTC massimo esclusivo nel formato YYYY-MM-DD oppure ISO-8601 con Z o offset ±HH:MM."},
     "unread_only": {"type": "boolean",
                     "description": "Se true, restituisce solo i messaggi non letti (default false)."},
+    "flagged_only": {"type": "boolean",
+                     "description": "Se true, restituisce solo i messaggi contrassegnati o speciali (default false)."},
     "has_attachments": {"type": "boolean",
                         "description": "Se true, restituisce solo i messaggi con allegati (default false)."},
     "folder": {**_S,

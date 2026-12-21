@@ -75,11 +75,14 @@ class _ImapHandler(socketserver.StreamRequestHandler):
                 if self.server.search_handler is not None:
                     matched = list(self.server.search_handler(command, literal))
                 else:
-                    if "UNSEEN" in command.split()[2:]:
-                        matched = [uid for uid, m in sorted(messages.items())
-                                   if not any(f.lower() == "\\seen" for f in m.get("flags", ()))]
-                    else:
-                        matched = sorted(messages)
+                    tokens = command.split()[2:]
+                    matched = sorted(messages)
+                    if "UNSEEN" in tokens:
+                        matched = [uid for uid in matched
+                                   if not any(f.lower() == "\\seen" for f in messages[uid].get("flags", ()))]
+                    if "FLAGGED" in tokens:
+                        matched = [uid for uid in matched
+                                   if any(f.lower() == "\\flagged" for f in messages[uid].get("flags", ()))]
                     if bound := re.search(r"\bUID 1:(\d+)\b", command):
                         hi = int(bound[1])
                         matched = [u for u in matched if u <= hi]
@@ -180,6 +183,8 @@ class _HttpHandler(BaseHTTPRequestHandler):
                 msgs = list(self.server.gmail_messages)
                 if "is:unread" in q:
                     msgs = [m for m in msgs if "UNREAD" in (m.get("labelIds") or ())]
+                if "is:starred" in q:
+                    msgs = [m for m in msgs if "STARRED" in (m.get("labelIds") or ())]
                 if "has:attachment" in q:
                     msgs = [m for m in msgs if self._gmail_has_att(m)]
                 limit = int(query.get("maxResults", [len(msgs) or 20])[0])
@@ -221,6 +226,8 @@ class _HttpHandler(BaseHTTPRequestHandler):
                 srch = query.get("$search", [""])[0]
                 if "isRead eq false" in flt or "isRead:false" in srch:
                     msgs = [m for m in msgs if m.get("isRead") is False]
+                if "flag/flagStatus eq 'flagged'" in flt:
+                    msgs = [m for m in msgs if (m.get("flag") or {}).get("flagStatus") == "flagged"]
                 if "hasAttachments eq true" in flt or "hasAttachments:true" in srch:
                     msgs = [m for m in msgs if m.get("hasAttachments") is True]
                 if srch:

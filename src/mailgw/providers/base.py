@@ -33,6 +33,7 @@ class Criteria:
     before: datetime.datetime | None = None
     order: str = "desc"
     unread_only: bool = False
+    flagged_only: bool = False
     has_attachments: bool = False
 
 
@@ -47,6 +48,7 @@ class Summary:
     to: list[str] = field(default_factory=list)
     snippet: str = ""
     is_unread: bool | None = None
+    is_flagged: bool | None = None
 
 
 @dataclass

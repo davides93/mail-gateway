@@ -71,10 +71,11 @@ _UID_RANGE = r"UID 1:[1-9]\d*"
 _DATES = rf"(?:SINCE {_DATE}(?: BEFORE {_DATE})?|BEFORE {_DATE})"
 _SEARCH = re.compile(
     rf"ALL"
-    rf"|{_UID_RANGE}(?: {_DATES})?(?: UNSEEN)?"
-    rf"|{_DATES}(?: UNSEEN)?"
-    rf"|UNSEEN"
-    rf"|CHARSET UTF-8 (?:{_UID_RANGE} )?(?:{_DATES} )?(?:UNSEEN )?(?:TEXT|FROM|TO|SUBJECT)"
+    rf"|{_UID_RANGE}(?: {_DATES})?(?: UNSEEN)?(?: FLAGGED)?"
+    rf"|{_DATES}(?: UNSEEN)?(?: FLAGGED)?"
+    rf"|UNSEEN(?: FLAGGED)?"
+    rf"|FLAGGED"
+    rf"|CHARSET UTF-8 (?:{_UID_RANGE} )?(?:{_DATES} )?(?:UNSEEN )?(?:FLAGGED )?(?:TEXT|FROM|TO|SUBJECT)"
 )
 
 
@@ -716,7 +717,7 @@ class ImapPecProvider:
                 return part[1]
         raise GatewayError("NOT_FOUND")
 
-    def _meta(self, conn, uid: str) -> tuple[int | None, str | None, bool | None]:
+    def _meta(self, conn, uid: str) -> tuple[int | None, str | None, bool | None, bool | None]:
         line = b" ".join(p[0] if isinstance(p, tuple) else p for p in self._fetch(conn, uid, FETCH_META))
         size = re.search(rb"RFC822\.SIZE (\d+)", line)
         date = re.search(rb'INTERNALDATE "([^"]{1,40})"', line)
@@ -727,10 +728,12 @@ class ImapPecProvider:
                 received = iso(datetime.datetime.strptime(
                     date[1].decode("ascii").strip(), "%d-%b-%Y %H:%M:%S %z"))
         is_unread = None
+        is_flagged = None
         if flags:
             tokens = {t.lower() for t in flags[1].split()}
             is_unread = b"\\seen" not in tokens
-        return (int(size[1]) if size else None), received, is_unread
+            is_flagged = b"\\flagged" in tokens
+        return (int(size[1]) if size else None), received, is_unread, is_flagged
 
     def _has_attachments(self, conn, uid: str) -> bool | None:
         return _bodystructure_has_attachments(self._fetch(conn, uid, FETCH_BODYSTRUCTURE))
@@ -772,6 +775,8 @@ class ImapPecProvider:
             base += ["BEFORE", _imap_date(before_day)]
         if criteria.unread_only:
             base.append("UNSEEN")
+        if criteria.flagged_only:
+            base.append("FLAGGED")
 
         # imaplib ammette un letterale per comando: ordina per selettività e interseca.
         filters = [
@@ -804,8 +809,8 @@ class ImapPecProvider:
 
     def _build_summary(self, conn, folder: str, validity: str, uid: str,
                        known_has_attachments: bool | None = None,
-                       meta: tuple[int | None, str | None, bool | None] | None = None) -> Summary:
-        size, received, is_unread = meta if meta is not None else self._meta(conn, uid)
+                       meta: tuple[int | None, str | None, bool | None, bool | None] | None = None) -> Summary:
+        size, received, is_unread, is_flagged = meta if meta is not None else self._meta(conn, uid)
         small = size is not None and size <= SNIPPET_MAX_BYTES
         # In elenco mittente e oggetto sono sempre quelli della busta ricevuta.
         parsed = mime.parse(self._literal(conn, uid, FETCH_FULL if small else FETCH_HEADERS))
@@ -819,7 +824,8 @@ class ImapPecProvider:
             f"{folder}:{validity}:{uid}", received, size, has_att,
             parsed.subject, parsed.sender, parsed.to,
             one_line(parsed.body, 300) if small else "",
-            is_unread=is_unread)
+            is_unread=is_unread,
+            is_flagged=is_flagged)
 
     def _ordered_mailboxes(self, conn) -> list[str]:
         folders, _ = self._list_mailboxes(conn)
@@ -1013,7 +1019,7 @@ class ImapPecProvider:
         with self._read_session(mailbox) as (conn, current_validity):
             if current_validity != validity:
                 raise GatewayError("NOT_FOUND")
-            size, received, _ = self._meta(conn, uid)
+            size, received, _, _ = self._meta(conn, uid)
             if size is not None and size > MAX_MESSAGE_BYTES:
                 raise GatewayError("LIMIT_EXCEEDED")
             raw = self._literal(conn, uid, FETCH_FULL)
@@ -1045,7 +1051,7 @@ class ImapPecProvider:
                             results[native_id] = GatewayError("NOT_FOUND")
                             continue
                         try:
-                            size, received, _ = self._meta(conn, uid)
+                            size, received, _, _ = self._meta(conn, uid)
                             if size is not None and size > MAX_MESSAGE_BYTES:
                                 results[native_id] = GatewayError("LIMIT_EXCEEDED")
                                 continue
