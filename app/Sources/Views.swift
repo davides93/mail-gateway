@@ -349,6 +349,13 @@ private struct AccountsTab: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 10) {
+                OAuthFlowBanner(
+                    flows: model.oauthFlows,
+                    now: model.oauthNow,
+                    busy: model.busy,
+                    expiredMessage: model.expiredOAuthMessage,
+                    onExtend: { model.extendOAuth($0) }
+                )
                 ForEach(model.accounts) { account in
                     AccountRow(
                         account: account,

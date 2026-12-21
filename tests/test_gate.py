@@ -1548,3 +1548,83 @@ def test_gate_ask_returns_retry_metadata_and_terminal_approval_expired(short_dir
     assert err3["code"] == "APPROVAL_EXPIRED"
     assert err3["retryable"] is False
     assert gate.pending() == []
+
+
+def test_app_oauth_extend_status_loopback_survival_and_expired_callback_hint(w, token_server):  # noqa: F811
+    from mailgw import accounts as accounts_mod
+
+    mono = [10_000.0]
+    wall = [1_700_000_000.0]
+    w.app._store.clock = lambda: mono[0]
+    w.app._store.wall_clock = lambda: wall[0]
+
+    saved = admin(w, "app_provider_save", {"provider": "google", "client_id": CLIENT_ID,
+                                           "client_secret": CLIENT_SECRET})
+    assert saved["result"]["ok"], saved
+
+    started = admin(w, "app_oauth_start", {"provider": "google", "name": "g_ext", "address": "me@gmail.com"})
+    assert started["ok"] and started["result"]["ok"], started
+    res = started["result"]
+    assert "auth_url" in res and "flow_id" in res and "expires_at" in res
+    flow_id = res["flow_id"]
+    url = res["auth_url"]
+    state = parse_qs(urlsplit(url).query)["state"][0]
+
+    # app_status exposes oauth_flows without state or PKCE verifier
+    status = channel(w, "app_status")["result"]
+    assert len(status["oauth_flows"]) == 1
+    flow_info = status["oauth_flows"][0]
+    assert flow_info["flow_id"] == flow_id
+    assert flow_info["provider"] == "google"
+    assert flow_info["name"] == "g_ext"
+    assert flow_info["address"] == "me@gmail.com"
+    assert flow_info["expires_epoch"] == res["expires_at"]
+    assert flow_info["extensions_remaining"] == accounts_mod.MAX_FLOW_EXTENSIONS
+    assert "state" not in flow_info and "verifier" not in flow_info
+
+    # app_oauth_extend requires channel key (approval key is rejected)
+    assert channel(w, "app_oauth_extend", {"flow_id": flow_id}, key=w.approval)["error"]["code"] == "UNAUTHORIZED"
+
+    # Extend flow once via channel key
+    extended = channel(w, "app_oauth_extend", {"flow_id": flow_id})
+    assert extended["ok"], extended
+    assert extended["result"] == {
+        "flow_id": flow_id,
+        "expires_epoch": res["expires_at"] + accounts_mod.FLOW_SECONDS,
+        "extensions_remaining": accounts_mod.MAX_FLOW_EXTENSIONS - 1,
+    }
+    after_ext = channel(w, "app_status")["result"]["oauth_flows"][0]
+    assert after_ext["expires_epoch"] == extended["result"]["expires_epoch"]
+    assert after_ext["extensions_remaining"] == accounts_mod.MAX_FLOW_EXTENSIONS - 1
+
+    # Advance past original 300s timeout: loopback listener stays alive and callback succeeds
+    mono[0] += accounts_mod.FLOW_SECONDS + 30
+    wall[0] += accounts_mod.FLOW_SECONDS + 30
+    time.sleep(0.4)  # allow _serve_callbacks to iterate with advanced clock
+    cb_status, cb_body = callback(url, f"state={state}&code=FINTO-code")
+    assert cb_status == 200 and "Casella collegata" in cb_body
+    assert channel(w, "app_status")["result"]["oauth_flows"] == []
+
+    # Start another flow to test expired callback recovery hint and expiry bump in _serve_callbacks
+    started2 = admin(w, "app_oauth_start", {"provider": "google", "name": "g_exp", "address": "me@gmail.com"})
+    url2 = started2["result"]["auth_url"]
+    flow_id2 = started2["result"]["flow_id"]
+    bad_status, bad_body = callback(url2, "state=expired-or-unknown&code=x")
+    assert bad_status == 400
+    assert "Accesso scaduto o non riconosciuto" in bad_body
+    assert "<p class='hint'>" in bad_body and "Caselle" in bad_body
+
+    # Advance past expiry: _serve_callbacks prunes flow and bumps state version
+    version_before = channel(w, "app_status")["result"]["version"]
+    mono[0] += accounts_mod.FLOW_SECONDS + 10
+    wall[0] += accounts_mod.FLOW_SECONDS + 10
+    deadline = time.monotonic() + 3.0
+    while time.monotonic() < deadline:
+        st = channel(w, "app_status")["result"]
+        if not st["oauth_flows"] and st["version"] > version_before:
+            break
+        time.sleep(0.05)
+    st = channel(w, "app_status")["result"]
+    assert st["oauth_flows"] == [] and st["version"] > version_before
+    assert channel(w, "app_oauth_extend", {"flow_id": flow_id2})["error"]["code"] == "UNKNOWN_REQUEST"
+

@@ -18,7 +18,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
 from . import config, consent
-from .accounts import FLOW_SECONDS, secret_exists
+from .accounts import secret_exists
 from .errors import ConfigError, GatewayError
 from .gate import APP_REQUESTER
 from .history import DECISION
@@ -183,7 +183,7 @@ log = logging.getLogger("mailgw")
 # op -> chiavi ammesse in args: (obbligatorie, facoltative)
 CHANNEL_OPS = {
     "app_status": ((), ()), "app_events": (("since",), ()), "app_deny": (("nonce",), ()),
-    "app_extend": (("nonce",), ()),
+    "app_extend": (("nonce",), ()), "app_oauth_extend": (("flow_id",), ()),
     "app_history": ((), ("limit", "before_id")), "app_accounts": ((), ()),
     "app_challenge": ((), ()),
 }
@@ -248,9 +248,14 @@ class AppApi:
     # ---- canale ------------------------------------------------------------------------------
 
     def _state(self, version) -> dict:
+        oauth_flows = []
+        if self._store is not None:
+            with self._admin:
+                oauth_flows = self._store.active_flows()
         return {"version": version, "pending": self.gate.pending(), "modes": self.gate.modes(),
                 "approved": self.gate.approved(), "expired": self.gate.expired(),
-                "locked": self.gate.locked(), "last_account_result": self._last_result}
+                "locked": self.gate.locked(), "last_account_result": self._last_result,
+                "oauth_flows": oauth_flows}
 
     def _status(self, args):
         return self._state(self.gate.wait_version(-1, 0))
@@ -273,6 +278,23 @@ class AppApi:
 
     def _extend(self, args):
         return self.gate.extend(args["nonce"])
+
+    def _oauth_extend(self, args):
+        app = self._setup()
+        flow_id = args["flow_id"]
+        if not isinstance(flow_id, str) or not flow_id:
+            raise GatewayError("INVALID_ARGUMENT", "flow_id non valido")
+        bumped = False
+        try:
+            with self._admin:
+                if app.prune_flows():
+                    bumped = True
+                result = app.extend_oauth(flow_id)
+                bumped = True
+            return result
+        finally:
+            if bumped:
+                self.gate.bump()
 
     def _history(self, args):
         before = args.get("before_id")
@@ -393,12 +415,22 @@ class AppApi:
         form = _strings(args)
         if not form["address"].strip():
             raise GatewayError("INVALID_ARGUMENT", "indirizzo obbligatorio")
+        started_flow = {}
 
         def start(app):
             app.port = self._listen()
-            return app.start_oauth(form)
+            url = app.start_oauth(form)
+            if url is not None:
+                state = parse_qs(urlsplit(url).query).get("state", [""])[0]
+                flow = app.flows.get(state)
+                if flow is not None:
+                    started_flow["flow_id"] = flow.flow_id
+                    started_flow["expires_at"] = flow.expires_epoch
+            return url
 
         result = self._run(start)
+        if started_flow and result.get("ok"):
+            result = {**result, **started_flow}
         self.gate.drop_account(form["name"])
         return result
 
@@ -418,19 +450,24 @@ class AppApi:
         started = app.clock()
         while True:
             server.handle_request()
+            should_stop = False
             with self._admin:
+                pruned = app.prune_flows()
                 now = app.clock()
-                app.flows = {s: f for s, f in app.flows.items() if now - f.created < FLOW_SECONDS}
                 if not app.flows and self._active_callbacks == 0:
                     if server.handled:
                         if server.handled_at is None:
                             server.handled_at = now
                         if server.css_served or now - server.handled_at >= 0.5:
                             self._listener = None
-                            break
+                            should_stop = True
                     elif now - started > 1:
                         self._listener = None
-                        break
+                        should_stop = True
+            if pruned:
+                self.gate.bump()
+            if should_stop:
+                break
         server.server_close()
 
     def finish_callback(self, query: dict) -> tuple[bool, bool]:
@@ -506,7 +543,7 @@ class _Callback(_HardenedRequestHandler):
                 if self.server.handled:
                     self.server.css_served = True
             return
-        status, title, kind, text = 404, "Non trovato", "err", "Non trovato."
+        status, title, kind, text, hint = 404, "Non trovato", "err", "Non trovato.", None
         known = False
         if host_ok and parts.path == "/oauth/callback":
             try:
@@ -520,11 +557,13 @@ class _Callback(_HardenedRequestHandler):
             elif known:
                 status, title, kind = 400, "Collegamento non riuscito", "err"
                 text = "Collegamento non riuscito: torna all'app per i dettagli."
+                hint = "Torna all'app Mail Gateway per controllare il messaggio e riavviare il collegamento."
             else:
                 status, title, kind = 400, "Accesso non riconosciuto", "err"
                 text = "Accesso scaduto o non riconosciuto: ricomincia dall'app."
+                hint = "Torna all'app Mail Gateway, apri la scheda Caselle e riavvia il collegamento (puoi anche estendere il tempo prima della scadenza)."
         try:
-            self._send(status, _status_page(title, text, kind=kind))
+            self._send(status, _status_page(title, text, kind=kind, hint=hint))
         finally:
             if known:
                 self.server.handled = True

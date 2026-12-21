@@ -31,7 +31,8 @@ def apptool(tmp_path_factory):
     folder = tmp_path_factory.mktemp("apptool")
     binary = folder / "apptool"
     sources = [APP / "Sources" / f"{name}.swift"
-               for name in ("Messages", "Request", "Client", "Service", "Keys", "Model", "AdaptiveLayout", "Accessibility")]
+               for name in ("Messages", "Request", "Client", "Service", "Keys", "Model",
+                            "AdaptiveLayout", "Accessibility", "Views")]
     subprocess.run(["xcrun", "swiftc", "-parse-as-library", "-module-cache-path", str(folder / "modules"),
                     *map(str, sources), str(APP / "tests" / "apptool.swift"), "-o", str(binary)], check=True)
     return str(binary)
@@ -363,4 +364,59 @@ def test_poll_result_ignores_unchanged_without_mail_screen_and_rows_pre_sanitize
     assert "visible(" not in history_section
     assert "ForEach(model.accounts)" in accounts_section
     assert "List(model.history)" in history_section
+
+
+def test_app_decodes_and_extends_oauth_flows(w, tool):
+    saved = tool("admin", "app_provider_save",
+                 json.dumps({"provider": "google", "client_id": "x.apps.googleusercontent.com",
+                             "client_secret": "valore-finto"}))
+    assert saved["ok"], saved
+    started = tool("admin", "app_oauth_start",
+                   json.dumps({"provider": "google", "name": "g_swift", "address": "me@gmail.com"}))
+    assert started["ok"] and "flow_id" in started and "expires_at" in started, started
+    flow_id = started["flow_id"]
+    [flow] = tool("state")["oauth_flows"]
+    assert flow["flow_id"] == flow_id
+    assert flow["provider"] == "google"
+    assert flow["name"] == "g_swift"
+    assert flow["address"] == "me@gmail.com"
+    assert flow["expires_epoch"] == started["expires_at"]
+    assert flow["extensions_remaining"] == 10
+
+    extended = tool("oauth-extend", flow_id)
+    assert extended["flow_id"] == flow_id
+    assert extended["expires_epoch"] == started["expires_at"] + 300
+    assert extended["extensions_remaining"] == 9
+    [after] = tool("state")["oauth_flows"]
+    assert after["expires_epoch"] == extended["expires_epoch"]
+    assert after["extensions_remaining"] == 9
+
+
+def test_oauth_warning_announcement_and_sanitization(apptool):
+    payload = {
+        "flow_id": "a" * 32,
+        "provider": "google",
+        "name": "gmail\u202e1",
+        "address": "me@gmail.com",
+        "expires_epoch": 1_700_000_045,
+        "extensions_remaining": 3,
+        "remaining": 45,
+    }
+    out = json.loads(subprocess.run(
+        [apptool, "a11y-oauth-warning", json.dumps(payload)],
+        check=True, capture_output=True).stdout)
+    assert out["countdown"] == "0:45"
+    assert "\u202e" not in out["name"] and "‹U+202E›" in out["name"]
+    assert "45 secondi" in out["announcement"]
+    assert "Estendi (5 min)" in out["announcement"]
+    assert "estensioni rimaste: 3" in out["announcement"]
+    assert out["announced"] == [out["announcement"]]
+
+    exhausted = {**payload, "extensions_remaining": 0, "remaining": 20}
+    out2 = json.loads(subprocess.run(
+        [apptool, "a11y-oauth-warning", json.dumps(exhausted)],
+        check=True, capture_output=True).stdout)
+    assert out2["countdown"] == "0:20"
+    assert "Nessuna ulteriore estensione disponibile." in out2["announcement"]
+
 

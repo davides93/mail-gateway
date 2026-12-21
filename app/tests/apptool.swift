@@ -86,6 +86,32 @@ enum AppTool {
             }
             return ["announced": posted]
         }
+        if argv[0] == "a11y-oauth-warning" {
+            let payload = try JSONSerialization.jsonObject(with: Data(argv[1].utf8)) as! [String: Any]
+            let remaining = payload["remaining"] as? Int ?? 45
+            guard let flow = OAuthFlowStatus(payload) else {
+                throw ServiceError(code: "invalid-oauth-flow")
+            }
+            let text = oauthExpiryWarningAnnouncement(flow: flow, remainingSeconds: remaining)
+            let posted: [String] = MainActor.assumeIsolated {
+                var captured: [String] = []
+                let announcer = VoiceOverAnnouncer { announcement, _ in
+                    captured.append(announcement)
+                }
+                announcer.announce(text, priority: .high, sanitized: true)
+                announcer.announce(text, priority: .high, sanitized: true)
+                return captured
+            }
+            return [
+                "flow_id": flow.flowID,
+                "provider": flow.provider,
+                "name": flow.name,
+                "address": flow.address,
+                "countdown": oauthCountdownText(remainingSeconds: remaining),
+                "announcement": text,
+                "announced": posted,
+            ]
+        }
         let approval = try key(argv[2]), channel = try key(argv[3])
         let api = Api(server: Server(socket: argv[0], uid: uid_t(argv[1])!),
                       channelSign: { try channel.signature(for: $0).derRepresentation },
@@ -103,6 +129,11 @@ enum AppTool {
             let now = try state()
             return ["version": now.version, "modes": now.modes, "approved": now.approved.map(\.nonce),
                     "expired": now.expired.map { [$0.nonce, $0.approved ? "approvata" : "in attesa"] },
+                    "oauth_flows": now.oauthFlows.map { flow -> [String: Any] in
+                        ["flow_id": flow.flowID, "provider": flow.provider, "name": flow.name,
+                         "address": flow.address, "expires_epoch": flow.expiresEpoch,
+                         "extensions_remaining": flow.extensionsRemaining]
+                    },
                     "pending": try now.pending.map { item -> [String: Any] in
                         ["nonce": item.nonce, "expires": item.expires, "extensions_left": item.extensionsLeft,
                          "problem": item.problem ?? "",
@@ -120,6 +151,7 @@ enum AppTool {
         case "approve": try api.approve(item(rest[0]))
         case "deny": try api.channel("app_deny", ["nonce": rest[0]])
         case "extend": return try api.channel("app_extend", ["nonce": rest[0]])
+        case "oauth-extend": return try api.channel("app_oauth_extend", ["flow_id": rest[0]])
         case "mode": try api.admin("app_set_mode", ["tool": rest[0], "mode": rest[1]], reason: "prova")
         case "admin":
             let args = try JSONSerialization.jsonObject(with: Data(rest[1].utf8)) as! [String: Any]

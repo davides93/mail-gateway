@@ -49,6 +49,9 @@ final class Model {
     var history: [HistoryRow] = []
     var fingerprintText = ""
     var registerCommand = ""
+    var oauthNow = Date()
+    var expiredOAuthMessage = ""
+    var oauthFlows: [OAuthFlowStatus] { state?.oauthFlows ?? [] }
     @ObservationIgnored private var historyEnd: Int?
     private let keys: KeyStore = KeychainKeys()
     @ObservationIgnored private var api: Api?
@@ -57,6 +60,8 @@ final class Model {
     @ObservationIgnored private var accountsGeneration = 0
     @ObservationIgnored private var historyTask: Task<Void, Never>?
     @ObservationIgnored private var historyGeneration = 0
+    @ObservationIgnored private var oauthTimerTask: Task<Void, Never>?
+    @ObservationIgnored private var warnedOAuthCycles: Set<String> = []
 
     func start() async {
         guard listenTask == nil else { return }
@@ -103,6 +108,8 @@ final class Model {
         accountsTask = nil
         historyTask?.cancel()
         historyTask = nil
+        oauthTimerTask?.cancel()
+        oauthTimerTask = nil
     }
 
     /// Attesa lunga: il servizio risponde appena qualcosa cambia.
@@ -161,6 +168,8 @@ final class Model {
     private func apply(_ fresh: ServiceState) {
         if connectionProblem != nil { connectionProblem = nil }
         let previousNonces = Set(state?.pending.map(\.nonce) ?? [])
+        let previousFlows = state?.oauthFlows ?? []
+        let previousAccountResult = state?.accountResult ?? []
         let arrived = fresh.pending.contains { !previousNonces.contains($0.nonce) }
         state = fresh
         // La richiesta mostrata resta ferma finché è in attesa: nessuno scambio sotto il dito.
@@ -173,6 +182,56 @@ final class Model {
             NSApplication.shared.dockTile.badgeLabel = nextBadge
         }
         if arrived { NSApplication.shared.requestUserAttention(.informationalRequest) }
+        let freshFlowIDs = Set(fresh.oauthFlows.map(\.flowID))
+        let disappeared = previousFlows.filter { !freshFlowIDs.contains($0.flowID) }
+        if !disappeared.isEmpty {
+            if fresh.accountResult == previousAccountResult {
+                let names = disappeared.map { $0.name.isEmpty ? $0.address : $0.name }.joined(separator: ", ")
+                expiredOAuthMessage = "L'accesso OAuth per \(names) è scaduto prima del completamento nel browser. "
+                    + "Riavvia il collegamento dalla scheda Caselle."
+            } else {
+                expiredOAuthMessage = ""
+            }
+        } else if !fresh.oauthFlows.isEmpty {
+            expiredOAuthMessage = ""
+        }
+        syncOAuthTimer()
+    }
+
+    private func syncOAuthTimer() {
+        if oauthFlows.isEmpty {
+            oauthTimerTask?.cancel()
+            oauthTimerTask = nil
+            warnedOAuthCycles.removeAll()
+            return
+        }
+        oauthNow = Date()
+        checkOAuthWarnings()
+        guard oauthTimerTask == nil else { return }
+        oauthTimerTask = Task { [weak self] in
+            while !Task.isCancelled {
+                do {
+                    try await Task.sleep(for: .seconds(1))
+                } catch {
+                    return
+                }
+                guard let self, !self.oauthFlows.isEmpty else { return }
+                self.oauthNow = Date()
+                self.checkOAuthWarnings()
+            }
+        }
+    }
+
+    private func checkOAuthWarnings() {
+        for flow in oauthFlows {
+            let remaining = oauthRemainingSeconds(expiresEpoch: flow.expiresEpoch, now: oauthNow)
+            if (1...oauthWarningThresholdSeconds).contains(remaining) {
+                let cycleKey = "\(flow.flowID):\(flow.expiresEpoch)"
+                if warnedOAuthCycles.insert(cycleKey).inserted {
+                    NSApplication.shared.requestUserAttention(.informationalRequest)
+                }
+            }
+        }
     }
 
     /// Esegue fuori dal thread principale (Touch ID e rete bloccano) e riporta l'esito.
@@ -257,6 +316,7 @@ final class Model {
     }
 
     func connect(_ provider: String, name: String, address: String, tenant: String? = nil) {
+        expiredOAuthMessage = ""
         var args = ["provider": provider, "name": name, "address": address]
         let cleanTenant = tenant?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         var reason = "collegare la casella «\(shortened(name, 20))» (\(shortened(address, 60)))"
@@ -265,6 +325,26 @@ final class Model {
             reason += " [tenant: \(shortened(cleanTenant, 64))]"
         }
         accountAction("app_oauth_start", args, reason: reason)
+    }
+
+    func extendOAuth(_ flowID: String) {
+        guard let api, !busy else { return }
+        busy = true
+        message = ""
+        expiredOAuthMessage = ""
+        Task {
+            defer { busy = false }
+            do {
+                _ = try await api.channelAsync("app_oauth_extend", ["flow_id": flowID])
+                message = "Accesso OAuth esteso di 5 minuti."
+            } catch is CancellationError {
+                return
+            } catch let error as ServiceError where error.errorCode == "UNKNOWN_REQUEST" {
+                message = "Accesso OAuth già completato o scaduto: se necessario, riavvia il collegamento."
+            } catch {
+                message = "Non fatto: \(error.localizedDescription)"
+            }
+        }
     }
 
     func addPEC(name: String, address: String, host: String, folder: String, password: String) {
