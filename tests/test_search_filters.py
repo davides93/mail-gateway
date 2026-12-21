@@ -782,7 +782,7 @@ def test_gmail_unread_only_has_attachments_and_partial_fields():
         for req_url in detail_reqs:
             qs = parse_qs(urlsplit(req_url).query)
             assert qs["format"] == ["full"]
-            assert "payload(headers,parts(filename,body/attachmentId,parts))" in qs["fields"][0]
+            assert qs["fields"] == [gmail._GMAIL_FIELDS]
 
         unread = service.dispatch("search_messages", {"account_id": "gm", "unread_only": True})
         assert len(unread["messages"]) == 2
@@ -810,6 +810,319 @@ def test_gmail_unread_only_has_attachments_and_partial_fields():
     finally:
         fake.shutdown()
         fake.server_close()
+
+
+def _parse_google_fields(mask: str) -> dict:
+    """Parse a Google API partial-response `fields` mask into a nested dict.
+
+    A leaf value of ``None`` means the field is unmasked (include entire subtree).
+    """
+    pos = 0
+    length = len(mask)
+
+    def parse_group() -> dict:
+        nonlocal pos
+        node: dict = {}
+        while pos < length and mask[pos] != ")":
+            start = pos
+            while pos < length and mask[pos] not in ",()/":
+                pos += 1
+            name = mask[start:pos].strip()
+            assert name, f"unexpected empty token at {pos} in {mask!r}"
+            if pos < length and mask[pos] == "/":
+                pos += 1
+                sub_start = pos
+                while pos < length and mask[pos] not in ",()":
+                    pos += 1
+                tail = mask[sub_start:pos].strip()
+                sub = None
+                if pos < length and mask[pos] == "(":
+                    pos += 1
+                    sub = parse_group()
+                    assert pos < length and mask[pos] == ")"
+                    pos += 1
+                cur = node.setdefault(name, {})
+                parts = tail.split("/")
+                for segment in parts[:-1]:
+                    cur = cur.setdefault(segment, {})
+                cur[parts[-1]] = sub
+            elif pos < length and mask[pos] == "(":
+                pos += 1
+                sub = parse_group()
+                assert pos < length and mask[pos] == ")"
+                pos += 1
+                node[name] = sub
+            else:
+                node[name] = None
+            if pos < length and mask[pos] == ",":
+                pos += 1
+        return node
+
+    tree = parse_group()
+    assert pos == length, f"unparsed trailing mask at {pos}: {mask[pos:]!r}"
+    return tree
+
+
+def _project_google_fields(value, tree):
+    """Apply a parsed Google API `fields` tree to a JSON-like Python structure."""
+    if tree is None:
+        return value
+    if isinstance(value, list):
+        projected_items = [_project_google_fields(item, tree) for item in value]
+        return [item for item in projected_items if item is not None]
+    if isinstance(value, dict):
+        out = {}
+        for key, subtree in tree.items():
+            if key not in value:
+                continue
+            projected = _project_google_fields(value[key], subtree)
+            if subtree is not None and isinstance(projected, (dict, list)) and not projected:
+                continue
+            out[key] = projected
+        return out
+    return value
+
+
+def _collect_dict_keys(obj) -> set[str]:
+    keys: set[str] = set()
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            keys.add(k)
+            keys.update(_collect_dict_keys(v))
+    elif isinstance(obj, list):
+        for item in obj:
+            keys.update(_collect_dict_keys(item))
+    return keys
+
+
+def test_gmail_fields_masks_all_nested_parts_and_excludes_body_data():
+    fields = gmail._GMAIL_FIELDS
+    assert fields.startswith("id,internalDate,sizeEstimate,labelIds,snippet,payload(headers,parts(")
+    assert re.findall(r"\bparts\b(?!\()", fields) == []
+    assert len(re.findall(r"\bparts\(", fields)) == gmail._GMAIL_PARTS_MASK_DEPTH
+    assert "body/data" not in fields
+    assert "data" not in fields
+    assert fields.count("(") == fields.count(")")
+
+    parsed = _parse_google_fields(fields)
+    assert set(parsed.keys()) == {"id", "internalDate", "sizeEstimate", "labelIds", "snippet", "payload"}
+    assert parsed["payload"]["headers"] is None
+
+    # Walk the nested parts selector to verify bounded depth and leaf omission of parts.
+    node = parsed["payload"]["parts"]
+    for level in range(1, gmail._GMAIL_PARTS_MASK_DEPTH + 1):
+        assert node["filename"] is None
+        assert node["body"] == {"attachmentId": None}
+        if level < gmail._GMAIL_PARTS_MASK_DEPTH:
+            assert isinstance(node["parts"], dict)
+            node = node["parts"]
+        else:
+            assert "parts" not in node
+
+    with pytest.raises(ValueError):
+        gmail._parts_field_mask(0)
+
+
+def test_gmail_fields_projection_strips_body_data_and_preserves_nested_attachment_detection():
+    inline_blob = "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo=" * 200
+    tree = _parse_google_fields(gmail._GMAIL_FIELDS)
+
+    nested_with_att = {
+        "id": "m-nested-att",
+        "internalDate": "1796634000000",
+        "sizeEstimate": 64000,
+        "labelIds": ["INBOX", "UNREAD"],
+        "snippet": "signed multipart with attachment",
+        "payload": {
+            "mimeType": "multipart/signed",
+            "headers": [
+                {"name": "Subject", "value": "Contratto firmato"},
+                {"name": "From", "value": "legal@example.test"},
+            ],
+            "parts": [
+                {
+                    "partId": "0",
+                    "mimeType": "multipart/mixed",
+                    "filename": "",
+                    "headers": [{"name": "Content-Type", "value": "multipart/mixed"}],
+                    "body": {"size": 0},
+                    "parts": [
+                        {
+                            "partId": "0.0",
+                            "mimeType": "multipart/alternative",
+                            "filename": "",
+                            "headers": [{"name": "Content-Type", "value": "multipart/alternative"}],
+                            "body": {"size": 0},
+                            "parts": [
+                                {
+                                    "partId": "0.0.0",
+                                    "mimeType": "text/plain",
+                                    "filename": "",
+                                    "headers": [{"name": "Content-Type", "value": "text/plain"}],
+                                    "body": {"size": len(inline_blob), "data": inline_blob},
+                                },
+                                {
+                                    "partId": "0.0.1",
+                                    "mimeType": "text/html",
+                                    "filename": "",
+                                    "headers": [{"name": "Content-Type", "value": "text/html"}],
+                                    "body": {"size": len(inline_blob), "data": inline_blob},
+                                },
+                            ],
+                        },
+                        {
+                            "partId": "0.1",
+                            "mimeType": "application/pdf",
+                            "filename": "contratto.pdf",
+                            "headers": [{"name": "Content-Disposition", "value": "attachment"}],
+                            "body": {"attachmentId": "att-deep-1", "size": 50000},
+                        },
+                    ],
+                },
+            ],
+        },
+    }
+
+    nested_no_att = {
+        "id": "m-nested-plain",
+        "internalDate": "1796634000000",
+        "sizeEstimate": 16000,
+        "labelIds": ["INBOX"],
+        "snippet": "multipart html only",
+        "payload": {
+            "mimeType": "multipart/related",
+            "headers": [
+                {"name": "Subject", "value": "Newsletter"},
+                {"name": "From", "value": "news@example.test"},
+            ],
+            "parts": [
+                {
+                    "partId": "0",
+                    "mimeType": "multipart/alternative",
+                    "filename": "",
+                    "headers": [{"name": "Content-Type", "value": "multipart/alternative"}],
+                    "body": {"size": 0},
+                    "parts": [
+                        {
+                            "partId": "0.0",
+                            "mimeType": "text/html",
+                            "filename": "",
+                            "headers": [{"name": "Content-Type", "value": "text/html"}],
+                            "body": {"size": len(inline_blob), "data": inline_blob},
+                        },
+                    ],
+                },
+            ],
+        },
+    }
+
+    # Build a chain with an attachment at exact depth _GMAIL_PARTS_MASK_DEPTH vs depth + 1.
+    def _wrap_parts(leaf: dict, depth: int) -> dict:
+        node = leaf
+        for _ in range(depth - 1):
+            node = {"filename": "", "body": {"data": inline_blob}, "parts": [node]}
+        return {"id": f"depth-{depth}", "payload": {"headers": [], "parts": [node]}}
+
+    att_at_limit = _wrap_parts(
+        {"filename": "", "body": {"attachmentId": "att-limit", "data": inline_blob}},
+        gmail._GMAIL_PARTS_MASK_DEPTH,
+    )
+    att_beyond_limit = _wrap_parts(
+        {"filename": "too-deep.bin", "body": {"attachmentId": "att-too-deep"}},
+        gmail._GMAIL_PARTS_MASK_DEPTH + 1,
+    )
+
+    proj_with_att = _project_google_fields(nested_with_att, tree)
+    proj_no_att = _project_google_fields(nested_no_att, tree)
+    proj_at_limit = _project_google_fields(att_at_limit, tree)
+    proj_beyond_limit = _project_google_fields(att_beyond_limit, tree)
+
+    for projected in (proj_with_att, proj_no_att, proj_at_limit, proj_beyond_limit):
+        parts_keys = _collect_dict_keys(projected["payload"].get("parts", []))
+        assert "data" not in parts_keys
+        assert "headers" not in parts_keys
+        assert "mimeType" not in parts_keys
+
+    assert proj_with_att["payload"]["headers"] == nested_with_att["payload"]["headers"]
+    assert gmail._has_attachments(proj_with_att["payload"]) is True
+    assert gmail._has_attachments(proj_no_att["payload"]) is False
+    assert gmail._has_attachments(proj_at_limit["payload"]) is True
+    assert gmail._has_attachments(proj_beyond_limit["payload"]) is False
+
+
+def test_gmail_fields_50_message_multipart_wire_size_reduction():
+    legacy_mask = (
+        "id,internalDate,sizeEstimate,labelIds,snippet,"
+        "payload(headers,parts(filename,body/attachmentId,parts))"
+    )
+    legacy_tree = _parse_google_fields(legacy_mask)
+    bounded_tree = _parse_google_fields(gmail._GMAIL_FIELDS)
+
+    html_b64 = "PGh0bWw+PGJvZHk+PHA+SGVsbG8gd29ybGQ8L3A+PC9ib2R5PjwvaHRtbD4=" * 150
+    text_b64 = "SGVsbG8gd29ybGQgdGhpcyBpcyBhIHBsYWluIHRleHQgYm9keS4=" * 40
+
+    fixture_50 = []
+    for i in range(50):
+        parts = [
+            {
+                "partId": "0",
+                "mimeType": "multipart/alternative",
+                "filename": "",
+                "headers": [{"name": "Content-Type", "value": "multipart/alternative"}],
+                "body": {"size": 0},
+                "parts": [
+                    {
+                        "partId": "0.0",
+                        "mimeType": "text/plain",
+                        "filename": "",
+                        "headers": [{"name": "Content-Type", "value": "text/plain; charset=UTF-8"}],
+                        "body": {"size": len(text_b64), "data": text_b64},
+                    },
+                    {
+                        "partId": "0.1",
+                        "mimeType": "text/html",
+                        "filename": "",
+                        "headers": [{"name": "Content-Type", "value": "text/html; charset=UTF-8"}],
+                        "body": {"size": len(html_b64), "data": html_b64},
+                    },
+                ],
+            },
+        ]
+        if i % 2 == 0:
+            parts.append({
+                "partId": "1",
+                "mimeType": "application/pdf",
+                "filename": f"invoice-{i}.pdf",
+                "headers": [{"name": "Content-Disposition", "value": "attachment"}],
+                "body": {"attachmentId": f"att-{i}", "size": 12345},
+            })
+        fixture_50.append({
+            "id": f"msg-{i}",
+            "internalDate": "1796634000000",
+            "sizeEstimate": 25000,
+            "labelIds": ["INBOX", "UNREAD"],
+            "snippet": f"Message snippet {i}",
+            "payload": {
+                "mimeType": "multipart/mixed",
+                "headers": [
+                    {"name": "Subject", "value": f"Invoice {i}"},
+                    {"name": "From", "value": f"sender{i}@example.test"},
+                    {"name": "To", "value": "io@example.test"},
+                ],
+                "parts": parts,
+            },
+        })
+
+    legacy_projected = [_project_google_fields(m, legacy_tree) for m in fixture_50]
+    bounded_projected = [_project_google_fields(m, bounded_tree) for m in fixture_50]
+
+    legacy_bytes = sum(len(json.dumps(m).encode("utf-8")) for m in legacy_projected)
+    bounded_bytes = sum(len(json.dumps(m).encode("utf-8")) for m in bounded_projected)
+
+    assert legacy_bytes / bounded_bytes >= 10.0
+    for orig, proj in zip(fixture_50, bounded_projected, strict=True):
+        assert "data" not in _collect_dict_keys(proj["payload"].get("parts", []))
+        assert gmail._has_attachments(proj["payload"]) == gmail._has_attachments(orig["payload"])
 
 
 def test_outlook_filter_vs_search_mutual_exclusion_and_is_unread():

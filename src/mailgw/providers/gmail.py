@@ -29,9 +29,21 @@ _MAX_ASC_CURSORS = 64
 _EXCLUDED_LABELS = frozenset({"TRASH", "SPAM"})
 _ROLE_OF_LABEL = {"INBOX": "inbox", "SENT": "sent", "DRAFT": "drafts"}
 MAX_METADATA_WORKERS = 8
+_GMAIL_PARTS_MASK_DEPTH = 6
+
+
+def _parts_field_mask(depth: int) -> str:
+    if depth < 1:
+        raise ValueError("depth must be >= 1")
+    mask = "parts(filename,body/attachmentId)"
+    for _ in range(depth - 1):
+        mask = f"parts(filename,body/attachmentId,{mask})"
+    return mask
+
+
 _GMAIL_FIELDS = (
     "id,internalDate,sizeEstimate,labelIds,snippet,"
-    "payload(headers,parts(filename,body/attachmentId,parts))"
+    f"payload(headers,{_parts_field_mask(_GMAIL_PARTS_MASK_DEPTH)})"
 )
 _MAX_PART_DEPTH = 20
 
