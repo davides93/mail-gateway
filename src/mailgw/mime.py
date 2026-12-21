@@ -13,6 +13,51 @@ MAX_PARTS = 200
 MAX_DEPTH = 20
 _CONTENT_TYPE = re.compile(r"[a-z0-9][a-z0-9.+-]{0,60}/[a-z0-9][a-z0-9.+-]{0,80}")
 _MESSAGE_ID = re.compile(r"<[!-;=?-~]{1,250}>")
+_HTML_COMMENT = re.compile(r"<!--.*?-->", re.DOTALL)
+_URL_TOKEN = re.compile(r"<?https?://\S+>?", re.IGNORECASE)
+_NON_WORD = re.compile(r"[\W_]+")
+_LOW_VALUE_TEXT_PLACEHOLDERS = (
+    "view this email in your browser",
+    "view this message in your browser",
+    "view in browser",
+    "view in your browser",
+    "view as a web page",
+    "view online",
+    "open this email in a browser",
+    "having trouble viewing this email",
+    "if you cannot see this email",
+    "if you are unable to view",
+    "does not support html",
+    "doesn't support html",
+    "html-capable email",
+    "html compatible email",
+    "html-compatible email",
+    "enable html",
+    "viewed in html",
+    "requires html",
+    "requires an html",
+    "plain text version is not available",
+    "plain-text version is not available",
+    "no plain text version",
+    "this email contains html",
+    "this message contains html",
+    "visualizza nel browser",
+    "visualizza questa email nel browser",
+    "non visualizzi correttamente",
+    "non supporta html",
+)
+_LOW_VALUE_TEXT_FOOTER_MARKERS = (
+    "unsubscribe",
+    "manage preferences",
+    "email preferences",
+    "privacy policy",
+    "terms of service",
+    "all rights reserved",
+    "copyright",
+    "you are receiving this email",
+    "sent to",
+    "disiscriviti",
+)
 
 
 @dataclass
@@ -86,6 +131,37 @@ def _decode(part) -> str:
         return data.decode("utf-8", "replace")
 
 
+def _is_low_value_plain(plain_text: str, html_text: str) -> bool:
+    if not plain_text.strip():
+        return True
+    without_comments = _HTML_COMMENT.sub("", plain_text)
+    if not without_comments.strip():
+        return True
+    normalized = " ".join(without_comments.lower().split())
+    if not any(marker in normalized for marker in _LOW_VALUE_TEXT_PLACEHOLDERS):
+        return False
+    substantive_chars = 0
+    for line in without_comments.splitlines():
+        line_norm = " ".join(line.lower().split())
+        if not line_norm:
+            continue
+        if any(m in line_norm for m in _LOW_VALUE_TEXT_PLACEHOLDERS):
+            continue
+        if any(m in line_norm for m in _LOW_VALUE_TEXT_FOOTER_MARKERS):
+            continue
+        stripped = _NON_WORD.sub("", _URL_TOKEN.sub("", line_norm))
+        substantive_chars += len(stripped)
+        if substantive_chars > 80:
+            return False
+    return substantive_chars == 0 or len(html_text) > len(plain_text)
+
+
+def _select_body(plain_text: str, html_text: str) -> str:
+    if html_text.strip() and _is_low_value_plain(plain_text, html_text):
+        return html_text
+    return plain_text
+
+
 def _walk(msg) -> ParsedMessage:
     plain, html, attachments = [], [], []
     for index, part in enumerate(_leaves(msg)):
@@ -103,6 +179,7 @@ def _walk(msg) -> ParsedMessage:
             data=_payload(part),
         ))
     message_id = _raw_header(msg, "message-id").strip()
+    plain_text = clean_text("\n".join(plain))
     html_text, links = html_to_text_and_links("\n".join(html)) if html else ("", [])
     return ParsedMessage(
         subject=decode_words(_raw_header(msg, "subject")),
@@ -112,7 +189,7 @@ def _walk(msg) -> ParsedMessage:
         reply_to=addresses(_raw_header(msg, "reply-to")),
         date=decode_words(_raw_header(msg, "date")),
         message_id=message_id if _MESSAGE_ID.fullmatch(message_id) else "",
-        body=clean_text("\n".join(plain)) if plain else html_text,
+        body=_select_body(plain_text, html_text),
         links=links,
         attachments=attachments,
     )

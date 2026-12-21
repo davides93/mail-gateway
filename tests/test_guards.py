@@ -1642,3 +1642,110 @@ def test_read_message_exposes_reply_to_and_links_in_untrusted_content():
         canary.shutdown()
         canary.server_close()
 
+
+def test_mime_html_fallback_for_empty_and_placeholder_plain_parts():
+    # 1. Whitespace-only text/plain falls back to sanitized HTML text
+    ws_msg = EmailMessage()
+    ws_msg["From"] = "news@example.test"
+    ws_msg["Subject"] = "Whitespace plain"
+    ws_msg.set_content("   \n\t  \n")
+    ws_msg.add_alternative(
+        '<html><body><script>evil()</script><h1>Ordine confermato</h1>'
+        '<p>Spedizione prevista domani.</p>'
+        '<a href="https://shop.example.test/order/1">Traccia ordine</a></body></html>',
+        subtype="html",
+    )
+    parsed_ws = mime.parse(ws_msg.as_bytes())
+    assert "Ordine confermato" in parsed_ws.body
+    assert "Spedizione prevista domani." in parsed_ws.body
+    assert "evil()" not in parsed_ws.body
+    assert parsed_ws.links == [{"text": "Traccia ordine", "url": "https://shop.example.test/order/1"}]
+
+    # 2. HTML-comment-only text/plain falls back to HTML
+    comment_msg = EmailMessage()
+    comment_msg["Subject"] = "Comment only"
+    comment_msg.set_content("<!-- generated placeholder -->\n   <!-- empty -->")
+    comment_msg.add_alternative("<html><body><p>Contenuto reale HTML</p></body></html>", subtype="html")
+    assert mime.parse(comment_msg.as_bytes()).body == "Contenuto reale HTML"
+
+    # 3. Low-value placeholder stubs (English + footer, and Italian) fall back to rich HTML
+    for stub in (
+        "View this email in your browser: https://cdn.example.test/view/123",
+        (
+            "Your email client does not support HTML emails.\n"
+            "Please view in browser: https://cdn.example.test/view\n\n"
+            "Unsubscribe: https://cdn.example.test/unsub\nAll rights reserved."
+        ),
+        "Visualizza questa email nel browser: https://cdn.example.test/it",
+    ):
+        stub_msg = EmailMessage()
+        stub_msg["Subject"] = "Newsletter"
+        stub_msg.set_content(stub)
+        stub_msg.add_alternative(
+            "<html><body><h2>Aggiornamento mensile</h2><p>Ecco tutte le novità del mese.</p></body></html>",
+            subtype="html",
+        )
+        parsed_stub = mime.parse(stub_msg.as_bytes())
+        assert "Aggiornamento mensile" in parsed_stub.body
+        assert "Ecco tutte le novità del mese." in parsed_stub.body
+
+    # 4. Placeholder stub with empty sanitized HTML keeps plain_text (never blanks the body)
+    empty_html_msg = EmailMessage()
+    empty_html_msg["Subject"] = "Empty HTML"
+    empty_html_msg.set_content("View this email in your browser: https://cdn.example.test/only")
+    empty_html_msg.add_alternative(
+        "<html><head><style>body{color:red}</style></head><body><script>x()</script></body></html>",
+        subtype="html",
+    )
+    assert "View this email in your browser" in mime.parse(empty_html_msg.as_bytes()).body
+
+    # 5. Genuine short plain-text reply stays plain_text even when HTML alternative is present
+    reply_msg = EmailMessage()
+    reply_msg["Subject"] = "Re: Riunione"
+    reply_msg.set_content("Ok, grazie!")
+    reply_msg.add_alternative(
+        "<html><body><p>Ok, grazie!</p><div>Inviato dal mio telefono</div></body></html>",
+        subtype="html",
+    )
+    assert mime.parse(reply_msg.as_bytes()).body.strip() == "Ok, grazie!"
+
+    # 6. Genuine longer plain-text email with a top "View in browser" line stays plain_text
+    real_plain = (
+        "View in browser: https://example.test/v\n\n"
+        "Ciao team,\n"
+        "Di seguito il riepilogo completo delle attività svolte questa settimana e dei prossimi passi "
+        "concordati insieme al cliente."
+    )
+    long_msg = EmailMessage()
+    long_msg["Subject"] = "Riepilogo"
+    long_msg.set_content(real_plain)
+    long_msg.add_alternative("<html><body><p>Versione HTML diversa</p></body></html>", subtype="html")
+    parsed_long = mime.parse(long_msg.as_bytes())
+    assert "Ciao team," in parsed_long.body
+    assert "Versione HTML diversa" not in parsed_long.body
+
+    # 7. PEC postacert.eml inner message falls back to HTML when inner text/plain is a placeholder
+    inner = EmailMessage()
+    inner["Subject"] = "Avviso PEC"
+    inner["From"] = "ente@pec.example.test"
+    inner["Reply-To"] = "ufficio@example.test"
+    inner.set_content("Your email client does not support HTML.")
+    inner.add_alternative(
+        '<html><body><p>Comunicazione ufficiale PEC.</p>'
+        '<a href="https://ente.example.test/doc">Scarica avviso</a></body></html>',
+        subtype="html",
+    )
+    outer = EmailMessage()
+    outer["Subject"] = "POSTA CERTIFICATA: Avviso PEC"
+    outer["From"] = "busta@pec.example.test"
+    outer["X-Trasporto"] = "posta-certificata"
+    outer.set_content("busta")
+    outer.add_attachment(inner, filename="postacert.eml")
+    pec_parsed = mime.parse(outer.as_bytes(), pec=True)
+    assert pec_parsed.body_source == "pec_inner"
+    assert pec_parsed.envelope_from == "busta@pec.example.test"
+    assert pec_parsed.reply_to == ["ufficio@example.test"]
+    assert "Comunicazione ufficiale PEC." in pec_parsed.body
+    assert pec_parsed.links == [{"text": "Scarica avviso", "url": "https://ente.example.test/doc"}]
+
+
