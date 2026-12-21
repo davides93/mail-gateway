@@ -390,22 +390,31 @@ class MailService:
             for index, a in enumerate(attachments[:MAX_LISTED_ATTACHMENTS])]
         return items, len(attachments) > MAX_LISTED_ATTACHMENTS
 
-    def _read_message(self, account, provider, params):
-        offset, size = self._page_of(params)
-        fetched, msg = self._load(account, provider, params["message_id"])
+    def _format_message(self, account, message_id, fetched, msg, offset: int, size: int) -> dict:
         end = offset + size
         more = end < len(msg.body)
         envelope = {"envelope_from": msg.envelope_from} if msg.envelope_from else {}
         attachments, attachments_truncated = self._format_attachments(
-            account, params["message_id"], msg.attachments)
-        return {"message_id": params["message_id"], "received_at": fetched.received_at,
-                "total_chars": len(msg.body), "truncated": more,
-                "next_offset": end if more else None, "body_source": msg.body_source,
-                "attachments": attachments, "attachments_truncated": attachments_truncated,
-                "untrusted_content": untrusted_content(
-                    subject=msg.subject, **{"from": msg.sender}, to=msg.to, cc=msg.cc,
-                    reply_to=msg.reply_to, date_header=msg.date,
-                    body_text=msg.body[offset:end], links=msg.links, **envelope)}
+            account, message_id, msg.attachments)
+        return {
+            "message_id": message_id,
+            "received_at": fetched.received_at,
+            "total_chars": len(msg.body),
+            "truncated": more,
+            "next_offset": end if more else None,
+            "body_source": msg.body_source,
+            "attachments": attachments,
+            "attachments_truncated": attachments_truncated,
+            "untrusted_content": untrusted_content(
+                subject=msg.subject, **{"from": msg.sender}, to=msg.to, cc=msg.cc,
+                reply_to=msg.reply_to, date_header=msg.date,
+                body_text=msg.body[offset:end], links=msg.links, **envelope),
+        }
+
+    def _read_message(self, account, provider, params):
+        offset, size = self._page_of(params)
+        fetched, msg = self._load(account, provider, params["message_id"])
+        return self._format_message(account, params["message_id"], fetched, msg, offset, size)
 
     def _read_messages(self, account, provider, params):
         ids, max_chars, max_total_chars = self._batch_of(params)
@@ -423,22 +432,9 @@ class MailService:
                 continue
             fetched, msg = outcome
             allowed = min(max_chars, remaining)
-            body_slice = msg.body[:allowed]
-            remaining -= len(body_slice)
-            more = len(body_slice) < len(msg.body)
-            envelope = {"envelope_from": msg.envelope_from} if msg.envelope_from else {}
-            items.append({
-                "ok": True,
-                "message_id": mid,
-                "received_at": fetched.received_at,
-                "total_chars": len(msg.body),
-                "truncated": more,
-                "next_offset": len(body_slice) if more else None,
-                "body_source": msg.body_source,
-                "untrusted_content": untrusted_content(
-                    subject=msg.subject, **{"from": msg.sender}, to=msg.to, cc=msg.cc,
-                    date_header=msg.date, body_text=body_slice, **envelope),
-            })
+            payload = self._format_message(account, mid, fetched, msg, 0, allowed)
+            remaining -= min(allowed, len(msg.body))
+            items.append({"ok": True, **payload})
             retrieved_count += 1
         return {
             "requested_count": len(ids),
