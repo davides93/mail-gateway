@@ -63,6 +63,21 @@ _HEX32 = re.compile(r"[0-9a-f]{32}")
 log = logging.getLogger("mailgw")
 
 
+def validate_requester(requester: object) -> str:
+    """Valida il nome del richiedente secondo CONTRACT.md §9.2."""
+    if not isinstance(requester, str) or not REQUESTER.fullmatch(requester):
+        raise ValueError(
+            f"richiedente non valido: deve corrispondere a {REQUESTER.pattern} "
+            f"(minuscole, cifre, _ o -; '{APP_REQUESTER}' è riservato)"
+        )
+    if requester == APP_REQUESTER:
+        raise ValueError(
+            f"richiedente non valido: '{APP_REQUESTER}' è riservato "
+            f"(usa un nome nel formato {REQUESTER.pattern})"
+        )
+    return requester
+
+
 def canonical(value) -> bytes:
     return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False,
                       allow_nan=False).encode("utf-8")
@@ -216,9 +231,10 @@ class Gate:
 
     def dispatch(self, op, params, requester=None) -> dict:
         requester = UNKNOWN_REQUESTER if requester is None else requester
-        if (not isinstance(requester, str) or not REQUESTER.fullmatch(requester)
-                or requester == APP_REQUESTER):
-            raise GatewayError("INVALID_ARGUMENT", "richiedente non valido")
+        try:
+            requester = validate_requester(requester)
+        except ValueError:
+            raise GatewayError("INVALID_ARGUMENT", "richiedente non valido") from None
         if not isinstance(op, str) or op not in SCHEMA:
             raise GatewayError("INVALID_ARGUMENT", "operazione non supportata")
         if op == "get_capabilities":
