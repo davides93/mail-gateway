@@ -39,8 +39,8 @@ SCHEMA = {
     "read_messages": (("account_id", "message_ids"), ("max_chars", "max_total_chars")),
     "list_attachments": (("account_id", "message_id"), ()),
     "fetch_attachment": (("account_id", "message_id", "attachment_id"), ()),
-    "create_draft": (("account_id", "to", "subject", "body_text"),
-                     ("cc", "reply_to_message_id", "quote_original", "reply_all")),
+    "create_draft": (("account_id", "subject", "body_text"),
+                     ("to", "cc", "reply_to_message_id", "quote_original", "reply_all")),
     # Interna, di sola lettura: NON è uno strumento MCP (il proxy la usa per tools/list).
     "get_capabilities": ((), ()),
 }
@@ -481,7 +481,7 @@ class MailService:
         if has_reply:
             validate.opaque(params["reply_to_message_id"], "reply_to_message_id")
         return Draft(
-            to=validate.recipients(params["to"], "to", 0 if reply_all else 1),
+            to=validate.recipients(params.get("to", []), "to", 0 if reply_all else 1),
             cc=validate.recipients(params.get("cc", []), "cc", 0),
             subject=validate.draft_subject(params["subject"]),
             body=validate.draft_body(params["body_text"]),
@@ -495,7 +495,9 @@ class MailService:
             reply_id = params["reply_to_message_id"]
             draft.reply_to_native_id = self._resolve_message(account, reply_id)
             fetched, original = self._load(account, provider, reply_id)
-            draft.in_reply_to, draft.thread_id = original.message_id, fetched.thread_id
+            draft.in_reply_to = original.message_id
+            draft.references = _build_references(original)
+            draft.thread_id = fetched.thread_id
             if draft.reply_all:
                 draft.to, draft.cc = _resolve_reply_all(
                     provider.address, original, draft.to, draft.cc)
@@ -522,12 +524,24 @@ def _extract_valid_addresses(raw_values: list[str], self_lower: str) -> list[str
     return extracted
 
 
+def _build_references(original: mime.ParsedMessage) -> list[str]:
+    """Costruisce la catena RFC 5322 References ordinata, deduplicata e limitata."""
+    chain = list(original.references) if original.references else (
+        [original.in_reply_to] if original.in_reply_to else []
+    )
+    if original.message_id:
+        chain.append(original.message_id)
+    return mime.cap_references(chain)
+
+
 def _resolve_reply_all(self_address: str, original: mime.ParsedMessage,
                        caller_to: list[str], caller_cc: list[str]) -> tuple[list[str], list[str]]:
-    """Deriva e fonde i destinatari reply-all, escludendo se stessi e deduplicando."""
+    """Deriva e fonde i destinatari reply-all, preferendo Reply-To a From, escludendo se stessi e deduplicando."""
     self_lower = self_address.strip().lower()
-    derived_to = _extract_valid_addresses(
-        ([original.sender] if original.sender else []) + list(original.to), self_lower)
+    primary = _extract_valid_addresses(list(original.reply_to), self_lower)
+    if not primary:
+        primary = _extract_valid_addresses([original.sender] if original.sender else [], self_lower)
+    derived_to = primary + _extract_valid_addresses(list(original.to), self_lower)
     derived_cc = _extract_valid_addresses(list(original.cc), self_lower)
 
     seen: set[str] = set()

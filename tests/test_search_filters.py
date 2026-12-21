@@ -85,8 +85,9 @@ def test_mcp_tools_list_exposes_per_tool_to_and_order_and_iso_dates():
     assert search_props["to"]["type"] == "string"
     assert search_props["to"]["maxLength"] == 320
     assert draft_props["to"]["type"] == "array"
-    assert draft_props["to"]["minItems"] == 1
+    assert draft_props["to"]["minItems"] == 0
     assert draft_props["to"]["maxItems"] == 20
+    assert "to" not in by_name["create_draft"]["inputSchema"]["required"]
 
     assert search_props["order"]["type"] == "string"
     assert search_props["order"]["enum"] == ["desc", "asc"]
