@@ -614,3 +614,317 @@ def test_imap_pec_fetch_many_isolates_not_found_and_limit_exceeded_in_one_examin
         if p_provider is not None:
             p_provider.close()
         imap_srv.shutdown()
+
+
+def _make_providers(http_srv, *, max_connections: int = 4):
+    host, port = http_srv.server_address
+    g_provider = GmailProvider(
+        "me@gmail.test",
+        HttpTransport(
+            f"http://{host}:{port}",
+            frozenset({(host, port)}),
+            gmail_mod.ROUTES,
+            lambda: "tok",
+            allow_loopback_http=True,
+            max_connections=max_connections,
+        ),
+    )
+    o_provider = OutlookProvider(
+        "me@outlook.test",
+        HttpTransport(
+            f"http://{host}:{port}",
+            frozenset({(host, port)}),
+            outlook_mod.ROUTES,
+            lambda: "tok",
+            allow_loopback_http=True,
+            max_connections=max_connections,
+        ),
+    )
+    return g_provider, o_provider
+
+
+@pytest.mark.parametrize("provider_kind", ["gmail", "outlook"])
+def test_gmail_and_outlook_fetch_many_used_by_dispatch_and_precheck_and_deduplicates(
+    monkeypatch, provider_kind,
+):
+    gmail_msgs = {
+        f"gm{i}": _make_email(f"g{i}@example.test", f"Gmail {i}", f"Body {i}")
+        for i in range(1, 4)
+    }
+    outlook_msgs = {
+        f"ol{i}": _make_email(f"o{i}@example.test", f"Outlook {i}", f"Body {i}")
+        for i in range(1, 4)
+    }
+    http_srv = _multi_http(gmail_msgs, outlook_msgs)
+    g_provider, o_provider = _make_providers(http_srv)
+    try:
+        provider = g_provider if provider_kind == "gmail" else o_provider
+        service = MailService({provider_kind: provider})
+        ids = [
+            m["message_id"]
+            for m in service.dispatch("search_messages", {"account_id": provider_kind})["messages"]
+        ]
+
+        fetch_many_calls = []
+        orig_fetch_many = provider.fetch_many
+
+        def spy_fetch_many(native_ids, deadline=None, clock=None):
+            fetch_many_calls.append(list(native_ids))
+            return orig_fetch_many(native_ids, deadline=deadline, clock=clock)
+
+        monkeypatch.setattr(provider, "fetch_many", spy_fetch_many)
+
+        # Dispatch uses fetch_many and preserves caller order (reversed)
+        reversed_ids = list(reversed(ids))
+        res = service.dispatch("read_messages", {
+            "account_id": provider_kind,
+            "message_ids": reversed_ids,
+        })
+        assert len(fetch_many_calls) == 1
+        assert [m["message_id"] for m in res["messages"]] == reversed_ids
+        expected_prefix = "Gmail" if provider_kind == "gmail" else "Outlook"
+        assert [m["untrusted_content"]["subject"] for m in res["messages"]] == [
+            f"{expected_prefix} 3",
+            f"{expected_prefix} 2",
+            f"{expected_prefix} 1",
+        ]
+
+        # Precheck also uses fetch_many
+        ctx = service.precheck("read_messages", {
+            "account_id": provider_kind,
+            "message_ids": reversed_ids,
+        })
+        assert len(fetch_many_calls) == 2
+        assert [m["message_id"] for m in ctx["messages"]] == reversed_ids
+        assert [m["subject"] for m in ctx["messages"]] == [
+            f"{expected_prefix} 3",
+            f"{expected_prefix} 2",
+            f"{expected_prefix} 1",
+        ]
+
+        # Direct fetch_many deduplicates repeated native_ids before scheduling HTTP GETs
+        http_srv.requests.clear()
+        nid = "gm1" if provider_kind == "gmail" else "ol1"
+        dedup_res = orig_fetch_many([nid, nid, nid])
+        assert list(dedup_res.keys()) == [nid]
+        assert isinstance(dedup_res[nid], Fetched)
+        expected_gets = 1 if provider_kind == "gmail" else 2
+        assert len(http_srv.requests) == expected_gets
+    finally:
+        g_provider.close()
+        o_provider.close()
+        http_srv.shutdown()
+
+
+@pytest.mark.parametrize("provider_kind", ["gmail", "outlook"])
+def test_gmail_and_outlook_fetch_many_error_semantics(monkeypatch, provider_kind):
+    small_limit = 64
+    monkeypatch.setattr("mailgw.providers.gmail.MAX_MESSAGE_BYTES", small_limit)
+    monkeypatch.setattr("mailgw.providers.outlook.MAX_MESSAGE_BYTES", small_limit)
+    monkeypatch.setattr("mailgw.service.MAX_MESSAGE_BYTES", small_limit)
+
+    raw_ok = b"From: a@b.test\r\nSubject: OK\r\n\r\nhi"
+    raw_big = b"From: a@b.test\r\nSubject: Big\r\n\r\n" + (b"x" * (small_limit + 20))
+    assert len(raw_ok) <= small_limit < len(raw_big)
+
+    entries = {
+        "m_ok": raw_ok,
+        "m_missing": 404,
+        "m_big": raw_big,
+        "m_down": 503,
+        "m_auth": 401,
+        "m_rate": 429,
+    }
+    http_srv = _multi_http(
+        gmail_messages=entries if provider_kind == "gmail" else None,
+        outlook_messages=entries if provider_kind == "outlook" else None,
+    )
+    g_provider, o_provider = _make_providers(http_srv)
+    try:
+        provider = g_provider if provider_kind == "gmail" else o_provider
+        service = MailService({provider_kind: provider})
+        handles = {k: service._handles.issue("m", provider_kind, k) for k in entries}
+
+        # Per-item errors are isolated while valid item succeeds in caller order
+        res = service.dispatch("read_messages", {
+            "account_id": provider_kind,
+            "message_ids": [handles["m_ok"], handles["m_missing"], handles["m_big"], handles["m_down"]],
+        })
+        assert res["requested_count"] == 4
+        assert res["retrieved_count"] == 1
+        assert res["failed_count"] == 3
+        assert res["messages"][0]["ok"] is True
+        assert res["messages"][1]["ok"] is False and res["messages"][1]["error"]["code"] == "NOT_FOUND"
+        assert res["messages"][2]["ok"] is False and res["messages"][2]["error"]["code"] == "LIMIT_EXCEEDED"
+        assert res["messages"][3]["ok"] is False and res["messages"][3]["error"]["code"] == "PROVIDER_UNAVAILABLE"
+
+        # RATE_LIMITED aborts the batch
+        with pytest.raises(GatewayError) as rate_exc:
+            service.dispatch("read_messages", {
+                "account_id": provider_kind,
+                "message_ids": [handles["m_ok"], handles["m_rate"]],
+            })
+        assert rate_exc.value.code == "RATE_LIMITED"
+
+        # AUTH_REQUIRED aborts the batch and marks account needs_reauth
+        with pytest.raises(GatewayError) as auth_exc:
+            service.dispatch("read_messages", {
+                "account_id": provider_kind,
+                "message_ids": [handles["m_ok"], handles["m_auth"]],
+            })
+        assert auth_exc.value.code == "AUTH_REQUIRED"
+        assert service.list_accounts()["accounts"][0]["status"] == "needs_reauth"
+    finally:
+        g_provider.close()
+        o_provider.close()
+        http_srv.shutdown()
+
+
+@pytest.mark.parametrize("provider_kind", ["gmail", "outlook"])
+def test_gmail_and_outlook_fetch_many_deadline_expiry(provider_kind):
+    fast_body = _make_email("fast@example.test", "Fast", "Fast body")
+    slow_body = _make_email("slow@example.test", "Slow", "Slow body")
+    release_slow = threading.Event()
+
+    class _DeadlineHandler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def _reply(self, status, body, kind="application/json"):
+            self.send_response(status)
+            self.send_header("Content-Type", kind)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):
+            path = unquote(urlsplit(self.path).path)
+            self.server.requests.append(path)
+            if "slow" in path:
+                release_slow.wait(timeout=3.0)
+            if path.startswith("/gmail/v1/users/me/messages/"):
+                mid = path.split("/")[-1]
+                raw = slow_body if mid == "slow" else fast_body
+                data = {
+                    "raw": base64.urlsafe_b64encode(raw).decode().rstrip("="),
+                    "internalDate": "1796634000000",
+                    "threadId": f"t-{mid}",
+                }
+                return self._reply(200, json.dumps(data).encode())
+            if path.startswith("/v1.0/me/messages/") and path.endswith("/$value"):
+                mid = path[len("/v1.0/me/messages/"):-len("/$value")]
+                return self._reply(200, slow_body if mid == "slow" else fast_body, "message/rfc822")
+            if path.startswith("/v1.0/me/messages/"):
+                return self._reply(200, json.dumps({"receivedDateTime": "2026-12-07T09:00:00Z"}).encode())
+            return self._reply(404, b"{}")
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _DeadlineHandler)
+    server.daemon_threads = True
+    server.requests = []
+    _serve(server)
+    g_provider, o_provider = _make_providers(server)
+    try:
+        provider = g_provider if provider_kind == "gmail" else o_provider
+
+        # Pre-expired deadline skips all HTTP requests immediately
+        expired = provider.fetch_many(["fast", "slow"], deadline=100.0, clock=lambda: 100.0)
+        assert server.requests == []
+        assert all(isinstance(v, GatewayError) and v.code == "PROVIDER_UNAVAILABLE"
+                   for v in expired.values())
+
+        # Mid-batch deadline returns completed fast item and PROVIDER_UNAVAILABLE for slow item promptly
+        t0 = time.monotonic()
+        partial = provider.fetch_many(["fast", "slow"], deadline=t0 + 0.15, clock=time.monotonic)
+        elapsed = time.monotonic() - t0
+        assert elapsed < 1.0
+        assert isinstance(partial["fast"], Fetched)
+        assert isinstance(partial["slow"], GatewayError)
+        assert partial["slow"].code == "PROVIDER_UNAVAILABLE"
+    finally:
+        release_slow.set()
+        g_provider.close()
+        o_provider.close()
+        server.shutdown()
+
+
+@pytest.mark.parametrize("provider_kind", ["gmail", "outlook"])
+def test_gmail_and_outlook_fetch_many_concurrency_regression(provider_kind):
+    """Fails deterministically if Gmail or Outlook reverts to serial execution (max_concurrent == 1)."""
+    msgs = {
+        f"m{i}": _make_email(f"s{i}@example.test", f"Sub {i}", f"Body {i}")
+        for i in range(1, 7)
+    }
+    barrier = threading.Barrier(2, timeout=3.0)
+    barrier_passed = threading.Event()
+    counter_lock = threading.Lock()
+    state = {"active": 0, "max_concurrent": 0}
+
+    class _ConcurrentHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *args):
+            pass
+
+        def _reply(self, status, body, kind="application/json"):
+            self.send_response(status)
+            self.send_header("Content-Type", kind)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):
+            path = unquote(urlsplit(self.path).path)
+            with counter_lock:
+                state["active"] += 1
+                if state["active"] > state["max_concurrent"]:
+                    state["max_concurrent"] = state["active"]
+            try:
+                if not barrier_passed.is_set():
+                    try:
+                        barrier.wait()
+                        barrier_passed.set()
+                    except threading.BrokenBarrierError:
+                        pass
+                time.sleep(0.02)
+                if path.startswith("/gmail/v1/users/me/messages/"):
+                    mid = path.split("/")[-1]
+                    data = {
+                        "raw": base64.urlsafe_b64encode(msgs[mid]).decode().rstrip("="),
+                        "internalDate": "1796634000000",
+                        "threadId": f"t-{mid}",
+                    }
+                    return self._reply(200, json.dumps(data).encode())
+                if path.startswith("/v1.0/me/messages/") and path.endswith("/$value"):
+                    mid = path[len("/v1.0/me/messages/"):-len("/$value")]
+                    return self._reply(200, msgs[mid], "message/rfc822")
+                if path.startswith("/v1.0/me/messages/"):
+                    return self._reply(200, json.dumps({"receivedDateTime": "2026-12-07T09:00:00Z"}).encode())
+                return self._reply(404, b"{}")
+            finally:
+                with counter_lock:
+                    state["active"] -= 1
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _ConcurrentHandler)
+    server.daemon_threads = True
+    _serve(server)
+    pool_limit = 4
+    g_provider, o_provider = _make_providers(server, max_connections=pool_limit)
+    try:
+        provider = g_provider if provider_kind == "gmail" else o_provider
+        service = MailService({provider_kind: provider})
+        ids = [service._handles.issue("m", provider_kind, f"m{i}") for i in range(1, 7)]
+        res = service.dispatch("read_messages", {"account_id": provider_kind, "message_ids": ids})
+        assert res["requested_count"] == 6
+        assert res["retrieved_count"] == 6
+        assert res["failed_count"] == 0
+        assert [m["message_id"] for m in res["messages"]] == ids
+        assert [m["untrusted_content"]["subject"] for m in res["messages"]] == [
+            f"Sub {i}" for i in range(1, 7)
+        ]
+        assert barrier_passed.is_set(), f"{provider_kind} did not execute batch requests concurrently"
+        assert state["max_concurrent"] >= 2
+        assert state["max_concurrent"] <= pool_limit
+    finally:
+        g_provider.close()
+        o_provider.close()
+        server.shutdown()

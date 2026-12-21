@@ -1,6 +1,7 @@
 """Gmail API. Lo scope `compose` permetterebbe l'invio: lo impedisce l'elenco ROUTES."""
 import base64
 import collections
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import datetime
 import secrets
@@ -10,8 +11,9 @@ from urllib.parse import quote
 from ..errors import GatewayError
 from ..mime import addresses, decode_words
 from ..sanitize import one_line
-from .base import (MAX_FOLDERS, Criteria, Draft, Fetched, Folder, Summary,
-                   as_utc, build_rfc822, in_range, is_subday, iso)
+from .base import (DEFAULT_FETCH_WORKERS, MAX_FOLDERS, MAX_MESSAGE_BYTES, Criteria, Draft,
+                   Fetched, Folder, Summary, as_utc, build_rfc822, in_range, is_subday, iso,
+                   run_concurrent_batch)
 from .http import HttpTransport
 
 ALLOWED_HOSTS = frozenset({("gmail.googleapis.com", 443)})
@@ -254,12 +256,38 @@ class GmailProvider:
             results = [s for s in results if in_range(s.received_at, criteria.after, criteria.before)]
         return results, found.get("nextPageToken")
 
+    def _batch_workers(self) -> int:
+        pool_size = getattr(self._http, "max_connections", DEFAULT_FETCH_WORKERS)
+        if not isinstance(pool_size, int) or pool_size < 1:
+            return DEFAULT_FETCH_WORKERS
+        return pool_size
+
     def fetch(self, native_id: str) -> Fetched:
         data = self._http.json("GET", f"{_ROOT}/messages/{quote(native_id, safe='')}",
                                params={"format": "raw"})
         raw = data["raw"]
         return Fetched(base64.urlsafe_b64decode(raw + "=" * (-len(raw) % 4)),
                        _when(data.get("internalDate")), data.get("threadId"))
+
+    def fetch_many(self, native_ids: list[str], deadline: float | None = None,
+                   clock: Callable[[], float] | None = None) -> dict[str, Fetched | GatewayError]:
+        unique_ids = list(dict.fromkeys(native_ids))
+        if not unique_ids:
+            return {}
+        raw_results = run_concurrent_batch(
+            [(nid, lambda nid=nid: self.fetch(nid)) for nid in unique_ids],
+            max_workers=self._batch_workers(),
+            deadline=deadline,
+            clock=clock,
+            thread_name_prefix="gmail-fetch",
+        )
+        results: dict[str, Fetched | GatewayError] = {}
+        for nid, outcome in raw_results.items():
+            if isinstance(outcome, Fetched) and len(outcome.raw) > MAX_MESSAGE_BYTES:
+                results[nid] = GatewayError("LIMIT_EXCEEDED")
+            else:
+                results[nid] = outcome
+        return results
 
     def create_draft(self, draft: Draft) -> None:
         message = {"raw": base64.urlsafe_b64encode(build_rfc822(self.address, draft)).decode()}

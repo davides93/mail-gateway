@@ -1,12 +1,14 @@
 """Microsoft Graph. Nessuna rotta per send, move, delete o PATCH."""
 import collections
+from collections.abc import Callable
 import secrets
 import threading
 from urllib.parse import parse_qs, quote, urlsplit
 
 from ..errors import GatewayError
 from ..sanitize import one_line
-from .base import MAX_FOLDERS, Criteria, Draft, Fetched, Folder, Summary, in_range, iso_utc
+from .base import (DEFAULT_FETCH_WORKERS, MAX_FOLDERS, MAX_MESSAGE_BYTES, Criteria, Draft,
+                   Fetched, Folder, Summary, in_range, iso_utc, run_concurrent_batch)
 from .http import HttpTransport
 
 ALLOWED_HOSTS = frozenset({("graph.microsoft.com", 443)})
@@ -317,10 +319,51 @@ class OutlookProvider:
         ]
         return results, _next_page_token(found)
 
+    def _batch_workers(self) -> int:
+        pool_size = getattr(self._http, "max_connections", DEFAULT_FETCH_WORKERS)
+        if not isinstance(pool_size, int) or pool_size < 1:
+            return DEFAULT_FETCH_WORKERS
+        return pool_size
+
     def fetch(self, native_id: str) -> Fetched:
         path = f"/v1.0/me/messages/{quote(native_id, safe='=')}"
         meta = self._http.json("GET", path, params={"$select": "receivedDateTime"})
         return Fetched(self._http.request("GET", path + "/$value"), meta.get("receivedDateTime"))
+
+    def fetch_many(self, native_ids: list[str], deadline: float | None = None,
+                   clock: Callable[[], float] | None = None) -> dict[str, Fetched | GatewayError]:
+        unique_ids = list(dict.fromkeys(native_ids))
+        if not unique_ids:
+            return {}
+        tasks: list[tuple[tuple[str, str], Callable[[], object]]] = []
+        for nid in unique_ids:
+            path = f"/v1.0/me/messages/{quote(nid, safe='=')}"
+            tasks.append(((nid, "meta"), lambda p=path: self._http.json(
+                "GET", p, params={"$select": "receivedDateTime"})))
+            tasks.append(((nid, "raw"), lambda p=path: self._http.request(
+                "GET", p + "/$value")))
+        raw_results = run_concurrent_batch(
+            tasks,
+            max_workers=self._batch_workers(),
+            deadline=deadline,
+            clock=clock,
+            thread_name_prefix="outlook-fetch",
+        )
+        results: dict[str, Fetched | GatewayError] = {}
+        for nid in unique_ids:
+            meta = raw_results.get((nid, "meta"))
+            raw = raw_results.get((nid, "raw"))
+            if isinstance(meta, GatewayError):
+                results[nid] = meta
+            elif isinstance(raw, GatewayError):
+                results[nid] = raw
+            elif not isinstance(meta, dict) or not isinstance(raw, bytes):
+                results[nid] = GatewayError("PROVIDER_UNAVAILABLE")
+            elif len(raw) > MAX_MESSAGE_BYTES:
+                results[nid] = GatewayError("LIMIT_EXCEEDED")
+            else:
+                results[nid] = Fetched(raw, meta.get("receivedDateTime"))
+        return results
 
     def create_draft(self, draft: Draft) -> None:
         def recipients(values):

@@ -100,6 +100,10 @@ class HttpTransport:
         self._pool_lock = threading.Lock()
         self._closed = False
 
+    @property
+    def max_connections(self) -> int:
+        return self._max_connections
+
     @staticmethod
     def _close_conn(conn: http.client.HTTPConnection) -> None:
         with contextlib.suppress(Exception):
