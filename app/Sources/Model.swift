@@ -32,6 +32,12 @@ enum ConnectionProblem: Equatable {
     case serviceUnavailable
 }
 
+struct AccountValidationFailure: Equatable, Sendable {
+    let id: Int
+    let form: AccountFormID
+    let fieldErrors: [String: String]
+}
+
 @MainActor
 @Observable
 final class Model {
@@ -41,14 +47,18 @@ final class Model {
     var state: ServiceState?
     var selected: String?
     var message = ""            // esito dell'ultima azione
+    var messageIsError = false
     var busy = false
     var accounts: [AccountItem] = []
     var providers: [(name: String, configured: Bool, needsSecret: Bool)] = []
     var pecHosts: [String] = []
     var draftFolders: [String] = []
+    var fieldErrors: [AccountFormID: [String: String]] = [:]
+    var validationFailureEvent: AccountValidationFailure?
     var history: [HistoryRow] = []
     var fingerprintText = ""
     var registerCommand = ""
+    @ObservationIgnored private var validationFailureCounter = 0
     @ObservationIgnored private var historyEnd: Int?
     private let keys: KeyStore = KeychainKeys()
     @ObservationIgnored private var api: Api?
@@ -181,6 +191,7 @@ final class Model {
         guard let api, !busy else { return }
         busy = true
         message = ""
+        messageIsError = false
         Task {
             defer { busy = false }
             do {
@@ -189,6 +200,7 @@ final class Model {
             } catch is CancellationError {
                 return
             } catch {
+                messageIsError = true
                 message = "Non fatto: \(error.localizedDescription)"
             }
         }
@@ -233,17 +245,66 @@ final class Model {
                 return
             } catch {
                 guard !Task.isCancelled, generation == accountsGeneration else { return }
+                messageIsError = true
                 message = "Caselle non leggibili: \(error.localizedDescription)"
             }
         }
     }
 
-    private func accountAction(_ op: String, _ args: [String: String], reason: String) {
+    func fieldError(_ form: AccountFormID, field: String) -> String? {
+        fieldErrors[form]?[field]
+    }
+
+    func setFieldErrors(_ form: AccountFormID, errors: [String: String]) {
+        if errors.isEmpty {
+            fieldErrors.removeValue(forKey: form)
+        } else {
+            fieldErrors[form] = errors
+        }
+    }
+
+    func clearFieldError(_ form: AccountFormID, field: String) {
+        guard var current = fieldErrors[form] else { return }
+        current.removeValue(forKey: field)
+        if current.isEmpty {
+            fieldErrors.removeValue(forKey: form)
+        } else {
+            fieldErrors[form] = current
+        }
+    }
+
+    func clearFormErrors(_ form: AccountFormID) {
+        fieldErrors.removeValue(forKey: form)
+    }
+
+    private func accountAction(_ op: String, _ args: [String: String], reason: String, form: AccountFormID? = nil) {
+        if let form {
+            clearFormErrors(form)
+        }
         run({ api -> AccountOutcome in AccountOutcome(try await api.adminAsync(op, args, reason: reason)) }) { outcome in
+            self.messageIsError = !outcome.ok
             self.message = outcome.messages.map { visible($0) }.joined(separator: " ")
+            if let form {
+                if outcome.ok {
+                    self.clearFormErrors(form)
+                } else {
+                    self.setFieldErrors(form, errors: outcome.fieldErrors)
+                    if !outcome.fieldErrors.isEmpty {
+                        self.validationFailureCounter += 1
+                        self.validationFailureEvent = AccountValidationFailure(
+                            id: self.validationFailureCounter,
+                            form: form,
+                            fieldErrors: outcome.fieldErrors
+                        )
+                    }
+                }
+            }
             if let address = outcome.authURL {
                 if let url = loginURL(address) { NSWorkspace.shared.open(url) }
-                else { self.message = "Indirizzo di login inatteso: non lo apro." }
+                else {
+                    self.messageIsError = true
+                    self.message = "Indirizzo di login inatteso: non lo apro."
+                }
             }
             self.loadAccounts()
         }
@@ -253,7 +314,7 @@ final class Model {
         var args = ["provider": provider, "client_id": clientID]
         if !secret.isEmpty { args["client_secret"] = secret }
         if replace { args["replace"] = "yes" }
-        accountAction("app_provider_save", args, reason: "salvare la configurazione dell'app \(provider)")
+        accountAction("app_provider_save", args, reason: "salvare la configurazione dell'app \(provider)", form: .provider)
     }
 
     func connect(_ provider: String, name: String, address: String, tenant: String? = nil) {
@@ -264,14 +325,15 @@ final class Model {
             args["tenant"] = cleanTenant
             reason += " [tenant: \(shortened(cleanTenant, 64))]"
         }
-        accountAction("app_oauth_start", args, reason: reason)
+        accountAction("app_oauth_start", args, reason: reason, form: .oauth)
     }
 
     func addPEC(name: String, address: String, host: String, folder: String, password: String) {
         accountAction("app_pec_add", ["name": name, "address": address, "host": host,
                                       "drafts_folder": folder, "password": password],
                       reason: "aggiungere la PEC «\(shortened(name, 20))» (\(shortened(address, 60))) "
-                          + "su \(shortened(host, 40))")
+                          + "su \(shortened(host, 40))",
+                      form: .pec)
     }
 
     func remove(_ name: String) {
@@ -295,6 +357,7 @@ final class Model {
                 return
             } catch {
                 guard !Task.isCancelled, generation == historyGeneration else { return }
+                messageIsError = true
                 message = "Cronologia non leggibile: \(error.localizedDescription)"
             }
         }
@@ -304,11 +367,13 @@ final class Model {
         guard !registerCommand.isEmpty else { return }
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(registerCommand, forType: .string)
+        messageIsError = false
         message = "Comando copiato negli appunti. Incollalo in Terminale per registrare la chiave."
     }
 
     func testKey() {
         run({ api -> Void in _ = try await api.approvalSignAsync(Data("prova".utf8), "provare la chiave di approvazione") }) {
+            self.messageIsError = false
             self.message = "La chiave firma con il Touch ID."
         }
     }
@@ -318,8 +383,10 @@ final class Model {
             try keys.deleteAll()
             fingerprintText = ""
             registerCommand = ""
+            messageIsError = false
             message = "Chiavi eliminate. Chiudi l'app."
         } catch {
+            messageIsError = true
             message = error.localizedDescription
         }
     }
@@ -393,11 +460,24 @@ struct AccountList: Sendable {
     }
 }
 
-private struct AccountOutcome: Sendable {
-    let messages: [String], authURL: String?
+struct AccountOutcome: Sendable {
+    let ok: Bool
+    let messages: [String]
+    let fieldErrors: [String: String]
+    let authURL: String?
 
     init(_ reply: [String: Any]) {
+        ok = reply["ok"] as? Bool ?? true
         messages = reply["messages"] as? [String] ?? []
+        let rawErrors = reply["field_errors"] as? [String: String] ?? [:]
+        var cleaned: [String: String] = [:]
+        for (key, value) in rawErrors {
+            let text = visible(value).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !text.isEmpty {
+                cleaned[key] = text
+            }
+        }
+        fieldErrors = cleaned
         authURL = reply["auth_url"] as? String
     }
 }

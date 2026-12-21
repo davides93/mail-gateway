@@ -63,6 +63,7 @@ class AccountStore:
         self.pec_check = pec_check or self._pec_check
         self.flows: dict[str, Flow] = {}
         self.flash: list[tuple[str, str]] = []
+        self.field_errors: dict[str, str] = {}
         self._local = threading.local()
         self.port = 0
         # Senza l'indirizzo confermato dal provider non si salva.
@@ -100,19 +101,33 @@ class AccountStore:
 
     @contextlib.contextmanager
     def collect_messages(self):
-        messages: list[tuple[str, str]] = []
-        previous = getattr(self._local, "flash", None)
-        self._local.flash = messages
-        try:
+        with self.collect_outcome() as (messages, _):
             yield messages
-        finally:
-            self._local.flash = previous
 
-    def say(self, text: str, kind: str = "ok") -> None:
+    @contextlib.contextmanager
+    def collect_outcome(self):
+        messages: list[tuple[str, str]] = []
+        field_errors: dict[str, str] = {}
+        previous_flash = getattr(self._local, "flash", None)
+        previous_errors = getattr(self._local, "field_errors", None)
+        self._local.flash = messages
+        self._local.field_errors = field_errors
+        try:
+            yield messages, field_errors
+        finally:
+            self._local.flash = previous_flash
+            self._local.field_errors = previous_errors
+
+    def say(self, text: str, kind: str = "ok", field: str | None = None) -> None:
         target = getattr(self._local, "flash", None)
         if target is None:
             target = self.flash
         target.append((kind, text))
+        if kind == "err" and field is not None:
+            errors = getattr(self._local, "field_errors", None)
+            if errors is None:
+                errors = self.field_errors
+            errors.setdefault(field, text)
 
     # ---- azioni ----
     def save_provider(self, form):
@@ -122,16 +137,16 @@ class AccountStore:
             return self.say("Provider non abilitato in config.json.", "err")
         client_id = form.get("client_id", "")
         if not _SECRET_VALUE.fullmatch(client_id):
-            return self.say("ID client non valido.", "err")
+            return self.say("ID client non valido.", "err", field="client_id")
         app = providers[key]
         needs_secret = "client_secret_name" in app
         client_secret = form.get("client_secret", "")
         if needs_secret and not _SECRET_VALUE.fullmatch(client_secret):
-            return self.say("Client secret non valido.", "err")
+            return self.say("Client secret non valido.", "err", field="client_secret")
         configured = secret_exists(secrets_dir, app["client_id_name"])
         if configured and form.get("replace") != "yes":
             return self.say("App già configurata: spunta «sostituisci» (i token già emessi con la "
-                            "vecchia app smettono di funzionare).", "err")
+                            "vecchia app smettono di funzionare).", "err", field="replace")
         write_secret(secrets_dir, app["client_id_name"], client_id)
         if needs_secret:
             write_secret(secrets_dir, app["client_secret_name"], client_secret)
@@ -144,15 +159,15 @@ class AccountStore:
         if key not in providers:
             return self.say("Provider non abilitato in config.json.", "err")
         if not consent.NAME.fullmatch(name):
-            return self.say("Nome non valido (a-z 0-9 _ -, max 20).", "err")
+            return self.say("Nome non valido (a-z 0-9 _ -, max 20).", "err", field="name")
         address = form.get("address", "").strip().lower()
         if address and not validate.ADDRESS.fullmatch(address):
-            return self.say("Indirizzo non valido.", "err")
+            return self.say("Indirizzo non valido.", "err", field="address")
         allowed_endpoints = self.allowed_imap_endpoints(raw)
         existing = self._load_accounts(accounts_file, allowed_endpoints)
         kind = "gmail" if key == "google" else "outlook"
         if name in raw.get("accounts", {}) or (name in existing and existing[name]["type"] != kind):
-            return self.say("Nome già usato da un'altra casella.", "err")
+            return self.say("Nome già usato da un'altra casella.", "err", field="name")
         app = providers[key]
         try:
             client_id = config.file_secret(secrets_dir, app["client_id_name"])()
@@ -173,6 +188,7 @@ class AccountStore:
                     "Tenant Microsoft non valido: usa consumers, organizations, common, "
                     "oppure un ID tenant Entra ID o dominio valido.",
                     "err",
+                    field="tenant",
                 )
         else:
             tenant = ""
@@ -262,7 +278,7 @@ class AccountStore:
             raw = self.raw()
             accounts = self._load_accounts(accounts_file, allowed_endpoints)
             if name in raw.get("accounts", {}) or (name in accounts and accounts[name]["type"] != item["type"]):
-                self.say("Nome già usato da un'altra casella.", "err")
+                self.say("Nome già usato da un'altra casella.", "err", field="name")
                 return False
             secret_name = item.get("refresh_token_name") or item["secret_name"]
             had_secret = secret_exists(secrets_dir, secret_name)
@@ -297,16 +313,18 @@ class AccountStore:
         host, drafts = form.get("host", ""), form.get("drafts_folder", "")
         password = form.get("password", "")
         if not consent.NAME.fullmatch(name) or name in raw.get("accounts", {}):
-            return self.say("Nome non valido o già usato (a-z 0-9 _ -, max 20).", "err")
+            return self.say("Nome non valido o già usato (a-z 0-9 _ -, max 20).", "err", field="name")
         if not validate.ADDRESS.fullmatch(address):
-            return self.say("Indirizzo PEC non valido.", "err")
-        if (host, 993) not in allowed_endpoints or drafts not in ALLOWED_DRAFTS:
-            return self.say("Server o cartella bozze non ammessi.", "err")
+            return self.say("Indirizzo PEC non valido.", "err", field="address")
+        if (host, 993) not in allowed_endpoints:
+            return self.say("Server PEC non ammesso.", "err", field="host")
+        if drafts not in ALLOWED_DRAFTS:
+            return self.say("Cartella bozze non ammessa.", "err", field="drafts_folder")
         if not password or len(password) > MAX_FIELD or not password.isprintable():
-            return self.say("Password non valida.", "err")
+            return self.say("Password non valida.", "err", field="password")
         existing = self._load_accounts(accounts_file, allowed_endpoints)
         if name in existing and existing[name]["type"] != "pec":
-            return self.say("Nome già usato da un'altra casella.", "err")
+            return self.say("Nome già usato da un'altra casella.", "err", field="name")
         item = {"type": "pec", "address": address, "host": host, "port": 993,
                 "drafts_folder": drafts, "secret_name": f"{name}-pec"}
         return (name, item, password, secrets_dir, accounts_file, state_dir, allowed_endpoints)
@@ -334,9 +352,9 @@ class AccountStore:
             err_code = result if isinstance(result, str) else "UNKNOWN"
         if err_code is not None:
             if err_code == "AUTH_REQUIRED":
-                self.say("PEC: credenziali non valide. Controlla indirizzo e password. Nulla salvato.", "err")
+                self.say("PEC: credenziali non valide. Controlla indirizzo e password. Nulla salvato.", "err", field="password")
             elif err_code == "PROVIDER_UNAVAILABLE":
-                self.say("PEC: server IMAP non raggiungibile o connessione TLS fallita. Riprova tra poco. Nulla salvato.", "err")
+                self.say("PEC: server IMAP non raggiungibile o connessione TLS fallita. Riprova tra poco. Nulla salvato.", "err", field="host")
             else:
                 self.say("PEC: login non riuscito o server non raggiungibile. Nulla salvato.", "err")
             return False

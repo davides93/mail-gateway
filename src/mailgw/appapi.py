@@ -317,7 +317,7 @@ class AppApi:
     def _run(self, action, *, lock: bool = True) -> dict:
         """Esegue un'azione di AccountStore (che parla con messaggi `say`) e ne raccoglie l'esito."""
         app = self._setup()
-        with app.collect_messages() as messages:
+        with app.collect_outcome() as (messages, field_errors):
             try:
                 if lock:
                     with self._admin:
@@ -330,6 +330,8 @@ class AppApi:
                 value = None
             result = {"ok": not any(kind == "err" for kind, _ in messages),
                       "messages": [text for _, text in messages]}
+            if field_errors:
+                result["field_errors"] = dict(field_errors)
         with self._admin:
             self._last_result = result
         self.gate.bump()

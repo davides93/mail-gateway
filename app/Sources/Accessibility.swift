@@ -124,6 +124,326 @@ extension View {
     }
 }
 
+/// Legenda visibile per i campi obbligatori nei moduli di configurazione.
+let requiredFieldsLegend = "I campi contrassegnati con * sono obbligatori."
+/// Suggerimento persistente per il formato del nome breve delle caselle.
+let shortNameFormatHint = "Lettere minuscole a-z, cifre 0-9, _ o -, max 20 caratteri"
+/// Suggerimento persistente per il formato del tenant Entra ID personalizzato.
+let microsoftTenantFormatHint = "ID tenant Entra ID (UUID) o dominio verificato, es. contoso.onmicrosoft.com"
+
+/// Testo visivo dell'etichetta di un campo modulo, con asterisco se obbligatorio.
+func labeledInputDisplayLabel(_ label: String, isRequired: Bool) -> String {
+    let cleaned = visible(label).trimmingCharacters(in: .whitespacesAndNewlines)
+    return isRequired ? "\(cleaned) *" : cleaned
+}
+
+/// Etichetta accessibile di un campo modulo, esponendo lo stato obbligatorio a VoiceOver (WCAG 3.3.2).
+func labeledInputAccessibilityLabel(_ label: String, isRequired: Bool) -> String {
+    let cleaned = visible(label).trimmingCharacters(in: .whitespacesAndNewlines)
+    return isRequired ? "\(cleaned), obbligatorio" : cleaned
+}
+
+/// Messaggio di errore inline normalizzato e con prefisso testuale (WCAG 3.3.1).
+func labeledInputErrorMessage(_ error: String?) -> String? {
+    guard let error else { return nil }
+    let cleaned = visible(error).trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !cleaned.isEmpty else { return nil }
+    if cleaned.hasPrefix("Errore:") {
+        return cleaned
+    }
+    return "Errore: \(cleaned)"
+}
+
+/// Suggerimento accessibile combinato (errore inline + istruzioni persistenti di formato).
+func labeledInputAccessibilityHint(hint: String?, error: String?) -> String {
+    var parts: [String] = []
+    if let formattedError = labeledInputErrorMessage(error) {
+        parts.append(formattedError)
+    }
+    if let hint {
+        let cleanedHint = visible(hint).trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cleanedHint.isEmpty {
+            parts.append(cleanedHint)
+        }
+    }
+    return parts.joined(separator: " ")
+}
+
+/// Riga di input con etichetta, indicatore di campo obbligatorio, istruzioni persistenti ed errore inline.
+struct LabeledInputRow<Content: View>: View {
+    let label: String
+    let isRequired: Bool
+    let hint: String?
+    let error: String?
+    let content: () -> Content
+
+    init(
+        _ label: String,
+        isRequired: Bool = false,
+        hint: String? = nil,
+        error: String? = nil,
+        @ViewBuilder content: @escaping () -> Content
+    ) {
+        self.label = label
+        self.isRequired = isRequired
+        self.hint = hint
+        self.error = error
+        self.content = content
+    }
+
+    private var accessibleLabel: String {
+        labeledInputAccessibilityLabel(label, isRequired: isRequired)
+    }
+
+    private var accessibleHint: String {
+        labeledInputAccessibilityHint(hint: hint, error: error)
+    }
+
+    private var normalizedHint: String? {
+        guard let hint else { return nil }
+        let cleaned = visible(hint).trimmingCharacters(in: .whitespacesAndNewlines)
+        return cleaned.isEmpty ? nil : cleaned
+    }
+
+    private var formattedError: String? {
+        labeledInputErrorMessage(error)
+    }
+
+    var body: some View {
+        LabeledContent {
+            VStack(alignment: .leading, spacing: 2) {
+                content()
+                    .accessibilityLabel(Text(verbatim: accessibleLabel))
+                    .accessibilityHint(Text(verbatim: accessibleHint))
+                if let formattedError {
+                    HStack(alignment: .firstTextBaseline, spacing: 4) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .accessibilityHidden(true)
+                        verbatim(formattedError)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .font(.caption)
+                    .foregroundStyle(StatusColor.error)
+                }
+                if let normalizedHint {
+                    verbatim(normalizedHint)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        } label: {
+            verbatim(labeledInputDisplayLabel(label, isRequired: isRequired))
+                .frame(width: 180, alignment: .leading)
+                .accessibilityHidden(true)
+        }
+    }
+}
+
+/// Identificatore dei tre moduli di configurazione nella scheda «Caselle».
+enum AccountFormID: String, Hashable, Sendable {
+    case provider
+    case oauth
+    case pec
+
+    var orderedFields: [String] {
+        switch self {
+        case .provider: return ["client_id", "client_secret", "replace"]
+        case .oauth: return ["name", "address", "tenant"]
+        case .pec: return ["name", "address", "host", "drafts_folder", "password"]
+        }
+    }
+}
+
+/// Target di focus tastiera per i campi dei moduli in «Caselle».
+enum AccountFieldFocus: Hashable, Sendable {
+    case providerClientID
+    case providerClientSecret
+    case providerReplace
+    case oauthName
+    case oauthAddress
+    case oauthTenant
+    case pecName
+    case pecAddress
+    case pecHost
+    case pecDraftsFolder
+    case pecPassword
+}
+
+/// Esito della validazione lato client di un modulo di configurazione.
+struct FormValidationResult: Equatable, Sendable {
+    let fieldErrors: [String: String]
+    let firstInvalidField: String?
+
+    var isValid: Bool { fieldErrors.isEmpty }
+}
+
+func accountFieldFocus(form: AccountFormID, field: String?) -> AccountFieldFocus? {
+    guard let field else { return nil }
+    switch (form, field) {
+    case (.provider, "client_id"): return .providerClientID
+    case (.provider, "client_secret"): return .providerClientSecret
+    case (.provider, "replace"): return .providerReplace
+    case (.oauth, "name"): return .oauthName
+    case (.oauth, "address"): return .oauthAddress
+    case (.oauth, "tenant"): return .oauthTenant
+    case (.pec, "name"): return .pecName
+    case (.pec, "address"): return .pecAddress
+    case (.pec, "host"): return .pecHost
+    case (.pec, "drafts_folder"): return .pecDraftsFolder
+    case (.pec, "password"): return .pecPassword
+    default: return nil
+    }
+}
+
+func firstInvalidField(for form: AccountFormID, in fieldErrors: [String: String]) -> String? {
+    form.orderedFields.first { key in
+        guard let value = fieldErrors[key] else { return false }
+        return !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    } ?? fieldErrors.keys.sorted().first { key in
+        !(fieldErrors[key]?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+    }
+}
+
+/// Riepilogo conciso per VoiceOver quando un modulo presenta errori di validazione.
+func formValidationAnnouncement(form: AccountFormID, fieldErrors: [String: String]) -> String {
+    let ordered = form.orderedFields.compactMap { key -> String? in
+        guard let raw = fieldErrors[key] else { return nil }
+        let cleaned = visible(raw).trimmingCharacters(in: .whitespacesAndNewlines)
+        return cleaned.isEmpty ? nil : cleaned
+    }
+    let extra = fieldErrors.keys.sorted()
+        .filter { !form.orderedFields.contains($0) }
+        .compactMap { key -> String? in
+            guard let raw = fieldErrors[key] else { return nil }
+            let cleaned = visible(raw).trimmingCharacters(in: .whitespacesAndNewlines)
+            return cleaned.isEmpty ? nil : cleaned
+        }
+    let all = ordered + extra
+    guard let first = all.first else { return "" }
+    if all.count == 1 {
+        return "Errore nel modulo: \(first)"
+    }
+    return "Ci sono \(all.count) campi da correggere. Primo errore: \(first)"
+}
+
+private let shortNamePattern = "^[a-z0-9_-]{1,20}$"
+private let emailAddressPattern = "^[A-Za-z0-9._%+-]{1,64}@(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\\.)+[A-Za-z]{2,24}$"
+private let secretValuePattern = "^[\\x21-\\x7E]{1,512}$"
+
+private func matchesPattern(_ value: String, pattern: String) -> Bool {
+    value.range(of: pattern, options: .regularExpression) != nil
+}
+
+private func isPrintablePassword(_ password: String) -> Bool {
+    guard !password.isEmpty, password.count <= 512 else { return false }
+    return password.unicodeScalars.allSatisfy { scalar in
+        !CharacterSet.controlCharacters.contains(scalar)
+            && scalar.properties.generalCategory != .lineSeparator
+            && scalar.properties.generalCategory != .paragraphSeparator
+    }
+}
+
+/// Validazione lato client per il salvataggio delle credenziali app OAuth (mai valori segreti nei messaggi).
+func validateProviderForm(
+    clientID: String,
+    clientSecret: String,
+    needsSecret: Bool,
+    configured: Bool,
+    replace: Bool
+) -> FormValidationResult {
+    var errors: [String: String] = [:]
+    if clientID.isEmpty {
+        errors["client_id"] = "Inserisci il Client ID dell'app."
+    } else if !matchesPattern(clientID, pattern: secretValuePattern) {
+        errors["client_id"] = "ID client non valido."
+    }
+    if needsSecret {
+        if clientSecret.isEmpty {
+            errors["client_secret"] = "Inserisci il Client secret dell'app."
+        } else if !matchesPattern(clientSecret, pattern: secretValuePattern) {
+            errors["client_secret"] = "Client secret non valido."
+        }
+    }
+    if configured && !replace {
+        errors["replace"] = "App già configurata: spunta «Sostituisci quella salvata»."
+    }
+    return FormValidationResult(
+        fieldErrors: errors,
+        firstInvalidField: firstInvalidField(for: .provider, in: errors)
+    )
+}
+
+/// Validazione lato client per il collegamento di una casella OAuth (Gmail / Outlook).
+func validateOAuthForm(
+    provider: String,
+    name: String,
+    address: String,
+    msTenantMode: String,
+    msCustomTenant: String
+) -> FormValidationResult {
+    var errors: [String: String] = [:]
+    if name.isEmpty {
+        errors["name"] = "Inserisci un nome breve."
+    } else if !matchesPattern(name, pattern: shortNamePattern) {
+        errors["name"] = "Nome non valido (a-z 0-9 _ -, max 20)."
+    }
+    let cleanAddress = address.trimmingCharacters(in: .whitespacesAndNewlines)
+    if cleanAddress.isEmpty {
+        errors["address"] = "Inserisci l'indirizzo email."
+    } else if !matchesPattern(cleanAddress, pattern: emailAddressPattern) {
+        errors["address"] = "Indirizzo non valido."
+    }
+    if provider == "microsoft" && msTenantMode == "custom" {
+        let cleanTenant = msCustomTenant.trimmingCharacters(in: .whitespacesAndNewlines)
+        if cleanTenant.isEmpty {
+            errors["tenant"] = "Inserisci il Tenant ID o il dominio Entra ID."
+        }
+    }
+    return FormValidationResult(
+        fieldErrors: errors,
+        firstInvalidField: firstInvalidField(for: .oauth, in: errors)
+    )
+}
+
+/// Validazione lato client per l'aggiunta di una casella PEC (mai password nei messaggi).
+func validatePECForm(
+    name: String,
+    address: String,
+    host: String,
+    folder: String,
+    password: String
+) -> FormValidationResult {
+    var errors: [String: String] = [:]
+    if name.isEmpty {
+        errors["name"] = "Inserisci un nome breve."
+    } else if !matchesPattern(name, pattern: shortNamePattern) {
+        errors["name"] = "Nome non valido (a-z 0-9 _ -, max 20)."
+    }
+    let cleanAddress = address.trimmingCharacters(in: .whitespacesAndNewlines)
+    if cleanAddress.isEmpty {
+        errors["address"] = "Inserisci l'indirizzo PEC."
+    } else if !matchesPattern(cleanAddress, pattern: emailAddressPattern) {
+        errors["address"] = "Indirizzo PEC non valido."
+    }
+    if host.isEmpty {
+        errors["host"] = "Seleziona un server PEC."
+    }
+    if folder.isEmpty {
+        errors["drafts_folder"] = "Seleziona la cartella bozze."
+    }
+    if password.isEmpty {
+        errors["password"] = "Inserisci la password della casella."
+    } else if !isPrintablePassword(password) {
+        errors["password"] = "Password non valida."
+    }
+    return FormValidationResult(
+        fieldErrors: errors,
+        firstInvalidField: firstInvalidField(for: .pec, in: errors)
+    )
+}
+
 /// Riga strumento in «Strumenti» con etichetta e stato di blocco esposti a VoiceOver.
 struct ToolModeRow: View {
     let label: String

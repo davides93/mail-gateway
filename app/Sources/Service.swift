@@ -139,6 +139,7 @@ struct ServiceState: Sendable {
     let modes: [String: String]
     let locked: [String]
     let accountResult: [String]
+    let accountResultOk: Bool
 
     init(_ reply: [String: Any]) throws {
         guard let version = reply["version"] as? Int, let pending = reply["pending"] as? [[String: Any]],
@@ -149,8 +150,10 @@ struct ServiceState: Sendable {
         approved = (reply["approved"] as? [[String: Any]] ?? []).compactMap(Summary.init)
         expired = (reply["expired"] as? [[String: Any]] ?? []).compactMap(Summary.init)
         locked = reply["locked"] as? [String] ?? []
-        accountResult = ((reply["last_account_result"] as? [String: Any])?["messages"] as? [String] ?? [])
+        let lastResult = reply["last_account_result"] as? [String: Any]
+        accountResult = (lastResult?["messages"] as? [String] ?? [])
             .map { visible($0) }
+        accountResultOk = lastResult?["ok"] as? Bool ?? true
     }
 }
 

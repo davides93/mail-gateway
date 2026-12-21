@@ -1031,3 +1031,101 @@ def test_oauth_status_stylesheet_wcag_contrast(env, token_server):
     assert _contrast_ratio(ok_border, card_bg) >= 3.0
     assert _contrast_ratio(err_border, card_bg) >= 3.0
     assert err_border == "#d70015"
+
+
+def test_account_store_and_appapi_field_errors_and_backward_compat(env, token_server):
+    from mailgw import appapi
+
+    root, cfg, _ = env
+    port = token_server.server_address[1]
+    hosts = frozenset({("127.0.0.1", port)})
+    probe_result = ["AUTH_REQUIRED"]
+    store = accounts_mod.AccountStore(
+        str(cfg),
+        root_check=lambda p: None,
+        reload_service=lambda d: True,
+        google_kwargs=dict(url=f"http://127.0.0.1:{port}/g", hosts=hosts, loopback=True),
+        microsoft_kwargs=dict(url=f"http://127.0.0.1:{port}/m", hosts=hosts, loopback=True),
+        pec_check=lambda item, sdir, probe: probe_result[0],
+    )
+    api = appapi.AppApi(
+        gatemod.Gate(MailService({}), lambda: {}, History(None), state_dir=str(root / "state")),
+        store,
+    )
+
+    # save_provider: invalid client_id, invalid client_secret, and unconfirmed replace
+    res = api._provider_save({"provider": "google", "client_id": "bad id", "client_secret": CLIENT_SECRET})
+    assert res["ok"] is False
+    assert res["messages"] and "client_id" in res["field_errors"]
+    assert CLIENT_SECRET not in json.dumps(res)
+
+    res = api._provider_save({"provider": "google", "client_id": CLIENT_ID, "client_secret": "bad secret"})
+    assert res["ok"] is False
+    assert "client_secret" in res["field_errors"]
+    assert "bad secret" not in json.dumps(res)
+
+    ok_save = api._provider_save({"provider": "google", "client_id": CLIENT_ID, "client_secret": CLIENT_SECRET})
+    assert ok_save["ok"] is True
+    assert ok_save["messages"]
+    assert "field_errors" not in ok_save
+
+    res = api._provider_save({"provider": "google", "client_id": CLIENT_ID, "client_secret": CLIENT_SECRET})
+    assert res["ok"] is False
+    assert "replace" in res["field_errors"]
+    assert CLIENT_SECRET not in json.dumps(res)
+
+    # start_oauth: invalid name, invalid address, duplicate name, invalid tenant
+    ok_ms = api._provider_save({"provider": "microsoft", "client_id": CLIENT_ID})
+    assert ok_ms["ok"] is True and "field_errors" not in ok_ms
+
+    res = api._oauth_start({"provider": "google", "name": "Bad Name!", "address": "me@gmail.com"})
+    assert res["ok"] is False and "name" in res["field_errors"]
+
+    res = api._oauth_start({"provider": "google", "name": "gmail1", "address": "not-an-email"})
+    assert res["ok"] is False and "address" in res["field_errors"]
+
+    res = api._oauth_start({
+        "provider": "microsoft", "name": "ms1", "address": "me@corp.test", "tenant": "bad/tenant"
+    })
+    assert res["ok"] is False and "tenant" in res["field_errors"]
+
+    # add_pec: invalid name, invalid address, invalid host, invalid drafts_folder, invalid password, probe failures
+    base_pec = {
+        "name": "pec1",
+        "address": "me@pec.it",
+        "host": "mail.postecert.it",
+        "drafts_folder": "Bozze",
+        "password": "segreto-pec-non-trapela",
+    }
+    res = api._pec_add({**base_pec, "name": "BAD"})
+    assert res["ok"] is False and "name" in res["field_errors"]
+
+    res = api._pec_add({**base_pec, "address": "non-valida"})
+    assert res["ok"] is False and "address" in res["field_errors"]
+
+    res = api._pec_add({**base_pec, "host": "evil.example"})
+    assert res["ok"] is False and "host" in res["field_errors"]
+
+    res = api._pec_add({**base_pec, "drafts_folder": "Altro"})
+    assert res["ok"] is False and "drafts_folder" in res["field_errors"]
+
+    res = api._pec_add({**base_pec, "password": "bad\npassword"})
+    assert res["ok"] is False and "password" in res["field_errors"]
+    assert "bad\npassword" not in json.dumps(res)
+
+    probe_result[0] = "AUTH_REQUIRED"
+    res = api._pec_add(base_pec)
+    assert res["ok"] is False and "password" in res["field_errors"]
+    assert base_pec["password"] not in json.dumps(res)
+
+    probe_result[0] = "PROVIDER_UNAVAILABLE"
+    res = api._pec_add(base_pec)
+    assert res["ok"] is False and "host" in res["field_errors"]
+
+    # Backward compatibility: direct AccountStore.say keeps 2-tuple flash entries and records field_errors
+    store.flash.clear()
+    store.field_errors.clear()
+    store.say("Errore di prova", "err", field="name")
+    assert store.flash == [("err", "Errore di prova")]
+    assert store.field_errors == {"name": "Errore di prova"}
+

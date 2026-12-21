@@ -68,7 +68,9 @@ struct ContentView: View {
             verbatim("Versione \(appVersion)").font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
                 .fixedSize(horizontal: false, vertical: true)
             if !model.message.isEmpty {
-                verbatim(model.message).foregroundStyle(StatusColor.warning).textSelection(.enabled)
+                verbatim(model.message)
+                    .foregroundStyle(model.messageIsError ? StatusColor.error : StatusColor.warning)
+                    .textSelection(.enabled)
                     .fixedSize(horizontal: false, vertical: true)
             }
             TabView(selection: $model.activeTab) {
@@ -297,38 +299,6 @@ private struct ToolsTab: View {
     }
 }
 
-private let shortNameFormatHint = "Lettere minuscole a-z, cifre 0-9, _ o -, max 20 caratteri"
-
-private struct LabeledInputRow<Content: View>: View {
-    let label: String
-    let caption: String?
-    let content: () -> Content
-
-    init(_ label: String, caption: String? = nil, @ViewBuilder content: @escaping () -> Content) {
-        self.label = label
-        self.caption = caption
-        self.content = content
-    }
-
-    var body: some View {
-        LabeledContent {
-            VStack(alignment: .leading, spacing: 2) {
-                content()
-                if let caption {
-                    verbatim(caption)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-        } label: {
-            verbatim(label)
-                .frame(width: 180, alignment: .leading)
-        }
-    }
-}
-
 private struct AccountsTab: View {
     let model: Model
     @State private var removing: AccountItem?
@@ -345,6 +315,7 @@ private struct AccountsTab: View {
     @State private var host = ""
     @State private var folder = ""
     @State private var password = ""
+    @FocusState private var focusedField: AccountFieldFocus?
 
     var body: some View {
         ScrollView {
@@ -361,7 +332,10 @@ private struct AccountsTab: View {
                 if model.accounts.isEmpty { verbatim("Nessuna casella.") }
                 let accountResultText = accountResultAnnouncement(model.state?.accountResult, sanitized: true)
                 if !accountResultText.isEmpty {
-                    verbatim(accountResultText).font(.caption)
+                    verbatim(accountResultText)
+                        .font(.caption)
+                        .foregroundStyle(model.state?.accountResultOk == false ? StatusColor.error : .secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
                 GroupBox("Gmail / Outlook (Microsoft 365)") { oauth }
                 GroupBox("PEC") { pec }
@@ -370,12 +344,28 @@ private struct AccountsTab: View {
         }
         .onAppear { model.loadAccounts() }
         .onChange(of: model.state?.version) { model.loadAccounts() }
+        .onChange(of: model.validationFailureEvent) { _, failure in
+            guard let failure else { return }
+            let first = firstInvalidField(for: failure.form, in: failure.fieldErrors)
+            focusAndAnnounce(form: failure.form, firstField: first, fieldErrors: failure.fieldErrors)
+        }
         .announceOnChange(of: model.state?.accountResult ?? [], sanitized: true) {
             accountResultAnnouncement($0, sanitized: true)
         }
         .confirmationDialog("Scollegare la casella \(removing?.displayName ?? "")?", isPresented: Binding(
             get: { removing != nil }, set: { if !$0 { removing = nil } })) {
             Button("Scollega", role: .destructive) { if let name = removing?.name { model.remove(name) } }
+        }
+    }
+
+    private func focusAndAnnounce(form: AccountFormID, firstField: String?, fieldErrors: [String: String]) {
+        if let target = accountFieldFocus(form: form, field: firstField) {
+            focusedField = target
+        }
+        let summary = formValidationAnnouncement(form: form, fieldErrors: fieldErrors)
+        if !summary.isEmpty {
+            VoiceOverAnnouncer.shared.reset()
+            VoiceOverAnnouncer.shared.announce(summary, priority: .high)
         }
     }
 
@@ -387,8 +377,13 @@ private struct AccountsTab: View {
 
     private var oauth: some View {
         let current = model.providers.first { $0.name == provider }
-        let missingTenant = provider == "microsoft" && resolvedMicrosoftTenant.isEmpty
+        let needsSecret = current?.needsSecret == true
+        let configured = current?.configured == true
         return VStack(alignment: .leading, spacing: 6) {
+            verbatim(requiredFieldsLegend)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
             LabeledInputRow("Fornitore") {
                 Picker("Fornitore", selection: $provider) {
                     verbatim("Google").tag("google")
@@ -396,6 +391,10 @@ private struct AccountsTab: View {
                 }
                 .pickerStyle(.segmented)
                 .labelsHidden()
+            }
+            .onChange(of: provider) {
+                model.clearFormErrors(.provider)
+                model.clearFormErrors(.oauth)
             }
             if provider == "google" {
                 verbatim("Requisiti app Google: client OAuth «App desktop» con Gmail API e stato "
@@ -410,34 +409,88 @@ private struct AccountsTab: View {
                     .font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            if current?.configured == true { verbatim("App già configurata.").font(.caption) }
-            LabeledInputRow("Client ID dell'app") {
+            if configured { verbatim("App già configurata.").font(.caption) }
+            LabeledInputRow(
+                "Client ID dell'app",
+                isRequired: true,
+                error: model.fieldError(.provider, field: "client_id")
+            ) {
                 TextField("Client ID dell'app", text: $clientID)
                     .labelsHidden()
+                    .focused($focusedField, equals: .providerClientID)
+                    .onChange(of: clientID) { model.clearFieldError(.provider, field: "client_id") }
             }
-            if current?.needsSecret == true {
-                LabeledInputRow("Client secret") {
+            if needsSecret {
+                LabeledInputRow(
+                    "Client secret",
+                    isRequired: true,
+                    error: model.fieldError(.provider, field: "client_secret")
+                ) {
                     SecureField("Client secret", text: $clientSecret)
                         .labelsHidden()
+                        .focused($focusedField, equals: .providerClientSecret)
+                        .onChange(of: clientSecret) { model.clearFieldError(.provider, field: "client_secret") }
                 }
             }
-            if current?.configured == true { Toggle("Sostituisci quella salvata", isOn: $replace) }
+            if configured {
+                LabeledInputRow(
+                    "Conferma sostituzione",
+                    isRequired: true,
+                    error: model.fieldError(.provider, field: "replace")
+                ) {
+                    Toggle("Sostituisci quella salvata", isOn: $replace)
+                        .focused($focusedField, equals: .providerReplace)
+                        .onChange(of: replace) { model.clearFieldError(.provider, field: "replace") }
+                }
+            }
             Button("Salva l'app (Touch ID)") {
+                let validation = validateProviderForm(
+                    clientID: clientID,
+                    clientSecret: clientSecret,
+                    needsSecret: needsSecret,
+                    configured: configured,
+                    replace: replace
+                )
+                guard validation.isValid else {
+                    model.setFieldErrors(.provider, errors: validation.fieldErrors)
+                    focusAndAnnounce(
+                        form: .provider,
+                        firstField: validation.firstInvalidField,
+                        fieldErrors: validation.fieldErrors
+                    )
+                    return
+                }
+                model.clearFormErrors(.provider)
                 model.saveProvider(provider, clientID: clientID, secret: clientSecret, replace: replace)
                 clientSecret = ""
-            }.disabled(model.busy || clientID.isEmpty)
+            }.disabled(model.busy)
             Divider()
-            LabeledInputRow("Nome breve", caption: shortNameFormatHint) {
+            LabeledInputRow(
+                "Nome breve",
+                isRequired: true,
+                hint: shortNameFormatHint,
+                error: model.fieldError(.oauth, field: "name")
+            ) {
                 TextField("Nome breve", text: $name, prompt: verbatim("es. gmail1"))
                     .labelsHidden()
-                    .accessibilityHint(verbatim(shortNameFormatHint))
+                    .focused($focusedField, equals: .oauthName)
+                    .onChange(of: name) { model.clearFieldError(.oauth, field: "name") }
             }
-            LabeledInputRow("Indirizzo") {
+            LabeledInputRow(
+                "Indirizzo",
+                isRequired: true,
+                error: model.fieldError(.oauth, field: "address")
+            ) {
                 TextField("Indirizzo", text: $address)
                     .labelsHidden()
+                    .focused($focusedField, equals: .oauthAddress)
+                    .onChange(of: address) { model.clearFieldError(.oauth, field: "address") }
             }
             if provider == "microsoft" {
-                LabeledInputRow("Tipo di account Microsoft") {
+                LabeledInputRow(
+                    "Tipo di account Microsoft",
+                    error: msTenantMode == "custom" ? nil : model.fieldError(.oauth, field: "tenant")
+                ) {
                     Picker("Tipo di account Microsoft", selection: $msTenantMode) {
                         verbatim("Personale (consumers)").tag("consumers")
                         verbatim("Aziendale o scolastico (organizations)").tag("organizations")
@@ -445,55 +498,130 @@ private struct AccountsTab: View {
                         verbatim("Tenant personalizzato (Entra ID)").tag("custom")
                     }
                     .labelsHidden()
+                    .onChange(of: msTenantMode) { model.clearFieldError(.oauth, field: "tenant") }
                 }
                 if msTenantMode == "custom" {
-                    LabeledInputRow("Tenant ID o dominio") {
+                    LabeledInputRow(
+                        "Tenant ID o dominio",
+                        isRequired: true,
+                        hint: microsoftTenantFormatHint,
+                        error: model.fieldError(.oauth, field: "tenant")
+                    ) {
                         TextField("Tenant ID o dominio", text: $msCustomTenant, prompt: verbatim("es. contoso.onmicrosoft.com"))
                             .labelsHidden()
+                            .focused($focusedField, equals: .oauthTenant)
+                            .onChange(of: msCustomTenant) { model.clearFieldError(.oauth, field: "tenant") }
                     }
                 }
             }
             Button("Collega (Touch ID, poi login nel browser)") {
+                let validation = validateOAuthForm(
+                    provider: provider,
+                    name: name,
+                    address: address,
+                    msTenantMode: msTenantMode,
+                    msCustomTenant: msCustomTenant
+                )
+                guard validation.isValid else {
+                    model.setFieldErrors(.oauth, errors: validation.fieldErrors)
+                    focusAndAnnounce(
+                        form: .oauth,
+                        firstField: validation.firstInvalidField,
+                        fieldErrors: validation.fieldErrors
+                    )
+                    return
+                }
+                model.clearFormErrors(.oauth)
                 model.connect(provider, name: name, address: address,
                               tenant: provider == "microsoft" ? resolvedMicrosoftTenant : nil)
-            }.disabled(model.busy || name.isEmpty || address.isEmpty || missingTenant)
+            }.disabled(model.busy)
         }.padding(6)
     }
 
     private var pec: some View {
         VStack(alignment: .leading, spacing: 6) {
-            LabeledInputRow("Nome breve", caption: shortNameFormatHint) {
+            verbatim(requiredFieldsLegend)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            LabeledInputRow(
+                "Nome breve",
+                isRequired: true,
+                hint: shortNameFormatHint,
+                error: model.fieldError(.pec, field: "name")
+            ) {
                 TextField("Nome breve", text: $pecName, prompt: verbatim("es. pec"))
                     .labelsHidden()
-                    .accessibilityHint(verbatim(shortNameFormatHint))
+                    .focused($focusedField, equals: .pecName)
+                    .onChange(of: pecName) { model.clearFieldError(.pec, field: "name") }
             }
-            LabeledInputRow("Indirizzo PEC") {
+            LabeledInputRow(
+                "Indirizzo PEC",
+                isRequired: true,
+                error: model.fieldError(.pec, field: "address")
+            ) {
                 TextField("Indirizzo PEC", text: $pecAddress)
                     .labelsHidden()
+                    .focused($focusedField, equals: .pecAddress)
+                    .onChange(of: pecAddress) { model.clearFieldError(.pec, field: "address") }
             }
-            LabeledInputRow("Server") {
+            LabeledInputRow(
+                "Server",
+                isRequired: true,
+                error: model.fieldError(.pec, field: "host")
+            ) {
                 Picker("Server", selection: $host) {
                     verbatim("—").tag("")
                     ForEach(model.pecHosts, id: \.self) { verbatim($0).tag($0) }
                 }
                 .labelsHidden()
+                .focused($focusedField, equals: .pecHost)
+                .onChange(of: host) { model.clearFieldError(.pec, field: "host") }
             }
-            LabeledInputRow("Cartella bozze") {
+            LabeledInputRow(
+                "Cartella bozze",
+                isRequired: true,
+                error: model.fieldError(.pec, field: "drafts_folder")
+            ) {
                 Picker("Cartella bozze", selection: $folder) {
                     verbatim("—").tag("")
                     ForEach(model.draftFolders, id: \.self) { verbatim($0).tag($0) }
                 }
                 .labelsHidden()
+                .focused($focusedField, equals: .pecDraftsFolder)
+                .onChange(of: folder) { model.clearFieldError(.pec, field: "drafts_folder") }
             }
-            LabeledInputRow("Password della casella") {
+            LabeledInputRow(
+                "Password della casella",
+                isRequired: true,
+                error: model.fieldError(.pec, field: "password")
+            ) {
                 SecureField("Password della casella", text: $password)
                     .labelsHidden()
+                    .focused($focusedField, equals: .pecPassword)
+                    .onChange(of: password) { model.clearFieldError(.pec, field: "password") }
             }
             Button("Aggiungi la PEC (Touch ID)") {
+                let validation = validatePECForm(
+                    name: pecName,
+                    address: pecAddress,
+                    host: host,
+                    folder: folder,
+                    password: password
+                )
+                guard validation.isValid else {
+                    model.setFieldErrors(.pec, errors: validation.fieldErrors)
+                    focusAndAnnounce(
+                        form: .pec,
+                        firstField: validation.firstInvalidField,
+                        fieldErrors: validation.fieldErrors
+                    )
+                    return
+                }
+                model.clearFormErrors(.pec)
                 model.addPEC(name: pecName, address: pecAddress, host: host, folder: folder, password: password)
                 password = ""
-            }.disabled(model.busy || pecName.isEmpty || pecAddress.isEmpty || host.isEmpty || folder.isEmpty
-                       || password.isEmpty)
+            }.disabled(model.busy)
         }.padding(6)
     }
 }

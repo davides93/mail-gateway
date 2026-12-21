@@ -86,6 +86,77 @@ enum AppTool {
             }
             return ["announced": posted]
         }
+        if argv[0] == "a11y-labeled-input" {
+            let payload = try JSONSerialization.jsonObject(with: Data(argv[1].utf8)) as! [String: Any]
+            let label = payload["label"] as? String ?? ""
+            let isRequired = payload["is_required"] as? Bool ?? false
+            let hint = payload["hint"] as? String
+            let error = payload["error"] as? String
+            return [
+                "display_label": labeledInputDisplayLabel(label, isRequired: isRequired),
+                "a11y_label": labeledInputAccessibilityLabel(label, isRequired: isRequired),
+                "a11y_hint": labeledInputAccessibilityHint(hint: hint, error: error),
+                "error_message": labeledInputErrorMessage(error) ?? NSNull(),
+            ]
+        }
+        if argv[0] == "validate-provider" {
+            let payload = try JSONSerialization.jsonObject(with: Data(argv[1].utf8)) as! [String: Any]
+            let res = validateProviderForm(
+                clientID: payload["client_id"] as? String ?? "",
+                clientSecret: payload["client_secret"] as? String ?? "",
+                needsSecret: payload["needs_secret"] as? Bool ?? false,
+                configured: payload["configured"] as? Bool ?? false,
+                replace: payload["replace"] as? Bool ?? false
+            )
+            return [
+                "valid": res.isValid,
+                "field_errors": res.fieldErrors,
+                "first_invalid": res.firstInvalidField ?? NSNull(),
+                "announcement": formValidationAnnouncement(form: .provider, fieldErrors: res.fieldErrors),
+            ]
+        }
+        if argv[0] == "validate-oauth" {
+            let payload = try JSONSerialization.jsonObject(with: Data(argv[1].utf8)) as! [String: Any]
+            let res = validateOAuthForm(
+                provider: payload["provider"] as? String ?? "google",
+                name: payload["name"] as? String ?? "",
+                address: payload["address"] as? String ?? "",
+                msTenantMode: payload["ms_tenant_mode"] as? String ?? "consumers",
+                msCustomTenant: payload["ms_custom_tenant"] as? String ?? ""
+            )
+            return [
+                "valid": res.isValid,
+                "field_errors": res.fieldErrors,
+                "first_invalid": res.firstInvalidField ?? NSNull(),
+                "announcement": formValidationAnnouncement(form: .oauth, fieldErrors: res.fieldErrors),
+            ]
+        }
+        if argv[0] == "validate-pec" {
+            let payload = try JSONSerialization.jsonObject(with: Data(argv[1].utf8)) as! [String: Any]
+            let res = validatePECForm(
+                name: payload["name"] as? String ?? "",
+                address: payload["address"] as? String ?? "",
+                host: payload["host"] as? String ?? "",
+                folder: payload["folder"] as? String ?? "",
+                password: payload["password"] as? String ?? ""
+            )
+            return [
+                "valid": res.isValid,
+                "field_errors": res.fieldErrors,
+                "first_invalid": res.firstInvalidField ?? NSNull(),
+                "announcement": formValidationAnnouncement(form: .pec, fieldErrors: res.fieldErrors),
+            ]
+        }
+        if argv[0] == "account-outcome" {
+            let payload = try JSONSerialization.jsonObject(with: Data(argv[1].utf8)) as! [String: Any]
+            let outcome = AccountOutcome(payload)
+            return [
+                "ok": outcome.ok,
+                "messages": outcome.messages,
+                "field_errors": outcome.fieldErrors,
+                "auth_url": outcome.authURL ?? NSNull(),
+            ]
+        }
         let approval = try key(argv[2]), channel = try key(argv[3])
         let api = Api(server: Server(socket: argv[0], uid: uid_t(argv[1])!),
                       channelSign: { try channel.signature(for: $0).derRepresentation },
