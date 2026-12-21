@@ -432,12 +432,51 @@ def test_end_to_end_streamable_http_all_six_tools_over_unix_socket(monkeypatch, 
                 assert rpc_resp["id"] == idx
                 assert rpc_resp["result"]["isError"] is False, (tool_name, rpc_resp)
                 payload = json.loads(rpc_resp["result"]["content"][0]["text"])
+                assert rpc_resp["result"]["structuredContent"] == payload
                 if tool_name == "save_attachment":
                     saved = os.path.join(att_root, payload["relative_path"])
                     assert os.path.isfile(saved)
                     assert Path(saved).read_bytes() == b"hello"
                 elif tool_name == "create_draft":
                     assert payload["draft_id"] == "d_test_1"
+
+            # 5. Risorse account in sola lettura via Streamable HTTP
+            status, _, body = _http_request(
+                port,
+                "POST",
+                body={"jsonrpc": "2.0", "id": 30, "method": "resources/templates/list"},
+                session_id=session_id,
+            )
+            assert status == 200
+            assert json.loads(body)["result"]["resourceTemplates"][0]["uriTemplate"] == "mailgw://accounts/{account_id}"
+
+            status, _, body = _http_request(
+                port,
+                "POST",
+                body={"jsonrpc": "2.0", "id": 31, "method": "resources/list"},
+                session_id=session_id,
+            )
+            assert status == 200
+            assert [r["uri"] for r in json.loads(body)["result"]["resources"]] == [
+                "mailgw://accounts",
+                "mailgw://accounts/pec1",
+            ]
+
+            status, _, body = _http_request(
+                port,
+                "POST",
+                body={
+                    "jsonrpc": "2.0",
+                    "id": 32,
+                    "method": "resources/read",
+                    "params": {"uri": "mailgw://accounts/pec1"},
+                },
+                session_id=session_id,
+            )
+            assert status == 200
+            content_item = json.loads(body)["result"]["contents"][0]
+            assert content_item["mimeType"] == "application/json"
+            assert json.loads(content_item["text"])["account_id"] == "pec1"
 
             # Nessun token o contenuto email su stderr/stdout
             captured = capsys.readouterr()
