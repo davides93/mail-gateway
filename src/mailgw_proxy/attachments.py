@@ -58,7 +58,7 @@ class AttachmentStore:
         self._root = root
         self.max_bytes = max_bytes
 
-    def _directory(self) -> int:
+    def _open_root_and_subdir(self, *, create: bool) -> int | None:
         # Nessun ripiego su cwd, home o /tmp.
         if not self._root:
             raise GatewayError(
@@ -73,9 +73,16 @@ class AttachmentStore:
         try:
             root_fd = _open_dir(self._root)
             try:
-                with contextlib.suppress(FileExistsError):
-                    os.mkdir(SUBDIR, 0o700, dir_fd=root_fd)
-                return _open_dir(SUBDIR, root_fd)
+                if create:
+                    with contextlib.suppress(FileExistsError):
+                        os.mkdir(SUBDIR, 0o700, dir_fd=root_fd)
+                    return _open_dir(SUBDIR, root_fd)
+                try:
+                    subdir_fd = _open_dir(SUBDIR, root_fd)
+                except FileNotFoundError:
+                    return None
+                os.close(subdir_fd)
+                return None
             finally:
                 os.close(root_fd)
         except _UnsafeDirError:
@@ -105,6 +112,15 @@ class AttachmentStore:
                     "cartella allegati non sicura: il percorso deve essere una cartella reale, non un collegamento",
                 ) from None
             raise GatewayError("ATTACHMENTS_DISABLED") from None
+
+    def validate_root(self) -> None:
+        """Verifica radice ed eventuale sottocartella senza creare directory."""
+        self._open_root_and_subdir(create=False)
+
+    def _directory(self) -> int:
+        fd = self._open_root_and_subdir(create=True)
+        assert fd is not None
+        return fd
 
     def save(self, name: str, data: bytes) -> str:
         """Restituisce il percorso relativo alla radice."""
