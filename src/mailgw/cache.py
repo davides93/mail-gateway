@@ -39,6 +39,51 @@ def _utf8_len(text: str | None) -> int:
     return len(text.encode("utf-8")) if text else 0
 
 
+def _estimate_calendar_event(event) -> int:
+    total = (
+        _utf8_len(event.method)
+        + _utf8_len(event.status)
+        + _utf8_len(event.uid)
+        + _utf8_len(event.recurrence_id)
+        + _utf8_len(event.summary)
+        + _utf8_len(event.start)
+        + _utf8_len(event.end)
+        + _utf8_len(event.timezone)
+        + _utf8_len(event.duration)
+        + _utf8_len(event.recurrence)
+        + _utf8_len(event.location)
+        + _utf8_len(event.organizer)
+        + _utf8_len(event.description)
+    )
+    for attendee in event.attendees:
+        for v in attendee.values():
+            total += _utf8_len(v)
+    for url in event.meeting_urls:
+        total += _utf8_len(url)
+    return total
+
+
+def _estimate_attached_message(attached) -> int:
+    total = (
+        _utf8_len(attached.headers_warning)
+        + _utf8_len(attached.subject)
+        + _utf8_len(attached.sender)
+        + _utf8_len(attached.date)
+        + _utf8_len(attached.body)
+    )
+    for addr in attached.to:
+        total += _utf8_len(addr)
+    for addr in attached.cc:
+        total += _utf8_len(addr)
+    for meta in attached.attachments:
+        total += _utf8_len(str(meta.get("filename", ""))) + _utf8_len(str(meta.get("mime_type", "")))
+    for event in attached.calendar_events:
+        total += _estimate_calendar_event(event)
+    for nested in attached.attached_messages:
+        total += _estimate_attached_message(nested)
+    return total
+
+
 def estimate_size(meta: MessageMeta, msg: ParsedMessage) -> int:
     """Stima deterministica in byte di `MessageMeta` + `ParsedMessage`."""
     total = (
@@ -58,6 +103,10 @@ def estimate_size(meta: MessageMeta, msg: ParsedMessage) -> int:
         total += _utf8_len(addr)
     for attachment in msg.attachments:
         total += _utf8_len(attachment.name) + _utf8_len(attachment.content_type) + len(attachment.data)
+    for event in msg.calendar_events:
+        total += _estimate_calendar_event(event)
+    for attached in msg.attached_messages:
+        total += _estimate_attached_message(attached)
     return total
 
 

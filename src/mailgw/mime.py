@@ -7,10 +7,24 @@ from email import policy
 from email.header import decode_header, make_header
 from email.utils import getaddresses
 
+from .calendar_ics import (
+    MAX_CALENDAR_EVENTS,
+    CalendarEvent,
+    is_calendar_part,
+    parse_ics,
+)
 from .sanitize import clean_text, html_to_text_and_links, one_line
 
 MAX_PARTS = 200
 MAX_DEPTH = 20
+MAX_ATTACHED_MESSAGES = 5
+MAX_ATTACHED_MESSAGE_DEPTH = 3
+MAX_ATTACHED_BODY_CHARS = 4_000
+MAX_ATTACHED_ATTACHMENTS = 50
+ATTACHED_HEADERS_WARNING = (
+    "Intestazioni del messaggio allegato non verificate: "
+    "mittente, destinatari, oggetto e data possono essere falsificati."
+)
 _CONTENT_TYPE = re.compile(r"[a-z0-9][a-z0-9.+-]{0,60}/[a-z0-9][a-z0-9.+-]{0,80}")
 _MESSAGE_ID = re.compile(r"<[!-;=?-~]{1,250}>")
 
@@ -20,6 +34,49 @@ class Attachment:
     name: str
     content_type: str
     data: bytes
+
+
+@dataclass
+class AttachedMessage:
+    subject: str = ""
+    sender: str = ""
+    to: list[str] = field(default_factory=list)
+    cc: list[str] = field(default_factory=list)
+    date: str = ""
+    body: str = ""
+    body_truncated: bool = False
+    attachments: list[dict[str, object]] = field(default_factory=list)
+    calendar_events: list[CalendarEvent] = field(default_factory=list)
+    attached_messages: list["AttachedMessage"] = field(default_factory=list)
+    headers_warning: str = ATTACHED_HEADERS_WARNING
+
+    def to_dict(self) -> dict:
+        return {
+            "headers_warning": self.headers_warning,
+            "subject": self.subject,
+            "from": self.sender,
+            "to": list(self.to),
+            "cc": list(self.cc),
+            "date_header": self.date,
+            "body_text": self.body,
+            "body_truncated": self.body_truncated,
+            "attachments": list(self.attachments),
+            "calendar_events": [e.to_dict() for e in self.calendar_events],
+            "attached_messages": [m.to_dict() for m in self.attached_messages],
+        }
+
+    def to_compact_dict(self) -> dict:
+        return {
+            "headers_warning": self.headers_warning,
+            "subject": self.subject,
+            "from": self.sender,
+            "to": list(self.to),
+            "cc": list(self.cc),
+            "date_header": self.date,
+            "attachments_count": len(self.attachments),
+            "calendar_events": [e.to_compact_dict() for e in self.calendar_events],
+            "attached_messages": [m.to_compact_dict() for m in self.attached_messages],
+        }
 
 
 @dataclass
@@ -36,6 +93,8 @@ class ParsedMessage:
     envelope_from: str = ""  # PEC: mittente della busta, distinto da quello interno
     links: list[dict[str, str]] = field(default_factory=list)
     attachments: list[Attachment] = field(default_factory=list)
+    calendar_events: list[CalendarEvent] = field(default_factory=list)
+    attached_messages: list[AttachedMessage] = field(default_factory=list)
 
 
 def decode_words(raw: str) -> str:
@@ -74,7 +133,14 @@ def _leaves(part, depth=0):
 
 def _payload(part) -> bytes:
     if part.is_multipart():  # message/rfc822
-        return b"".join(child.as_bytes() for child in part.get_payload())
+        payload = part.get_payload()
+        if not isinstance(payload, list):
+            return b""
+        chunks = []
+        for child in payload:
+            if hasattr(child, "as_bytes"):
+                chunks.append(child.as_bytes())
+        return b"".join(chunks)
     return part.get_payload(decode=True) or b""
 
 
@@ -86,8 +152,84 @@ def _decode(part) -> str:
         return data.decode("utf-8", "replace")
 
 
-def _walk(msg) -> ParsedMessage:
+def _content_type_method(part) -> str:
+    try:
+        param = part.get_param("method")
+    except Exception:
+        return ""
+    if isinstance(param, tuple):
+        param = param[-1]
+    return str(param) if param else ""
+
+
+def _extract_attached_message(
+    part,
+    data: bytes,
+    *,
+    depth: int,
+    attached_budget: list[int],
+    calendar_budget: list[int],
+) -> AttachedMessage | None:
+    try:
+        child_msg = None
+        if part.is_multipart():
+            payload = part.get_payload()
+            if isinstance(payload, list):
+                for item in payload:
+                    if isinstance(item, email.message.Message):
+                        child_msg = item
+                        break
+        elif data.strip():
+            child_msg = email.message_from_bytes(data, policy=policy.compat32)
+        if child_msg is None:
+            return None
+        attached_budget[0] -= 1
+        parsed = _walk(
+            child_msg,
+            _attached_depth=depth + 1,
+            _attached_budget=attached_budget,
+            _calendar_budget=calendar_budget,
+        )
+        body_truncated = len(parsed.body) > MAX_ATTACHED_BODY_CHARS
+        meta_attachments = [
+            {
+                "filename": one_line(a.name),
+                "mime_type": a.content_type,
+                "size_bytes": len(a.data),
+            }
+            for a in parsed.attachments[:MAX_ATTACHED_ATTACHMENTS]
+        ]
+        return AttachedMessage(
+            subject=parsed.subject,
+            sender=parsed.sender,
+            to=parsed.to,
+            cc=parsed.cc,
+            date=parsed.date,
+            body=parsed.body[:MAX_ATTACHED_BODY_CHARS],
+            body_truncated=body_truncated,
+            attachments=meta_attachments,
+            calendar_events=parsed.calendar_events,
+            attached_messages=parsed.attached_messages,
+        )
+    except Exception:
+        return None
+
+
+def _walk(
+    msg,
+    *,
+    _attached_depth: int = 0,
+    _attached_budget: list[int] | None = None,
+    _calendar_budget: list[int] | None = None,
+    _skip_attached: bool = False,
+) -> ParsedMessage:
+    if _attached_budget is None:
+        _attached_budget = [MAX_ATTACHED_MESSAGES]
+    if _calendar_budget is None:
+        _calendar_budget = [MAX_CALENDAR_EVENTS]
     plain, html, attachments = [], [], []
+    calendar_events: list[CalendarEvent] = []
+    attached_messages: list[AttachedMessage] = []
     for index, part in enumerate(_leaves(msg)):
         if index >= MAX_PARTS:
             break
@@ -97,11 +239,41 @@ def _walk(msg) -> ParsedMessage:
         if name is None and disposition != "attachment" and kind in ("text/plain", "text/html"):
             (plain if kind == "text/plain" else html).append(_decode(part))
             continue
+        decoded_name = decode_words(str(name)) if name else "allegato"
+        try:
+            data = _payload(part)
+        except Exception:
+            data = b""
         attachments.append(Attachment(
-            name=decode_words(str(name)) if name else "allegato",
+            name=decoded_name,
             content_type=kind if _CONTENT_TYPE.fullmatch(kind) else "application/octet-stream",
-            data=_payload(part),
+            data=data,
         ))
+        if is_calendar_part(kind, decoded_name if name else None) and _calendar_budget[0] > 0:
+            extracted = parse_ics(
+                data,
+                charset=part.get_content_charset(),
+                content_type_method=_content_type_method(part),
+                limit=_calendar_budget[0],
+            )
+            if extracted:
+                calendar_events.extend(extracted)
+                _calendar_budget[0] -= len(extracted)
+        elif (
+            kind == "message/rfc822"
+            and not _skip_attached
+            and _attached_depth < MAX_ATTACHED_MESSAGE_DEPTH
+            and _attached_budget[0] > 0
+        ):
+            attached = _extract_attached_message(
+                part,
+                data,
+                depth=_attached_depth,
+                attached_budget=_attached_budget,
+                calendar_budget=_calendar_budget,
+            )
+            if attached is not None:
+                attached_messages.append(attached)
     message_id = _raw_header(msg, "message-id").strip()
     html_text, links = html_to_text_and_links("\n".join(html)) if html else ("", [])
     return ParsedMessage(
@@ -115,6 +287,8 @@ def _walk(msg) -> ParsedMessage:
         body=clean_text("\n".join(plain)) if plain else html_text,
         links=links,
         attachments=attachments,
+        calendar_events=calendar_events,
+        attached_messages=attached_messages,
     )
 
 
@@ -145,8 +319,9 @@ def parse(raw: bytes, pec: bool = False) -> ParsedMessage:
     """
     try:
         message = email.message_from_bytes(raw, policy=policy.compat32)
-        outer = _walk(message)
-        if pec and _raw_header(message, "x-trasporto").strip().lower() == "posta-certificata":
+        is_pec_envelope = pec and _raw_header(message, "x-trasporto").strip().lower() == "posta-certificata"
+        outer = _walk(message, _skip_attached=is_pec_envelope)
+        if is_pec_envelope:
             for attachment in outer.attachments:
                 if attachment.name.lower() == "postacert.eml":
                     inner = _walk(email.message_from_bytes(attachment.data, policy=policy.compat32))
@@ -155,6 +330,7 @@ def parse(raw: bytes, pec: bool = False) -> ParsedMessage:
                     inner.message_id = outer.message_id
                     inner.attachments = outer.attachments + inner.attachments
                     return inner
+            outer = _walk(message)
         return outer
     except Exception:  # RecursionError compreso
         return _unreadable(raw)
