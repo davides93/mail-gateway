@@ -68,10 +68,6 @@ final class VoiceOverAnnouncer {
         return true
     }
 
-    func reset() {
-        lastAnnouncement = nil
-    }
-
     private static func postToSystem(_ text: String, priority: NSAccessibilityPriorityLevel) {
         guard let app = NSApp else { return }
         let element: Any
