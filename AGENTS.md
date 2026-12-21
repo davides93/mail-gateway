@@ -79,7 +79,7 @@ cd /tmp/mailgw-release && sha256sum -c SHA256SUMS
 
 `.github/workflows/ruleset-sync.yml` keeps live GitHub branch protection reconciled with `.github/rulesets/main.json` and guards against drift:
 
-- **PR & scheduled drift guard (`--check`)**: runs `python3 tools/sync_ruleset.py --check` on pull requests touching `.github/rulesets/main.json`, `tools/sync_ruleset.py`, or `.github/workflows/ruleset-sync.yml`, on a daily schedule (`0 6 * * *` UTC), and on manual `workflow_dispatch` (default `apply=false`).
+- **PR validation (`--plan`) & scheduled drift guard (`--check`)**: runs `python3 tools/sync_ruleset.py --plan` on pull requests touching `.github/rulesets/main.json`, `tools/sync_ruleset.py`, or `.github/workflows/ruleset-sync.yml` (validating the manifest and previewing drift without failing on expected pre-merge or pre-bootstrap drift), and runs strict `python3 tools/sync_ruleset.py --check` on a daily schedule (`0 6 * * *` UTC) and on manual `workflow_dispatch` (default `apply=false`).
 - **Automated reconciliation (`--apply`)**: runs `python3 tools/sync_ruleset.py --apply` on pushes to `main` touching `.github/rulesets/main.json` and on manual `workflow_dispatch` with `apply=true`.
 - **Required repository secret (`RULESET_ADMIN_TOKEN`)**: GitHub's default `GITHUB_TOKEN` cannot modify repository rulesets. Configure a repository secret named `RULESET_ADMIN_TOKEN` (Settings → Secrets and variables → Actions → New repository secret) containing a fine-grained personal access token scoped to `davides93/mail-gateway` with **`Administration: Read and write`** permission. If `RULESET_ADMIN_TOKEN` is not configured, the `apply` job fails with the local remediation command below.
 
@@ -146,7 +146,7 @@ Istruzioni e controlli locali per chi lavora su `mail-gateway`.
    python3 tools/sync_ruleset.py --apply
    ```
 
-   Il workflow `.github/workflows/ruleset-sync.yml` esegue `--check` sulle PR che toccano `.github/rulesets/main.json` o `tools/sync_ruleset.py`, giornalmente su schedule e via `workflow_dispatch`, ed esegue `--apply` sui push su `main` (o `workflow_dispatch` con `apply=true`) usando il secret `RULESET_ADMIN_TOKEN` (`Administration: Read and write`).
+   Il workflow `.github/workflows/ruleset-sync.yml` esegue `--plan` sulle PR che toccano `.github/rulesets/main.json`, `tools/sync_ruleset.py` o `.github/workflows/ruleset-sync.yml` (validando il manifest e mostrando il diff senza bloccare modifiche pre-merge o stato pre-bootstrap), esegue `--check` rigoroso giornalmente su schedule e via `workflow_dispatch`, ed esegue `--apply` sui push su `main` (o `workflow_dispatch` con `apply=true`) usando il secret `RULESET_ADMIN_TOKEN` (`Administration: Read and write`).
 
 ## Guardrail del repository
 

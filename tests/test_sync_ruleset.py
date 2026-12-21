@@ -363,6 +363,58 @@ def test_cli_check_prints_remediation_on_drift(
     assert "python3 tools/sync_ruleset.py --apply" in captured.err
 
 
+def test_cli_plan_reports_drift_and_exits_zero(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    rc = sync_ruleset.main(
+        ["--plan", "--manifest", str(MANIFEST_PATH)],
+        env={},
+        client_factory=lambda **_kwargs: FakeGitHubClient(rulesets=[]),
+        gh_runner=lambda: None,
+    )
+    captured = capsys.readouterr()
+    assert rc == 0
+    assert "PLAN:" in captured.out
+    assert "not found in live repository rulesets" in captured.out
+    assert "python3 tools/sync_ruleset.py --apply" in captured.out
+
+
+def test_cli_plan_exits_zero_when_in_sync(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    desired = _load_real_manifest()
+    live = _live_from_manifest(desired, ruleset_id=42)
+    rc = sync_ruleset.main(
+        ["--plan", "--manifest", str(MANIFEST_PATH)],
+        env={},
+        client_factory=lambda **_kwargs: FakeGitHubClient(
+            rulesets=[{"id": 42, "name": "main", "source_type": "Repository"}],
+            details={42: live},
+        ),
+        gh_runner=lambda: None,
+    )
+    captured = capsys.readouterr()
+    assert rc == 0
+    assert "OK:" in captured.out
+
+
+def test_cli_plan_fails_on_invalid_manifest(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    bad_manifest = tmp_path / "bad.json"
+    bad_manifest.write_text('{"name": "main"}', encoding="utf-8")
+    rc = sync_ruleset.main(
+        ["--plan", "--manifest", str(bad_manifest)],
+        env={},
+        client_factory=lambda **_kwargs: FakeGitHubClient(rulesets=[]),
+        gh_runner=lambda: None,
+    )
+    captured = capsys.readouterr()
+    assert rc == 1
+    assert "ERROR: failed to load manifest" in captured.err
+
+
 def test_end_to_end_http_check_apply_check() -> None:
     """Exercise real GitHubClient HTTP calls against an in-process mock server."""
     state: dict[str, Any] = {"ruleset": None, "requests": []}

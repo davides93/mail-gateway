@@ -5,6 +5,7 @@ Uses only the Python standard library (zero third-party runtime dependencies).
 
 Usage:
     python3 tools/sync_ruleset.py --check
+    python3 tools/sync_ruleset.py --plan
     python3 tools/sync_ruleset.py --apply
 """
 
@@ -535,6 +536,14 @@ def build_parser() -> argparse.ArgumentParser:
         help="Verify that the live GitHub ruleset matches the versioned manifest.",
     )
     mode.add_argument(
+        "--plan",
+        action="store_true",
+        help=(
+            "Validate the manifest and preview drift against the live GitHub ruleset "
+            "without failing on expected pre-merge or pre-bootstrap drift."
+        ),
+    )
+    mode.add_argument(
         "--apply",
         action="store_true",
         help="Idempotently create or update the live GitHub ruleset from the manifest.",
@@ -608,7 +617,7 @@ def main(
     client = client_factory(repo=repo, token=token, api_url=api_url)
 
     try:
-        if args.check:
+        if args.check or args.plan:
             result = check_ruleset(client, desired, branch=args.branch)
         else:
             result = apply_ruleset(client, desired)
@@ -629,6 +638,16 @@ def main(
         print(f"OK: {result.message}")
         for line in result.diffs:
             print(f"  reconciled: {line}")
+        return 0
+
+    if args.plan:
+        print(f"PLAN: {result.message}")
+        for line in result.diffs:
+            print(f"  - {line}")
+        print(
+            f"Note: run `{LOCAL_APPLY_CMD}` as a repository administrator or merge to main "
+            "to reconcile."
+        )
         return 0
 
     print(f"DRIFT: {result.message}", file=sys.stderr)

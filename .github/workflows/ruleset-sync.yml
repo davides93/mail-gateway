@@ -44,7 +44,13 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITHUB_REPOSITORY: ${{ github.repository }}
-        run: python3 tools/sync_ruleset.py --check
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            python3 tools/sync_ruleset.py --plan
+          else
+            python3 tools/sync_ruleset.py --check
+          fi
 
   apply:
     if: >-
