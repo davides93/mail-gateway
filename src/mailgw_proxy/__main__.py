@@ -11,9 +11,15 @@ from mailgw.service import DEFAULT_MAX_ATTACHMENT_BYTES
 
 from .attachments import AttachmentStore
 from .client import GatewayClient
+from .diagnostics import (
+    format_diagnostics_json,
+    format_diagnostics_text,
+    run_diagnostics,
+)
 from .http_transport import (
     DEFAULT_HOST,
     DEFAULT_PORT,
+    MCP_PATH,
     StreamableHttpServer,
     load_auth_token,
     validate_loopback_host,
@@ -23,7 +29,17 @@ from .mcp import McpProxy
 DEFAULT_SOCKET = "/var/db/mailgw-run/mailgw.sock"
 SERVICE_USER = "_mailgw"
 SERVER_NAME = "mail-gateway"
-CONFIG_CLIENTS = ("claude-desktop", "cursor", "claude-code", "openmausbot", "codex")
+PLACEHOLDER_HTTP_TOKEN = "YOUR_MAILGW_HTTP_TOKEN"
+CONFIG_CLIENTS = (
+    "claude-desktop",
+    "cursor",
+    "claude-code",
+    "openmausbot",
+    "codex",
+    "vscode",
+    "windsurf",
+    "streamable-http",
+)
 
 
 def service_uid() -> int | None:
@@ -33,6 +49,14 @@ def service_uid() -> int | None:
         return None
 
 
+def _http_endpoint_url(host: str, port: int) -> str:
+    normalized = validate_loopback_host(host)
+    if not 0 <= port <= 65535:
+        raise ValueError("porta non valida: deve essere compresa tra 0 e 65535")
+    host_part = "[::1]" if normalized == "::1" else normalized
+    return f"http://{host_part}:{port}{MCP_PATH}"
+
+
 def render_client_config(
     client: str,
     *,
@@ -40,7 +64,24 @@ def render_client_config(
     attachments_root: str | None = None,
     requester: str | None = None,
     read_only: bool = False,
+    use_uvx: bool = False,
+    host: str = DEFAULT_HOST,
+    port: int = DEFAULT_PORT,
 ) -> str:
+    if client == "streamable-http":
+        payload = {
+            "mcpServers": {
+                SERVER_NAME: {
+                    "type": "http",
+                    "url": _http_endpoint_url(host, port),
+                    "headers": {
+                        "Authorization": f"Bearer {PLACEHOLDER_HTTP_TOKEN}",
+                    },
+                }
+            }
+        }
+        return json.dumps(payload, indent=2)
+
     proxy_args: list[str] = ["--read-only"] if read_only else []
     if attachments_root:
         proxy_args.extend(["--attachments-root", attachments_root])
@@ -49,18 +90,33 @@ def render_client_config(
     if socket and socket != DEFAULT_SOCKET:
         proxy_args.extend(["--socket", socket])
 
+    command = "uvx" if use_uvx else "mailgw-proxy"
+    args = ["mailgw-proxy", *proxy_args] if use_uvx else proxy_args
+
     if client == "codex":
-        return f'[mcp_servers.{SERVER_NAME}]\ncommand = "mailgw-proxy"\nargs = {json.dumps(proxy_args)}'
+        return f'[mcp_servers.{SERVER_NAME}]\ncommand = "{command}"\nargs = {json.dumps(args)}'
 
     if client == "claude-code":
-        return shlex.join(["claude", "mcp", "add", SERVER_NAME, "--", "mailgw-proxy", *proxy_args])
+        return shlex.join(["claude", "mcp", "add", SERVER_NAME, "--", command, *args])
 
-    if client in ("claude-desktop", "cursor", "openmausbot"):
+    if client == "vscode":
+        payload = {
+            "servers": {
+                SERVER_NAME: {
+                    "type": "stdio",
+                    "command": command,
+                    "args": args,
+                }
+            }
+        }
+        return json.dumps(payload, indent=2)
+
+    if client in ("claude-desktop", "cursor", "openmausbot", "windsurf"):
         payload = {
             "mcpServers": {
                 SERVER_NAME: {
-                    "command": "mailgw-proxy",
-                    "args": proxy_args,
+                    "command": command,
+                    "args": args,
                 }
             }
         }
@@ -80,23 +136,60 @@ def main(argv=None, server_uid=service_uid) -> int:
     parser.add_argument("--port", type=int, default=DEFAULT_PORT)
     parser.add_argument("--auth-token-file", default=None)
     parser.add_argument(
+        "--check",
+        action="store_true",
+        help="Verifica utente _mailgw, socket, tool MCP, caselle e cartella allegati ed esce.",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Formatta l'output di --check come JSON.",
+    )
+    parser.add_argument(
+        "--uvx",
+        action="store_true",
+        help="Genera comandi basati su `uvx mailgw-proxy` con --print-config.",
+    )
+    parser.add_argument(
         "--print-config",
         choices=CONFIG_CLIENTS,
         help="Stampa la configurazione MCP pronta da incollare per il client scelto ed esce.",
     )
     args = parser.parse_args(argv)
+    if args.check and args.print_config:
+        print("mailgw_proxy: --check e --print-config sono reciprocamente esclusivi", file=sys.stderr)
+        return 2
+    if args.json and not args.check:
+        print("mailgw_proxy: --json può essere usato solo insieme a --check", file=sys.stderr)
+        return 2
     if args.print_config:
-        sys.stdout.write(
-            render_client_config(
+        try:
+            rendered = render_client_config(
                 args.print_config,
                 socket=args.socket,
                 attachments_root=args.attachments_root,
                 requester=args.requester,
                 read_only=args.read_only,
+                use_uvx=args.uvx,
+                host=args.host,
+                port=args.port,
             )
-            + "\n"
-        )
+        except ValueError as exc:
+            print(f"mailgw_proxy: {exc}", file=sys.stderr)
+            return 2
+        sys.stdout.write(rendered + "\n")
         return 0
+    if args.check:
+        report = run_diagnostics(
+            socket_path=args.socket,
+            server_uid_fn=server_uid,
+            attachments_root=args.attachments_root,
+            requester=args.requester,
+            read_only=args.read_only,
+        )
+        output = format_diagnostics_json(report) if args.json else format_diagnostics_text(report)
+        sys.stdout.write(output + "\n")
+        return 0 if report["ok"] else 1
     proxy = McpProxy(GatewayClient(args.socket, server_uid(), args.requester),
                      AttachmentStore(args.attachments_root, DEFAULT_MAX_ATTACHMENT_BYTES), read_only=args.read_only)
     if args.transport == "stdio":

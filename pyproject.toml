@@ -5,8 +5,27 @@ build-backend = "hatchling.build"
 [project]
 name = "mail-gateway"
 version = "0.1.0"
+description = "MCP proxy and privileged mail gateway for Gmail, Outlook, and PEC"
+readme = "README.md"
+license = "MIT"
 requires-python = ">=3.12"
 dependencies = []  # solo libreria standard: nulla di terzi nel servizio privilegiato
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "Intended Audience :: End Users/Desktop",
+    "Operating System :: MacOS",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Communications :: Email",
+]
+
+[project.urls]
+Homepage = "https://github.com/davides93/mail-gateway"
+Repository = "https://github.com/davides93/mail-gateway"
+Issues = "https://github.com/davides93/mail-gateway/issues"
 
 [project.scripts]
 mailgw-proxy = "mailgw_proxy.__main__:main"

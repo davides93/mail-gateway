@@ -16,8 +16,8 @@ Sequenza unica dal deploy del demone `_mailgw` fino alla verifica MCP:
 4. **Installazione e firma di `MailGateway.app`**: prepara e installa l'app SwiftUI di approvazione seguendo [`app/README.md` — Un solo utente macOS](app/README.md#un-solo-utente-macos).
 5. **Registrazione delle chiavi dell'app**: apri `MailGateway.app`, copia il comando `register-key.sh` dalla schermata iniziale (o dalla scheda `Chiave`) ed eseguilo in Terminale con `sudo`; l'app si connette automaticamente entro pochi secondi.
 6. **App OAuth e prima casella**: usa la scheda `Caselle` di `MailGateway.app` ([`deploy/README.md`](deploy/README.md)) per configurare il provider (una sola volta) e collegare Gmail, Outlook o PEC.
-7. **Registrazione nel client MCP**: configura il server MCP `mailgw-proxy` per Claude Desktop, Cursor, Claude Code o OpenMausBot seguendo la sezione [Configurazione client MCP](#configurazione-client-mcp-claude-desktop-cursor-claude-code-openmausbot) qui sotto.
-8. **Verifica end-to-end (senza `sudo`)**: controlla che proxy, socket e caselle rispondano con `.venv/bin/python tools/live_check.py`.
+7. **Registrazione nel client MCP**: configura il server MCP `mailgw-proxy` per Claude Desktop, Cursor, Claude Code, VS Code, Windsurf, OpenMausBot, Codex o Streamable HTTP seguendo la sezione [Configurazione client MCP](#configurazione-client-mcp-claude-desktop-cursor-claude-code-vs-code-windsurf-openmausbot-codex) qui sotto.
+8. **Verifica end-to-end (senza `sudo`)**: controlla che utente `_mailgw`, socket, tool MCP, caselle e (se impostata) `--attachments-root` siano pronti con `mailgw-proxy --check` (oppure `uvx mailgw-proxy --check`; aggiungi `--json` per output strutturato). Rimane disponibile anche `.venv/bin/python tools/live_check.py` da un checkout locale.
 
 ## Test (solo server finti)
 
@@ -34,30 +34,35 @@ Suite di sicurezza di Rigel contro lo scheletro (T4-T7 e parte di T1):
 
 ## Avvio del proxy (dopo il Passo 2)
 
-Modalità predefinita (`stdio`): installa il comando `mailgw-proxy` con `uv` oppure avvialo direttamente con `uvx`:
+Modalità predefinita (`stdio`): avvia `mailgw-proxy` direttamente con `uvx` (senza clonare il repository) oppure installalo globalmente con `uv tool install`:
 
 ```sh
-# Installazione del comando globale `mailgw-proxy`
-uv tool install .
-mailgw-proxy --attachments-root /percorso/assoluto/del/task
+# Avvio diretto senza clonare il repository
+uvx mailgw-proxy --attachments-root /percorso/assoluto/del/task
 
-# Oppure avvio diretto senza installazione globale
-uvx --from . mailgw-proxy --attachments-root /percorso/assoluto/del/task
+# Diagnostica sola lettura di _mailgw, socket, tool MCP, caselle e cartella allegati
+uvx mailgw-proxy --check --attachments-root /percorso/assoluto/del/task
+uvx mailgw-proxy --check --json
+
+# Installazione globale del comando `mailgw-proxy` (o da checkout locale con `uv tool install .`)
+uv tool install mail-gateway
+mailgw-proxy --attachments-root /percorso/assoluto/del/task
 
 # Generazione della configurazione MCP pronta da incollare per il tuo client
 mailgw-proxy --print-config claude-desktop --attachments-root /percorso/assoluto/del/task
+mailgw-proxy --print-config vscode --uvx --attachments-root /percorso/assoluto/del/task
 ```
 
-Rimane disponibile anche l'avvio manuale con `PYTHONPATH=src python3.12 -m mailgw_proxy --attachments-root /percorso/assoluto/del/task`.
+Rimane disponibile anche l'avvio manuale da checkout locale (`uvx --from . mailgw-proxy ...` oppure `PYTHONPATH=src python3.12 -m mailgw_proxy --attachments-root /percorso/assoluto/del/task`).
 
-Modalità Streamable HTTP locale (endpoint `/mcp`, solo loopback `127.0.0.1`, `localhost` o `::1`):
+Modalità Streamable HTTP locale (endpoint `/mcp` e sonda di salute `/health`, solo loopback `127.0.0.1`, `localhost` o `::1`):
 
     export MAILGW_HTTP_TOKEN="$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')"
-    PYTHONPATH=src python3.12 -m mailgw_proxy \
+    mailgw-proxy \
       --transport streamable-http --host 127.0.0.1 --port 8765 \
       --attachments-root /percorso/assoluto/del/task
 
-In alternativa a `MAILGW_HTTP_TOKEN` è possibile leggere il token da un file con permessi ristretti (`0600`) tramite `--auth-token-file /percorso/al/token` (il token non viene mai accettato come argomento CLI in chiaro). Il proxy verifica gli header `Host`, `Origin` e `Authorization: Bearer <token>` prima di elaborare le richieste JSON-RPC e accetta il servizio solo se gira come `_mailgw`.
+In alternativa a `MAILGW_HTTP_TOKEN` è possibile leggere il token da un file con permessi ristretti (`0600`) tramite `--auth-token-file /percorso/al/token` (il token non viene mai accettato come argomento CLI in chiaro). Il proxy verifica gli header `Host`, `Origin` e `Authorization: Bearer <token>` su `/mcp` prima di elaborare le richieste JSON-RPC, espone `GET /health` (e `HEAD /health`) su loopback con verifica `Host`/`Origin` e `Cache-Control: no-store` (`{"status": "healthy"}`), e accetta il servizio solo se gira come `_mailgw`.
 
 ## Account e app OAuth
 
@@ -72,15 +77,19 @@ Permessi minimi da concedere al consenso (da ricontrollare sulla documentazione 
 - Outlook: `Mail.ReadWrite` e `offline_access`, **senza `Mail.Send`**. Se la risposta del
   token riporta `Mail.Send`, il servizio non lo usa (`AUTH_REQUIRED`).
 
-## Configurazione client MCP (Claude Desktop, Cursor, Claude Code, OpenMausBot)
+## Configurazione client MCP (Claude Desktop, Cursor, Claude Code, VS Code, Windsurf, OpenMausBot, Codex)
 
-Dopo `uv tool install .` (oppure sostituendo `"command": "mailgw-proxy"` con `"command": "uvx", "args": ["--from", "/PERCORSO/mail-gateway", "mailgw-proxy", ...]`), puoi stampare la configurazione pronta da incollare con:
+Puoi stampare la configurazione pronta da incollare con `mailgw-proxy --print-config <client>` (aggiungi `--uvx` per emettere comandi `uvx mailgw-proxy` senza installazione globale):
 
 ```sh
 mailgw-proxy --print-config claude-desktop --attachments-root /Users/utente/mail-attachments-root
 mailgw-proxy --print-config cursor --attachments-root /Users/utente/mail-attachments-root
 mailgw-proxy --print-config claude-code --attachments-root /Users/utente/mail-attachments-root
+mailgw-proxy --print-config vscode --attachments-root /Users/utente/mail-attachments-root
+mailgw-proxy --print-config windsurf --attachments-root /Users/utente/mail-attachments-root
 mailgw-proxy --print-config openmausbot --attachments-root /Users/utente/mail-attachments-root
+mailgw-proxy --print-config codex --read-only --requester Codex
+mailgw-proxy --print-config streamable-http
 ```
 
 `--attachments-root` è facoltativo (se omesso, il salvataggio allegati resta disabilitato; se impostato, deve essere una cartella assoluta di tua proprietà con permessi `0700` dentro cui il proxy crea `mail-attachments/`).
@@ -152,14 +161,16 @@ In alternativa, avvio manuale senza `uv tool install`:
 - env: `{"PYTHONPATH":"/PERCORSO/mail-gateway/src"}` (facoltativo `MAILGW_SOCKET`, di default `/var/db/mailgw-run/mailgw.sock`)
 
 Note comuni a tutti i client:
-- L'utente che avvia il client MCP (Claude Desktop, Cursor, Claude Code, OpenMausBot) deve essere nel gruppo `mailgwclients` (vale dopo un nuovo login).
-- Controllo senza sudo: `.venv/bin/python tools/live_check.py`.
+- L'utente che avvia il client MCP (Claude Desktop, Cursor, Claude Code, VS Code, Windsurf, OpenMausBot, Codex) deve essere nel gruppo `mailgwclients` (vale dopo un nuovo login).
+- Controllo senza sudo: `mailgw-proxy --check` (o `uvx mailgw-proxy --check --json`).
 - Aggiunta account: vedi `deploy/README.md`.
 
 ## Registrazione in client MCP Streamable HTTP (Claude Connectors, ChatGPT Developer Mode, Open WebUI)
 - Avvia il proxy in locale con `--transport streamable-http --host 127.0.0.1 --port 8765` e `MAILGW_HTTP_TOKEN` (o `--auth-token-file`).
+- Stampa uno snippet pronto da incollare (con token segnaposto `YOUR_MAILGW_HTTP_TOKEN`) con `mailgw-proxy --print-config streamable-http`.
 - URL del server MCP: `http://127.0.0.1:8765/mcp`
-- Intestazione di autenticazione: `Authorization: Bearer <token>`
+- Sonda di liveness (senza Bearer token, solo loopback `Host`/`Origin`): `GET http://127.0.0.1:8765/health` → HTTP `200` `{"status": "healthy"}` con `Cache-Control: no-store`.
+- Intestazione di autenticazione su `/mcp`: `Authorization: Bearer <token>`
 - Il server gestisce sessioni tramite `Mcp-Session-Id` (emesso su `initialize`, revocabile con `DELETE /mcp`) e risponde `405` a `GET /mcp` (solo richieste/risposte, nessuno stream SSE).
 - Le configurazioni `stdio` esistenti continuano a funzionare invariate perché `--transport` ha `stdio` come valore predefinito.
 

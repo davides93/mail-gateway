@@ -15,6 +15,7 @@ from .mcp import McpProxy, _error, _is_gateway_request
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8765
 MCP_PATH = "/mcp"
+HEALTH_PATH = "/health"
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 MAX_SESSIONS = 1024
 CLIENT_SOCKET_TIMEOUT = 30.0
@@ -183,12 +184,17 @@ class McpHttpRequestHandler(BaseHTTPRequestHandler):
             return False
         return hmac.compare_digest(parts[1].encode("utf-8"), self.server.auth_token_bytes)
 
-    def _check_security_and_path(self) -> bool:
+    def _check_loopback_headers(self) -> bool:
         if not self._host_ok():
             self._send_json(421, {"error": "Host non valido"}, close=True)
             return False
         if not self._origin_ok():
             self._send_json(403, {"error": "Origin non valido"}, close=True)
+            return False
+        return True
+
+    def _check_security_and_path(self) -> bool:
+        if not self._check_loopback_headers():
             return False
         if not self._auth_ok():
             self._send_json(
@@ -213,9 +219,19 @@ class McpHttpRequestHandler(BaseHTTPRequestHandler):
         )
 
     def do_GET(self) -> None:
+        if urlsplit(self.path).path == HEALTH_PATH:
+            if not self._check_loopback_headers():
+                return
+            self._send_json(200, {"status": "healthy"})
+            return
         self._method_not_allowed()
 
     def do_HEAD(self) -> None:
+        if urlsplit(self.path).path == HEALTH_PATH:
+            if not self._check_loopback_headers():
+                return
+            self._send_empty(200)
+            return
         if not self._check_security_and_path():
             return
         self._send_empty(405, headers={"Allow": "POST, DELETE"})
