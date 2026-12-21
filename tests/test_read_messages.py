@@ -614,3 +614,51 @@ def test_imap_pec_fetch_many_isolates_not_found_and_limit_exceeded_in_one_examin
         if p_provider is not None:
             p_provider.close()
         imap_srv.shutdown()
+
+
+def test_imap_pec_fetch_many_partial_cache_hit_skips_cached_messages_and_folders():
+    imap_srv = _multi_imap({
+        "INBOX": {
+            10: _make_pec_email("posta-certificata@pec.test", "alice@pec.test", "PEC 10", "Corpo PEC 10"),
+            11: _make_pec_email("posta-certificata@pec.test", "bob@pec.test", "PEC 11", "Corpo PEC 11"),
+        },
+        "Sent": {
+            20: _make_email("me@pec.test", "Sent 20", "Corpo Sent 20"),
+        },
+    })
+    p_provider = None
+    try:
+        ihost, iport = imap_srv.server_address
+        p_provider = ImapPecProvider(
+            "me@pec.test", ihost, iport, "Bozze", lambda: "pw",
+            allowed_endpoints={(ihost, iport)},
+            connect=lambda h, p: GuardedIMAP4(h, p))
+        service = MailService({"pec": p_provider})
+        inbox_ids = [m["message_id"] for m in service.dispatch(
+            "search_messages", {"account_id": "pec", "folder": "inbox"})["messages"]]
+        sent_ids = [m["message_id"] for m in service.dispatch(
+            "search_messages", {"account_id": "pec", "folder": "sent"})["messages"]]
+
+        # Pre-riscalda i due messaggi INBOX via read_messages
+        first = service.dispatch("read_messages", {"account_id": "pec", "message_ids": inbox_ids})
+        assert first["retrieved_count"] == 2
+
+        # Secondo read_messages su INBOX + Sent: INBOX è tutto in cache, quindi solo Sent viene esaminata
+        imap_srv.commands.clear()
+        mixed = service.dispatch("read_messages", {"account_id": "pec", "message_ids": inbox_ids + sent_ids})
+        assert mixed["retrieved_count"] == 3 and mixed["failed_count"] == 0
+        assert mixed["messages"][0]["body_source"] == "pec_inner"
+        assert mixed["messages"][2]["untrusted_content"]["subject"] == "Sent 20"
+        examines = [cmd for cmd in imap_srv.commands if cmd.startswith("EXAMINE ")]
+        assert examines == ["EXAMINE Sent"]
+
+        # Terzo read_messages su tutti e tre: 100% cache hit, zero comandi IMAP
+        imap_srv.commands.clear()
+        cached_all = service.dispatch("read_messages", {"account_id": "pec", "message_ids": inbox_ids + sent_ids})
+        assert cached_all["retrieved_count"] == 3 and cached_all["failed_count"] == 0
+        assert imap_srv.commands == []
+    finally:
+        if p_provider is not None:
+            p_provider.close()
+        imap_srv.shutdown()
+

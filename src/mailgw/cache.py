@@ -81,6 +81,8 @@ class MessageCache:
         self._entries: OrderedDict[tuple[str, str], _Entry] = OrderedDict()
         self._inflight: dict[tuple[str, str], _InFlight] = {}
         self._current_bytes = 0
+        self._clear_generation = 0
+        self._account_generations: dict[str, int] = {}
 
     @property
     def max_bytes(self) -> int:
@@ -99,6 +101,77 @@ class MessageCache:
         with self._lock:
             return len(self._entries)
 
+    def account_generation(self, account: str) -> tuple[int, int]:
+        """Restituisce la generazione corrente dell'account per rilevare invalidazioni in volo."""
+        with self._lock:
+            return self._account_generation_locked(account)
+
+    def get(self, key: tuple[str, str]) -> tuple[MessageMeta, ParsedMessage] | None:
+        """Restituisce la voce valida in cache (promuovendola LRU) o None."""
+        with self._lock:
+            return self._get_locked(key, self._clock())
+
+    def get_many(
+        self,
+        keys: Iterable[tuple[str, str]],
+    ) -> dict[tuple[str, str], tuple[MessageMeta, ParsedMessage]]:
+        """Restituisce tutte le voci valide in cache per `keys` con promozione LRU."""
+        hits: dict[tuple[str, str], tuple[MessageMeta, ParsedMessage]] = {}
+        with self._lock:
+            now = self._clock()
+            for key in keys:
+                value = self._get_locked(key, now)
+                if value is not None:
+                    hits[key] = value
+        return hits
+
+    def put(
+        self,
+        key: tuple[str, str],
+        value: tuple[MessageMeta, ParsedMessage],
+        *,
+        expected_generation: tuple[int, int] | None = None,
+    ) -> bool:
+        """Inserisce una voce in cache se entro budget/TTL e non invalidata durante il caricamento."""
+        if self._max_bytes <= 0 or self._ttl_seconds <= 0:
+            return False
+        size_bytes = estimate_size(*value)
+        if size_bytes > self._max_bytes:
+            return False
+        with self._lock:
+            if (expected_generation is not None
+                    and self._account_generation_locked(key[0]) != expected_generation):
+                return False
+            self._put_locked(key, value, size_bytes, self._clock())
+            return True
+
+    def put_many(
+        self,
+        items: Iterable[tuple[tuple[str, str], tuple[MessageMeta, ParsedMessage]]],
+        *,
+        expected_generation: tuple[int, int] | None = None,
+    ) -> int:
+        """Inserisce più voci in cache, saltando quelle fuori budget o di account invalidati."""
+        if self._max_bytes <= 0 or self._ttl_seconds <= 0:
+            return 0
+        sized: list[tuple[tuple[str, str], tuple[MessageMeta, ParsedMessage], int]] = []
+        for key, value in items:
+            size_bytes = estimate_size(*value)
+            if size_bytes <= self._max_bytes:
+                sized.append((key, value, size_bytes))
+        if not sized:
+            return 0
+        stored = 0
+        with self._lock:
+            now = self._clock()
+            for key, value, size_bytes in sized:
+                if (expected_generation is not None
+                        and self._account_generation_locked(key[0]) != expected_generation):
+                    continue
+                self._put_locked(key, value, size_bytes, now)
+                stored += 1
+        return stored
+
     def get_or_load(
         self,
         key: tuple[str, str],
@@ -106,13 +179,9 @@ class MessageCache:
     ) -> tuple[MessageMeta, ParsedMessage]:
         """Restituisce la voce in cache o carica con single-flight (mai lock durante I/O)."""
         with self._lock:
-            now = self._clock()
-            entry = self._entries.get(key)
-            if entry is not None:
-                if entry.expires_at > now:
-                    self._entries.move_to_end(key)
-                    return entry.value
-                self._remove_locked(key)
+            hit = self._get_locked(key, self._clock())
+            if hit is not None:
+                return hit
             flight = self._inflight.get(key)
             if flight is None:
                 flight = _InFlight(done=threading.Event())
@@ -158,6 +227,8 @@ class MessageCache:
         if not targets:
             return
         with self._lock:
+            for account in targets:
+                self._account_generations[account] = self._account_generations.get(account, 0) + 1
             for key in [k for k in self._entries if k[0] in targets]:
                 self._remove_locked(key)
             for key in [k for k in self._inflight if k[0] in targets]:
@@ -165,9 +236,28 @@ class MessageCache:
 
     def clear(self) -> None:
         with self._lock:
+            self._clear_generation += 1
+            self._account_generations.clear()
             self._entries.clear()
             self._inflight.clear()
             self._current_bytes = 0
+
+    def _account_generation_locked(self, account: str) -> tuple[int, int]:
+        return (self._clear_generation, self._account_generations.get(account, 0))
+
+    def _get_locked(
+        self,
+        key: tuple[str, str],
+        now: float,
+    ) -> tuple[MessageMeta, ParsedMessage] | None:
+        entry = self._entries.get(key)
+        if entry is None:
+            return None
+        if entry.expires_at > now:
+            self._entries.move_to_end(key)
+            return entry.value
+        self._remove_locked(key)
+        return None
 
     def _remove_locked(self, key: tuple[str, str]) -> None:
         entry = self._entries.pop(key, None)
