@@ -23,6 +23,20 @@ enum AppTool {
 
     private static func run(_ argv: [String]) throws -> [String: Any] {
         if argv[0] == "login-url" { return ["ok": loginURL(argv[1]) != nil] }
+        if argv[0] == "mail-screen" {
+            let payload = try JSONSerialization.jsonObject(with: Data(argv[1].utf8)) as! [String: Any]
+            let op = payload["op"] as? String ?? ""
+            let requester = payload["requester"] as? String ?? "bot-a"
+            let details: String
+            if let raw = payload["details"] as? String {
+                details = raw
+            } else {
+                let data = try JSONSerialization.data(withJSONObject: payload["details"] ?? [:])
+                details = String(decoding: data, as: UTF8.self)
+            }
+            let screen = try mailScreen(op: op, requester: requester, details: details)
+            return ["screen": try json(screen)]
+        }
         if argv[0] == "poll-unchanged" {
             let poisoned: [[String: Any]] = [[
                 "nonce": "n", "op": "INVALID", "requester": "BAD!", "details": "not-json", "expires": 1,

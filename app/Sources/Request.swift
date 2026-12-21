@@ -173,18 +173,55 @@ func mailScreen(op: String, requester: String, details: String) throws -> Screen
             touchID: "elencare le cartelle di \(shortened(try string(context, "account_address"), 60)), "
                 + asked(requester))
     case "search_messages":
-        let filters = [("folder", "Cartella"), ("text", "Testo"), ("from", "Mittente"), ("subject", "Oggetto"),
-                       ("after", "Dopo il"), ("before", "Prima del"), ("cursor", "Pagina successiva")]
+        let textFilters = [("text", "Testo"), ("from", "Mittente"), ("to", "Destinatario"), ("subject", "Oggetto"),
+                           ("after", "Dopo il"), ("before", "Prima del")]
         let params = try object(root["params"], required: ["account_id"],
-                                optional: Set(filters.map(\.0) + ["limit"]))
-        let context = try object(root["context"], required: ["account_address"])
+                                optional: Set(["folder", "order", "unread_only", "has_attachments", "limit", "cursor"]
+                                    + textFilters.map(\.0)))
+        let folder = params["folder"] != nil ? try string(params, "folder") : nil
+        let isCustomFolder = folder.map { $0.range(of: "\\Af_[0-9a-f]{32}\\z", options: .regularExpression) != nil } ?? false
+        if let folder, !isCustomFolder, !["inbox", "sent", "drafts", "all"].contains(folder) {
+            throw Refused(reason: "folder non valida")
+        }
+        let context = try object(root["context"], required: isCustomFolder
+            ? ["account_address", "folder_display_name"]
+            : ["account_address"])
         var fields = [try accountField(params, context)]
-        for (key, label) in filters {
-            if key == "cursor" && params[key] is NSNull { continue }
-            if params[key] != nil { fields.append(Field(label: label, values: [visible(try string(params, key))])) }
+        if let folder {
+            if isCustomFolder {
+                let shownName = visible(try string(context, "folder_display_name"))
+                let shownHandle = visible(folder)
+                let display = shownName.isEmpty ? shownHandle : "\(shownName) [\(shownHandle)]"
+                fields.append(Field(label: "Cartella", values: [display]))
+            } else {
+                fields.append(Field(label: "Cartella", values: [visible(folder)]))
+            }
+        }
+        for (key, label) in textFilters where params[key] != nil {
+            fields.append(Field(label: label, values: [visible(try string(params, key))]))
+        }
+        if params["order"] != nil {
+            let rawOrder = try string(params, "order")
+            let orderLabel: String
+            switch rawOrder {
+            case "desc": orderLabel = "Più recenti prima"
+            case "asc": orderLabel = "Meno recenti prima"
+            default: throw Refused(reason: "order non valido")
+            }
+            fields.append(Field(label: "Ordine", values: [visible(orderLabel)]))
+        }
+        if params["unread_only"] != nil {
+            fields.append(Field(label: "Solo non letti", values: [try boolean(params, "unread_only") ? "Sì" : "No"]))
+        }
+        if params["has_attachments"] != nil {
+            fields.append(Field(label: "Solo con allegati",
+                                values: [try boolean(params, "has_attachments") ? "Sì" : "No"]))
         }
         if params["limit"] != nil {
             fields.append(Field(label: "Massimo", values: ["\(try integer(params, "limit")) messaggi"]))
+        }
+        if params["cursor"] != nil && !(params["cursor"] is NSNull) {
+            fields.append(Field(label: "Pagina successiva", values: [visible(try string(params, "cursor"))]))
         }
         return Screen(operation: "CERCARE NELLA POSTA", requester: requester, fields: fields, body: nil,
                       touchID: "cercare nella casella \(shortened(try string(context, "account_address"), 60)), "
