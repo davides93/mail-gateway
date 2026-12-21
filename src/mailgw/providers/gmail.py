@@ -1,17 +1,32 @@
 """Gmail API. Lo scope `compose` permetterebbe l'invio: lo impedisce l'elenco ROUTES."""
 import base64
 import collections
-from concurrent.futures import ThreadPoolExecutor, as_completed
 import datetime
 import secrets
 import threading
+import time
+from collections.abc import Callable
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, as_completed, wait
 from urllib.parse import quote
 
 from ..errors import GatewayError
 from ..mime import addresses, decode_words
 from ..sanitize import one_line
-from .base import (MAX_FOLDERS, Criteria, Draft, Fetched, Folder, Summary,
-                   as_utc, build_rfc822, in_range, is_subday, iso)
+from .base import (
+    MAX_FOLDERS,
+    Criteria,
+    Draft,
+    Fetched,
+    Folder,
+    SearchResult,
+    Summary,
+    as_utc,
+    build_rfc822,
+    in_range,
+    is_subday,
+    iso,
+    opt_int,
+)
 from .http import HttpTransport
 
 ALLOWED_HOSTS = frozenset({("gmail.googleapis.com", 443)})
@@ -19,6 +34,7 @@ BASE_URL = "https://gmail.googleapis.com"
 _ROOT = "/gmail/v1/users/me"
 ROUTES = (
     ("GET", _ROOT + r"/labels"),
+    ("GET", _ROOT + r"/labels/[A-Za-z0-9_-]+"),
     ("GET", _ROOT + r"/messages"),
     ("GET", _ROOT + r"/messages/[A-Za-z0-9_-]+"),
     ("POST", _ROOT + r"/drafts"),
@@ -29,6 +45,8 @@ _MAX_ASC_CURSORS = 64
 _EXCLUDED_LABELS = frozenset({"TRASH", "SPAM"})
 _ROLE_OF_LABEL = {"INBOX": "inbox", "SENT": "sent", "DRAFT": "drafts"}
 MAX_METADATA_WORKERS = 8
+MAX_LABEL_WORKERS = 8
+DEFAULT_LABEL_COUNT_DEADLINE = 15.0
 _GMAIL_FIELDS = (
     "id,internalDate,sizeEstimate,labelIds,snippet,"
     "payload(headers,parts(filename,body/attachmentId,parts))"
@@ -88,10 +106,14 @@ def _when(milliseconds) -> str | None:
 class GmailProvider:
     kind = "gmail"
 
-    def __init__(self, address: str, transport: HttpTransport, max_asc_scan: int = MAX_ASC_SCAN):
+    def __init__(self, address: str, transport: HttpTransport, max_asc_scan: int = MAX_ASC_SCAN,
+                 label_count_deadline: float = DEFAULT_LABEL_COUNT_DEADLINE,
+                 clock: Callable[[], float] = time.monotonic):
         self.address = address
         self._http = transport
         self._max_asc_scan = max_asc_scan
+        self._label_count_deadline = label_count_deadline
+        self._clock = clock
         self._asc_cursors: collections.OrderedDict[str, list[str]] = collections.OrderedDict()
         self._asc_lock = threading.Lock()
 
@@ -168,7 +190,22 @@ class GmailProvider:
             if len(results) == limit:
                 break
         more = f"asc:{scan_id}:{next_offset}" if next_offset < len(ids) else None
-        return results, more
+        if cursor is None and more is None:
+            total_count: int | None = len(results)
+        elif criteria.after is None and criteria.before is None:
+            total_count = len(ids)
+        else:
+            total_count = None
+        return SearchResult(results, more, total_count=total_count, total_estimate=None)
+
+    def _fetch_label_counts(self, label_id: str, deadline: float) -> tuple[int | None, int | None]:
+        if self._clock() >= deadline:
+            return None, None
+        try:
+            detail = self._http.json("GET", f"{_ROOT}/labels/{quote(label_id, safe='')}")
+        except GatewayError:
+            return None, None
+        return opt_int(detail.get("messagesUnread")), opt_int(detail.get("messagesTotal"))
 
     def list_folders(self) -> tuple[list[Folder], bool]:
         found = self._http.json("GET", _ROOT + "/labels")
@@ -182,6 +219,40 @@ class GmailProvider:
             raw_labels.append(label)
         truncated = len(raw_labels) > MAX_FOLDERS
         kept = raw_labels[:MAX_FOLDERS]
+        counts: dict[str, tuple[int | None, int | None]] = {}
+        deadline = self._clock() + self._label_count_deadline
+        if len(kept) == 1:
+            lid = kept[0]["id"]
+            counts[lid] = self._fetch_label_counts(lid, deadline)
+        elif len(kept) > 1:
+            timed_out = False
+            executor = ThreadPoolExecutor(
+                max_workers=min(MAX_LABEL_WORKERS, len(kept)),
+                thread_name_prefix="gmail-label",
+            )
+            try:
+                future_to_id = {
+                    executor.submit(self._fetch_label_counts, label["id"], deadline): label["id"]
+                    for label in kept
+                }
+                pending = set(future_to_id)
+                while pending:
+                    remaining = deadline - self._clock()
+                    if remaining <= 0:
+                        timed_out = True
+                        break
+                    done, pending = wait(pending, timeout=remaining, return_when=FIRST_COMPLETED)
+                    if not done:
+                        timed_out = True
+                        break
+                    for future in done:
+                        lid = future_to_id[future]
+                        try:
+                            counts[lid] = future.result()
+                        except GatewayError:
+                            counts[lid] = (None, None)
+            finally:
+                executor.shutdown(wait=not timed_out, cancel_futures=True)
         by_name = {
             (lbl.get("name") or lbl["id"]): lbl["id"]
             for lbl in kept
@@ -197,7 +268,15 @@ class GmailProvider:
             if "/" in name:
                 parent_name = name.rsplit("/", 1)[0]
                 parent_native_id = by_name.get(parent_name)
-            folders.append(Folder(label_id, one_line(name), role, parent_native_id))
+            unread_count, total_count = counts.get(label_id, (None, None))
+            folders.append(Folder(
+                label_id,
+                one_line(name),
+                role,
+                parent_native_id,
+                unread_count=unread_count,
+                total_count=total_count,
+            ))
         return folders, truncated
 
     def _fetch_summary(self, message_id: str) -> Summary:
@@ -219,7 +298,7 @@ class GmailProvider:
     def close(self) -> None:
         self._http.close()
 
-    def search(self, criteria: Criteria, limit: int, cursor: str | None):
+    def search(self, criteria: Criteria, limit: int, cursor: str | None) -> SearchResult:
         if criteria.order == "asc":
             return self._search_asc(criteria, limit, cursor)
         params: dict = {"maxResults": limit}
@@ -232,7 +311,8 @@ class GmailProvider:
         if cursor:
             params["pageToken"] = cursor
         found = self._http.json("GET", _ROOT + "/messages", params=params)
-        items = found.get("messages", [])[:limit]
+        raw_items = found.get("messages", [])
+        items = raw_items[:limit]
         if len(items) <= 1:
             results = [self._fetch_summary(item["id"]) for item in items]
         else:
@@ -252,7 +332,14 @@ class GmailProvider:
                 executor.shutdown(wait=True, cancel_futures=True)
         if criteria.after is not None or criteria.before is not None:
             results = [s for s in results if in_range(s.received_at, criteria.after, criteria.before)]
-        return results, found.get("nextPageToken")
+        next_token = found.get("nextPageToken")
+        estimate = opt_int(found.get("resultSizeEstimate"))
+        total_count = (
+            len(results)
+            if cursor is None and not next_token and len(raw_items) <= limit
+            else None
+        )
+        return SearchResult(results, next_token, total_count=total_count, total_estimate=estimate)
 
     def fetch(self, native_id: str) -> Fetched:
         data = self._http.json("GET", f"{_ROOT}/messages/{quote(native_id, safe='')}",

@@ -185,11 +185,14 @@ class _HttpHandler(BaseHTTPRequestHandler):
                 limit = int(query.get("maxResults", [len(msgs) or 20])[0])
                 offset = int(query.get("pageToken", ["0"])[0])
                 page = msgs[offset:offset + limit]
-                data = {"messages": [{"id": m["id"]} for m in page]}
+                data = {
+                    "messages": [{"id": m["id"]} for m in page],
+                    "resultSizeEstimate": len(msgs),
+                }
                 if offset + limit < len(msgs):
                     data["nextPageToken"] = str(offset + limit)
             else:
-                data = {"messages": [{"id": "abc123"}]}
+                data = {"messages": [{"id": "abc123"}], "resultSizeEstimate": 1}
         elif path.startswith("/gmail/v1/users/me/messages/") and "format=raw" in self.path:
             data = {"raw": base64.urlsafe_b64encode(raw).decode().rstrip("="),
                     "internalDate": "1796634000000", "threadId": "t1"}
@@ -234,6 +237,8 @@ class _HttpHandler(BaseHTTPRequestHandler):
                 skip = int(query.get("$skip", ["0"])[0])
                 page = msgs[skip:skip + top]
                 data = {"value": page}
+                if query.get("$count") == ["true"]:
+                    data["@odata.count"] = len(msgs)
                 if skip + top < len(msgs):
                     data["@odata.nextLink"] = f"https://graph.microsoft.com{path}?$skip={skip + top}"
             elif path == "/v1.0/me/mailFolders/inbox/messages":

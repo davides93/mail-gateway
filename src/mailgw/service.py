@@ -16,7 +16,16 @@ from .cache import (
 from .errors import GatewayError
 from .handles import Handles
 from .limits import Window
-from .providers.base import FOLDERS, MAX_FOLDERS, MAX_MESSAGE_BYTES, ORDERS, Criteria, Draft, build_quoted_body
+from .providers.base import (
+    FOLDERS,
+    MAX_FOLDERS,
+    MAX_MESSAGE_BYTES,
+    ORDERS,
+    Criteria,
+    Draft,
+    SearchResult,
+    build_quoted_body,
+)
 from .sanitize import MAX_BODY_CHARS, one_line, untrusted_content
 
 DEFAULT_MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024
@@ -252,6 +261,8 @@ class MailService:
             entry = {
                 "folder_id": handles[folder.native_id],
                 "role": folder.role,
+                "unread_count": folder.unread_count,
+                "total_count": folder.total_count,
                 "untrusted_content": untrusted_content(display_name=one_line(folder.display_name)),
             }
             if folder.parent_native_id and folder.parent_native_id in handles:
@@ -297,7 +308,13 @@ class MailService:
 
     def _search_messages(self, account, provider, params):
         criteria, limit, cursor, signature = self._criteria(account, params)
-        found, more = provider.search(criteria, limit, cursor)
+        res = provider.search(criteria, limit, cursor)
+        if isinstance(res, SearchResult):
+            found, more = res.messages, res.next_cursor
+            total_count, total_estimate = res.total_count, res.total_estimate
+        else:
+            found, more = res
+            total_count, total_estimate = None, None
         return {"messages": [
             {"message_id": self._handles.issue("m", account, s.native_id),
              "received_at": s.received_at, "size_bytes": s.size_bytes,
@@ -305,7 +322,9 @@ class MailService:
              "untrusted_content": untrusted_content(
                  subject=s.subject, **{"from": s.sender}, to=s.to, snippet=s.snippet)}
             for s in found],
-            "next_cursor": self._handles.issue("c", account, signature, more) if more else None}
+            "next_cursor": self._handles.issue("c", account, signature, more) if more else None,
+            "total_count": total_count,
+            "total_estimate": total_estimate}
 
     def _resolve_message(self, account, message_id) -> str:
         stored = self._handles.resolve("m", validate.opaque(message_id, "message_id"))
