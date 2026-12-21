@@ -186,23 +186,27 @@ struct AccountRow: View {
     }
 
     var body: some View {
-        HStack {
-            verbatim(account.summary).textSelection(.enabled)
-            Spacer()
+        AdaptiveTrailingRow {
+            verbatim(account.summary)
+                .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+        } trailing: {
             if account.managed {
-                if account.status == "needs_reauth",
-                   let provider = oauthProvider,
-                   let name = account.name, !name.isEmpty,
-                   let address = account.address, !address.isEmpty {
-                    Button("Ricollega (Touch ID)") {
-                        onReconnect(provider, name, address, account.tenant)
+                AdaptiveActionRow {
+                    if account.status == "needs_reauth",
+                       let provider = oauthProvider,
+                       let name = account.name, !name.isEmpty,
+                       let address = account.address, !address.isEmpty {
+                        Button("Ricollega (Touch ID)") {
+                            onReconnect(provider, name, address, account.tenant)
+                        }
+                        .accessibilityLabel(Text(verbatim: account.reconnectAccessibilityLabel))
+                        .disabled(busy)
                     }
-                    .accessibilityLabel(Text(verbatim: account.reconnectAccessibilityLabel))
-                    .disabled(busy)
+                    Button("Scollega") { onDisconnect(account) }
+                        .accessibilityLabel(Text(verbatim: account.disconnectAccessibilityLabel))
+                        .disabled(busy)
                 }
-                Button("Scollega") { onDisconnect(account) }
-                    .accessibilityLabel(Text(verbatim: account.disconnectAccessibilityLabel))
-                    .disabled(busy)
             }
         }
     }

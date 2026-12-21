@@ -194,6 +194,7 @@ private struct ExpiryCountdownView: View {
             let cycleKey = "\(item.nonce):\(item.expires)"
             VStack(alignment: .leading, spacing: 4) {
                 verbatim("Scade alle \(clock(item.expires)).").font(.caption)
+                    .fixedSize(horizontal: false, vertical: true)
                 if warningActive {
                     let suffix = item.extensionsLeft > 0
                         ? "Usa «Estendi (+5 min)» per avere più tempo (estensioni rimaste: \(item.extensionsLeft))."
@@ -311,7 +312,14 @@ private struct LabeledInputRow<Content: View>: View {
     }
 
     var body: some View {
-        LabeledContent {
+        AdaptiveLabeledRow(
+            labelWidth: 180,
+            alignment: caption == nil ? .center : .firstTextBaseline,
+            minContentWidth: 180
+        ) {
+            verbatim(label)
+                .accessibilityHidden(true)
+        } content: {
             VStack(alignment: .leading, spacing: 2) {
                 content()
                 if let caption {
@@ -322,9 +330,6 @@ private struct LabeledInputRow<Content: View>: View {
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-        } label: {
-            verbatim(label)
-                .frame(width: 180, alignment: .leading)
         }
     }
 }
@@ -347,26 +352,28 @@ private struct AccountsTab: View {
     @State private var password = ""
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 10) {
-                ForEach(model.accounts) { account in
-                    AccountRow(
-                        account: account,
-                        busy: model.busy,
-                        onReconnect: { provider, name, address, tenant in
-                            model.connect(provider, name: name, address: address, tenant: tenant)
-                        },
-                        onDisconnect: { removing = $0.name == nil ? nil : $0 })
-                }
-                if model.accounts.isEmpty { verbatim("Nessuna casella.") }
-                let accountResultText = accountResultAnnouncement(model.state?.accountResult, sanitized: true)
-                if !accountResultText.isEmpty {
-                    verbatim(accountResultText).font(.caption)
-                }
-                GroupBox("Gmail / Outlook (Microsoft 365)") { oauth }
-                GroupBox("PEC") { pec }
-                Button("Aggiorna elenco") { model.loadAccounts() }
-            }.padding(8)
+        AdaptiveScrollContainer {
+            ForEach(model.accounts) { account in
+                AccountRow(
+                    account: account,
+                    busy: model.busy,
+                    onReconnect: { provider, name, address, tenant in
+                        model.connect(provider, name: name, address: address, tenant: tenant)
+                    },
+                    onDisconnect: { removing = $0.name == nil ? nil : $0 })
+            }
+            if model.accounts.isEmpty {
+                verbatim("Nessuna casella.")
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            let accountResultText = accountResultAnnouncement(model.state?.accountResult, sanitized: true)
+            if !accountResultText.isEmpty {
+                verbatim(accountResultText).font(.caption)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            GroupBox("Gmail / Outlook (Microsoft 365)") { oauth }
+            GroupBox("PEC") { pec }
+            Button("Aggiorna elenco") { model.loadAccounts() }
         }
         .onAppear { model.loadAccounts() }
         .onChange(of: model.state?.version) { model.loadAccounts() }
@@ -410,7 +417,10 @@ private struct AccountsTab: View {
                     .font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            if current?.configured == true { verbatim("App già configurata.").font(.caption) }
+            if current?.configured == true {
+                verbatim("App già configurata.").font(.caption)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             LabeledInputRow("Client ID dell'app") {
                 TextField("Client ID dell'app", text: $clientID)
                     .labelsHidden()
@@ -503,11 +513,15 @@ private struct HistoryTab: View {
 
     var body: some View {
         VStack(alignment: .leading) {
-            verbatim("Il richiedente è il nome dichiarato dal chiamante, non verificato.").font(.caption)
+            verbatim("Il richiedente è il nome dichiarato dal chiamante, non verificato.")
+                .font(.caption)
+                .fixedSize(horizontal: false, vertical: true)
             List(model.history) { row in
-                verbatim(row.summary).textSelection(.enabled)
+                verbatim(row.summary)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
             }
-            HStack {
+            AdaptiveActionRow {
                 Button("Aggiorna") { model.loadHistory() }
                 Button("Carica più vecchie") { model.loadHistory(more: true) }
             }
