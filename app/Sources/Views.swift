@@ -82,7 +82,6 @@ struct ContentView: View {
         .padding(16)
         .frame(minWidth: 420, minHeight: 480)
         .task { await model.start() }
-        .announceOnChange(of: model.message) { $0 }
     }
 }
 
@@ -370,9 +369,6 @@ private struct AccountsTab: View {
         }
         .onAppear { model.loadAccounts() }
         .onChange(of: model.state?.version) { model.loadAccounts() }
-        .announceOnChange(of: model.state?.accountResult ?? [], sanitized: true) {
-            accountResultAnnouncement($0, sanitized: true)
-        }
         .confirmationDialog("Scollegare la casella \(removing?.displayName ?? "")?", isPresented: Binding(
             get: { removing != nil }, set: { if !$0 { removing = nil } })) {
             Button("Scollega", role: .destructive) { if let name = removing?.name { model.remove(name) } }
