@@ -226,11 +226,13 @@ def oauth_account(kind: str, item: dict, secrets: str, providers: dict | None = 
         module, cls = gmail, gmail.GmailProvider
         url, hosts = oauth.GOOGLE_TOKEN_URL, oauth.GOOGLE_HOSTS
         client_secret = secret("client_secret_name")
+        transport_kwargs = {"max_connections": gmail.MAX_METADATA_WORKERS}
     else:
         module, cls = outlook, outlook.OutlookProvider
         url, hosts = oauth.microsoft_token_url(tenant), oauth.MICROSOFT_HOSTS
         # Le app "public client" di Microsoft non hanno un client secret.
         client_secret = secret("client_secret_name") if "client_secret_name" in app else None
+        transport_kwargs = {}
     refresh = file_secret(secrets, validate.account_id(item["refresh_token_name"]))
 
     def keep(old: str, new: str) -> None:
@@ -241,7 +243,7 @@ def oauth_account(kind: str, item: dict, secrets: str, providers: dict | None = 
     source = oauth.OAuthToken(url, hosts, secret("client_id_name"), refresh, client_secret,
                               forbid_send_scope=kind == "outlook", keep_refresh=keep)
     transport = HttpTransport(module.BASE_URL, module.ALLOWED_HOSTS, module.ROUTES,
-                              source.token, refresh=source.refresh)
+                              source.token, refresh=source.refresh, **transport_kwargs)
     return cls(item["address"], transport)
 
 
