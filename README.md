@@ -2,9 +2,9 @@
 
     bot -> mailgw_proxy (MCP stdio / Streamable HTTP) -> socket Unix -> mailgw -> IMAP PEC / Gmail / Outlook
 
-Interfaccia: `CONTRACT.md`. Sei tool: `list_accounts`, `search_messages`, `read_message`,
-`list_attachments`, `save_attachment`, `create_draft`. Nessun invio, cancellazione,
-spostamento o flag.
+Interfaccia: `CONTRACT.md`. Otto tool: `list_accounts`, `list_folders`, `search_messages`,
+`read_message`, `read_messages`, `list_attachments`, `save_attachment`, `create_draft`.
+Nessun invio, cancellazione, spostamento o flag.
 
 ## Avvio rapido (installazione completa)
 
@@ -16,7 +16,7 @@ Sequenza unica dal deploy del demone `_mailgw` fino alla verifica MCP:
 4. **Installazione e firma di `MailGateway.app`**: prepara e installa l'app SwiftUI di approvazione seguendo [`app/README.md` — Un solo utente macOS](app/README.md#un-solo-utente-macos).
 5. **Registrazione delle chiavi dell'app**: apri `MailGateway.app`, copia il comando `register-key.sh` dalla schermata iniziale (o dalla scheda `Chiave`) ed eseguilo in Terminale con `sudo`; l'app si connette automaticamente entro pochi secondi.
 6. **App OAuth e prima casella**: usa la scheda `Caselle` di `MailGateway.app` ([`deploy/README.md`](deploy/README.md)) per configurare il provider (una sola volta) e collegare Gmail, Outlook o PEC.
-7. **Registrazione nel client MCP**: configura il server MCP `mailgw-proxy` per Claude Desktop, Cursor, Claude Code o OpenMausBot seguendo la sezione [Configurazione client MCP](#configurazione-client-mcp-claude-desktop-cursor-claude-code-openmausbot) qui sotto.
+7. **Registrazione nel client MCP**: configura il server MCP `mailgw-proxy` per Claude Desktop, Cursor, Claude Code, OpenMausBot o Codex seguendo la sezione [Configurazione client MCP](#configurazione-client-mcp-claude-desktop-cursor-claude-code-openmausbot-codex) qui sotto.
 8. **Verifica end-to-end (senza `sudo`)**: controlla che proxy, socket e caselle rispondano con `.venv/bin/python tools/live_check.py`.
 
 ## Test (solo server finti)
@@ -72,7 +72,7 @@ Permessi minimi da concedere al consenso (da ricontrollare sulla documentazione 
 - Outlook: `Mail.ReadWrite` e `offline_access`, **senza `Mail.Send`**. Se la risposta del
   token riporta `Mail.Send`, il servizio non lo usa (`AUTH_REQUIRED`).
 
-## Configurazione client MCP (Claude Desktop, Cursor, Claude Code, OpenMausBot)
+## Configurazione client MCP (Claude Desktop, Cursor, Claude Code, OpenMausBot, Codex)
 
 Dopo `uv tool install .` (oppure sostituendo `"command": "mailgw-proxy"` con `"command": "uvx", "args": ["--from", "/PERCORSO/mail-gateway", "mailgw-proxy", ...]`), puoi stampare la configurazione pronta da incollare con:
 
@@ -81,6 +81,7 @@ mailgw-proxy --print-config claude-desktop --attachments-root /Users/utente/mail
 mailgw-proxy --print-config cursor --attachments-root /Users/utente/mail-attachments-root
 mailgw-proxy --print-config claude-code --attachments-root /Users/utente/mail-attachments-root
 mailgw-proxy --print-config openmausbot --attachments-root /Users/utente/mail-attachments-root
+mailgw-proxy --print-config codex --attachments-root /Users/utente/mail-attachments-root
 ```
 
 `--attachments-root` è facoltativo (se omesso, il salvataggio allegati resta disabilitato; se impostato, deve essere una cartella assoluta di tua proprietà con permessi `0700` dentro cui il proxy crea `mail-attachments/`).
@@ -151,8 +152,18 @@ In alternativa, avvio manuale senza `uv tool install`:
   (cartella assoluta, tua, modo 0700; il proxy crea dentro `mail-attachments/`)
 - env: `{"PYTHONPATH":"/PERCORSO/mail-gateway/src"}` (facoltativo `MAILGW_SOCKET`, di default `/var/db/mailgw-run/mailgw.sock`)
 
+### Codex
+
+Con il comando installato (`mailgw-proxy --print-config codex --attachments-root /Users/utente/mail-attachments-root`), aggiungi nella configurazione TOML di Codex:
+
+```toml
+[mcp_servers.mail-gateway]
+command = "mailgw-proxy"
+args = ["--attachments-root", "/Users/utente/mail-attachments-root"]
+```
+
 Note comuni a tutti i client:
-- L'utente che avvia il client MCP (Claude Desktop, Cursor, Claude Code, OpenMausBot) deve essere nel gruppo `mailgwclients` (vale dopo un nuovo login).
+- L'utente che avvia il client MCP (Claude Desktop, Cursor, Claude Code, OpenMausBot, Codex) deve essere nel gruppo `mailgwclients` (vale dopo un nuovo login).
 - Controllo senza sudo: `.venv/bin/python tools/live_check.py`.
 - Aggiunta account: vedi `deploy/README.md`.
 

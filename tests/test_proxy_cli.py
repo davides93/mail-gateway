@@ -7,12 +7,13 @@ import sys
 
 import pytest
 
-from mailgw_proxy.__main__ import DEFAULT_SOCKET, main
+from mailgw_proxy.__main__ import DEFAULT_SOCKET, _format_http_url, main, render_client_config
+from mailgw_proxy.http_transport import StreamableHttpServer
 
 
 @pytest.fixture(autouse=True)
 def _clean_env(monkeypatch):
-    for key in ("MAILGW_SOCKET", "MAILGW_ATTACHMENTS_ROOT", "MAILGW_REQUESTER"):
+    for key in ("MAILGW_SOCKET", "MAILGW_ATTACHMENTS_ROOT", "MAILGW_REQUESTER", "MAILGW_HTTP_TOKEN"):
         monkeypatch.delenv(key, raising=False)
 
 
@@ -147,8 +148,135 @@ def test_print_codex_config_preserves_read_only(capsys):
     rc = main(["--print-config", "codex", "--read-only", "--requester", "Codex"],
               server_uid=_forbid_server_uid)
     assert rc == 0
-    config = tomllib.loads(capsys.readouterr().out)
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    config = tomllib.loads(captured.out)
     assert config["mcp_servers"]["mail-gateway"] == {
         "command": "mailgw-proxy",
         "args": ["--read-only", "--requester", "Codex"],
     }
+
+
+@pytest.mark.parametrize(
+    "extra_args,expected_flag",
+    [
+        (["--transport", "streamable-http"], "--transport streamable-http"),
+        (["--host", "127.0.0.1"], "--host"),
+        (["--host", "::1"], "--host"),
+        (["--port", "8765"], "--port"),
+        (["--port", "0"], "--port"),
+        (["--auth-token-file", "/tmp/token"], "--auth-token-file"),
+        (["--transport", "streamable-http", "--host", "127.0.0.1", "--port", "9000"], "--port"),
+    ],
+)
+def test_print_config_rejects_http_flags(extra_args, expected_flag, capsys):
+    rc = main(["--print-config", "cursor", *extra_args], server_uid=_forbid_server_uid)
+    assert rc == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "--print-config" in captured.err
+    assert "stdio" in captured.err
+    assert expected_flag in captured.err
+
+
+def test_print_config_accepts_explicit_stdio_transport(capsys):
+    rc = main(["--print-config", "cursor", "--transport", "stdio"], server_uid=_forbid_server_uid)
+    assert rc == 0
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    assert json.loads(captured.out)["mcpServers"]["mail-gateway"]["args"] == []
+
+
+def test_print_config_read_only_omits_attachments_root_and_warns_stderr(capsys):
+    import tomllib
+
+    rc = main(
+        ["--print-config", "codex", "--read-only", "--attachments-root", "/tmp/att"],
+        server_uid=_forbid_server_uid,
+    )
+    assert rc == 0
+    captured = capsys.readouterr()
+    config = tomllib.loads(captured.out)
+    assert config["mcp_servers"]["mail-gateway"] == {
+        "command": "mailgw-proxy",
+        "args": ["--read-only"],
+    }
+    assert "--attachments-root" not in captured.out
+    assert "--attachments-root" in captured.err
+    assert "--read-only" in captured.err
+
+
+def test_render_client_config_omits_attachments_root_when_read_only():
+    rendered = render_client_config("cursor", read_only=True, attachments_root="/tmp/att")
+    data = json.loads(rendered)
+    assert data["mcpServers"]["mail-gateway"]["args"] == ["--read-only"]
+
+
+def test_print_config_read_only_warns_for_env_attachments_root(monkeypatch, capsys):
+    monkeypatch.setenv("MAILGW_ATTACHMENTS_ROOT", "/tmp/env-att")
+    rc = main(["--print-config", "cursor", "--read-only"], server_uid=_forbid_server_uid)
+    assert rc == 0
+    captured = capsys.readouterr()
+    data = json.loads(captured.out)
+    assert data["mcpServers"]["mail-gateway"]["args"] == ["--read-only"]
+    assert "--attachments-root" in captured.err
+
+
+def test_format_http_url_brackets_ipv6():
+    assert _format_http_url("127.0.0.1", 8765) == "http://127.0.0.1:8765/mcp"
+    assert _format_http_url("localhost", 8765) == "http://localhost:8765/mcp"
+    assert _format_http_url("::1", 8765) == "http://[::1]:8765/mcp"
+
+
+@pytest.mark.parametrize("read_only,expected_mode", [(False, "read-write"), (True, "read-only")])
+def test_streamable_http_prints_bound_url_and_mode_without_token(monkeypatch, capsys, read_only, expected_mode):
+    import re
+
+    token = "super-secret-token-never-print-me"
+    monkeypatch.setenv("MAILGW_HTTP_TOKEN", token)
+    bound_ports: list[int] = []
+
+    def fake_serve_forever(self):
+        bound_ports.append(self.bound_port)
+
+    monkeypatch.setattr(StreamableHttpServer, "serve_forever", fake_serve_forever)
+    argv = ["--transport", "streamable-http", "--port", "0"]
+    if read_only:
+        argv.append("--read-only")
+    rc = main(argv, server_uid=lambda: None)
+    assert rc == 0
+    assert len(bound_ports) == 1 and bound_ports[0] > 0
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert f"http://127.0.0.1:{bound_ports[0]}/mcp" in captured.err
+    assert f"({expected_mode})" in captured.err
+    assert re.search(r"http://127\.0\.0\.1:\d+/mcp", captured.err)
+    assert token not in captured.err
+    assert token not in captured.out
+
+
+def test_streamable_http_subprocess_flushes_readiness_line_immediately():
+    from pathlib import Path
+    import signal
+
+    root = Path(__file__).resolve().parents[1]
+    token = "subprocess-secret-token-12345"
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "mailgw_proxy", "--transport", "streamable-http", "--port", "0", "--read-only"],
+        cwd=root,
+        env={"PYTHONPATH": str(root / "src"), "MAILGW_HTTP_TOKEN": token, "PYTHONDONTWRITEBYTECODE": "1"},
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        line = proc.stderr.readline()
+        assert "http://127.0.0.1:" in line
+        assert "/mcp" in line
+        assert "(read-only)" in line
+        assert token not in line
+    finally:
+        proc.send_signal(signal.SIGINT)
+        out, _ = proc.communicate(timeout=5)
+        assert out == ""
+
