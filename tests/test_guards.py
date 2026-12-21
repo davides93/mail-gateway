@@ -1283,7 +1283,9 @@ def test_imap_guard_allows_valid_uid_search_combinations(args, literal):
 
 
 @pytest.mark.parametrize("args", [
-    ("UID", "1:*"),
+    ("UID", "0:*"),
+    ("UID", "*:*"),
+    ("UID", "01:*"),
     ("UID", "1:99,100"),
     ("UID", "0:5"),
     ("UID", "1:0"),
@@ -1297,7 +1299,7 @@ def test_imap_guard_allows_valid_uid_search_combinations(args, literal):
     ("CHARSET", "UTF-8", "UNSEEN"),
     ("CHARSET", "UTF-8", "UID", "1:99"),
     ("CHARSET", "UTF-8", "FROM", "SUBJECT"),
-    ("CHARSET", "UTF-8", "UID", "1:*", "FROM"),
+    ("CHARSET", "UTF-8", "UID", "0:*", "FROM"),
     ("UID", "1:99 OR ALL"),
     ("UID", "1:99\r\nEXPUNGE"),
 ])
@@ -1482,6 +1484,183 @@ def test_pec_cursor_pagination_pushdown_validity_and_last_le_1():
         provider.close()
         fake.shutdown()
         fake.server_close()
+
+
+def test_pec_asc_cursor_pagination_pushdown_rfc3501_and_clamping():
+    fake = fake_imap(hostile_email("http://127.0.0.1:9"), uids=(1, 2, 3, 4, 5))
+    provider = imap_provider(fake)
+    try:
+        # Page 1: ascending UID order, lookahead sets cursor to 77:2
+        p1, c1 = provider.search(Criteria(folder="inbox", order="asc"), 2, None)
+        assert [s.native_id for s in p1] == ["INBOX:77:1", "INBOX:77:2"]
+        assert c1 == "77:2"
+        assert [c for c in fake.commands if c.startswith("UID SEARCH")] == ["UID SEARCH ALL"]
+
+        # Page 2: pushes UID 3:* to the server
+        fake.commands.clear()
+        p2, c2 = provider.search(Criteria(folder="inbox", order="asc"), 2, c1)
+        assert [s.native_id for s in p2] == ["INBOX:77:3", "INBOX:77:4"]
+        assert c2 == "77:4"
+        assert [c for c in fake.commands if c.startswith("UID SEARCH")] == ["UID SEARCH UID 3:*"]
+
+        # Page 3: pushes UID 5:* to the server, no more pages
+        fake.commands.clear()
+        p3, c3 = provider.search(Criteria(folder="inbox", order="asc"), 2, c2)
+        assert [s.native_id for s in p3] == ["INBOX:77:5"]
+        assert c3 is None
+        assert [c for c in fake.commands if c.startswith("UID SEARCH")] == ["UID SEARCH UID 5:*"]
+
+        # Multi-filter ascending cursor pagination sends UID <last+1>:* on every UID SEARCH
+        fake.commands.clear()
+        pf, cf = provider.search(
+            Criteria(folder="inbox", sender="alice@pec.example.it", subject="fattura", order="asc"),
+            2, "77:2",
+        )
+        assert [s.native_id for s in pf] == ["INBOX:77:3", "INBOX:77:4"]
+        assert cf == "77:4"
+        assert [c for c in fake.commands if c.startswith("UID SEARCH")] == [
+            "UID SEARCH CHARSET UTF-8 UID 3:* FROM",
+            "UID SEARCH CHARSET UTF-8 UID 3:* SUBJECT",
+        ]
+
+        # UNSEEN ascending cursor pagination pushes UID <last+1>:* UNSEEN
+        fake.commands.clear()
+        pu, cu = provider.search(Criteria(folder="inbox", unread_only=True, order="asc"), 2, "77:2")
+        assert [s.native_id for s in pu] == ["INBOX:77:3", "INBOX:77:4"]
+        assert cu == "77:4"
+        assert [c for c in fake.commands if c.startswith("UID SEARCH")] == ["UID SEARCH UID 3:* UNSEEN"]
+
+        # Cursor past highest mailbox UID: fake_imap returns max UID (5) per RFC 3501 §6.4.8,
+        # client-side filter discards it and terminates cleanly with ([], None)
+        for past_cursor, expected_range in (("77:5", "UID 6:*"), ("77:999", "UID 1000:*")):
+            fake.commands.clear()
+            empty, next_c = provider.search(Criteria(folder="inbox", order="asc"), 2, past_cursor)
+            assert empty == [] and next_c is None
+            assert [c for c in fake.commands if c.startswith("UID SEARCH")] == [
+                f"UID SEARCH {expected_range}"
+            ]
+
+        # min_uid < 1 is clamped to 1 so invalid UID 0:* is never emitted
+        for low_cursor in ("77:-1", "77:-5"):
+            fake.commands.clear()
+            clamped, next_c = provider.search(Criteria(folder="inbox", order="asc"), 2, low_cursor)
+            assert [s.native_id for s in clamped] == ["INBOX:77:1", "INBOX:77:2"]
+            assert next_c == "77:2"
+            assert [c for c in fake.commands if c.startswith("UID SEARCH")] == ["UID SEARCH UID 1:*"]
+    finally:
+        provider.close()
+        fake.shutdown()
+        fake.server_close()
+
+
+def test_pec_all_folders_asc_cursor_pagination_pushdown():
+    import json
+    import re
+    import socketserver
+    import threading
+
+    raw = hostile_email("http://127.0.0.1:9")
+    mailboxes = {
+        "INBOX": {"validity": 11, "uids": (1, 2, 3)},
+        "Archive": {"validity": 22, "uids": (10, 11)},
+    }
+
+    class MultiBoxHandler(socketserver.StreamRequestHandler):
+        def send(self, line: str):
+            self.wfile.write(line.encode("utf-8") + b"\r\n")
+
+        def handle(self):
+            self.send("* OK multi")
+            selected = None
+            while line := self.rfile.readline():
+                text = line.decode("utf-8").rstrip("\r\n")
+                tag, command = text.split(" ", 1)
+                self.server.commands.append(command)
+                verb = command.split()[0]
+                if verb == "CAPABILITY":
+                    self.send("* CAPABILITY IMAP4rev1")
+                elif verb == "LIST":
+                    self.send('* LIST (\\HasNoChildren) "/" "INBOX"')
+                    self.send('* LIST (\\Archive) "/" "Archive"')
+                elif verb == "EXAMINE":
+                    mb = command[len("EXAMINE "):].strip().strip('"')
+                    selected = mb
+                    box = mailboxes[mb]
+                    self.send(f"* {len(box['uids'])} EXISTS")
+                    self.send(f"* OK [UIDVALIDITY {box['validity']}] ok")
+                elif command.startswith("UID SEARCH"):
+                    uids = list(mailboxes[selected]["uids"])
+                    if bound := re.search(r"\bUID (\d+):\*(?=\s|$)", command):
+                        lo = int(bound[1])
+                        if uids:
+                            hi = max(uids)
+                            uids = [u for u in uids if u >= lo or u == hi]
+                    self.send("* SEARCH " + " ".join(map(str, uids)) if uids else "* SEARCH")
+                elif command.startswith("UID FETCH"):
+                    uid = int(command.split()[2])
+                    if "RFC822.SIZE" in command:
+                        self.send(
+                            f'* 1 FETCH (UID {uid} RFC822.SIZE {len(raw)} '
+                            'INTERNALDATE " 7-Dec-2026 10:00:00 +0100" FLAGS ())'
+                        )
+                    else:
+                        self.wfile.write(
+                            f"* 1 FETCH (UID {uid} BODY[] {{{len(raw)}}}\r\n".encode("ascii")
+                            + raw + b")\r\n"
+                        )
+                elif verb == "LOGOUT":
+                    self.send("* BYE")
+                    self.send(f"{tag} OK")
+                    return
+                self.send(f"{tag} OK done")
+
+    srv = socketserver.ThreadingTCPServer(("127.0.0.1", 0), MultiBoxHandler)
+    srv.daemon_threads = True
+    srv.commands = []
+    threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
+    provider = imap_provider(srv)
+    try:
+        # Page 1: INBOX UIDs 1, 2
+        p1, c1 = provider.search(Criteria(folder="all", order="asc"), 2, None)
+        assert [s.native_id for s in p1] == ["INBOX:11:1", "INBOX:11:2"]
+        assert json.loads(c1) == {"m": "INBOX", "v": "11", "u": 2}
+        assert [c for c in srv.commands if c.startswith("UID SEARCH")] == ["UID SEARCH ALL"]
+
+        # Page 2: resumes INBOX with UID 3:*, then moves to Archive with ALL
+        srv.commands.clear()
+        p2, c2 = provider.search(Criteria(folder="all", order="asc"), 2, c1)
+        assert [s.native_id for s in p2] == ["INBOX:11:3", "Archive:22:10"]
+        assert json.loads(c2) == {"m": "Archive", "v": "22", "u": 10}
+        assert [c for c in srv.commands if c.startswith("UID SEARCH")] == [
+            "UID SEARCH UID 3:*",
+            "UID SEARCH ALL",
+        ]
+
+        # Page 3: resumes Archive with UID 11:* and finishes
+        srv.commands.clear()
+        p3, c3 = provider.search(Criteria(folder="all", order="asc"), 2, c2)
+        assert [s.native_id for s in p3] == ["Archive:22:11"]
+        assert c3 is None
+        assert [c for c in srv.commands if c.startswith("UID SEARCH")] == ["UID SEARCH UID 11:*"]
+
+        # Resuming past INBOX's max UID discards RFC 3501 max UID and advances cleanly to Archive
+        srv.commands.clear()
+        p_adv, c_adv = provider.search(
+            Criteria(folder="all", order="asc"), 2,
+            json.dumps({"m": "INBOX", "v": "11", "u": 3}),
+        )
+        assert [s.native_id for s in p_adv] == ["Archive:22:10", "Archive:22:11"]
+        assert c_adv is None
+        assert [c for c in srv.commands if c.startswith("UID SEARCH")] == [
+            "UID SEARCH UID 4:*",
+            "UID SEARCH ALL",
+        ]
+    finally:
+        provider.close()
+        srv.shutdown()
+        srv.server_close()
+
+
 def test_html_to_text_and_links_filtering_and_caps():
     from mailgw.sanitize import (
         MAX_LINK_TEXT_CHARS,
