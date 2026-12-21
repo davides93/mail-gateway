@@ -405,7 +405,9 @@ class MailService:
                 "untrusted_content": untrusted_content(
                     subject=msg.subject, **{"from": msg.sender}, to=msg.to, cc=msg.cc,
                     reply_to=msg.reply_to, date_header=msg.date,
-                    body_text=msg.body[offset:end], links=msg.links, **envelope)}
+                    body_text=msg.body[offset:end], links=msg.links,
+                    auth_headers=msg.auth_headers, triage_headers=msg.triage_headers,
+                    **envelope)}
 
     def _read_messages(self, account, provider, params):
         ids, max_chars, max_total_chars = self._batch_of(params)
@@ -437,7 +439,9 @@ class MailService:
                 "body_source": msg.body_source,
                 "untrusted_content": untrusted_content(
                     subject=msg.subject, **{"from": msg.sender}, to=msg.to, cc=msg.cc,
-                    date_header=msg.date, body_text=body_slice, **envelope),
+                    date_header=msg.date, body_text=body_slice,
+                    auth_headers=msg.auth_headers, triage_headers=msg.triage_headers,
+                    **envelope),
             })
             retrieved_count += 1
         return {

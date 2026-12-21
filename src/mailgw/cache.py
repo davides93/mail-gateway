@@ -56,6 +56,10 @@ def estimate_size(meta: MessageMeta, msg: ParsedMessage) -> int:
         total += _utf8_len(addr)
     for addr in msg.cc:
         total += _utf8_len(addr)
+    for header in msg.auth_headers:
+        total += _utf8_len(header)
+    for key, value in msg.triage_headers.items():
+        total += _utf8_len(key) + _utf8_len(value)
     for attachment in msg.attachments:
         total += _utf8_len(attachment.name) + _utf8_len(attachment.content_type) + len(attachment.data)
     return total
