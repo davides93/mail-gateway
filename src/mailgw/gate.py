@@ -13,6 +13,7 @@ import logging
 import os
 import re
 import secrets
+import stat
 import threading
 import time
 from collections import OrderedDict, deque
@@ -161,28 +162,87 @@ class Gate:
         self._challenges: dict = {}  # sfida monouso -> scadenza (monotonic)
         self._version = 0
         self._expired: deque = deque(maxlen=MAX_EXPIRED)  # per l'app: scadute di recente
+        self._modes_cache_lock = threading.Lock()
+        self._modes_write_lock = threading.Lock()
+        self._modes_cache_fp: tuple | None = None
+        self._modes_cache: dict | None = None
+        self._modes_cache_gen = 0
         self.changed = threading.Condition(threading.RLock())
 
     # ---- modi -------------------------------------------------------------------------------
+
+    def _modes_fingerprint(self, path: str) -> tuple[tuple[int, int, int, int, int, int, int],
+                                                     tuple[int, int, int, int, int, int, int] | None]:
+        dir_fp = _stat_tuple(os.lstat(os.path.dirname(path)))
+        try:
+            file_fp = _stat_tuple(os.lstat(path))
+        except FileNotFoundError:
+            file_fp = None
+        return dir_fp, file_fp
+
+    def _invalidate_modes_cache(self) -> None:
+        with self._modes_cache_lock:
+            self._modes_cache_gen += 1
+            self._modes_cache_fp = None
+            self._modes_cache = None
+
+    def _refresh_modes_cache(self, path: str, modes: dict) -> None:
+        try:
+            dir_info = os.lstat(os.path.dirname(path))
+            file_info = os.lstat(path)
+        except OSError:
+            self._invalidate_modes_cache()
+            return
+        uid = os.geteuid()
+        valid_dir = stat.S_ISDIR(dir_info.st_mode) and dir_info.st_uid == uid and not (dir_info.st_mode & 0o077)
+        valid_file = (stat.S_ISREG(file_info.st_mode) and file_info.st_uid == uid
+                      and not (file_info.st_mode & 0o077))
+        if not (valid_dir and valid_file):
+            self._invalidate_modes_cache()
+            return
+        fp = (_stat_tuple(dir_info), _stat_tuple(file_info))
+        with self._modes_cache_lock:
+            self._modes_cache_gen += 1
+            self._modes_cache_fp = fp
+            self._modes_cache = dict(modes)
 
     def _stored_modes(self) -> dict:
         """Assente = predefiniti. Illeggibile o non valida = tutto spento, mai Libero."""
         if not self._state_dir:
             return dict(DEFAULT_MODES)
+        path = os.path.join(self._state_dir, MODES_NAME)
+        try:
+            fp = self._modes_fingerprint(path)
+        except OSError as exc:
+            self._invalidate_modes_cache()
+            log.error("modi non leggibili (%s): tutto spento", type(exc).__name__)
+            return {t: OFF for t in ALL_TOOLS}
+        with self._modes_cache_lock:
+            if self._modes_cache is not None and self._modes_cache_fp == fp:
+                return dict(self._modes_cache)
+            gen = self._modes_cache_gen
         try:
             if not os.path.isdir(self._state_dir):
                 raise ConfigError("cartella di stato assente")
-            raw = config.read_state_file(os.path.join(self._state_dir, MODES_NAME), MODES_NAME)
+            raw = config.read_state_file(path, MODES_NAME)
             if raw is None:
-                return dict(DEFAULT_MODES)
-            if (not isinstance(raw, dict) or set(raw) != {"modes"} or not isinstance(raw["modes"], dict)
-                    or set(raw["modes"]) - set(ALL_TOOLS)
-                    or any(m not in MODES for m in raw["modes"].values())):
-                raise ConfigError("forma non valida")
+                modes = dict(DEFAULT_MODES)
+            else:
+                if (not isinstance(raw, dict) or set(raw) != {"modes"} or not isinstance(raw["modes"], dict)
+                        or set(raw["modes"]) - set(ALL_TOOLS)
+                        or any(m not in MODES for m in raw["modes"].values())):
+                    raise ConfigError("forma non valida")
+                modes = {**DEFAULT_MODES, **raw["modes"]}
+            after = self._modes_fingerprint(path)
         except (ConfigError, OSError) as exc:
+            self._invalidate_modes_cache()
             log.error("modi non leggibili (%s): tutto spento", type(exc).__name__)
             return {t: OFF for t in ALL_TOOLS}
-        return {**DEFAULT_MODES, **raw["modes"]}
+        with self._modes_cache_lock:
+            if self._modes_cache_gen == gen and after == fp:
+                self._modes_cache_fp = after
+                self._modes_cache = dict(modes)
+        return modes
 
     def modes(self) -> dict:
         """Modi effettivi: ciò che è escluso dal tetto di root (`tools_ceiling`) resta spento."""
@@ -202,12 +262,16 @@ class Gate:
             raise GatewayError("TOOL_LOCKED")
         if not self._state_dir:
             raise GatewayError("INTERNAL", "nessuna cartella di stato: i modi non si possono salvare")
-        with self.changed:
+        path = os.path.join(self._state_dir, MODES_NAME)
+        with self._modes_write_lock:
             modes = {**self._stored_modes(), tool: mode}
             try:
-                config.write_json_atomic(os.path.join(self._state_dir, MODES_NAME), {"modes": modes})
+                config.write_json_atomic(path, {"modes": modes})
             except OSError:
+                self._invalidate_modes_cache()
                 raise GatewayError("INTERNAL", "modo non salvato") from None
+            self._refresh_modes_cache(path, modes)
+        with self.changed:
             self._drop(lambda r: r["tool"] == tool)
             self.bump()
         self.history.add("-", tool, APP_REQUESTER, "MODE_" + mode.upper(), DECISION)
@@ -627,6 +691,18 @@ class Gate:
         with self.changed:
             if self._challenges.pop(challenge, None) is None:
                 raise GatewayError("UNAUTHORIZED")
+
+
+def _stat_tuple(info: os.stat_result) -> tuple[int, int, int, int, int, int, int]:
+    return (
+        info.st_dev,
+        info.st_ino,
+        info.st_mtime_ns,
+        info.st_ctime_ns,
+        info.st_size,
+        info.st_mode,
+        info.st_uid,
+    )
 
 
 def _summary(record) -> dict:
