@@ -17,7 +17,7 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
-from . import config, consent
+from . import consent
 from .accounts import FLOW_SECONDS, secret_exists
 from .errors import ConfigError, GatewayError
 from .gate import APP_REQUESTER
@@ -208,8 +208,6 @@ class AppApi:
         self._listener = None
         self._active_callbacks = 0
         self._last_result = None  # esito dell'ultima operazione sulle caselle
-        if accounts is not None:
-            accounts.require_identity = True
 
     def handle(self, op: str, params) -> dict:
         if op not in OPS or not isinstance(params, dict):
@@ -373,7 +371,7 @@ class AppApi:
         return result
 
     def _account_remove(self, args):
-        form = {**_strings(args), "confirm": "yes"}  # la conferma è la firma dell'approvatore
+        form = _strings(args)
         self.gate.drop_account(form["name"])
 
         def run(app):
