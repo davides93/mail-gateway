@@ -271,6 +271,21 @@ def test_voiceover_announcer_sanitizes_skips_empty_and_deduplicates(apptool):
     assert json.loads(out.stdout) == {"announced": ["Ultimo esito: OK‹U+A›"]}
 
 
+@pytest.mark.parametrize("values,sanitized,expected", [
+    ([], False, "—"),
+    ([], True, "—"),
+    (["a@example.test"], False, "a@example.test"),
+    (["a@example.test", "b@example.test"], False, "a@example.test\nb@example.test"),
+    (["a\u202eb@example.test", "c\nd@example.test"], False, "a‹U+202E›b@example.test\nc‹U+A›d@example.test"),
+    (["a‹U+200D›b@example.test", "c@example.test"], True, "a‹U+200D›b@example.test\nc@example.test"),
+])
+def test_metadata_field_row_value_text(apptool, values, sanitized, expected):
+    out = subprocess.run(
+        [apptool, "a11y-metadata-value", json.dumps({"values": values, "sanitized": sanitized})],
+        check=True, capture_output=True)
+    assert json.loads(out.stdout) == {"text": expected}
+
+
 def environment(**extra):
     return {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "HOME": os.environ["HOME"],
             "TMPDIR": os.environ.get("TMPDIR", "/tmp"), **PARAMS, **extra}
