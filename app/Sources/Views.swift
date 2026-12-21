@@ -252,16 +252,18 @@ private struct RequestView: View {
             if shown.fields.reduce(0, { $0 + max(1, $1.values.count) }) > 12 {
                 verbatim("⚠️ Elenco lungo: scorri per vedere tutti i campi e i destinatari.").foregroundStyle(StatusColor.warning)
                     .fixedSize(horizontal: false, vertical: true)
-                ScrollView { list }
-                    .frame(minHeight: longListMinHeight, idealHeight: longListIdealHeight, maxHeight: longListMaxHeight)
-                    .border(StatusColor.warning)
+                KeyboardScrollView(label: "Campi e destinatari della richiesta") {
+                    list
+                }
+                .frame(minHeight: longListMinHeight, idealHeight: longListIdealHeight, maxHeight: longListMaxHeight)
+                .border(StatusColor.warning)
             } else {
                 list
             }
             if let body = shown.body {
                 verbatim("Corpo del messaggio (testo non fidato)").font(.caption)
                     .fixedSize(horizontal: false, vertical: true)
-                ScrollView {
+                KeyboardScrollView(label: "Corpo del messaggio (testo non fidato)") {
                     verbatim(body).textSelection(.enabled)
                         .fixedSize(horizontal: false, vertical: true)
                         .frame(maxWidth: .infinity, alignment: .leading)

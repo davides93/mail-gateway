@@ -60,6 +60,10 @@ enum AppTool {
             let payload = try JSONSerialization.jsonObject(with: Data(argv[1].utf8)) as! [String: Any]
             return ["label": toolPickerAccessibilityLabel(payload["label"] as? String ?? "")]
         }
+        if argv[0] == "a11y-scroll-label" {
+            let payload = try JSONSerialization.jsonObject(with: Data(argv[1].utf8)) as! [String: Any]
+            return ["label": scrollContainerAccessibilityLabel(payload["label"] as? String ?? "")]
+        }
         if argv[0] == "a11y-disconnect-label" {
             let payload = try JSONSerialization.jsonObject(with: Data(argv[1].utf8)) as! [String: Any]
             return ["label": disconnectButtonAccessibilityLabel(
