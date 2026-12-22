@@ -329,6 +329,12 @@ def build(raw: dict, extra_accounts: dict | None = None) -> Config:
         ceiling = parse_enabled_tools(raw.get("enabled_tools"))
     except ValueError as exc:
         raise ConfigError(str(exc)) from None
+    attachment_text = raw.get("read_attachment_text_enabled", "read_attachment_text" in ceiling)
+    if not isinstance(attachment_text, bool):
+        raise ConfigError("read_attachment_text_enabled: atteso un valore booleano")
+    ceiling -= {"read_attachment_text"}
+    if attachment_text:
+        ceiling |= {"read_attachment_text"}
     providers = check_providers(raw.get("providers"))
     allowed_endpoints = parse_allowed_imap_hosts(raw.get("allowed_imap_hosts"))
     entries = dict(raw.get("accounts", {}))

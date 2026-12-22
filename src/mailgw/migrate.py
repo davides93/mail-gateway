@@ -9,7 +9,10 @@ import sys
 
 from . import config
 from .errors import ConfigError
-from .gate import DEFAULT_MODES, MODES, MODES_NAME, OFF
+from .gate import (
+    DEFAULT_MODES, LEGACY_MODE_TOOLS, MODES_NAME, OFF, legacy_mode_overrides,
+    read_mode_overrides, split_attachment_text_mode,
+)
 from .service import ALL_TOOLS, parse_enabled_tools
 
 DEFAULT_PROVIDERS = {
@@ -30,6 +33,7 @@ def migrate_settings(state_dir: str) -> bool:
     """
     settings_path = os.path.join(state_dir, LEGACY_SETTINGS_NAME)
     if not os.path.lexists(settings_path):
+        split_attachment_text_mode(state_dir)
         return False
     raw = config.read_state_file(settings_path, LEGACY_SETTINGS_NAME)
     if not isinstance(raw, dict) or set(raw) - {"enabled_tools"}:
@@ -41,28 +45,24 @@ def migrate_settings(state_dir: str) -> bool:
             raise ConfigError(str(exc)) from None
     else:
         enabled = frozenset(ALL_TOOLS)
-    disabled = [t for t in ALL_TOOLS if t not in enabled]
+    split_attachment_text_mode(state_dir)
+    disabled = LEGACY_MODE_TOOLS - enabled
     if disabled:
         modes_path = os.path.join(state_dir, MODES_NAME)
-        raw_modes = config.read_state_file(modes_path, MODES_NAME)
-        if raw_modes is None:
-            merged = dict(DEFAULT_MODES)
-        else:
-            if (not isinstance(raw_modes, dict) or set(raw_modes) != {"modes"}
-                    or not isinstance(raw_modes["modes"], dict)
-                    or set(raw_modes["modes"]) - set(ALL_TOOLS)
-                    or any(m not in MODES for m in raw_modes["modes"].values())):
-                raise ConfigError("modes.json: forma non valida")
-            merged = {**DEFAULT_MODES, **raw_modes["modes"]}
+        merged = {**DEFAULT_MODES, **read_mode_overrides(state_dir)}
         for tool in disabled:
             merged[tool] = OFF
-        config.write_json_atomic(modes_path, {"modes": merged})
+        config.write_json_atomic(modes_path, {"modes": legacy_mode_overrides(merged)})
     os.unlink(settings_path)
     return True
 
 
 def migrate(cfg: dict, state_dir: str) -> dict:
     out = dict(cfg)
+    if isinstance(out.get("enabled_tools"), list) and "read_attachment_text" in out["enabled_tools"]:
+        parse_enabled_tools(out["enabled_tools"])
+        out["enabled_tools"] = [tool for tool in out["enabled_tools"] if tool != "read_attachment_text"]
+        out.setdefault("read_attachment_text_enabled", True)
     out.setdefault("accounts_file", f"{state_dir}/accounts.json")
     out.setdefault("providers", json.loads(json.dumps(DEFAULT_PROVIDERS)))
     return out

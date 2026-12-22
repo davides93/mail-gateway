@@ -299,7 +299,9 @@ def test_migrate_settings_records_disabled_tools_as_off_and_removes_file(env):
     modes_path = state / "modes.json"
     assert stat.S_IMODE(modes_path.stat().st_mode) == 0o600
     assert json.loads(modes_path.read_text()) == {"modes": {
-        **dict.fromkeys(ALL_TOOLS, "off"), "list_accounts": "free", "create_draft": "ask",
+        tool: "off" for tool in ALL_TOOLS if tool not in {
+            "read_attachment_text", "list_accounts", "create_draft",
+        }
     }}
     assert migrate.migrate_settings(str(state)) is False
 
@@ -316,7 +318,10 @@ def test_migrate_settings_preserves_existing_modes_for_enabled_tools(env):
     assert migrate.migrate_settings(str(state)) is True
     assert not settings.exists()
     assert json.loads(modes_path.read_text())["modes"] == {
-        **dict.fromkeys(ALL_TOOLS, "off"), "list_accounts": "ask", "create_draft": "ask",
+        **{tool: "off" for tool in ALL_TOOLS if tool not in {
+            "read_attachment_text", "list_accounts", "create_draft",
+        }},
+        "list_accounts": "ask",
     }
 
 

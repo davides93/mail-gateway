@@ -11,6 +11,8 @@ from pathlib import Path
 
 import pytest
 
+from mailgw.gate import DEFAULT_MODES
+
 ROOT = Path(__file__).resolve().parents[1]
 DEPLOY = ROOT / "deploy"
 APP = ROOT / "app"
@@ -288,7 +290,9 @@ def test_upgrade_dry_run_reuses_google_app_and_is_repeatable(box):
     assert new["accounts_file"] == f"{base}/state/accounts.json" and "google" in new["providers"]
     assert json.loads((base / "state/accounts.json").read_text()) == {"accounts": {}}
     assert not settings.exists()
-    modes = json.loads((base / "state/modes.json").read_text())["modes"]
+    saved = json.loads((base / "state/modes.json").read_text())["modes"]
+    assert "read_attachment_text" not in saved
+    modes = {**DEFAULT_MODES, **saved}
     assert modes["list_accounts"] == "free" and modes["create_draft"] == "ask"
     assert modes["read_message"] == "off" and modes["save_attachment"] == "off"
     assert not (base / "app/setup-ui.sh").exists() and not (base / "app.prev").exists()

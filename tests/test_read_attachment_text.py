@@ -360,14 +360,16 @@ def test_gate_defaults_off_and_transitions_and_ceiling(tmp_path):
     assert exc.value.code == "TOOL_LOCKED"
 
 
-def test_gate_ask_mode_precheck_and_content_changed(tmp_path, monkeypatch):
+@pytest.mark.parametrize("change", ["bytes", "filename"])
+def test_gate_ask_mode_precheck_and_content_changed(tmp_path, monkeypatch, change):
     state = tmp_path / "state"
     state.mkdir(mode=0o700)
 
     current_payload = [b"versione 1"]
+    current_filename = ["invoice.xml"]
     service = MailService(
         {"gm": _StaticProvider(lambda: _build_email_with_attachments([
-            ("invoice.xml", "application/xml", current_payload[0], "utf-8"),
+            (current_filename[0], "application/xml", current_payload[0], "utf-8"),
             ("bad.pdf", "application/pdf", b"%PDF", None),
         ]))},
         cache_max_bytes=0,  # disabilita cache per simulare modifica lato provider
@@ -408,6 +410,9 @@ def test_gate_ask_mode_precheck_and_content_changed(tmp_path, monkeypatch):
         "mime_type": "application/xml",
         "size_bytes": len(b"versione 1"),
         "sha256": hashlib.sha256(b"versione 1").hexdigest(),
+        "representation_sha256": service.attachment_text_digest(
+            service.dispatch("read_attachment_text", params)
+        ),
     }
 
     # Approva e verifica che l'esecuzione riesca quando SHA-256 coincide
@@ -422,7 +427,10 @@ def test_gate_ask_mode_precheck_and_content_changed(tmp_path, monkeypatch):
         gate.dispatch("read_attachment_text", params2, requester="bot-a")
     assert exc_pend2.value.code == "APPROVAL_PENDING"
     [pending2] = gate.pending()
-    current_payload[0] = b"versione 2 alterata"
+    if change == "bytes":
+        current_payload[0] = b"versione 2 alterata"
+    else:
+        current_filename[0] = "riepilogo.xml"
     gate.approve(pending2["nonce"], b"sig")
     with pytest.raises(GatewayError) as exc_changed:
         gate.dispatch("read_attachment_text", params2, requester="bot-a")

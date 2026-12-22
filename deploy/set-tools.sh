@@ -44,8 +44,19 @@ fi
 if [ "$CMD" = show ]; then
   "$PY" -I -B -c '
 import json, sys
-t = json.load(open(sys.argv[1], encoding="utf-8")).get("enabled_tools")
-print("attivi: " + (", ".join(t) if t is not None else "tutti (default)") if t != [] else "attivi: nessuno")' "$CFG"
+cfg = json.load(open(sys.argv[1], encoding="utf-8"))
+t = cfg.get("enabled_tools")
+if t is None and "read_attachment_text_enabled" not in cfg:
+    print("attivi: tutti (default)")
+else:
+    if t is None:
+        t = sys.argv[2].split()
+    name = "read_attachment_text"
+    enabled = cfg.get("read_attachment_text_enabled", name in t)
+    t = [tool for tool in t if tool != name or enabled]
+    if enabled and name not in t:
+        t.append(name)
+    print("attivi: " + (", ".join(t) if t else "nessuno"))' "$CFG" "$ALL"
   exit 0
 fi
 WORK=$(mktemp "$BASE/etc/.config.XXXXXX"); trap 'rm -f "$WORK"' EXIT
@@ -55,8 +66,17 @@ src, dst, cmd, lst = sys.argv[1:5]
 cfg = json.load(open(src, encoding="utf-8"))
 if cmd == "all":
     cfg.pop("enabled_tools", None)
+    cfg.pop("read_attachment_text_enabled", None)
 else:
-    cfg["enabled_tools"] = [] if lst == "none" else lst.split(",")
+    tools = [] if lst == "none" else lst.split(",")
+    if len(set(tools)) != len(tools):
+        sys.exit("strumenti duplicati")
+    name = "read_attachment_text"
+    cfg["enabled_tools"] = [tool for tool in tools if tool != name]
+    if name in tools:
+        cfg["read_attachment_text_enabled"] = True
+    else:
+        cfg.pop("read_attachment_text_enabled", None)
 with open(dst, "w", encoding="utf-8") as fh:
     json.dump(cfg, fh, indent=2, sort_keys=True); fh.write("\n")
 PYEOF

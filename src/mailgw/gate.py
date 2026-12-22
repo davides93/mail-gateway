@@ -36,6 +36,38 @@ DEFAULT_MODES = {
     for t in ALL_TOOLS
 }
 MODES_NAME = "modes.json"
+ATTACHMENT_TEXT_MODE_NAME = "read-attachment-text-mode.json"
+LEGACY_MODE_TOOLS = frozenset(ALL_TOOLS) - {"read_attachment_text"}
+
+
+def legacy_mode_overrides(modes: dict) -> dict:
+    """Keep the shared file readable by versions without the attachment text tool."""
+    return {tool: mode for tool, mode in modes.items()
+            if tool in LEGACY_MODE_TOOLS and mode != DEFAULT_MODES[tool]}
+
+
+def read_mode_overrides(state_dir: str) -> dict:
+    raw = config.read_state_file(os.path.join(state_dir, MODES_NAME), MODES_NAME)
+    if raw is None:
+        return {}
+    if (not isinstance(raw, dict) or set(raw) != {"modes"} or not isinstance(raw["modes"], dict)
+            or set(raw["modes"]) - set(ALL_TOOLS)
+            or any(mode not in MODES for mode in raw["modes"].values())):
+        raise ConfigError("modes.json: forma non valida")
+    return raw["modes"]
+
+
+def split_attachment_text_mode(state_dir: str) -> None:
+    """Migrate the combined modes file written by builds before the rollback fix."""
+    modes = read_mode_overrides(state_dir)
+    if "read_attachment_text" not in modes:
+        return
+    mode = modes.pop("read_attachment_text")
+    path = os.path.join(state_dir, ATTACHMENT_TEXT_MODE_NAME)
+    # Write the extension first so a partial migration still reads the same mode.
+    if not os.path.lexists(path):
+        config.write_json_atomic(path, {"mode": mode})
+    config.write_json_atomic(os.path.join(state_dir, MODES_NAME), {"modes": modes})
 
 WAIT_SECONDS = 50            # sotto i 60 s del client
 TTL_SECONDS = 300
@@ -176,17 +208,22 @@ class Gate:
         try:
             if not os.path.isdir(self._state_dir):
                 raise ConfigError("cartella di stato assente")
-            raw = config.read_state_file(os.path.join(self._state_dir, MODES_NAME), MODES_NAME)
-            if raw is None:
-                return dict(DEFAULT_MODES)
-            if (not isinstance(raw, dict) or set(raw) != {"modes"} or not isinstance(raw["modes"], dict)
-                    or set(raw["modes"]) - set(ALL_TOOLS)
-                    or any(m not in MODES for m in raw["modes"].values())):
-                raise ConfigError("forma non valida")
+            modes = {**DEFAULT_MODES, **read_mode_overrides(self._state_dir)}
         except (ConfigError, OSError) as exc:
             log.error("modi non leggibili (%s): tutto spento", type(exc).__name__)
             return {t: OFF for t in ALL_TOOLS}
-        return {**DEFAULT_MODES, **raw["modes"]}
+        try:
+            extension = config.read_state_file(os.path.join(self._state_dir, ATTACHMENT_TEXT_MODE_NAME),
+                                               ATTACHMENT_TEXT_MODE_NAME)
+            if extension is not None:
+                if (not isinstance(extension, dict) or set(extension) != {"mode"}
+                        or extension["mode"] not in MODES):
+                    raise ConfigError("forma non valida")
+                modes["read_attachment_text"] = extension["mode"]
+        except (ConfigError, OSError) as exc:
+            log.error("modo lettura allegati non leggibile (%s): strumento spento", type(exc).__name__)
+            modes["read_attachment_text"] = OFF
+        return modes
 
     def modes(self) -> dict:
         """Modi effettivi: ciò che è escluso dal tetto di root (`tools_ceiling`) resta spento."""
@@ -207,9 +244,19 @@ class Gate:
         if not self._state_dir:
             raise GatewayError("INTERNAL", "nessuna cartella di stato: i modi non si possono salvare")
         with self.changed:
-            modes = {**self._stored_modes(), tool: mode}
             try:
-                config.write_json_atomic(os.path.join(self._state_dir, MODES_NAME), {"modes": modes})
+                try:
+                    split_attachment_text_mode(self._state_dir)
+                except ConfigError:
+                    # A deliberate mode edit can still recover an unreadable modes file.
+                    pass
+                if tool == "read_attachment_text":
+                    path = os.path.join(self._state_dir, ATTACHMENT_TEXT_MODE_NAME)
+                    config.write_json_atomic(path, {"mode": mode})
+                else:
+                    modes = {**self._stored_modes(), tool: mode}
+                    path = os.path.join(self._state_dir, MODES_NAME)
+                    config.write_json_atomic(path, {"modes": legacy_mode_overrides(modes)})
             except OSError:
                 raise GatewayError("INTERNAL", "modo non salvato") from None
             self._drop(lambda r: r["tool"] == tool)
@@ -408,7 +455,10 @@ class Gate:
                 raise GatewayError("CONTENT_CHANGED")  # il nome ora indica un'altra casella
             # approvata dall'utente: il limite al minuto, riempibile da altri, non la può bruciare
             result = self.service.dispatch(op, json.loads(frozen), approved=True)
-            if op in ("fetch_attachment", "read_attachment_text") and result.get("sha256") != context.get("sha256"):
+            if op == "fetch_attachment" and result.get("sha256") != context.get("sha256"):
+                raise GatewayError("CONTENT_CHANGED")
+            if (op == "read_attachment_text" and MailService.attachment_text_digest(result)
+                    != context.get("representation_sha256")):
                 raise GatewayError("CONTENT_CHANGED")
         except Exception as exc:
             return self._finish(identity, record, "running", error=_safe(exc, op))

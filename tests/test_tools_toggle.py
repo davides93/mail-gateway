@@ -140,3 +140,15 @@ def test_script_rejects_bad_input(root, args):
     before = (root / "etc" / "config.json").read_text()
     assert sh(root, *args).returncode == 2
     assert (root / "etc" / "config.json").read_text() == before
+
+
+def test_script_keeps_new_tool_out_of_legacy_ceiling(root):
+    tool = "read_attachment_text"
+    assert sh(root, "set", f"list_accounts,{tool}").returncode == 0
+    assert cfg(root)["enabled_tools"] == ["list_accounts"]
+    assert cfg(root)["read_attachment_text_enabled"] is True
+    assert config.build(cfg(root)).enabled_tools == {"list_accounts", tool}
+    assert tool in sh(root, "show").stdout
+    assert sh(root, "set", "none").returncode == 0
+    assert "read_attachment_text_enabled" not in cfg(root)
+    assert not config.build(cfg(root)).enabled_tools

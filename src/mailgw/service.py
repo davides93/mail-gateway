@@ -1,6 +1,7 @@
 """Le sole nove operazioni (CONTRACT.md §4). Chiavi sconosciute = rifiuto."""
 import base64
 import hashlib
+import json
 import os
 import re
 import secrets
@@ -178,7 +179,8 @@ class MailService:
             found = self._read_attachment_text(account, provider, params)
             context.update(filename=found["untrusted_content"]["filename"][:MAX_SHOWN],
                            mime_type=found["untrusted_content"]["mime_type"][:MAX_SHOWN],
-                           size_bytes=found["size_bytes"], sha256=found["sha256"])
+                           size_bytes=found["size_bytes"], sha256=found["sha256"],
+                           representation_sha256=self.attachment_text_digest(found))
         elif operation == "fetch_attachment":
             found = self._fetch_attachment(account, provider, params)
             context.update(filename=found["filename"][:MAX_SHOWN],
@@ -412,7 +414,7 @@ class MailService:
 
     @staticmethod
     def _attachment_extension(name: str) -> str:
-        clean = one_line(name).replace("\\", "/").rsplit("/", 1)[-1].rstrip(". ")
+        clean = one_line(name, len(name)).replace("\\", "/").rsplit("/", 1)[-1].rstrip(". ")
         return os.path.splitext(clean)[1].lower()
 
     def _validate_text_attachment(self, attachment: mime.Attachment) -> None:
@@ -519,6 +521,12 @@ class MailService:
         if stored[2] >= len(msg.attachments):
             raise GatewayError("NOT_FOUND")
         return message_id, attachment_id, msg.attachments[stored[2]]
+
+    @staticmethod
+    def attachment_text_digest(result: dict) -> str:
+        """Bind approval to the returned text and metadata, including decoding differences."""
+        serialized = json.dumps(result, sort_keys=True, separators=(",", ":"))
+        return hashlib.sha256(serialized.encode("utf-8")).hexdigest()
 
     def _read_attachment_text(self, account, provider, params):
         offset, size = self._page_of(params)

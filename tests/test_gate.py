@@ -365,6 +365,38 @@ def test_set_mode_writes_only_modes_and_ceiling_reload_preserves_modes(w):
     assert (w.state / "modes.json").read_text() == modes_before
 
 
+def test_new_tool_mode_survives_legacy_mode_write_and_ceiling_reload(w):
+    tool = "read_attachment_text"
+    assert admin(w, "app_set_mode", {"tool": "create_draft", "mode": "free"})["ok"]
+    assert admin(w, "app_set_mode", {"tool": tool, "mode": "ask"})["ok"]
+    assert json.loads((w.state / "modes.json").read_text()) == {"modes": {"create_draft": "free"}}
+    assert w.gate.modes()[tool] == "ask"
+
+    config_path = w.root / "etc" / "config.json"
+    raw = json.loads(config_path.read_text())
+    raw["enabled_tools"] = ["create_draft"]
+    config_path.write_text(json.dumps(raw))
+    assert w.app.reload()
+    assert w.gate.modes()[tool] == "off"
+
+    raw["read_attachment_text_enabled"] = True
+    config_path.write_text(json.dumps(raw))
+    assert w.app.reload()
+    assert w.gate.modes()[tool] == "ask"
+    assert w.gate.modes()["create_draft"] == "free"
+
+
+def test_first_edit_splits_a_combined_modes_file(make):
+    tool = "read_attachment_text"
+    w = make(modes={"modes": {"read_message": "ask", tool: "free"}})
+    assert w.gate.modes()[tool] == "free"
+    assert admin(w, "app_set_mode", {"tool": "create_draft", "mode": "off"})["ok"]
+    assert json.loads((w.state / "modes.json").read_text()) == {
+        "modes": {"read_message": "ask", "create_draft": "off"},
+    }
+    assert w.gate.modes()[tool] == "free"
+
+
 def test_migration_keeps_disabled_tools_off(make):
     w = make()
     settings = w.state / "settings.json"

@@ -145,7 +145,7 @@ func mailScreen(op: String, requester: String, details: String) throws -> Screen
         let params = try object(root["params"], required: ["account_id", "message_id", "attachment_id"],
                                 optional: ["offset", "max_chars"])
         let context = try object(root["context"], required: [
-            "account_address", "filename", "mime_type", "size_bytes", "sha256"])
+            "account_address", "filename", "mime_type", "size_bytes", "sha256"], optional: ["representation_sha256"])
         let name = try string(context, "filename")
         var fields = [try accountField(params, context),
                       Field(label: "Nome file", values: [visible(name)]),
