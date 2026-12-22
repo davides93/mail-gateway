@@ -9,6 +9,25 @@ func toolPickerAccessibilityLabel(_ label: String) -> String {
     return sanitized.isEmpty ? "Strumento" : sanitized
 }
 
+private let reconnectButtonLabel = "Ricollega (Touch ID)"
+
+/// Etichetta accessibile univoca per il pulsante «Ricollega (Touch ID)» di una casella.
+func reconnectButtonAccessibilityLabel(accountName: String?, address: String? = nil) -> String {
+    if let accountName {
+        let sanitized = visible(accountName).trimmingCharacters(in: .whitespacesAndNewlines)
+        if !sanitized.isEmpty {
+            return "\(reconnectButtonLabel) \(sanitized)"
+        }
+    }
+    if let address {
+        let sanitized = visible(address).trimmingCharacters(in: .whitespacesAndNewlines)
+        if !sanitized.isEmpty {
+            return "\(reconnectButtonLabel) \(sanitized)"
+        }
+    }
+    return reconnectButtonLabel
+}
+
 /// Etichetta accessibile univoca per il pulsante «Scollega» di una casella.
 func disconnectButtonAccessibilityLabel(accountName: String?, address: String? = nil) -> String {
     if let accountName {
@@ -194,7 +213,7 @@ struct AccountRow: View {
                    let provider = oauthProvider,
                    let name = account.name, !name.isEmpty,
                    let address = account.address, !address.isEmpty {
-                    Button("Ricollega (Touch ID)") {
+                    Button(reconnectButtonLabel) {
                         onReconnect(provider, name, address, account.tenant)
                     }
                     .accessibilityLabel(Text(verbatim: account.reconnectAccessibilityLabel))
