@@ -9,7 +9,7 @@ da **`MailGateway.app`**.
 Mai `sudo` su un file dentro il progetto: si copia in un'area di root e si verifica lì.
 
     sudo install -d -o root -g wheel -m 0700 /var/root/mailgw-deploy
-    sudo install -o root -g wheel -m 0700 deploy/install.sh deploy/upgrade.sh deploy/manifest.sh deploy/commit-config.sh deploy/uninstall.sh deploy/set-tools.sh deploy/one-user.sh /var/root/mailgw-deploy/
+    sudo install -o root -g wheel -m 0700 deploy/install.sh deploy/upgrade.sh deploy/manifest.sh deploy/commit-config.sh deploy/uninstall.sh deploy/set-tools.sh deploy/one-user.sh deploy/revoke-stale-permit.sh /var/root/mailgw-deploy/
     sudo sh -c 'shasum -a 256 /var/root/mailgw-deploy/*.sh'   # devono coincidere con la review
 
 Le impronte da annotare alla review (non dal progetto non verificato):
@@ -63,9 +63,14 @@ Apri `MailGateway.app`: ogni modifica a caselle o modi richiede **Touch ID**.
 - **Richieste e Cronologia:** approva o rifiuta le chiamate in modo `Chiedi` e consulta lo storico.
 
 ## 6. Aggiornare un'installazione esistente
+Prima ricopia e verifica gli script di root come al §1, anche dopo un ritorno a una versione
+precedente: quelli vecchi non fanno tutti i controlli di quelli nuovi.
+
     sudo /var/root/mailgw-deploy/one-user.sh aggiorna /PERCORSO/mail-gateway MANIFEST_SHA256
 
 Salva il servizio attuale in `/var/root/mailgw-backup` ed esegue `upgrade.sh --esegui`:
+- se il codice installato non conosce il permesso per `read_attachment_text`, lo toglie da
+  `config.json` prima di sostituire il codice e stampa il comando per ridarlo;
 - aggiorna codice e configurazione (`accounts_file`, `providers`), riusa eventuali `gmail1-id` /
   `gmail1-secret` in `google-client-id` / `google-client-secret`;
 - migra eventuali strumenti spenti da `state/settings.json` in `state/modes.json` prima di
@@ -74,6 +79,8 @@ Salva il servizio attuale in `/var/root/mailgw-backup` ed esegue `upgrade.sh --e
 - riavvia il servizio e ripristina automaticamente codice e configurazione precedenti se non parte.
 
 Per tornare al salvataggio precedente: `sudo /var/root/mailgw-deploy/one-user.sh ripristina`.
+Il permesso per `read_attachment_text` torna solo se lo conoscono sia la versione installata sia quella
+salvata (vedi `CONTRACT.md`, «Strumenti attivi»).
 
 ## 7. Tetto agli strumenti (solo root, emergenza)
 `sudo /var/root/mailgw-deploy/set-tools.sh show|all|set ELENCO|set none` scrive `enabled_tools`

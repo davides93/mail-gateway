@@ -11,10 +11,12 @@ from pathlib import Path
 
 import pytest
 
+from mailgw import config
 from mailgw.gate import DEFAULT_MODES
 
 ROOT = Path(__file__).resolve().parents[1]
 DEPLOY = ROOT / "deploy"
+PERMIT_HELPER = "revoke-stale-permit.sh"
 APP = ROOT / "app"
 
 
@@ -30,6 +32,13 @@ def test_app_scripts_pass_posix_sh_syntax_check():
     assert scripts
     for script in scripts:
         subprocess.run(["/bin/sh", "-n", str(script)], check=True)
+
+
+def _copy_permit_helper(box: Path):
+    """upgrade.sh e one-user.sh la cercano accanto a sé, come le altre copie di root."""
+    if (DEPLOY / PERMIT_HELPER).exists():
+        shutil.copy2(DEPLOY / PERMIT_HELPER, box / PERMIT_HELPER)
+        (box / PERMIT_HELPER).chmod(0o755)
 
 
 def _prepare_installer(box: Path, script: str, *, manifest_uid: int = 0,
@@ -90,6 +99,8 @@ def _prepare_installer(box: Path, script: str, *, manifest_uid: int = 0,
         if not commit_dst.exists() and not commit_dst.is_symlink():
             shutil.copy2(DEPLOY / "commit-config.sh", commit_dst)
             commit_dst.chmod(0o755)
+    if script == "upgrade.sh":
+        _copy_permit_helper(box)
 
     def run(src: Path, digest: str):
         if script == "install.sh":
@@ -253,6 +264,7 @@ def _fake_v2(box: Path, healthy: bool):
     )
     (box / "commit-config.sh").write_text(commit_text)
     (box / "commit-config.sh").chmod(0o755)
+    _copy_permit_helper(box)
     manifest = subprocess.run(["/bin/bash", str(DEPLOY / "manifest.sh")], capture_output=True, check=True).stdout
     digest = hashlib.sha256(manifest).hexdigest()
 
@@ -666,6 +678,7 @@ def _fake_v2_cross_platform(box: Path, *, healthy: bool, plist_differs: bool):
     )
     (box / "commit-config.sh").write_text(commit_text)
     (box / "commit-config.sh").chmod(0o755)
+    _copy_permit_helper(box)
     manifest = subprocess.run(["/bin/bash", str(DEPLOY / "manifest.sh")], capture_output=True, check=True).stdout
     digest = hashlib.sha256(manifest).hexdigest()
 
@@ -712,9 +725,11 @@ def test_one_user_rotates_backup_and_restores_plist_and_setup_app(box):
     stubs = box / "bin"
     launchctl_log = box / "launchctl.log"
 
-    for d in ("app", "etc", "state", "Configura Mail Gateway.app"):
+    for d in ("app", "etc", "state", "python/bin", "Configura Mail Gateway.app"):
         (base / d).mkdir(parents=True, exist_ok=True)
     stubs.mkdir(parents=True, exist_ok=True)
+    (base / "python/bin/python3").symlink_to(sys.executable)
+    _copy_permit_helper(box)
     (base / "app/version").write_text("v1")
     (base / "etc/config.json").write_text('{"v": 1}')
     (base / "Configura Mail Gateway.app/marker").write_text("app-v1")
@@ -793,3 +808,273 @@ def test_one_user_rotates_backup_and_restores_plist_and_setup_app(box):
     calls = launchctl_log.read_text().splitlines()
     assert any(c.startswith("bootout system/it.mailgw") for c in calls), calls
     assert any(c.startswith(f"bootstrap system {plist}") for c in calls), calls
+
+
+# --- permesso per read_attachment_text quando si sostituisce il codice --------------------------
+
+# Codice precedente: conta solo che non definisca il campo. Il nome in un commento non basta.
+OLD_CONFIG_PY = 'ALL_TOOLS = ("list_accounts",)  # read_attachment_text_ceiling\n'
+NEW_CONFIG_PY = (ROOT / "src/mailgw/config.py").read_text()
+PERMIT_KEY = "read_attachment_text_ceiling"
+PERMIT_TOOL = "read_attachment_text"
+# [] = solo allegati e poi il vecchio "set none"; l'altra = lista riscritta identica.
+PERMIT_LISTS = [[], ["list_accounts", "read_message"]]
+SWAP = 'mv "$BASE/app" "$BASE/app.prev"; SWAPPED=1; mv "$BASE/app.new" "$BASE/app"'
+unprivileged = pytest.mark.skipif(os.geteuid() == 0, reason="simulazione senza privilegi")
+
+
+def _install_code(app: Path, source: str):
+    (app / "mailgw").mkdir(parents=True, exist_ok=True)
+    (app / "mailgw/config.py").write_text(source)
+
+
+def _put_permit(path: Path, tools: list):
+    cfg = json.loads(path.read_text()) if path.exists() else {}
+    cfg.update({"enabled_tools": list(tools), PERMIT_KEY: list(tools)})
+    path.write_text(json.dumps(cfg))
+
+
+def _assert_permit_revoked(path: Path, tools: list):
+    cfg = json.loads(path.read_text())
+    assert PERMIT_KEY not in cfg
+    assert cfg["enabled_tools"] == tools   # gli strumenti preesistenti non cambiano
+
+
+def _assert_effective_ceiling(path: Path, tools: list, *, attachment: bool):
+    ceiling = config.build(json.loads(path.read_text())).tools_ceiling
+    assert ceiling == frozenset(tools) | ({PERMIT_TOOL} if attachment else set())
+
+
+def _permit_upgrade(box: Path, tools: list, installed: str = OLD_CONFIG_PY, healthy: bool = True):
+    base, _, _, run = _fake_v2_cross_platform(box, healthy=healthy, plist_differs=False)
+    _install_code(base / "app", installed)
+    _put_permit(base / "etc/config.json", tools)
+    return base, run
+
+
+@unprivileged
+@pytest.mark.parametrize("tools", PERMIT_LISTS)
+def test_upgrade_over_code_unaware_of_the_permit_revokes_it(box, tools):
+    base, run = _permit_upgrade(box, tools)
+    res = run()
+    assert res.returncode == 0, res.stderr
+    _assert_effective_ceiling(base / "etc/config.json", tools, attachment=False)
+    _assert_permit_revoked(base / "etc/config.json", tools)
+    assert f"set-tools.sh set {','.join([*tools, PERMIT_TOOL])}\n" in res.stdout
+
+
+@unprivileged
+@pytest.mark.parametrize("tools", PERMIT_LISTS)
+def test_upgrade_from_code_that_knows_the_permit_keeps_it(box, tools):
+    # Usa il config.py vero: se il riconoscimento non lo trovasse più, ogni aggiornamento toglierebbe il permesso.
+    base, run = _permit_upgrade(box, tools, installed=NEW_CONFIG_PY)
+    res = run()
+    assert res.returncode == 0, res.stderr
+    _assert_effective_ceiling(base / "etc/config.json", tools, attachment=True)
+    assert "PERMESSO TOLTO" not in res.stdout
+
+
+@unprivileged
+@pytest.mark.parametrize("point", ["before_swap", "after_swap"])
+@pytest.mark.parametrize("tools", PERMIT_LISTS)
+def test_hard_stop_around_the_swap_never_reopens_the_permit(box, tools, point):
+    base, run = _permit_upgrade(box, tools)
+    script = box / "upgrade.sh"
+    original = script.read_text()
+    assert SWAP in original
+    # kill -9: nessun trap, come un arresto brusco.
+    stopped = f"kill -9 $$\n{SWAP}" if point == "before_swap" else f"{SWAP}\nkill -9 $$"
+    script.write_text(original.replace(SWAP, stopped))
+    assert run().returncode == -9
+    installed = (base / "app/mailgw/config.py").read_text()
+    assert installed == (OLD_CONFIG_PY if point == "before_swap" else NEW_CONFIG_PY)
+    script.write_text(original)
+    res = run()
+    assert res.returncode == 0, res.stderr
+    _assert_effective_ceiling(base / "etc/config.json", tools, attachment=False)
+
+
+@unprivileged
+@pytest.mark.parametrize("tools", PERMIT_LISTS)
+def test_failed_upgrade_does_not_put_the_permit_back(box, tools):
+    base, run = _permit_upgrade(box, tools, healthy=False)
+    # Un config.json.prev rimasto da prima, con la chiave: il ripristino non deve ripescarlo.
+    _put_permit(base / "etc/config.json.prev", tools)
+    res = run()
+    assert res.returncode != 0 and "ripristino codice" in res.stderr, res.stderr
+    assert "RIPRISTINO FALLITO" not in res.stderr
+    assert (base / "app/mailgw/config.py").read_text() == OLD_CONFIG_PY
+    _assert_permit_revoked(base / "etc/config.json", tools)
+
+
+@unprivileged
+def test_upgrade_stops_before_the_swap_if_the_permit_cannot_be_checked(box):
+    base, run = _permit_upgrade(box, [])
+    (base / "etc/config.json").write_text("{non json")
+    res = run()
+    assert res.returncode != 0
+    assert (base / "app/mailgw/config.py").read_text() == OLD_CONFIG_PY
+    assert not (base / "app.prev").exists()
+
+
+def _revoke(app: Path, cfg: Path):
+    return subprocess.run(["/bin/bash", str(DEPLOY / PERMIT_HELPER), str(app), str(cfg), sys.executable],
+                          capture_output=True, text=True, timeout=30)
+
+
+@pytest.mark.parametrize("source", [
+    None,                                                    # config.py assente
+    OLD_CONFIG_PY,
+    "def (:\n",                                              # illeggibile come Python
+    '"""ATTACHMENT_TEXT_CEILING_KEY = "read_attachment_text_ceiling\"\"\"\n',
+    'ATTACHMENT_TEXT_CEILING_KEY = "altro"\n',
+    'if False:\n    ATTACHMENT_TEXT_CEILING_KEY = "read_attachment_text_ceiling"\n',
+])
+def test_permit_helper_revokes_unless_the_code_is_recognised(tmp_path, source):
+    app, cfg = tmp_path / "app", tmp_path / "config.json"
+    (app / "mailgw").mkdir(parents=True)
+    if source is not None:
+        (app / "mailgw/config.py").write_text(source)
+    _put_permit(cfg, ["save_attachment", "list_accounts"])
+    cfg.chmod(0o600)
+    res = _revoke(app, cfg)
+    assert res.returncode == 0, res.stderr
+    assert "PERMESSO TOLTO" in res.stdout
+    _assert_permit_revoked(cfg, ["save_attachment", "list_accounts"])   # ordine compreso
+    assert cfg.stat().st_mode & 0o777 == 0o644
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["app", "config.json"]
+
+
+@pytest.mark.parametrize("linked", ["app", "app/mailgw", "app/mailgw/config.py"])
+def test_permit_helper_does_not_follow_links(tmp_path, linked):
+    real, app, cfg = tmp_path / "real/app", tmp_path / "app", tmp_path / "config.json"
+    _install_code(real, NEW_CONFIG_PY)
+    target = tmp_path / linked
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.symlink_to(tmp_path / "real" / linked)
+    _put_permit(cfg, [])
+    assert _revoke(app, cfg).returncode == 0
+    _assert_permit_revoked(cfg, [])
+
+
+def test_permit_helper_leaves_recognised_code_alone_and_never_runs_the_old_one(tmp_path):
+    app, cfg, marker = tmp_path / "app", tmp_path / "config.json", tmp_path / "eseguito"
+    _put_permit(cfg, ["list_accounts"])
+    before = cfg.read_bytes()
+    _install_code(app, NEW_CONFIG_PY)
+    res = _revoke(app, cfg)
+    assert res.returncode == 0 and res.stdout == "", res.stderr
+    assert cfg.read_bytes() == before
+    (app / "mailgw/__init__.py").write_text(f"open({str(marker)!r}, 'w').close()\n")
+    _install_code(app, f"open({str(marker)!r}, 'w').close()\n")
+    assert _revoke(app, cfg).returncode == 0
+    assert not marker.exists()
+
+
+@pytest.mark.parametrize("content", ['{"enabled_tools": []}', "{}"])
+def test_permit_helper_does_not_rewrite_a_config_without_the_permit(tmp_path, content):
+    cfg = tmp_path / "config.json"
+    cfg.write_text(content)
+    res = _revoke(tmp_path / "app", cfg)
+    assert res.returncode == 0 and res.stdout == "", res.stderr
+    assert cfg.read_text() == content
+
+
+@pytest.mark.parametrize("content", ["{non json", "[]"])
+def test_permit_helper_fails_on_a_config_it_cannot_read(tmp_path, content):
+    cfg = tmp_path / "config.json"
+    cfg.write_text(content)
+    assert _revoke(tmp_path / "app", cfg).returncode != 0
+    assert cfg.read_text() == content
+
+
+@pytest.mark.parametrize("cfg_data, expected", [
+    ({PERMIT_KEY: []}, "tutti gli strumenti restano attivi"),
+    ({"enabled_tools": [PERMIT_TOOL, "list_accounts"], PERMIT_KEY: []}, "resta consentita"),
+    ({"enabled_tools": "rotto", PERMIT_KEY: []}, "enabled_tools non valido"),
+])
+def test_permit_helper_message_matches_what_the_config_really_allows(tmp_path, cfg_data, expected):
+    cfg = tmp_path / "config.json"
+    cfg.write_text(json.dumps(cfg_data))
+    res = _revoke(tmp_path / "app", cfg)
+    assert res.returncode == 0, res.stderr
+    assert expected in res.stdout and "set-tools.sh set " not in res.stdout
+    assert json.loads(cfg.read_text()) == {k: v for k, v in cfg_data.items() if k != PERMIT_KEY}
+
+
+def _one_user_restore(box: Path, installed: str, saved: str, tools: list):
+    """Servizio installato + salvataggio con permesso, e one-user.sh pronto per "ripristina"."""
+    base, stubs, backup, plist = box / "base", box / "bin", box / "backup", box / "it.mailgw.plist"
+    for d in (base / "etc", base / "state", base / "python/bin", stubs, backup):
+        d.mkdir(parents=True)
+    (base / "python/bin/python3").symlink_to(sys.executable)
+    _install_code(base / "app", installed)
+    _install_code(backup / "app", saved)
+    _put_permit(base / "etc/config.json", tools)
+    _put_permit(backup / "config.json", tools)
+    for name, body in {
+        "id": "echo 0",
+        "stat": "echo 0",
+        "sudo": 'shift 2; exec "$@"',
+        "launchctl": 'case "$1" in print) echo "state = running";; *) exit 0;; esac',
+        "sleep": "exit 0",
+    }.items():
+        (stubs / name).write_text(f"#!/bin/bash\n{body}\n")
+        (stubs / name).chmod(0o755)
+    text = (DEPLOY / "one-user.sh").read_text()
+    for old, new in (
+        ("export PATH=", f"export PATH={stubs}:"),
+        ('BASE="/Library/Application Support/mailgw"', f'BASE="{base}"'),
+        ("PLIST=/Library/LaunchDaemons/it.mailgw.plist", f"PLIST={plist}"),
+        ("BACKUP=/var/root/mailgw-backup", f"BACKUP={backup}"),
+    ):
+        assert old in text, old
+        text = text.replace(old, new)
+    (box / "one-user.sh").write_text(text)
+    _copy_permit_helper(box)
+
+    def run():
+        return subprocess.run(["/bin/bash", str(box / "one-user.sh"), "ripristina"],
+                              capture_output=True, text=True, timeout=30)
+
+    return base, backup, run
+
+
+@unprivileged
+@pytest.mark.parametrize("installed, saved, kept", [
+    (OLD_CONFIG_PY, NEW_CONFIG_PY, False),
+    (NEW_CONFIG_PY, OLD_CONFIG_PY, False),
+    (OLD_CONFIG_PY, OLD_CONFIG_PY, False),
+    (NEW_CONFIG_PY, NEW_CONFIG_PY, True),
+], ids=["old-to-new", "new-to-old", "old-to-old", "new-to-new"])
+@pytest.mark.parametrize("tools", PERMIT_LISTS)
+def test_restore_keeps_the_permit_only_if_both_versions_know_it(box, tools, installed, saved, kept):
+    base, backup, run = _one_user_restore(box, installed, saved, tools)
+    res = run()
+    assert res.returncode == 0, res.stderr
+    assert (base / "app/mailgw/config.py").read_text() == saved
+    for path in (base / "etc/config.json", backup / "config.json"):
+        assert (PERMIT_KEY in json.loads(path.read_text())) is kept, path
+        assert json.loads(path.read_text())["enabled_tools"] == tools
+
+
+@unprivileged
+@pytest.mark.parametrize("after", ['rm -rf "$BASE/app"\n', 'cp -Rp "$BACKUP/app" "$BASE/app"\n'])
+def test_interrupted_restore_never_leaves_new_code_next_to_the_permit(box, after):
+    base, _, run = _one_user_restore(box, OLD_CONFIG_PY, NEW_CONFIG_PY, [])
+    script = box / "one-user.sh"
+    original = script.read_text()
+    assert original.count(after) == 1
+    script.write_text(original.replace(after, after + "kill -9 $$\n"))
+    assert run().returncode == -9
+    _assert_permit_revoked(base / "etc/config.json", [])   # già prima che il servizio possa ripartire
+    script.write_text(original)
+    res = run()
+    assert res.returncode == 0, res.stderr
+    _assert_permit_revoked(base / "etc/config.json", [])
+
+
+def test_permit_helper_is_among_the_verified_root_copies():
+    assert f"deploy/{PERMIT_HELPER}" in (DEPLOY / "README.md").read_text()
+    for script in ("upgrade.sh", "one-user.sh"):
+        assert f'"$HERE/{PERMIT_HELPER}"' in (DEPLOY / script).read_text(), script

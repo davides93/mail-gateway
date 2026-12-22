@@ -79,9 +79,18 @@ case "${1:-}" in
     "$HERE/upgrade.sh" --esegui "$2" "$3" ;;
   ripristina)
     [ -d "$BACKUP/app" ] && [ -f "$BACKUP/config.json" ] || fail "salvataggio mancante"
+    [ -f "$HERE/revoke-stale-permit.sh" ] && [ ! -L "$HERE/revoke-stale-permit.sh" ] \
+      && [ "$(stat -f '%u' "$HERE/revoke-stale-permit.sh")" = 0 ] \
+      || fail "revoke-stale-permit.sh mancante o non verificato in $HERE (deploy/README.md)"
+    # Il permesso salvato resta solo se lo conoscono sia il codice installato sia quello da ripristinare.
+    # Si toglie dal salvataggio, e la configurazione va al suo posto PRIMA del codice: così un arresto
+    # a metà non lascia il codice nuovo accanto a un permesso superato.
+    for code in "$BASE/app" "$BACKUP/app"; do
+      "$HERE/revoke-stale-permit.sh" "$code" "$BACKUP/config.json" "$BASE/python/bin/python3"
+    done
+    cp -p "$BACKUP/config.json" "$BASE/etc/config.json"
     rm -rf "$BASE/app"
     cp -Rp "$BACKUP/app" "$BASE/app"
-    cp -p "$BACKUP/config.json" "$BASE/etc/config.json"
     if [ -d "$BACKUP/Configura Mail Gateway.app" ]; then
       rm -rf "$BASE/Configura Mail Gateway.app"
       cp -Rp "$BACKUP/Configura Mail Gateway.app" "$BASE/Configura Mail Gateway.app"

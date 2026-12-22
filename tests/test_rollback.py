@@ -140,8 +140,10 @@ def test_old_script_all_opens_everything_and_drops_the_snapshot():
 
 
 @pytest.mark.parametrize("names", [LIST, []])
-def test_known_limit_old_script_rewriting_the_identical_list_is_not_detectable(names):
-    # Con la lista vuota è `set read_attachment_text`, poi il vecchio `set none`.
+def test_migrate_alone_cannot_detect_an_identical_rewrite(names):
+    # Con la lista vuota è `set read_attachment_text`, poi il vecchio `set none`. Il confronto tra le
+    # liste non lo vede: lo chiude `deploy/revoke-stale-permit.sh`, che `upgrade.sh` esegue prima
+    # della migrazione quando il codice da sostituire non conosce il campo (vedi test_deploy.py).
     back = migrate.migrate(old_set_tools(granted(names), names), "/state")
     assert NEW in config.build(back).tools_ceiling
 
