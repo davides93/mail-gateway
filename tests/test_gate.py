@@ -521,7 +521,7 @@ def test_connect_and_remove_pec(w, caplog):
     assert os.stat(w.secrets / "pec2-pec").st_mode & 0o777 == 0o400
     listed = channel(w, "app_accounts")["result"]
     assert {"name": "pec2", "type": "pec", "address": PEC["address"], "managed": True,
-            "status": "ready"} in listed["accounts"]
+            "default": False, "status": "ready"} in listed["accounts"]
     assert w.service.has_account("pec2")
     removed = admin(w, "app_account_remove", {"name": "pec2"})
     assert removed["result"]["ok"], removed

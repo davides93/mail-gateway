@@ -213,7 +213,7 @@ def test_mcp_tools_list_exposes_read_messages_schema():
     assert tool["annotations"]["destructiveHint"] is False
     schema = tool["inputSchema"]
     assert schema["additionalProperties"] is False
-    assert schema["required"] == ["account_id", "message_ids"]
+    assert schema["required"] == ["message_ids"]
     props = schema["properties"]
     assert set(props) == {"account_id", "message_ids", "max_chars", "max_total_chars"}
     assert props["message_ids"]["type"] == "array"

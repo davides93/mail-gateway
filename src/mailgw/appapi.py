@@ -301,8 +301,14 @@ class AppApi:
         ms_default = providers.get("microsoft", {}).get("tenant") or "consumers"
         accounts = []
         for n, i in sorted({**raw.get("accounts", {}), **managed}.items()):
+            acc_status = status.get(n, "unavailable")
+            if acc_status != "unavailable" and not config.account_secrets_ready(i, secrets_dir, providers):
+                acc_status = "needs_reauth"
             entry = {"name": n, "type": i.get("type"), "address": i.get("address"),
-                     "managed": n in managed, "status": status.get(n, "unavailable")}
+                     "managed": n in managed, "default": bool(i.get("default", False)),
+                     "status": acc_status}
+            if "description" in i:
+                entry["description"] = i["description"]
             if i.get("type") == "outlook":
                 entry["tenant"] = i.get("tenant") or ms_default
             accounts.append(entry)

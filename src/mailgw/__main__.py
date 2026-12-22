@@ -48,7 +48,8 @@ def reload_all(service, load) -> bool:
     log = logging.getLogger("mailgw")
     try:
         cfg = load()
-        service.reload(cfg.accounts, sorted(cfg.enabled_tools), cfg.max_attachment_bytes)
+        service.reload(cfg.accounts, sorted(cfg.enabled_tools), cfg.max_attachment_bytes,
+                       account_meta=cfg.account_meta)
     except Exception as exc:
         log.error("ricarico fallito (%s): resta la configurazione precedente", type(exc).__name__)
         return False
@@ -76,7 +77,8 @@ def main(argv=None) -> int:
     log = logging.getLogger("mailgw")
     try:
         cfg = config.load(args.config)
-        service = MailService(cfg.accounts, cfg.max_attachment_bytes, enabled_tools=sorted(cfg.enabled_tools))
+        service = MailService(cfg.accounts, cfg.max_attachment_bytes,
+                              enabled_tools=sorted(cfg.enabled_tools), account_meta=cfg.account_meta)
         app = build_app(args.config, cfg, service)
         server = UnixServer(cfg.socket_path, service, cfg.allowed_uids, cfg.socket_gid, app_api=app)
         server.bind()

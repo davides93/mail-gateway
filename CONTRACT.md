@@ -51,16 +51,20 @@ Tutto ciò che è scelto da un mittente o dal provider come nome libero (oggetto
 
 ### 4.1 `list_accounts`
 - Input: `{}`
-- Output: `{"accounts":[{"account_id","provider":"gmail|outlook|pec","address","status":"ready|needs_reauth|unavailable"}]}`
+- Output: `{"accounts":[{"account_id","provider":"gmail|outlook|pec","address","description"?,"default":false,"status":"ready|needs_reauth|unavailable"}]}`
+- `description` (facoltativo, presente se configurato) è metadato scritto dall'operatore in `config.json` o `accounts.json` (UTF-8 fino a 4096 byte, senza caratteri di controllo, override bidirezionali o separatori di riga Unicode).
+- `default` è un booleano (`true` al massimo per una casella tra `config.json` e `accounts.json`).
+- `status` verifica localmente e senza chiamate di rete che il file segreto della casella e gli eventuali segreti condivisi del provider OAuth siano file regolari di `_mailgw`, con permessi `0400` o `0600`, non vuoti ed entro `MAX_SECRET_BYTES`; in caso contrario riporta subito `needs_reauth`, altrimenti lo stato runtime registrato o `ready`.
+- Nei sette tool operativi di casella seguenti (`list_folders`, `search_messages`, `read_message`, `read_messages`, `list_attachments`, `save_attachment`, `create_draft`), `account_id` è facoltativo: se omesso, il servizio seleziona l'unica casella configurata oppure l'unica casella con `default: true`; se ci sono più caselle senza default (o nessuna casella), rifiuta con `INVALID_ARGUMENT` elencando i soli `account_id` configurati (senza indirizzi email né segreti).
 
 ### 4.1b `list_folders`
-- Input: `account_id`*
+- Input: `account_id` (facoltativo)
 - Output: `{"folders":[{"folder_id","role","parent_folder_id"?,"untrusted_content":{source,notice,display_name}}],"truncated":false}` (massimo 200 cartelle/etichette per account; su Outlook attraversamento cartelle figlie fino a profondità 3).
 - Esclude Cestino/Deleted Items e Spam/Junk (e cartelle `\Noselect` su IMAP).
 - `folder_id` ha prefisso `f_` ed è legato ad `account_id`. `parent_folder_id` è presente solo se la cartella è annidata dentro una cartella inclusa nell'elenco.
 
 ### 4.2 `search_messages`
-- Input: `account_id`*; `folder` = `inbox` (default) | `sent` | `drafts` | `all` | `folder_id` (emesso da `list_folders` per lo stesso account); `text` (≤200); `from` (≤320); `to` (≤320); `subject` (≤200); `after`, `before` (`YYYY-MM-DD` interpretato come mezzanotte UTC oppure timestamp ISO-8601 con `Z` o offset `±HH:MM`, normalizzato in UTC; `after` inclusivo, `before` esclusivo); `order` = `desc` (default) | `asc`; `unread_only` (booleano, default `false`); `has_attachments` (booleano, default `false`); `limit` 1-50 (default 20); `cursor`.
+- Input: `account_id` (facoltativo); `folder` = `inbox` (default) | `sent` | `drafts` | `all` | `folder_id` (emesso da `list_folders` per lo stesso account); `text` (≤200); `from` (≤320); `to` (≤320); `subject` (≤200); `after`, `before` (`YYYY-MM-DD` interpretato come mezzanotte UTC oppure timestamp ISO-8601 con `Z` o offset `±HH:MM`, normalizzato in UTC; `after` inclusivo, `before` esclusivo); `order` = `desc` (default) | `asc`; `unread_only` (booleano, default `false`); `has_attachments` (booleano, default `false`); `limit` 1-50 (default 20); `cursor`.
 - `folder="all"` cerca in tutta la posta non-cestino e non-spam (inclusi messaggi archiviati e cartelle personalizzate). Nomi grezzi o percorsi di cartella sono rifiutati con `INVALID_ARGUMENT`; un `folder_id` inesistente o di un altro account dà `NOT_FOUND`.
 - I filtri sono testo letterale: il servizio fa l'escape degli operatori Gmail/Graph e usa stringhe letterali IMAP; CR/LF/NUL rifiutati. I timestamp privi di fuso orario sono rifiutati con `INVALID_ARGUMENT`. I filtri booleani `unread_only` e `has_attachments` sono tradotti dal servizio con predicati fissi del provider.
 - Ordinamento `asc`: su PEC ordina gli UID in senso crescente; su Outlook senza filtri KQL (`text`, `from`, `to`, `subject`) usa `$filter` e `$orderby=receivedDateTime asc`; su Gmail e su Outlook con filtri KQL raccoglie gli elementi fino a un tetto fisso di scansione (1000 messaggi), li inverte e li pagina tramite cursori locali opachi (se i risultati superano il tetto risponde `LIMIT_EXCEEDED`).
@@ -69,24 +73,24 @@ Tutto ciò che è scelto da un mittente o dal provider come nome libero (oggetto
 - PEC: in ricerca mittente e oggetto sono quelli della busta.
 
 ### 4.3 `read_message`
-- Input: `account_id`*, `message_id`*; `offset` 0-200000 (default 0); `max_chars` 1-20000 (default 20000).
+- Input: `account_id` (facoltativo), `message_id`*; `offset` 0-200000 (default 0); `max_chars` 1-20000 (default 20000).
 - Output: `{"message_id","received_at","total_chars","truncated","next_offset","body_source":"message|pec_inner","attachments":[{"attachment_id","size_bytes","downloadable","untrusted_content":{source,notice,filename,mime_type}}],"attachments_truncated":false,"untrusted_content":{source,notice,subject,from,to,cc,reply_to,date_header,body_text,links}}`
 - `attachments` elenca fino a 50 allegati con gli stessi campi e handle di `list_attachments`; `attachments_truncated` indica se ce ne sono altri (indipendente da `truncated`, che riguarda il corpo).
 - Non cambia lo stato di lettura. PEC: il messaggio interno `postacert.eml` è usato (`body_source: pec_inner`) solo se la busta ha `X-Trasporto: posta-certificata`; in quel caso `untrusted_content` porta anche `envelope_from`, il mittente della busta, distinto dal `from` interno. Firma e validità legale **non** vengono verificate: intestazione e busta sono falsificabili, `pec_inner` non prova l'autenticità.
 
 ### 4.3bis `read_messages`
-- Input: `account_id`*, `message_ids`* (array di 1-10 ID opachi univoci); `max_chars` 1-20000 (default 2000); `max_total_chars` 1-20000 (default 8000).
+- Input: `account_id` (facoltativo), `message_ids`* (array di 1-10 ID opachi univoci); `max_chars` 1-20000 (default 2000); `max_total_chars` 1-20000 (default 8000).
 - Output: `{"requested_count","retrieved_count","failed_count","messages":[...]}` nello stesso ordine di `message_ids`.
 - Ogni elemento riuscito ha `ok: true` e gli stessi campi di `read_message` (`message_id`, `received_at`, `total_chars`, `truncated`, `next_offset`, `body_source`, `untrusted_content` con eventuale `envelope_from` su PEC). `max_total_chars` limita i caratteri totali di `body_text` nell'intero batch: esaurito il budget, i messaggi successivi restituiscono `body_text: ""`, `truncated: true` e `next_offset: 0` (se il corpo non è vuoto) per consentire la paginazione con `read_message`.
 - Gli errori per singolo messaggio (`NOT_FOUND`, `LIMIT_EXCEEDED`, `PROVIDER_UNAVAILABLE`) sono isolati come `{"ok":false,"message_id","error":{"code","message","retryable"}}`; `UNKNOWN_ACCOUNT` e `AUTH_REQUIRED` interrompono subito l'intera chiamata.
 - Non usa endpoint HTTP batch generici (`POST /$batch`, `/batch/gmail/v1`) e mantiene `_CommandGuard` su singoli `UID FETCH` con `BODY.PEEK` (riutilizzando una sessione IMAP e un solo `EXAMINE` per cartella per batch). Scadenza interna di 45 s per batch: oltre il limite gli elementi residui ricevono `PROVIDER_UNAVAILABLE` senza raggiungere il timeout socket di 60 s.
 
 ### 4.4 `list_attachments`
-- Input: `account_id`*, `message_id`*.
+- Input: `account_id` (facoltativo), `message_id`*.
 - Output: `{"attachments":[{"attachment_id","size_bytes","downloadable","untrusted_content":{source,notice,filename,mime_type}}]}` (massimo 50, più `truncated`).
 
 ### 4.5 `save_attachment`
-- Input: `account_id`*, `message_id`*, `attachment_id`*. Nient'altro.
+- Input: `account_id` (facoltativo), `message_id`*, `attachment_id`*. Nient'altro.
 - `fetch_attachment` (interna) risponde `{filename, mime_type, size_bytes, sha256, data_base64}`. Massimo 10 MiB decodificati. I byte non arrivano mai al modello.
 - Radice: argomento `--attachments-root` fissato all'avvio del proxy, dentro la cartella del task. Se manca o non è valida: `ATTACHMENTS_DISABLED` (nessun ripiego su cwd, home o /tmp). Sottocartella `mail-attachments/` (0700).
 - Nome: lo calcola il proxy come `<primi 8 di sha256>-<basename ripulito>`; NFC, solo lettere, cifre, spazio, `. _ -`, senza punti iniziali, ≤120 byte, ripiego `allegato`.
@@ -96,7 +100,7 @@ Tutto ciò che è scelto da un mittente o dal provider come nome libero (oggetto
 - Output: `{"relative_path":"mail-attachments/…","size_bytes","sha256","untrusted_content":{source,notice,filename,mime_type}}`. Anche il contenuto del file è non fidato.
 
 ### 4.6 `create_draft`
-- Input: `account_id`*; `to`* (1-20; può essere `[]` solo se `reply_all: true` e i destinatari derivati sono 1-20); `cc` (0-20); `subject`* (≤200); `body_text`* (≤20000 caratteri); `reply_to_message_id`; `quote_original` (booleano, default `false`, richiede `reply_to_message_id`); `reply_all` (booleano, default `false`, richiede `reply_to_message_id`).
+- Input: `account_id` (facoltativo); `to`* (1-20; può essere `[]` solo se `reply_all: true` e i destinatari derivati sono 1-20); `cc` (0-20); `subject`* (≤200); `body_text`* (≤20000 caratteri); `reply_to_message_id`; `quote_original` (booleano, default `false`, richiede `reply_to_message_id`); `reply_all` (booleano, default `false`, richiede `reply_to_message_id`).
 - Destinatari: solo indirizzo semplice ASCII (`utente@dominio.tld`), senza nome visualizzato, virgole o `<>`.
 - `reply_all: true` (Gmail, Outlook, PEC): il servizio ricava i partecipanti da `From`, `To` e `Cc` del messaggio originale, estrae gli indirizzi nudi ASCII validi (scartando eventuali indirizzi malformati), esclude l'indirizzo della casella (senza distinzione tra maiuscole e minuscole), fonde gli eventuali `to` e `cc` del chiamante senza doppioni e applica i limiti 1-20 su `to` e 0-20 su `cc`. I destinatari risolti e i flag compaiono nella schermata di approvazione prima della firma Touch ID.
 - `reply_to_message_id` (Gmail e PEC): il servizio ricava `In-Reply-To`, `References` e, se disponibile, il thread. Con `quote_original: false` non copia il testo originale; con `quote_original: true` aggiunge un blocco citato in testo semplice (`text/plain`) sanificato (senza controlli, override bidirezionali, caratteri a larghezza zero o HTML grezzo), con prefisso `> ` e lunghezza complessiva limitata.
@@ -213,7 +217,7 @@ L'app deve verificare, prima di scrivere sul socket, che l'altro capo sia `_mail
 | `app_deny` | canale | `{nonce}` |
 | `app_extend` | canale | `{nonce}` → `{expires, extensions_left}` (massimo 10 estensioni; oltre: `LIMIT_EXCEEDED`) |
 | `app_history` | canale | `{limit?≤200, before_id?}` → `{entries}`, dalla più recente |
-| `app_accounts` | canale | `{}` → `{accounts:[{name,type,address,managed,status,tenant?}], providers:[{provider,configured,needs_secret}], pec:{hosts,drafts_folders}}` (`tenant` presente per le caselle `outlook`) |
+| `app_accounts` | canale | `{}` → `{accounts:[{name,type,address,managed,default,status,description?,tenant?}], providers:[{provider,configured,needs_secret}], pec:{hosts,drafts_folders}}` (`tenant` presente per le caselle `outlook`, `description` se configurata) |
 | `app_challenge` | canale | `{}` → `{challenge}` |
 | `app_approve` | decisione | — |
 | `app_set_mode` | approvatore | `{tool, mode}` → `{modes}` |
