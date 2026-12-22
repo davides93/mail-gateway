@@ -180,7 +180,8 @@ def writes(w):
 
 def test_defaults_reads_free_writes_ask(w):
     assert channel(w, "app_status")["result"]["modes"] == gatemod.DEFAULT_MODES
-    assert [t["name"] for t in w.proxy.rpc("tools/list")["result"]["tools"]] == EXPECTED_TOOLS
+    expected_default_listed = [t for t in EXPECTED_TOOLS if gatemod.DEFAULT_MODES[t] != gatemod.OFF]
+    assert [t["name"] for t in w.proxy.rpc("tools/list")["result"]["tools"]] == expected_default_listed
     first_message(w, "pec")  # lettura libera
     assert pending(w) == []
 
@@ -317,7 +318,7 @@ def test_set_mode_requires_approver_and_fresh_challenge(w):
     assert call(w, "app_set_mode", {"tool": "read_message", "mode": "free"})["error"]["code"] \
         == "INVALID_ARGUMENT"
     assert [t["name"] for t in w.proxy.rpc("tools/list")["result"]["tools"]] \
-        == [t for t in EXPECTED_TOOLS if t != "read_message"]
+        == [t for t in EXPECTED_TOOLS if gatemod.DEFAULT_MODES[t] != gatemod.OFF and t != "read_message"]
     response = call(w, "read_message", {"account_id": "pec", "message_id": "x"})
     assert response["error"]["code"] == "TOOL_DISABLED"
     assert os.stat(w.state / "modes.json").st_mode & 0o777 == 0o600

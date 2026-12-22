@@ -1,6 +1,7 @@
-"""Le sole otto operazioni (CONTRACT.md §4). Chiavi sconosciute = rifiuto."""
+"""Le sole nove operazioni (CONTRACT.md §4). Chiavi sconosciute = rifiuto."""
 import base64
 import hashlib
+import os
 import re
 import secrets
 import time
@@ -17,9 +18,10 @@ from .errors import GatewayError
 from .handles import Handles
 from .limits import Window
 from .providers.base import FOLDERS, MAX_FOLDERS, MAX_MESSAGE_BYTES, ORDERS, Criteria, Draft, build_quoted_body
-from .sanitize import MAX_BODY_CHARS, one_line, untrusted_content
+from .sanitize import MAX_BODY_CHARS, clean_text, one_line, untrusted_content
 
 DEFAULT_MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024
+DEFAULT_MAX_TEXT_ATTACHMENT_BYTES = 1024 * 1024
 MAX_LISTED_ATTACHMENTS = 50
 MAX_SHOWN = 300     # campi del contesto mostrato dall'app
 _FOLDER_HANDLE = re.compile(r"f_[0-9a-f]{32}")
@@ -27,6 +29,20 @@ MAX_BATCH_MESSAGES = 10
 DEFAULT_BATCH_MAX_CHARS = 2_000
 DEFAULT_BATCH_MAX_TOTAL_CHARS = 8_000
 BATCH_DEADLINE_SECONDS = 45.0
+
+SAFE_TEXT_MIME_TYPES = frozenset({
+    "text/plain",
+    "text/csv",
+    "text/tab-separated-values",
+    "text/markdown",
+    "text/xml",
+    "application/json",
+    "application/xml",
+})
+SAFE_TEXT_EXTENSIONS = frozenset({".txt", ".csv", ".tsv", ".json", ".md", ".xml", ".log"})
+# Allineato ad ACTIVE in mailgw_proxy.attachments: mai decodificare o restituire script/file attivi.
+_ACTIVE_EXTENSIONS = frozenset("""app applescript command dmg fileloc inetloc jar mobileconfig mpkg pkg
+    prefpane scpt sh terminal tool url webloc workflow""".split())
 
 # operazione -> (obbligatori, facoltativi)
 SCHEMA = {
@@ -38,6 +54,7 @@ SCHEMA = {
     "read_message": (("account_id", "message_id"), ("offset", "max_chars")),
     "read_messages": (("account_id", "message_ids"), ("max_chars", "max_total_chars")),
     "list_attachments": (("account_id", "message_id"), ()),
+    "read_attachment_text": (("account_id", "message_id", "attachment_id"), ("offset", "max_chars")),
     "fetch_attachment": (("account_id", "message_id", "attachment_id"), ()),
     "create_draft": (("account_id", "to", "subject", "body_text"),
                      ("cc", "reply_to_message_id", "quote_original", "reply_all")),
@@ -45,11 +62,11 @@ SCHEMA = {
     "get_capabilities": ((), ()),
 }
 
-# I otto strumenti MCP di CONTRACT.md. `save_attachment` è servito dall'operazione `fetch_attachment`.
+# I nove strumenti MCP di CONTRACT.md. `save_attachment` è servito dall'operazione `fetch_attachment`.
 TOOL_OF_OP = {"list_accounts": "list_accounts", "list_folders": "list_folders",
               "search_messages": "search_messages", "read_message": "read_message", "read_messages": "read_messages",
-              "list_attachments": "list_attachments", "fetch_attachment": "save_attachment",
-              "create_draft": "create_draft"}
+              "list_attachments": "list_attachments", "read_attachment_text": "read_attachment_text",
+              "fetch_attachment": "save_attachment", "create_draft": "create_draft"}
 ALL_TOOLS = tuple(TOOL_OF_OP.values())
 
 
@@ -79,7 +96,8 @@ class MailService:
                  enabled_tools=None, fetches: Window | None = None,
                  cache_max_bytes: int = DEFAULT_CACHE_MAX_BYTES,
                  cache_ttl_seconds: float = DEFAULT_CACHE_TTL_SECONDS,
-                 clock=None, monotonic=None):
+                 clock=None, monotonic=None,
+                 max_text_attachment_bytes: int = DEFAULT_MAX_TEXT_ATTACHMENT_BYTES):
         if monotonic is None:
             monotonic = clock or time.monotonic
         if clock is None:
@@ -87,6 +105,8 @@ class MailService:
         self._accounts = accounts
         self._enabled = parse_enabled_tools(enabled_tools)
         self._max_attachment = max_attachment_bytes
+        self._configured_max_text_attachment = min(max_text_attachment_bytes, DEFAULT_MAX_TEXT_ATTACHMENT_BYTES)
+        self._max_text_attachment = min(self._max_attachment, self._configured_max_text_attachment)
         self._monotonic = monotonic
         self._requests = requests or Window(60, 60, clock=monotonic)
         self._fetches = fetches or Window(120, 60, clock=monotonic)
@@ -154,6 +174,11 @@ class MailService:
                         "subject": one_line(original.subject)[:MAX_SHOWN],
                     })
             context.update(messages=summaries)
+        elif operation == "read_attachment_text":
+            found = self._read_attachment_text(account, provider, params)
+            context.update(filename=found["untrusted_content"]["filename"][:MAX_SHOWN],
+                           mime_type=found["untrusted_content"]["mime_type"][:MAX_SHOWN],
+                           size_bytes=found["size_bytes"], sha256=found["sha256"])
         elif operation == "fetch_attachment":
             found = self._fetch_attachment(account, provider, params)
             context.update(filename=found["filename"][:MAX_SHOWN],
@@ -173,13 +198,17 @@ class MailService:
                            resolved_to=resolved_to, resolved_cc=resolved_cc)
         return context
 
-    def reload(self, accounts: dict, enabled_tools, max_attachment_bytes: int) -> None:
+    def reload(self, accounts: dict, enabled_tools, max_attachment_bytes: int,
+               max_text_attachment_bytes: int | None = None) -> None:
         """Sostituisce account e strumenti con riferimenti nuovi (nessun lock: una richiesta in volo
         finisce con quelli vecchi). Lo stato delle caselle sparite si scorda."""
         enabled = parse_enabled_tools(enabled_tools)
         old_accounts = self._accounts
         self._status = {n: v for n, v in self._status.items() if n in accounts}
         self._max_attachment = max_attachment_bytes
+        if max_text_attachment_bytes is not None:
+            self._configured_max_text_attachment = min(max_text_attachment_bytes, DEFAULT_MAX_TEXT_ATTACHMENT_BYTES)
+        self._max_text_attachment = min(self._max_attachment, self._configured_max_text_attachment)
         self._accounts = accounts
         self._enabled = enabled
         changed = {name for name, old in old_accounts.items() if accounts.get(name) is not old}
@@ -219,7 +248,7 @@ class MailService:
             if operation == "read_messages":
                 ids, _, _ = self._batch_of(params)
                 self._fetches.take(len(ids))
-            elif operation == "read_message":
+            elif operation in ("read_message", "read_attachment_text"):
                 self._fetches.take(1)
         try:
             result = getattr(self, "_" + operation)(account, provider, params)
@@ -381,10 +410,37 @@ class MailService:
             outcomes[mid] = (fetched, mime.parse(fetched.raw, pec=provider.kind == "pec"))
         return outcomes
 
+    @staticmethod
+    def _attachment_extension(name: str) -> str:
+        clean = one_line(name).replace("\\", "/").rsplit("/", 1)[-1].rstrip(". ")
+        return os.path.splitext(clean)[1].lower()
+
+    def _validate_text_attachment(self, attachment: mime.Attachment) -> None:
+        ext = self._attachment_extension(attachment.name)
+        if ext and ext[1:] in _ACTIVE_EXTENSIONS:
+            raise GatewayError("INVALID_ARGUMENT", "allegato non leggibile come testo")
+        mime_type = attachment.content_type.lower()
+        allowed_mime = mime_type in SAFE_TEXT_MIME_TYPES
+        allowed_octet = mime_type == "application/octet-stream" and ext in SAFE_TEXT_EXTENSIONS
+        if not (allowed_mime or allowed_octet):
+            raise GatewayError("INVALID_ARGUMENT", "allegato non leggibile come testo")
+        if len(attachment.data) > self._max_text_attachment:
+            raise GatewayError("LIMIT_EXCEEDED")
+        if b"\x00" in attachment.data:
+            raise GatewayError("INVALID_ARGUMENT", "allegato non leggibile come testo")
+
+    def _is_text_readable(self, attachment: mime.Attachment) -> bool:
+        try:
+            self._validate_text_attachment(attachment)
+            return True
+        except GatewayError:
+            return False
+
     def _format_attachments(self, account, message_id, attachments):
         items = [
             {"attachment_id": self._handles.issue("a", account, message_id, index),
              "size_bytes": len(a.data), "downloadable": len(a.data) <= self._max_attachment,
+             "text_readable": self._is_text_readable(a),
              "untrusted_content": untrusted_content(
                  filename=one_line(a.name), mime_type=a.content_type)}
             for index, a in enumerate(attachments[:MAX_LISTED_ATTACHMENTS])]
@@ -453,16 +509,42 @@ class MailService:
             account, params["message_id"], msg.attachments)
         return {"truncated": truncated, "attachments": attachments}
 
-    def _fetch_attachment(self, account, provider, params):
-        """Interna (usata da save_attachment): restituisce byte, non scrive file."""
-        stored = self._handles.resolve("a", validate.opaque(params["attachment_id"], "attachment_id"))
+    def _resolve_attachment(self, account, provider, params) -> tuple[str, str, mime.Attachment]:
+        attachment_id = validate.opaque(params["attachment_id"], "attachment_id")
         message_id = validate.opaque(params["message_id"], "message_id")
+        stored = self._handles.resolve("a", attachment_id)
         if stored is None or stored[:2] != (account, message_id):
             raise GatewayError("NOT_FOUND")
         _, msg = self._load(account, provider, message_id)
         if stored[2] >= len(msg.attachments):
             raise GatewayError("NOT_FOUND")
-        attachment = msg.attachments[stored[2]]
+        return message_id, attachment_id, msg.attachments[stored[2]]
+
+    def _read_attachment_text(self, account, provider, params):
+        offset, size = self._page_of(params)
+        message_id, attachment_id, attachment = self._resolve_attachment(account, provider, params)
+        self._validate_text_attachment(attachment)
+        text = clean_text(mime.decode_bytes(attachment.data, attachment.charset))
+        end = offset + size
+        more = end < len(text)
+        return {
+            "message_id": message_id,
+            "attachment_id": attachment_id,
+            "size_bytes": len(attachment.data),
+            "sha256": hashlib.sha256(attachment.data).hexdigest(),
+            "total_chars": len(text),
+            "truncated": more,
+            "next_offset": end if more else None,
+            "untrusted_content": untrusted_content(
+                filename=one_line(attachment.name),
+                mime_type=attachment.content_type,
+                text=text[offset:end],
+            ),
+        }
+
+    def _fetch_attachment(self, account, provider, params):
+        """Interna (usata da save_attachment): restituisce byte, non scrive file."""
+        _, _, attachment = self._resolve_attachment(account, provider, params)
         if len(attachment.data) > self._max_attachment:
             raise GatewayError("LIMIT_EXCEEDED")
         return {"filename": one_line(attachment.name), "mime_type": attachment.content_type,

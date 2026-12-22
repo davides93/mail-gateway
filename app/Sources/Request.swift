@@ -141,6 +141,26 @@ func mailScreen(op: String, requester: String, details: String) throws -> Screen
             body: visible(try string(params, "body_text"), multiline: true),
             touchID: "creare la bozza per \(shortened(first, 60))"
                 + (others > 0 ? " e altri \(others)" : "") + ", \(asked(requester))")
+    case "read_attachment_text":
+        let params = try object(root["params"], required: ["account_id", "message_id", "attachment_id"],
+                                optional: ["offset", "max_chars"])
+        let context = try object(root["context"], required: [
+            "account_address", "filename", "mime_type", "size_bytes", "sha256"])
+        let name = try string(context, "filename")
+        var fields = [try accountField(params, context),
+                      Field(label: "Nome file", values: [visible(name)]),
+                      Field(label: "Tipo", values: [visible(try string(context, "mime_type"))]),
+                      Field(label: "Byte", values: ["\(try integer(context, "size_bytes"))"]),
+                      Field(label: "SHA-256", values: [visible(try string(context, "sha256"))]),
+                      Field(label: "ID messaggio", values: [visible(try string(params, "message_id"))]),
+                      Field(label: "ID allegato", values: [visible(try string(params, "attachment_id"))])]
+        for (key, label) in [("offset", "Dal carattere"), ("max_chars", "Caratteri")] where params[key] != nil {
+            fields.append(Field(label: label, values: ["\(try integer(params, key))"]))
+        }
+        return Screen(
+            operation: "LEGGERE UN ALLEGATO DI TESTO", requester: requester,
+            fields: fields, body: nil,
+            touchID: "far leggere l'allegato «\(shortened(name, 40))», \(asked(requester))")
     case "fetch_attachment":
         let params = try object(root["params"], required: ["account_id", "message_id", "attachment_id"])
         let context = try object(root["context"], required: [

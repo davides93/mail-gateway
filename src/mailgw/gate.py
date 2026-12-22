@@ -30,7 +30,11 @@ ADMIN_PREFIX = "mailgw-admin-v1"         # approvatore (Touch ID): modi e casell
 
 OFF, FREE, ASK = "off", "free", "ask"
 MODES = (OFF, FREE, ASK)
-DEFAULT_MODES = {t: ASK if t in ("create_draft", "save_attachment") else FREE for t in ALL_TOOLS}
+DEFAULT_MODES = {
+    t: OFF if t == "read_attachment_text"
+    else (ASK if t in ("create_draft", "save_attachment") else FREE)
+    for t in ALL_TOOLS
+}
 MODES_NAME = "modes.json"
 
 WAIT_SECONDS = 50            # sotto i 60 s del client
@@ -256,7 +260,7 @@ class Gate:
                         raise GatewayError("RATE_LIMITED")
                     self._fetches.take(requester, cost)
                     self._all_fetches.take("*", cost)
-        elif op == "read_message" and mode != OFF:
+        elif op in ("read_message", "read_attachment_text") and mode != OFF:
             with self.changed:
                 if (requester, op, frozen) not in self._jobs:
                     if self._all_fetches.full("*", 1):
@@ -404,7 +408,7 @@ class Gate:
                 raise GatewayError("CONTENT_CHANGED")  # il nome ora indica un'altra casella
             # approvata dall'utente: il limite al minuto, riempibile da altri, non la può bruciare
             result = self.service.dispatch(op, json.loads(frozen), approved=True)
-            if op == "fetch_attachment" and result.get("sha256") != context.get("sha256"):
+            if op in ("fetch_attachment", "read_attachment_text") and result.get("sha256") != context.get("sha256"):
                 raise GatewayError("CONTENT_CHANGED")
         except Exception as exc:
             return self._finish(identity, record, "running", error=_safe(exc, op))

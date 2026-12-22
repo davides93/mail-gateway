@@ -57,7 +57,12 @@ def estimate_size(meta: MessageMeta, msg: ParsedMessage) -> int:
     for addr in msg.cc:
         total += _utf8_len(addr)
     for attachment in msg.attachments:
-        total += _utf8_len(attachment.name) + _utf8_len(attachment.content_type) + len(attachment.data)
+        total += (
+            _utf8_len(attachment.name)
+            + _utf8_len(attachment.content_type)
+            + _utf8_len(attachment.charset)
+            + len(attachment.data)
+        )
     return total
 
 

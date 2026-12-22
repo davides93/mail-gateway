@@ -12,7 +12,7 @@ from mailgw import frames
 
 ACCOUNTS = ["pec", "gmail", "outlook"]
 EXPECTED_TOOLS = ["list_accounts", "list_folders", "search_messages", "read_message", "read_messages", "list_attachments",
-       "save_attachment", "create_draft"]
+       "read_attachment_text", "save_attachment", "create_draft"]
 DRAFT = {"account_id": "pec", "to": ["a@example.test"], "subject": "s", "body_text": "t"}
 
 
@@ -62,6 +62,7 @@ def test_handshake_and_only_declared_tools(world):
         "read_message": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True},
         "read_messages": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True},
         "list_attachments": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True},
+        "read_attachment_text": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True},
         "save_attachment": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": True},
         "create_draft": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": True},
     }

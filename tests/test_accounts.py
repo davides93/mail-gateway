@@ -365,9 +365,10 @@ def test_gate_modes_and_get_capabilities_without_keys(env):
     with pytest.raises(GatewayError) as exc:
         gate.dispatch("fetch_attachment", {"account_id": "a", "message_id": "m", "attachment_id": "x"})
     assert exc.value.code == "APPROVAL_UNAVAILABLE"
-    # Con keys.json registrate, compaiono tutti e sei
+    # Con keys.json registrate, compaiono tutti tranne quelli spenti di default (read_attachment_text)
     has_keys[0] = True
-    assert gate.dispatch("get_capabilities", {}) == {"enabled_tools": list(ALL_TOOLS)}
+    expected_default_enabled = [t for t in ALL_TOOLS if gatemod.DEFAULT_MODES[t] != "off"]
+    assert gate.dispatch("get_capabilities", {}) == {"enabled_tools": expected_default_enabled}
     # set_mode scrive solo state/modes.json e mai state/settings.json
     gate.set_mode("read_message", "off")
     assert not (state / "settings.json").exists()
