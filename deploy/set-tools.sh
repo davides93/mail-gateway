@@ -45,17 +45,17 @@ if [ "$CMD" = show ]; then
   "$PY" -I -B -c '
 import json, sys
 cfg = json.load(open(sys.argv[1], encoding="utf-8"))
+name, key = "read_attachment_text", "read_attachment_text_ceiling"
 t = cfg.get("enabled_tools")
-if t is None and "read_attachment_text_enabled" not in cfg:
+if key in cfg:
+    snapshot, earlier = cfg[key], set(sys.argv[2].split()) - {name}
+    if (not isinstance(snapshot, list) or any(not isinstance(n, str) or n not in earlier for n in snapshot)
+            or len(set(snapshot)) != len(snapshot)):
+        sys.exit(key + " non valido in config.json")
+if t is None:
     print("attivi: tutti (default)")
 else:
-    if t is None:
-        t = sys.argv[2].split()
-    name = "read_attachment_text"
-    enabled = cfg.get("read_attachment_text_enabled", name in t)
-    t = [tool for tool in t if tool != name or enabled]
-    if enabled and name not in t:
-        t.append(name)
+    if key in cfg and cfg[key] == t and name not in t: t = t + [name]
     print("attivi: " + (", ".join(t) if t else "nessuno"))' "$CFG" "$ALL"
   exit 0
 fi
@@ -66,17 +66,18 @@ src, dst, cmd, lst = sys.argv[1:5]
 cfg = json.load(open(src, encoding="utf-8"))
 if cmd == "all":
     cfg.pop("enabled_tools", None)
-    cfg.pop("read_attachment_text_enabled", None)
+    cfg.pop("read_attachment_text_ceiling", None)
 else:
     tools = [] if lst == "none" else lst.split(",")
     if len(set(tools)) != len(tools):
         sys.exit("strumenti duplicati")
     name = "read_attachment_text"
     cfg["enabled_tools"] = [tool for tool in tools if tool != name]
+    # Il permesso è legato alla lista di adesso: se qualcuno la cambia senza conoscerlo, decade.
     if name in tools:
-        cfg["read_attachment_text_enabled"] = True
+        cfg["read_attachment_text_ceiling"] = list(cfg["enabled_tools"])
     else:
-        cfg.pop("read_attachment_text_enabled", None)
+        cfg.pop("read_attachment_text_ceiling", None)
 with open(dst, "w", encoding="utf-8") as fh:
     json.dump(cfg, fh, indent=2, sort_keys=True); fh.write("\n")
 PYEOF

@@ -379,7 +379,7 @@ def test_new_tool_mode_survives_legacy_mode_write_and_ceiling_reload(w):
     assert w.app.reload()
     assert w.gate.modes()[tool] == "off"
 
-    raw["read_attachment_text_enabled"] = True
+    raw["read_attachment_text_ceiling"] = ["create_draft"]
     config_path.write_text(json.dumps(raw))
     assert w.app.reload()
     assert w.gate.modes()[tool] == "ask"

@@ -10,7 +10,7 @@ import sys
 from . import config
 from .errors import ConfigError
 from .gate import (
-    DEFAULT_MODES, LEGACY_MODE_TOOLS, MODES_NAME, OFF, legacy_mode_overrides,
+    ATTACHMENT_TEXT_MODE_NAME, DEFAULT_MODES, LEGACY_MODE_TOOLS, MODES_NAME, OFF, legacy_mode_overrides,
     read_mode_overrides, split_attachment_text_mode,
 )
 from .service import ALL_TOOLS, parse_enabled_tools
@@ -27,8 +27,10 @@ LEGACY_SETTINGS_NAME = "settings.json"
 def migrate_settings(state_dir: str) -> bool:
     """Migra un vecchio `state/settings.json` in `state/modes.json` e poi lo rimuove.
 
-    Ogni strumento spento in `settings.json` viene salvato come `off` in `modes.json` PRIMA di
-    eliminare `settings.json`, così un guasto a metà lascia lo stato più chiuso.
+    Ogni strumento spento in `settings.json` viene salvato come `off` PRIMA di eliminare
+    `settings.json`, così un guasto a metà lascia lo stato più chiuso.
+    Una versione che non conosce `read_attachment_text` non può elencarlo: la sua assenza da
+    `settings.json` vale comunque come spento.
     Restituisce True se `settings.json` era presente ed è stato migrato/rimosso.
     """
     settings_path = os.path.join(state_dir, LEGACY_SETTINGS_NAME)
@@ -46,6 +48,10 @@ def migrate_settings(state_dir: str) -> bool:
     else:
         enabled = frozenset(ALL_TOOLS)
     split_attachment_text_mode(state_dir)
+    attachment_path = os.path.join(state_dir, ATTACHMENT_TEXT_MODE_NAME)
+    # Senza file dedicato lo strumento è già spento per predefinito.
+    if "read_attachment_text" not in enabled and os.path.lexists(attachment_path):
+        config.write_json_atomic(attachment_path, {"mode": OFF})
     disabled = LEGACY_MODE_TOOLS - enabled
     if disabled:
         modes_path = os.path.join(state_dir, MODES_NAME)
@@ -59,10 +65,14 @@ def migrate_settings(state_dir: str) -> bool:
 
 def migrate(cfg: dict, state_dir: str) -> dict:
     out = dict(cfg)
+    current = config.attachment_text_snapshot_matches(out)
     if isinstance(out.get("enabled_tools"), list) and "read_attachment_text" in out["enabled_tools"]:
         parse_enabled_tools(out["enabled_tools"])
         out["enabled_tools"] = [tool for tool in out["enabled_tools"] if tool != "read_attachment_text"]
-        out.setdefault("read_attachment_text_enabled", True)
+        out[config.ATTACHMENT_TEXT_CEILING_KEY] = list(out["enabled_tools"])
+    elif not current:
+        # Una fotografia superata va tolta: tornando per caso alla vecchia lista riaprirebbe lo strumento.
+        out.pop(config.ATTACHMENT_TEXT_CEILING_KEY, None)
     out.setdefault("accounts_file", f"{state_dir}/accounts.json")
     out.setdefault("providers", json.loads(json.dumps(DEFAULT_PROVIDERS)))
     return out

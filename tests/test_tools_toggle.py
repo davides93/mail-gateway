@@ -146,9 +146,9 @@ def test_script_keeps_new_tool_out_of_legacy_ceiling(root):
     tool = "read_attachment_text"
     assert sh(root, "set", f"list_accounts,{tool}").returncode == 0
     assert cfg(root)["enabled_tools"] == ["list_accounts"]
-    assert cfg(root)["read_attachment_text_enabled"] is True
+    assert cfg(root)["read_attachment_text_ceiling"] == ["list_accounts"]
     assert config.build(cfg(root)).enabled_tools == {"list_accounts", tool}
     assert tool in sh(root, "show").stdout
     assert sh(root, "set", "none").returncode == 0
-    assert "read_attachment_text_enabled" not in cfg(root)
+    assert "read_attachment_text_ceiling" not in cfg(root)
     assert not config.build(cfg(root)).enabled_tools

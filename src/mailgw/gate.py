@@ -58,16 +58,19 @@ def read_mode_overrides(state_dir: str) -> dict:
 
 
 def split_attachment_text_mode(state_dir: str) -> None:
-    """Migrate the combined modes file written by builds before the rollback fix."""
+    """Rewrite modes.json so that earlier versions can read it.
+
+    It may hold the attachment text mode, or default values naming tools an earlier version rejects.
+    """
     modes = read_mode_overrides(state_dir)
-    if "read_attachment_text" not in modes:
-        return
-    mode = modes.pop("read_attachment_text")
-    path = os.path.join(state_dir, ATTACHMENT_TEXT_MODE_NAME)
-    # Write the extension first so a partial migration still reads the same mode.
-    if not os.path.lexists(path):
-        config.write_json_atomic(path, {"mode": mode})
-    config.write_json_atomic(os.path.join(state_dir, MODES_NAME), {"modes": modes})
+    if "read_attachment_text" in modes:
+        path = os.path.join(state_dir, ATTACHMENT_TEXT_MODE_NAME)
+        # Write the extension first so a partial migration still reads the same mode.
+        if not os.path.lexists(path):
+            config.write_json_atomic(path, {"mode": modes["read_attachment_text"]})
+    normalized = legacy_mode_overrides(modes)
+    if normalized != modes:
+        config.write_json_atomic(os.path.join(state_dir, MODES_NAME), {"modes": normalized})
 
 WAIT_SECONDS = 50            # sotto i 60 s del client
 TTL_SECONDS = 300
