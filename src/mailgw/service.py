@@ -7,6 +7,7 @@ import time
 from email.utils import getaddresses
 
 from . import mime, validate
+from .calendar_ics import cap_calendar_output
 from .cache import (
     DEFAULT_CACHE_MAX_BYTES,
     DEFAULT_CACHE_TTL_SECONDS,
@@ -398,17 +399,20 @@ class MailService:
         envelope = {"envelope_from": msg.envelope_from} if msg.envelope_from else {}
         attachments, attachments_truncated = self._format_attachments(
             account, params["message_id"], msg.attachments)
+        content = untrusted_content(
+            subject=msg.subject, **{"from": msg.sender}, to=msg.to, cc=msg.cc,
+            reply_to=msg.reply_to, date_header=msg.date,
+            body_text=msg.body[offset:end], links=msg.links,
+            calendar_events=[e.to_dict() for e in msg.calendar_events],
+            attached_messages=[m.to_dict() for m in msg.attached_messages],
+            **envelope)
+        [events_cut] = cap_calendar_output([content])
         return {"message_id": params["message_id"], "received_at": fetched.received_at,
                 "total_chars": len(msg.body), "truncated": more,
                 "next_offset": end if more else None, "body_source": msg.body_source,
                 "attachments": attachments, "attachments_truncated": attachments_truncated,
-                "untrusted_content": untrusted_content(
-                    subject=msg.subject, **{"from": msg.sender}, to=msg.to, cc=msg.cc,
-                    reply_to=msg.reply_to, date_header=msg.date,
-                    body_text=msg.body[offset:end], links=msg.links,
-                    calendar_events=[e.to_dict() for e in msg.calendar_events],
-                    attached_messages=[m.to_dict() for m in msg.attached_messages],
-                    **envelope)}
+                "calendar_events_truncated": msg.calendar_truncated or events_cut,
+                "untrusted_content": content}
 
     def _read_messages(self, account, provider, params):
         ids, max_chars, max_total_chars = self._batch_of(params)
@@ -438,6 +442,7 @@ class MailService:
                 "truncated": more,
                 "next_offset": len(body_slice) if more else None,
                 "body_source": msg.body_source,
+                "calendar_events_truncated": msg.calendar_truncated,
                 "untrusted_content": untrusted_content(
                     subject=msg.subject, **{"from": msg.sender}, to=msg.to, cc=msg.cc,
                     date_header=msg.date, body_text=body_slice,
@@ -446,6 +451,11 @@ class MailService:
                     **envelope),
             })
             retrieved_count += 1
+        # Un solo tetto per gli eventi di tutto il batch.
+        retrieved = [item for item in items if item["ok"]]
+        cuts = cap_calendar_output([item["untrusted_content"] for item in retrieved])
+        for item, cut in zip(retrieved, cuts):
+            item["calendar_events_truncated"] = item["calendar_events_truncated"] or cut
         return {
             "requested_count": len(ids),
             "retrieved_count": retrieved_count,

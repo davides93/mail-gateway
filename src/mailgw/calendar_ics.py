@@ -2,7 +2,9 @@
 
 Nessuna dipendenza esterna, nessuna richiesta di rete, nessuna eccezione propagata.
 """
+import codecs
 from dataclasses import dataclass, field
+import json
 import re
 from urllib.parse import urlsplit
 
@@ -14,6 +16,13 @@ MAX_CALENDAR_ATTENDEES = 50
 MAX_CALENDAR_URLS = 20
 MAX_CALENDAR_COMPACT_URLS = 3
 MAX_CALENDAR_DESCRIPTION_CHARS = 2_000
+# Byte di calendari analizzati per email, allegate comprese: due parti al massimo della taglia
+# (un invito reale pesa pochi KB). Si consumano anche se non esce nessun evento.
+MAX_CALENDAR_TOTAL_BYTES = 2 * MAX_CALENDAR_PART_BYTES
+# Caratteri JSON degli eventi in una risposta (tutto il batch), come una pagina di corpo.
+MAX_CALENDAR_OUTPUT_CHARS = 20_000
+# Codec della libreria standard con decodifica quadratica o fatta per i nomi di dominio.
+_UNSAFE_CHARSETS = frozenset({"punycode", "idna"})
 
 CALENDAR_CONTENT_TYPES = frozenset({
     "text/calendar",
@@ -21,6 +30,7 @@ CALENDAR_CONTENT_TYPES = frozenset({
     "text/x-vcalendar",
 })
 
+_FOLD = re.compile(r"\n[ \t]")
 _ICAL_ESCAPE = re.compile(r"\\([nN,;\\])")
 _ICAL_DATE = re.compile(r"^(\d{4})(\d{2})(\d{2})$")
 _ICAL_DATETIME = re.compile(r"^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})([Zz])?$")
@@ -103,13 +113,9 @@ def _unfold_lines(text: str) -> list[str]:
     if text.startswith("\ufeff"):
         text = text[1:]
     normalized = text.replace("\r\n", "\n").replace("\r", "\n")
-    unfolded: list[str] = []
-    for line in normalized.split("\n"):
-        if line and line[0] in (" ", "\t") and unfolded:
-            unfolded[-1] += line[1:]
-        else:
-            unfolded.append(line)
-    return unfolded
+    # Un solo passaggio: il motore `re` raccoglie i pezzi e li unisce una volta (tempo lineare).
+    # La prima riga non ha un "\n" davanti, quindi resta invariata anche se inizia con uno spazio.
+    return _FOLD.sub("", normalized).split("\n")
 
 
 def _split_property(line: str) -> tuple[str, dict[str, str], str] | None:
@@ -258,7 +264,7 @@ def _build_event(raw_event: dict, cal_method: str, cal_tz: str) -> CalendarEvent
     if not timezone and end_is_utc:
         timezone = "UTC"
     if not timezone and cal_tz:
-        timezone = one_line(cal_tz, 128)
+        timezone = cal_tz
 
     raw_location = _unescape_text(raw_event["location"])
     raw_description = _unescape_text(raw_event["description"])
@@ -305,6 +311,17 @@ def _new_raw_event() -> dict:
     }
 
 
+def _decode_calendar(raw: bytes, charset: str | None) -> str:
+    """Il charset lo sceglie il mittente: quelli non sicuri o sconosciuti diventano UTF-8."""
+    try:
+        codec = codecs.lookup(charset or "utf-8").name
+        if codec not in _UNSAFE_CHARSETS:
+            return raw.decode(codec, "replace")
+    except (LookupError, ValueError):
+        pass
+    return raw.decode("utf-8", "replace")
+
+
 def parse_ics(
     raw: bytes,
     *,
@@ -316,10 +333,7 @@ def parse_ics(
     try:
         if not raw or len(raw) > MAX_CALENDAR_PART_BYTES or limit <= 0:
             return []
-        try:
-            text = raw.decode(charset or "utf-8", "replace")
-        except (LookupError, ValueError):
-            text = raw.decode("utf-8", "replace")
+        text = _decode_calendar(raw, charset)
 
         events: list[CalendarEvent] = []
         stack: list[str] = []
@@ -358,7 +372,7 @@ def parse_ics(
                 if name == "METHOD" and value.strip():
                     cal_method = one_line(value, 64).upper()
                 elif name == "X-WR-TIMEZONE" and value.strip() and not cal_tz:
-                    cal_tz = value
+                    cal_tz = one_line(value, 128)  # una volta sola, non per ogni evento
                 continue
 
             if top != "VEVENT" or current is None:
@@ -401,3 +415,86 @@ def parse_ics(
         return events
     except Exception:
         return []
+
+
+def _json_chars(value: object) -> int:
+    return len(json.dumps(value, ensure_ascii=False))
+
+
+def _event_lists(content: dict):
+    """Le liste `calendar_events` di un contenuto e di tutte le email allegate."""
+    yield content["calendar_events"]
+    for child in content["attached_messages"]:
+        yield from _event_lists(child)
+
+
+def _event_core(event: dict) -> dict:
+    """L'evento senza i campi che possono crescere: partecipanti, link e descrizione."""
+    core = dict(event)
+    for key in ("attendees", "meeting_urls"):
+        if key in core:
+            core[key] = []
+    if "description" in core:
+        core["description"] = ""
+    return core
+
+
+def _fit_event(event: dict, limit: int) -> dict | None:
+    """Riduce un evento a `limit` caratteri JSON; None se nemmeno i campi principali ci stanno."""
+    fitted = _event_core(event)
+    room = limit - _json_chars(fitted)
+    if room < 0:
+        return None
+
+    def _take(key: str) -> None:
+        nonlocal room
+        for item in event.get(key, ()):
+            cost = _json_chars(item) + 2  # separatore
+            if cost > room:
+                break
+            fitted[key].append(item)
+            room -= cost
+
+    _take("meeting_urls")
+    if "description" in event:
+        text = event["description"][:room]
+        excess = _json_chars(text) - 2 - room  # caratteri aggiunti dall'escape JSON
+        if excess > 0:
+            text = text[:-excess]
+        fitted["description"] = text
+        room -= _json_chars(text) - 2
+    _take("attendees")
+    return fitted
+
+
+def cap_calendar_output(contents: list[dict], max_chars: int = MAX_CALENDAR_OUTPUT_CHARS) -> list[bool]:
+    """Fa stare gli eventi di tutti i contenuti in `max_chars`; indica quali ha ridotto.
+
+    Modifica le liste `calendar_events` (copie create per la risposta, mai quelle in cache).
+    Parte dagli eventi piccoli, così uno enorme non toglie spazio agli altri.
+    """
+    slots = [
+        (_json_chars(event), owner, events, index)
+        for owner, content in enumerate(contents)
+        for events in _event_lists(content)
+        for index, event in enumerate(events)
+    ]
+    slots.sort(key=lambda slot: slot[0])
+    truncated = [False] * len(contents)
+    remaining = max_chars
+    for position, (size, owner, events, index) in enumerate(slots):
+        share = remaining // (len(slots) - position)
+        if size > share:
+            event = events[index]
+            fitted = _fit_event(event, share)
+            if fitted is None:
+                core = _event_core(event)
+                fitted = core if _json_chars(core) <= remaining else None
+            truncated[owner] = truncated[owner] or fitted != event
+            events[index] = fitted
+            size = 0 if fitted is None else _json_chars(fitted)
+        remaining -= size
+    for content in contents:
+        for events in _event_lists(content):
+            events[:] = [event for event in events if event is not None]
+    return truncated

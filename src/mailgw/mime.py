@@ -9,6 +9,8 @@ from email.utils import getaddresses
 
 from .calendar_ics import (
     MAX_CALENDAR_EVENTS,
+    MAX_CALENDAR_PART_BYTES,
+    MAX_CALENDAR_TOTAL_BYTES,
     CalendarEvent,
     is_calendar_part,
     parse_ics,
@@ -95,6 +97,35 @@ class ParsedMessage:
     attachments: list[Attachment] = field(default_factory=list)
     calendar_events: list[CalendarEvent] = field(default_factory=list)
     attached_messages: list[AttachedMessage] = field(default_factory=list)
+    calendar_truncated: bool = False  # parti o eventi calendario saltati per i limiti
+
+
+@dataclass
+class _CalendarBudget:
+    """Limiti calendario di un'email, condivisi con le email allegate."""
+
+    events_left: int = MAX_CALENDAR_EVENTS
+    bytes_left: int = MAX_CALENDAR_TOTAL_BYTES
+    truncated: bool = False
+
+    def extract(self, part, data: bytes) -> list[CalendarEvent]:
+        if not data:
+            return []
+        if self.events_left <= 0 or len(data) > min(MAX_CALENDAR_PART_BYTES, self.bytes_left):
+            self.truncated = True
+            return []
+        self.bytes_left -= len(data)  # prima dell'analisi: conta anche se non escono eventi
+        events = parse_ics(
+            data,
+            charset=part.get_content_charset(),
+            content_type_method=_content_type_method(part),
+            limit=self.events_left + 1,  # uno in più per sapere se ne restano fuori
+        )
+        if len(events) > self.events_left:
+            self.truncated = True
+            del events[self.events_left:]
+        self.events_left -= len(events)
+        return events
 
 
 def decode_words(raw: str) -> str:
@@ -168,7 +199,7 @@ def _extract_attached_message(
     *,
     depth: int,
     attached_budget: list[int],
-    calendar_budget: list[int],
+    calendar_budget: _CalendarBudget,
 ) -> AttachedMessage | None:
     try:
         child_msg = None
@@ -220,13 +251,13 @@ def _walk(
     *,
     _attached_depth: int = 0,
     _attached_budget: list[int] | None = None,
-    _calendar_budget: list[int] | None = None,
+    _calendar_budget: _CalendarBudget | None = None,
     _skip_attached: bool = False,
 ) -> ParsedMessage:
     if _attached_budget is None:
         _attached_budget = [MAX_ATTACHED_MESSAGES]
     if _calendar_budget is None:
-        _calendar_budget = [MAX_CALENDAR_EVENTS]
+        _calendar_budget = _CalendarBudget()
     plain, html, attachments = [], [], []
     calendar_events: list[CalendarEvent] = []
     attached_messages: list[AttachedMessage] = []
@@ -249,16 +280,10 @@ def _walk(
             content_type=kind if _CONTENT_TYPE.fullmatch(kind) else "application/octet-stream",
             data=data,
         ))
-        if is_calendar_part(kind, decoded_name if name else None) and _calendar_budget[0] > 0:
-            extracted = parse_ics(
-                data,
-                charset=part.get_content_charset(),
-                content_type_method=_content_type_method(part),
-                limit=_calendar_budget[0],
-            )
-            if extracted:
-                calendar_events.extend(extracted)
-                _calendar_budget[0] -= len(extracted)
+        if is_calendar_part(kind, decoded_name if name else None):
+            # La prima lettura di una busta PEC butta via i suoi eventi: non li analizza.
+            if not _skip_attached:
+                calendar_events.extend(_calendar_budget.extract(part, data))
         elif (
             kind == "message/rfc822"
             and not _skip_attached
@@ -289,6 +314,7 @@ def _walk(
         attachments=attachments,
         calendar_events=calendar_events,
         attached_messages=attached_messages,
+        calendar_truncated=_calendar_budget.truncated,
     )
 
 
