@@ -7,6 +7,7 @@ from email import policy
 from email.header import decode_header, make_header
 from email.utils import getaddresses
 
+from .charsets import SafeMessage, decode_text, safe_charset
 from .sanitize import clean_text, html_to_text_and_links, one_line
 
 MAX_PARTS = 200
@@ -38,9 +39,17 @@ class ParsedMessage:
     attachments: list[Attachment] = field(default_factory=list)
 
 
+def _safe_word(chunk, charset: str | None):
+    """Riscrive in utf-8 le parole codificate il cui charset non va usato."""
+    if charset is None or safe_charset(charset) == charset:
+        return chunk, charset
+    return decode_text(chunk, "utf-8").encode("utf-8"), "utf-8"
+
+
 def decode_words(raw: str) -> str:
     try:
-        return one_line(str(make_header(decode_header(raw))))
+        words = [_safe_word(chunk, charset) for chunk, charset in decode_header(raw)]
+        return one_line(str(make_header(words)))
     except Exception:
         return one_line(raw)
 
@@ -79,11 +88,7 @@ def _payload(part) -> bytes:
 
 
 def _decode(part) -> str:
-    data = _payload(part)
-    try:
-        return data.decode(part.get_content_charset() or "utf-8", "replace")
-    except (LookupError, ValueError):
-        return data.decode("utf-8", "replace")
+    return decode_text(_payload(part), part.get_content_charset())
 
 
 def _walk(msg) -> ParsedMessage:
@@ -126,7 +131,7 @@ def _unreadable(raw: bytes) -> ParsedMessage:
     head = raw[:65536].replace(b"\r\n", b"\n").split(b"\n\n", 1)[0]
     parsed = ParsedMessage(body=UNREADABLE)
     try:
-        msg = email.parser.BytesHeaderParser(policy=policy.compat32).parsebytes(head)
+        msg = email.parser.BytesHeaderParser(SafeMessage, policy=policy.compat32).parsebytes(head)
         parsed.subject = decode_words(_raw_header(msg, "subject"))
         parsed.sender = one_line(decode_words(_raw_header(msg, "from")), 320)
         parsed.to = addresses(_raw_header(msg, "to"))
@@ -144,12 +149,13 @@ def parse(raw: bytes, pec: bool = False) -> ParsedMessage:
     La firma NON è verificata: quell'intestazione non prova l'autenticità.
     """
     try:
-        message = email.message_from_bytes(raw, policy=policy.compat32)
+        message = email.message_from_bytes(raw, _class=SafeMessage, policy=policy.compat32)
         outer = _walk(message)
         if pec and _raw_header(message, "x-trasporto").strip().lower() == "posta-certificata":
             for attachment in outer.attachments:
                 if attachment.name.lower() == "postacert.eml":
-                    inner = _walk(email.message_from_bytes(attachment.data, policy=policy.compat32))
+                    inner = _walk(email.message_from_bytes(
+                        attachment.data, _class=SafeMessage, policy=policy.compat32))
                     inner.body_source = "pec_inner"
                     inner.envelope_from = outer.sender
                     inner.message_id = outer.message_id
