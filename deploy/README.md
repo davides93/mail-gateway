@@ -86,6 +86,10 @@ salvata (vedi `CONTRACT.md`, «Strumenti attivi»).
 `sudo /var/root/mailgw-deploy/set-tools.sh show|all|set ELENCO|set none` scrive `enabled_tools`
 (il tetto massimo `tools_ceiling`) in `config.json` (di root) e invia `SIGHUP` al servizio.
 `MailGateway.app` mostra subito gli strumenti esclusi come bloccati, senza modificare `state/modes.json`.
+Usa sempre il `set-tools.sh` della versione installata. Se hai ricopiato gli script di una versione
+precedente, anche per un ritorno non riuscito, quello vecchio non conosce `read_attachment_text` e può
+lasciarlo attivo perfino con `set none`: ricopia gli script nuovi (§1), ripeti il comando e controlla
+con `show` (vedi `CONTRACT.md`, «Limiti»).
 Spegnere `create_draft` e `save_attachment` impone sola lettura; il servizio risponde `TOOL_DISABLED`
 anche a chi parla direttamente al socket.
 
