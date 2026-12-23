@@ -63,6 +63,8 @@ def _batch_imap(
     reverse_fetch_order: bool = False,
     uid_last_in_fetch: bool = False,
     expunged_uids: set[int] | None = None,
+    unsolicited_before: tuple[str, ...] = (),
+    unsolicited_after: tuple[str, ...] = (),
 ):
     """Multi-mailbox fake IMAP server supporting multi-UID FETCH metadata batches.
 
@@ -119,6 +121,8 @@ def _batch_imap(
                         req_uids = [int(u) for u in parts[2].split(",")]
                         if reverse_fetch_order:
                             req_uids = list(reversed(req_uids))
+                        for line in unsolicited_before:
+                            self.send(line)
                         for seq, uid in enumerate(req_uids, 1):
                             if uid in expunged or uid not in box["messages"]:
                                 continue
@@ -137,6 +141,8 @@ def _batch_imap(
                                     f'* {seq} FETCH (UID {uid} RFC822.SIZE {size} '
                                     f'INTERNALDATE "{date}" FLAGS ({flags}))'
                                 )
+                        for line in unsolicited_after:
+                            self.send(line)
                     else:
                         uid = int(parts[2])
                         msg = box["messages"].get(uid)
@@ -646,3 +652,39 @@ def test_search_all_has_attachments_with_date_bounds_batches_meta():
         srv.shutdown()
         srv.server_close()
 
+
+
+# ---------------------------------------------------------------------------
+# 8. Unsolicited FLAGS-only updates (RFC 3501 7.4.2) mixed into a meta batch
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize(("position", "unread"), [
+    ("unsolicited_before", True),   # la riga richiesta arriva dopo: valgono i suoi flag
+    ("unsolicited_after", False),   # aggiornamento piu' recente: valgono i nuovi flag
+])
+@pytest.mark.parametrize("has_attachments", [False, True])
+def test_unsolicited_flags_update_keeps_message_in_date_search(position, unread, has_attachments):
+    messages = {
+        uid: {"date": "16-Dec-2026 10:00:00 +0000", "raw": _attached_email(f"M{uid}"),
+              "flags": (), "bodystructure": _BS_PDF}
+        for uid in (1, 2, 3)
+    }
+    srv = _batch_imap(
+        {"INBOX": {"validity": 9, "messages": messages}},
+        **{position: ("* 2 FETCH (FLAGS (\\Seen) UID 2)",
+                      "* 1 FETCH (FLAGS (\\Seen))")},
+    )
+    prov = _provider(srv)
+    try:
+        args = {"account_id": "pec", "after": "2026-12-16", "before": "2026-12-17"}
+        if has_attachments:
+            args["has_attachments"] = True
+        res = MailService({"pec": prov}).dispatch("search_messages", args)
+        found = res["messages"]
+        assert [m["untrusted_content"]["subject"] for m in found] == ["M3", "M2", "M1"]
+        assert all(m["received_at"] for m in found)
+        assert [m["is_unread"] for m in found] == [True, unread, True]
+    finally:
+        prov.close()
+        srv.shutdown()
+        srv.server_close()

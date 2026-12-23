@@ -786,7 +786,13 @@ class ImapPecProvider:
             for record in _fetch_records(data):
                 uid_match = _UID_TOKEN.search(record)
                 if uid_match:
-                    out[int(uid_match[1])] = _parse_meta(record)
+                    # Il server può aggiungere quando vuole righe di soli FLAGS (RFC 3501 §7.4.2):
+                    # ogni riga aggiorna soltanto i campi che porta.
+                    uid = int(uid_match[1])
+                    out[uid] = tuple(
+                        new if new is not None else old
+                        for old, new in zip(out.get(uid, (None, None, None)), _parse_meta(record))
+                    )
         return out
 
     def _filter_uids_by_date(
