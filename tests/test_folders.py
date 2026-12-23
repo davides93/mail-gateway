@@ -110,6 +110,9 @@ class _RichHttpHandler(BaseHTTPRequestHandler):
             return self._reply(200, json.dumps(data).encode())
 
         # --- Outlook endpoints ---
+        if path in ("/v1.0/me/mailFolders/deleteditems", "/v1.0/me/mailFolders/junkemail"):
+            folder_id = "F_DEL" if path.endswith("deleteditems") else "F_JUNK"
+            return self._reply(200, json.dumps({"id": folder_id}).encode())
         if path == "/v1.0/me/mailFolders":
             return self._reply(200, json.dumps({"value": self.server.outlook_folders}).encode())
         if path.startswith("/v1.0/me/mailFolders/") and path.endswith("/childFolders"):
