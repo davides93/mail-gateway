@@ -1783,7 +1783,7 @@ def test_imap_search_empty_page_issues_zero_fetches():
         fake.server_close()
 
 
-def test_imap_search_missing_uid_mid_search_raises_not_found():
+def test_imap_search_skips_a_uid_that_disappears_mid_search():
     messages = {
         1: _make_email("Uno", "Body 1"),
         2: _make_email("Due", "Body 2"),
@@ -1791,30 +1791,28 @@ def test_imap_search_missing_uid_mid_search_raises_not_found():
     fake = fake_imap(messages=messages)
     provider = imap_provider(fake)
     try:
-        # Phase 1: UID 3 disappears between UID SEARCH and UID FETCH (FETCH_META)
+        # UID 3 disappears between UID SEARCH and UID FETCH (FETCH_META)
         orig_uids = provider._uids
 
         def uids_with_ghost(conn, criteria, *args, **kwargs):
             return [3, *orig_uids(conn, criteria, *args, **kwargs)]
 
         provider._uids = uids_with_ghost
-        with pytest.raises(GatewayError) as caught:
-            provider.search(Criteria(folder="inbox"), 10, None)
-        assert caught.value.code == "NOT_FOUND"
+        summaries, _ = provider.search(Criteria(folder="inbox"), 10, None)
+        assert [s.subject for s in summaries] == ["Due", "Uno"]
 
-        # Phase 2: UID 2 disappears between FETCH_META and FETCH_FULL
+        # UID 2 disappears between FETCH_META and FETCH_FULL
         provider._uids = orig_uids
-        orig_metas = provider._metas
+        orig_metas = provider._meta_batch
 
         def metas_then_expunge(conn, uids):
             res = orig_metas(conn, uids)
             fake.messages.pop(2, None)
             return res
 
-        provider._metas = metas_then_expunge
-        with pytest.raises(GatewayError) as caught:
-            provider.search(Criteria(folder="inbox"), 10, None)
-        assert caught.value.code == "NOT_FOUND"
+        provider._meta_batch = metas_then_expunge
+        summaries, _ = provider.search(Criteria(folder="inbox"), 10, None)
+        assert [s.subject for s in summaries] == ["Uno"]
     finally:
         provider.close()
         fake.shutdown()
@@ -1840,3 +1838,41 @@ def test_imap_single_fetch_remains_single_uid():
         provider.close()
         fake.shutdown()
         fake.server_close()
+
+
+_HOSTILE_STRUCTURE = (
+    '(("TEXT" "PLAIN" ("CHARSET" "UTF-8") NIL NIL "7BIT" 10 1)'
+    '("APPLICATION" "OCTET-STREAM" ("NAME" "UID 1") NIL NIL "BASE64" 30 NIL '
+    '("ATTACHMENT" ("FILENAME" "a \\" UID 1"))) "MIXED")'
+)
+
+
+def test_imap_search_ignores_uid_inside_an_attachment_name():
+    from mailgw.providers.imap_pec import SNIPPET_MAX_BYTES
+
+    big = "x" * (SNIPPET_MAX_BYTES + 1024)
+    messages = {uid: {"raw": _make_email(f"Oggetto {uid}", big), "bodystructure": _default_structure}
+                for uid, _default_structure in ((2, _HOSTILE_STRUCTURE), (3, _HOSTILE_STRUCTURE))}
+    fake = fake_imap(messages=messages, uid_after_literal=True)
+    provider = imap_provider(fake)
+    try:
+        summaries, _ = provider.search(Criteria(folder="inbox"), 10, None)
+        assert [s.subject for s in summaries] == ["Oggetto 3", "Oggetto 2"]
+        assert all(s.has_attachments is True for s in summaries)
+    finally:
+        provider.close()
+        fake.shutdown()
+        fake.server_close()
+
+
+def test_imap_structure_batch_with_literal_names_keeps_responses_apart():
+    """Un nome inviato come letterale spezza la risposta in più parti."""
+    from mailgw.providers.imap_pec import _fetch_records
+
+    data = [
+        (b'1 (BODYSTRUCTURE ("APPLICATION" "PDF" ("NAME" {5}', b"UID 7"),
+        b') NIL NIL "BASE64" 30) UID 4)',
+        b'2 (UID 5 BODYSTRUCTURE ("TEXT" "PLAIN" NIL NIL NIL "7BIT" 10 1))',
+        b"3 (FLAGS (\\Seen) UID 4)",
+    ]
+    assert [len(record) for record in _fetch_records(data)] == [2, 1, 1]
