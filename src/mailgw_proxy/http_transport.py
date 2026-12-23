@@ -22,9 +22,21 @@ MCP_PATH = "/mcp"
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 MAX_SESSIONS = 1024
 CLIENT_SOCKET_TIMEOUT = 30.0
+# Request line and headers arrive before the token can be checked: give them much less time.
+HEADER_TIMEOUT = 3.0
 KEEPALIVE_IDLE_TIMEOUT = 5.0
 MAX_KEEPALIVE_REQUESTS = 100
-MAX_HTTP_WORKERS = 16
+MAX_HTTP_WORKERS = 64
+MAX_BUSY_REPLIES = 32
+BUSY_LINGER = 1.0
+_BUSY_RESPONSE = (
+    b"HTTP/1.1 503 Service Unavailable\r\n"
+    b"Retry-After: 1\r\n"
+    b"Content-Length: 0\r\n"
+    b"Cache-Control: no-store\r\n"
+    b"X-Content-Type-Options: nosniff\r\n"
+    b"Connection: close\r\n\r\n"
+)
 MAX_REQUEST_LINE = 8192
 MAX_HEADER_LINE = 8192
 MAX_HEADERS = 50
@@ -127,6 +139,7 @@ class StreamableHttpServer(ThreadingHTTPServer):
         *,
         max_workers: int | None = None,
         request_timeout: float = CLIENT_SOCKET_TIMEOUT,
+        header_timeout: float | None = None,
         keepalive_idle_timeout: float = KEEPALIVE_IDLE_TIMEOUT,
         max_keepalive_requests: int = MAX_KEEPALIVE_REQUESTS,
     ):
@@ -142,6 +155,10 @@ class StreamableHttpServer(ThreadingHTTPServer):
             resolved_workers = max_workers
         if request_timeout <= 0:
             raise ValueError("request_timeout deve essere > 0")
+        if header_timeout is None:
+            header_timeout = min(HEADER_TIMEOUT, request_timeout)
+        if header_timeout <= 0:
+            raise ValueError("header_timeout deve essere > 0")
         if keepalive_idle_timeout <= 0:
             raise ValueError("keepalive_idle_timeout deve essere > 0")
         if max_keepalive_requests < 1:
@@ -149,11 +166,13 @@ class StreamableHttpServer(ThreadingHTTPServer):
 
         self.max_workers = resolved_workers
         self.request_timeout = request_timeout
+        self.header_timeout = header_timeout
         self.keepalive_idle_timeout = keepalive_idle_timeout
         self.max_keepalive_requests = max_keepalive_requests
         self._workers = threading.BoundedSemaphore(self.max_workers)
         self._workers_lock = threading.Lock()
         self._active_workers = 0
+        self._busy_replies = threading.BoundedSemaphore(MAX_BUSY_REPLIES)
         self.address_family = socket.AF_INET6 if normalized_host == "::1" else socket.AF_INET
         super().__init__((normalized_host, port), McpHttpRequestHandler)
         self.proxy = proxy
@@ -169,7 +188,7 @@ class StreamableHttpServer(ThreadingHTTPServer):
 
     def process_request(self, request, client_address) -> None:
         if not self._workers.acquire(blocking=False):
-            self.shutdown_request(request)
+            self._reject_busy(request)
             return
         with self._workers_lock:
             self._active_workers += 1
@@ -180,6 +199,35 @@ class StreamableHttpServer(ThreadingHTTPServer):
                 self._active_workers -= 1
             self._workers.release()
             raise
+
+    def _reject_busy(self, request) -> None:
+        """Answer 503 outside the accept loop; past MAX_BUSY_REPLIES just close."""
+        if not self._busy_replies.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        try:
+            threading.Thread(target=self._send_busy, args=(request,), daemon=True).start()
+        except BaseException:
+            self._busy_replies.release()
+            self.shutdown_request(request)
+            raise
+
+    def _send_busy(self, request) -> None:
+        try:
+            deadline = time.monotonic() + BUSY_LINGER
+            request.settimeout(BUSY_LINGER)
+            request.sendall(_BUSY_RESPONSE)
+            request.shutdown(socket.SHUT_WR)
+            # Closing with unread input resets the connection and can destroy the reply.
+            while (remaining := deadline - time.monotonic()) > 0:
+                request.settimeout(remaining)
+                if not request.recv(65536):
+                    break
+        except OSError:
+            pass
+        finally:
+            self.shutdown_request(request)
+            self._busy_replies.release()
 
     def process_request_thread(self, request, client_address) -> None:
         try:
@@ -270,7 +318,7 @@ class McpHttpRequestHandler(BaseHTTPRequestHandler):
                 )
             else:
                 self._deadline_reader.set_deadline(
-                    time.monotonic() + self.server.request_timeout
+                    time.monotonic() + self.server.header_timeout
                 )
             self.raw_requestline = self.rfile.readline(self.max_request_line + 1)
             if len(self.raw_requestline) > self.max_request_line:
@@ -285,12 +333,14 @@ class McpHttpRequestHandler(BaseHTTPRequestHandler):
                 return
             if self._requests_handled > 0:
                 self._deadline_reader.set_deadline(
-                    time.monotonic() + self.server.request_timeout
+                    time.monotonic() + self.server.header_timeout
                 )
             self._requests_handled += 1
             if not self.parse_request():
                 self.close_connection = True
                 return
+            # Headers are in: only an authenticated request goes on to read a body.
+            self._deadline_reader.set_deadline(time.monotonic() + self.server.request_timeout)
             mname = "do_" + self.command
             if not hasattr(self, mname):
                 self.close_connection = True
