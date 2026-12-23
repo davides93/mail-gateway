@@ -317,7 +317,7 @@ def test_set_mode_requires_approver_and_fresh_challenge(w):
     assert call(w, "app_set_mode", {"tool": "read_message", "mode": "free"})["error"]["code"] \
         == "INVALID_ARGUMENT"
     assert [t["name"] for t in w.proxy.rpc("tools/list")["result"]["tools"]] \
-        == [t for t in EXPECTED_TOOLS if t != "read_message"]
+        == [t for t in EXPECTED_TOOLS if t not in ("read_message", "read_thread")]
     response = call(w, "read_message", {"account_id": "pec", "message_id": "x"})
     assert response["error"]["code"] == "TOOL_DISABLED"
     assert os.stat(w.state / "modes.json").st_mode & 0o777 == 0o600

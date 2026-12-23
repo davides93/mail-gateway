@@ -150,6 +150,24 @@ def test_app_shows_and_approves_read_messages_batch(w, tool):
     assert approved["ok"] and approved["result"]["retrieved_count"] == 1
 
 
+def test_app_shows_the_trash_choice_of_read_thread(w, tool):
+    assert tool("mode", "read_messages", "ask") == {}
+    # la conversazione segue la lettura anche senza toccare il suo modo
+    assert tool("state")["modes"]["read_thread"] == "ask"
+    w.imap.raw = b"Message-ID: <radice@example.test>\r\n" + w.imap.raw
+    failed, found = w.proxy.tool("search_messages", account_id="pec")
+    assert not failed
+    tid = next(m["thread_id"] for m in found["messages"] if m["thread_id"])
+    params = {"account_id": "pec", "thread_id": tid, "include_trash_and_spam": True}
+    reply = call(w, "read_thread", params, requester="bot-a")
+    assert reply["error"]["code"] == "APPROVAL_PENDING", reply
+    [item] = tool("state")["pending"]
+    assert item["problem"] == ""
+    assert item["screen"]["operation"] == "LEGGERE UNA CONVERSAZIONE"
+    assert values(item["screen"])["Cestino e Spam"] == ["INCLUSI"]
+    assert tool("approve", item["nonce"]) == {}
+
+
 def test_app_reports_expired_approvals(make, apptool):
     w = make(ttl=4)
     call(w, "create_draft", DRAFT, requester="bot-a")

@@ -5,6 +5,8 @@ Il vincolo è imposto in `_command`, il punto da cui imaplib invia ogni comando.
 import collections
 import contextlib
 import datetime
+import email
+import email.policy
 import heapq
 import imaplib
 import ipaddress
@@ -21,8 +23,9 @@ from collections.abc import Callable
 from .. import mime
 from ..errors import ConfigError, GatewayError
 from ..sanitize import one_line
-from .base import (MAX_FOLDERS, MAX_MESSAGE_BYTES, Criteria, Draft, Fetched, Folder, Summary,
-                   as_utc, build_rfc822, in_range, is_subday, iso)
+from .base import (MAX_FOLDERS, MAX_MESSAGE_BYTES, MAX_THREAD_SCAN, Criteria, Draft, Fetched,
+                   Folder, Summary, Thread, as_utc, build_rfc822, in_range, is_subday, iso,
+                   thread_window)
 
 # Registro curato: host TLS:993 -> (cartella bozze predefinita, cartella inviata predefinita)
 CURATED_IMAP_PROVIDERS: dict[str, tuple[str, str]] = {
@@ -242,6 +245,15 @@ def _is_excluded_mailbox(name: str, flags: frozenset[str], delim: str | None,
         if leaf in _EXCLUDED_MAILBOX_NAMES:
             return True
     return False
+
+
+def _copy_key(headers: bytes) -> tuple | None:
+    """Due messaggi sono copie solo se coincidono Message-ID valido, mittente, data e oggetto."""
+    message_id = mime.message_id_header(headers)
+    if not message_id:
+        return None
+    parsed = email.message_from_bytes(headers, policy=email.policy.compat32)
+    return (message_id, *(str(parsed.get(name, "")).strip() for name in ("From", "Date", "Subject")))
 
 
 def _imap_date(day: datetime.date) -> str:
@@ -1023,13 +1035,36 @@ class ImapPecProvider:
                 raise GatewayError("LIMIT_EXCEEDED")
             return Fetched(raw, received, mime.thread_root_headers(raw), native_id=native_id)
 
-    def fetch_thread(self, native_thread_id: str, limit: int) -> list[Fetched]:
+    def _trash_mailboxes(self, conn) -> list[str]:
+        """Cestino e posta indesiderata: le cartelle che l'elenco normale esclude."""
+        status, data = conn.list('""', "*")
+        if status != "OK":
+            raise GatewayError("PROVIDER_UNAVAILABLE")
+        configured = frozenset(self._folders.values())
+        names: list[str] = []
+        for item in data or []:
+            parsed = _parse_list_entry(item) if item is not None else None
+            if parsed is None:
+                continue
+            flags, delim, name = parsed
+            if ("\\noselect" not in flags and name not in names and name not in configured
+                    and _is_excluded_mailbox(name, flags, delim, configured)):
+                names.append(name)
+        names = names[:MAX_FOLDERS]
+        self._remember_verified(conn, names)  # i loro message_id restituiti vanno poi letti
+        return names
+
+    def fetch_thread(self, native_thread_id: str, limit: int, start_id: str | None = None,
+                     include_trash_and_spam: bool = False) -> Thread:
         if not mime._MESSAGE_ID.fullmatch(native_thread_id):
             raise GatewayError("NOT_FOUND")
-        candidates: list[tuple[str, str, str, int, int | None]] = []
+        candidates: list[tuple] = []  # (data, rango cartella, uid, cartella, validity, dimensione, chiave)
+        capped = False
         with self._session() as conn:
-            for folder in ("inbox", "sent"):
-                mailbox = self._folders[folder]
+            mailboxes = [self._folders["inbox"], self._folders["sent"]]
+            if include_trash_and_spam:
+                mailboxes += self._trash_mailboxes(conn)
+            for rank, mailbox in enumerate(mailboxes):
                 validity = self._examine_mailbox(conn, mailbox)
                 found: set[int] = set()
                 for header in ("MESSAGE-ID", "IN-REPLY-TO", "REFERENCES"):
@@ -1038,15 +1073,30 @@ class ImapPecProvider:
                     if status != "OK":
                         raise GatewayError("PROVIDER_UNAVAILABLE")
                     found.update(int(u) for u in (data[0] or b"").split())
-                for uid in sorted(found):
+                uids = sorted(found)
+                if len(uids) > MAX_THREAD_SCAN:
+                    uids, capped = uids[-MAX_THREAD_SCAN:], True
+                for uid in uids:
                     size, received, _ = self._meta(conn, str(uid))
-                    candidates.append((received or "", mailbox, validity, uid, size))
-            candidates.sort(key=lambda item: (item[0], item[3]))
-            selected = candidates[:limit]
+                    key = _copy_key(self._literal(conn, str(uid), FETCH_HEADERS))
+                    candidates.append((received or "", rank, uid, mailbox, validity, size, key))
+            candidates.sort(key=lambda item: item[:3])
+
+            # Le copie si uniscono PRIMA di contare e di tagliare: non nascondono altri messaggi.
+            unique: list[tuple] = []
+            seen: set[tuple] = set()
+            for item in candidates:
+                if item[6] is not None:
+                    if item[6] in seen:
+                        continue
+                    seen.add(item[6])
+                unique.append(item)
+            ids = [f"{mailbox}:{validity}:{uid}" for _, _, uid, mailbox, validity, _, _ in unique]
+            page, next_id = thread_window(unique, ids, start_id, limit)
+
             results: list[Fetched] = []
-            seen_ids: set[str] = set()
             current_mailbox: str | None = None
-            for received, mailbox, validity, uid, size in selected:
+            for received, _, uid, mailbox, validity, size, _ in page:
                 if size is not None and size > MAX_MESSAGE_BYTES:
                     raise GatewayError("LIMIT_EXCEEDED")
                 if mailbox != current_mailbox:
@@ -1056,15 +1106,15 @@ class ImapPecProvider:
                 raw = self._literal(conn, str(uid), FETCH_FULL)
                 if len(raw) > MAX_MESSAGE_BYTES:
                     raise GatewayError("LIMIT_EXCEEDED")
-                parsed_mid = mime.message_id_header(raw)
-                if parsed_mid:
-                    if parsed_mid in seen_ids:
-                        continue
-                    seen_ids.add(parsed_mid)
                 results.append(Fetched(
                     raw, received or None, native_thread_id,
                     native_id=f"{mailbox}:{validity}:{uid}"))
-            return results
+        limits = ["only_inbox_sent_trash_and_spam" if include_trash_and_spam else "only_inbox_and_sent",
+                  "replies_without_references_may_be_missing"]
+        if capped:
+            limits.append("scan_limit_reached")
+        return Thread(results, len(unique), next_id,
+                      duplicates=len(candidates) - len(unique), limits=tuple(limits))
 
     def fetch_many(self, native_ids: list[str], deadline: float | None = None,
                    clock: Callable[[], float] | None = None) -> dict[str, Fetched | GatewayError]:
@@ -1098,7 +1148,8 @@ class ImapPecProvider:
                             if len(raw) > MAX_MESSAGE_BYTES:
                                 results[native_id] = GatewayError("LIMIT_EXCEEDED")
                                 continue
-                            results[native_id] = Fetched(raw, received)
+                            results[native_id] = Fetched(
+                                raw, received, mime.thread_root_headers(raw), native_id=native_id)
                         except GatewayError as exc:
                             if exc.code in ("NOT_FOUND", "LIMIT_EXCEEDED"):
                                 results[native_id] = exc

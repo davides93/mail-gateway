@@ -133,6 +133,9 @@ class _ImapHandler(socketserver.StreamRequestHandler):
                     self.wfile.write(
                         f"* 1 FETCH (UID {uid} BODY[] {{{len(data)}}}\r\n".encode("ascii")
                         + data + b")\r\n")
+            elif verb == "LIST":
+                for flags, name in getattr(self.server, "mailboxes", ()):
+                    self.send(f'* LIST ({flags}) "/" "{name}"')
             elif verb == "LOGOUT":
                 self.send("* BYE")
                 self.send(f"{tag} OK")
@@ -149,6 +152,7 @@ def fake_imap(raw: bytes = b"", messages: dict[int, dict] | None = None,
     server.search_handler = search_handler
     server.uidvalidity = uidvalidity
     server.folders = None
+    server.mailboxes = ()
     return _serve(server)
 
 
@@ -265,13 +269,28 @@ class _HttpHandler(BaseHTTPRequestHandler):
                     if f"conversationId eq '{escaped}'" == filt:
                         matched.append({
                             "id": mid, "receivedDateTime": m["receivedDateTime"],
-                            "conversationId": m["conversationId"]})
-                data = {"value": matched}
+                            "conversationId": m["conversationId"],
+                            "parentFolderId": m.get("parentFolderId", "fld-inbox")})
+                top = int(query.get("$top", [len(matched) or 1])[0])
+                top = min(top, self.server.outlook_page_cap)  # Graph può dare pagine più corte
+                skip = int(query.get("$skip", ["0"])[0])
+                data = {"value": matched[skip:skip + top]}
+                if skip + top < len(matched):
+                    data["@odata.nextLink"] = f"https://graph.microsoft.com{path}?$skip={skip + top}"
             elif filt == "conversationId eq 'conv1'":
                 data = {"value": [{"id": "AAMk=1", "receivedDateTime": "2026-12-07T09:00:00Z",
-                                   "conversationId": "conv1"}]}
+                                   "conversationId": "conv1", "parentFolderId": "fld-inbox"}]}
             else:
                 data = {"value": []}
+        elif path in ("/v1.0/me/mailFolders/deleteditems", "/v1.0/me/mailFolders/junkemail"):
+            # Come Graph v1.0: nessun wellKnownName; il nome riservato nel percorso dà l'id.
+            folder_id = self.server.outlook_special.get(path.rsplit("/", 1)[-1])
+            if folder_id is None:
+                return self._reply(404, b"{}")
+            data = {"id": folder_id}
+        elif path.startswith("/v1.0/me/mailFolders/") and path.endswith("/childFolders"):
+            parent = path.split("/")[-2]
+            data = {"value": [{"id": i} for i in self.server.outlook_children.get(parent, [])]}
         elif path.startswith("/v1.0/me/mailFolders/") and path.endswith("/messages"):
             if "$search" in query and "$filter" in query:
                 return self._reply(400, json.dumps({
@@ -343,5 +362,8 @@ def fake_http(raw: bytes = b"", gmail_messages: list[dict] | None = None,
     server.gmail_messages = gmail_messages
     server.gmail_threads = None
     server.outlook_messages = outlook_messages
+    server.outlook_special = {"deleteditems": "fld-deleted", "junkemail": "fld-junk"}
+    server.outlook_children = {}
+    server.outlook_page_cap = 1000
     server.post_status = 201
     return _serve(server)

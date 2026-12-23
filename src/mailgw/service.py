@@ -23,7 +23,7 @@ DEFAULT_MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024
 MAX_LISTED_ATTACHMENTS = 50
 MAX_SHOWN = 300     # campi del contesto mostrato dall'app
 MAX_THREAD_PAGE = 20
-MAX_THREAD_MESSAGES = 100
+_READING_TOOLS = frozenset({"read_message", "read_messages"})  # read_thread consegna gli stessi testi
 _FOLDER_HANDLE = re.compile(r"f_[0-9a-f]{32}")
 MAX_BATCH_MESSAGES = 10
 DEFAULT_BATCH_MAX_CHARS = 2_000
@@ -39,7 +39,8 @@ SCHEMA = {
                          "order", "unread_only", "has_attachments", "limit", "cursor")),
     "read_message": (("account_id", "message_id"), ("offset", "max_chars")),
     "read_messages": (("account_id", "message_ids"), ("max_chars", "max_total_chars")),
-    "read_thread": (("account_id", "thread_id"), ("max_messages", "max_chars", "cursor")),
+    "read_thread": (("account_id", "thread_id"),
+                    ("max_messages", "max_chars", "cursor", "include_trash_and_spam")),
     "list_attachments": (("account_id", "message_id"), ()),
     "fetch_attachment": (("account_id", "message_id", "attachment_id"), ()),
     "create_draft": (("account_id", "to", "subject", "body_text"),
@@ -159,13 +160,13 @@ class MailService:
                     })
             context.update(messages=summaries)
         elif operation == "read_thread":
-            _, native_thread_id, _, _, _ = self._thread_params(account, params)
-            fetched_list = provider.fetch_thread(native_thread_id, 1)
-            if not fetched_list:
+            _, native_thread_id, _, _, _, include = self._thread_params(account, params)
+            first = provider.fetch_thread(native_thread_id, 1, include_trash_and_spam=include)
+            if not first.messages:
                 raise GatewayError("NOT_FOUND")
-            if len(fetched_list[0].raw) > MAX_MESSAGE_BYTES:
+            if len(first.messages[0].raw) > MAX_MESSAGE_BYTES:
                 raise GatewayError("LIMIT_EXCEEDED")
-            original = mime.parse(fetched_list[0].raw, pec=provider.kind == "pec")
+            original = mime.parse(first.messages[0].raw, pec=provider.kind == "pec")
             context.update(thread_subject=one_line(original.subject)[:MAX_SHOWN])
         elif operation == "fetch_attachment":
             found = self._fetch_attachment(account, provider, params)
@@ -218,8 +219,9 @@ class MailService:
             raise GatewayError("INVALID_ARGUMENT", "operazione non supportata")
         check_keys(SCHEMA[operation], params)
         if operation == "get_capabilities":
-            return {"enabled_tools": [t for t in ALL_TOOLS if t in self._enabled]}
-        if TOOL_OF_OP[operation] not in self._enabled:
+            enabled = self._usable_tools()
+            return {"enabled_tools": [t for t in ALL_TOOLS if t in enabled]}
+        if TOOL_OF_OP[operation] not in self._usable_tools():
             raise GatewayError("TOOL_DISABLED")
         if operation == "list_accounts":
             return self._list_accounts()
@@ -234,6 +236,8 @@ class MailService:
                 self._fetches.take(len(ids))
             elif operation == "read_message":
                 self._fetches.take(1)
+            elif operation == "read_thread":
+                self._fetches.take(self._thread_cost(params))
         try:
             result = getattr(self, "_" + operation)(account, provider, params)
         except GatewayError as exc:
@@ -244,6 +248,11 @@ class MailService:
             raise
         self._status[account] = "ready"
         return result
+
+    def _usable_tools(self) -> frozenset:
+        """Gli strumenti abilitati; read_thread solo se è abilitata tutta la lettura."""
+        enabled = self._enabled
+        return enabled if _READING_TOOLS <= enabled else enabled - {"read_thread"}
 
     def _list_accounts(self):
         return {"accounts": [
@@ -447,6 +456,8 @@ class MailService:
             items.append({
                 "ok": True,
                 "message_id": mid,
+                "thread_id": (self._handles.issue("t", account, fetched.thread_id)
+                              if fetched.thread_id else None),
                 "received_at": fetched.received_at,
                 "total_chars": len(msg.body),
                 "truncated": more,
@@ -464,53 +475,50 @@ class MailService:
             "messages": items,
         }
 
+    @staticmethod
+    def _thread_cost(params) -> int:
+        """Messaggi che read_thread può consegnare: contano nel limite di lettura."""
+        return validate.integer(params.get("max_messages", 10), "max_messages", 1, MAX_THREAD_PAGE)
+
     def _thread_params(self, account, params):
         thread_id = validate.opaque(params["thread_id"], "thread_id")
-        max_messages = validate.integer(params.get("max_messages", 10), "max_messages", 1, MAX_THREAD_PAGE)
+        max_messages = self._thread_cost(params)
         max_chars = validate.integer(params.get("max_chars", 20_000), "max_chars", 1, 20_000)
+        include = False
+        if "include_trash_and_spam" in params:
+            include = validate.boolean(params["include_trash_and_spam"], "include_trash_and_spam")
         stored = self._handles.resolve("t", thread_id)
         if stored is None or stored[0] != account:
             raise GatewayError("NOT_FOUND")
-        start_index = 0
+        start_id = None
         if params.get("cursor") is not None:
-            cursor_stored = self._handles.resolve("tc", validate.opaque(params["cursor"], "cursor"))
-            if cursor_stored is None or cursor_stored[:2] != (account, thread_id):
+            cursor = self._handles.resolve("tc", validate.opaque(params["cursor"], "cursor"))
+            if cursor is None or (cursor[0], cursor[1], cursor[3]) != (account, thread_id, include):
                 raise GatewayError("CURSOR_EXPIRED")
-            start_index = cursor_stored[2]
-            if start_index < 0 or start_index >= MAX_THREAD_MESSAGES:
-                raise GatewayError("CURSOR_EXPIRED")
-        return thread_id, stored[1], max_messages, max_chars, start_index
+            start_id = cursor[2]
+        return thread_id, stored[1], max_messages, max_chars, start_id, include
 
     def _read_thread(self, account, provider, params):
-        thread_id, native_thread_id, max_messages, max_chars, start_index = self._thread_params(
+        thread_id, native_thread_id, max_messages, max_chars, start_id, include = self._thread_params(
             account, params)
-        fetch_limit = min(MAX_THREAD_MESSAGES, max(MAX_THREAD_PAGE, start_index + max_messages + 1))
-        fetched_list = provider.fetch_thread(native_thread_id, fetch_limit)
-        if not fetched_list:
+        page = provider.fetch_thread(native_thread_id, max_messages, start_id, include)
+        if not page.total:
             raise GatewayError("NOT_FOUND")
-        for f in fetched_list:
+        for f in page.messages:
             if len(f.raw) > MAX_MESSAGE_BYTES:
                 raise GatewayError("LIMIT_EXCEEDED")
-        fetched_list.sort(key=lambda f: f.received_at or "")
-        total_messages = len(fetched_list)
         messages = []
         used_chars = 0
-        truncated = False
-        next_index = start_index
-        for idx in range(start_index, total_messages):
-            if len(messages) >= max_messages:
-                truncated = True
-                break
-            f = fetched_list[idx]
+        cut = False
+        for f in page.messages:
             msg = mime.parse(f.raw, pec=provider.kind == "pec")
             body = msg.body
             remaining = max_chars - used_chars
             if messages and len(body) > remaining:
-                truncated = True
                 break
-            if len(body) > remaining:
-                body = body[:remaining]
-                truncated = True
+            body = body[:remaining]
+            body_truncated = len(body) < len(msg.body)
+            cut = cut or body_truncated
             used_chars += len(body)
             envelope = {"envelope_from": msg.envelope_from} if msg.envelope_from else {}
             msg_id = self._handles.issue("m", account, f.native_id) if f.native_id else None
@@ -518,22 +526,26 @@ class MailService:
                 "message_id": msg_id,
                 "received_at": f.received_at,
                 "body_source": msg.body_source,
+                "total_chars": len(msg.body),
+                "body_truncated": body_truncated,
                 "untrusted_content": untrusted_content(
                     subject=msg.subject, **{"from": msg.sender}, to=msg.to, cc=msg.cc,
                     date_header=msg.date, body_text=body, **envelope),
             })
-            next_index = idx + 1
-        has_more = next_index < total_messages
-        if has_more:
-            truncated = True
-        next_cursor = (self._handles.issue("tc", account, thread_id, next_index)
-                       if has_more else None)
+        # Si riprende dal primo messaggio non consegnato: della pagina, o dopo la pagina.
+        next_id = (page.messages[len(messages)].native_id if len(messages) < len(page.messages)
+                   else page.next_id)
+        next_cursor = (self._handles.issue("tc", account, thread_id, next_id, include)
+                       if next_id else None)
         return {
             "thread_id": thread_id,
-            "total_messages": total_messages,
+            "total_messages": page.total,
             "returned_messages": len(messages),
-            "truncated": truncated,
+            "truncated": cut or next_cursor is not None,
             "next_cursor": next_cursor,
+            "trash_and_spam_included": include,
+            "duplicates_omitted": page.duplicates,
+            "limits": list(page.limits),
             "messages": messages,
         }
 

@@ -30,6 +30,8 @@ ADMIN_PREFIX = "mailgw-admin-v1"         # approvatore (Touch ID): modi e casell
 
 OFF, FREE, ASK = "off", "free", "ask"
 MODES = (OFF, FREE, ASK)
+_STRICTNESS = {FREE: 0, ASK: 1, OFF: 2}
+_READING_TOOLS = ("read_message", "read_messages")  # read_thread non è mai più libero di questi
 DEFAULT_MODES = {t: ASK if t in ("create_draft", "save_attachment") else FREE for t in ALL_TOOLS}
 MODES_NAME = "modes.json"
 
@@ -185,9 +187,13 @@ class Gate:
         return {**DEFAULT_MODES, **raw["modes"]}
 
     def modes(self) -> dict:
-        """Modi effettivi: ciò che è escluso dal tetto di root (`tools_ceiling`) resta spento."""
+        """Modi effettivi: ciò che è escluso dal tetto di root (`tools_ceiling`) resta spento,
+        e read_thread prende il più restrittivo tra il proprio modo e quelli della lettura."""
         stored, ceiling = self._stored_modes(), self._ceiling()
-        return {t: stored[t] if t in ceiling else OFF for t in ALL_TOOLS}
+        modes = {t: stored[t] if t in ceiling else OFF for t in ALL_TOOLS}
+        modes["read_thread"] = max((modes[t] for t in ("read_thread", *_READING_TOOLS)),
+                                   key=_STRICTNESS.__getitem__)
+        return modes
 
     def locked(self) -> list:
         ceiling = self._ceiling()
@@ -208,7 +214,9 @@ class Gate:
                 config.write_json_atomic(os.path.join(self._state_dir, MODES_NAME), {"modes": modes})
             except OSError:
                 raise GatewayError("INTERNAL", "modo non salvato") from None
-            self._drop(lambda r: r["tool"] == tool)
+            # cambiare la lettura vale anche per le conversazioni in attesa di approvazione
+            dropped = (tool, "read_thread") if tool in _READING_TOOLS else (tool,)
+            self._drop(lambda r: r["tool"] in dropped)
             self.bump()
         self.history.add("-", tool, APP_REQUESTER, "MODE_" + mode.upper(), DECISION)
 
@@ -256,13 +264,14 @@ class Gate:
                         raise GatewayError("RATE_LIMITED")
                     self._fetches.take(requester, cost)
                     self._all_fetches.take("*", cost)
-        elif op == "read_message" and mode != OFF:
+        elif op in ("read_message", "read_thread") and mode != OFF:
+            cost = MailService._thread_cost(params) if op == "read_thread" else 1
             with self.changed:
                 if (requester, op, frozen) not in self._jobs:
-                    if self._all_fetches.full("*", 1):
+                    if self._all_fetches.full("*", cost):
                         raise GatewayError("RATE_LIMITED")
-                    self._fetches.take(requester, 1)
-                    self._all_fetches.take("*", 1)
+                    self._fetches.take(requester, cost)
+                    self._all_fetches.take("*", cost)
         with self.changed:  # già approvata ed eseguita, o in corso: si ritira, non si rifà
             started = self._jobs.get((requester, op, frozen), {}).get("state") in ("running", "done")
         if mode == ASK or (mode != OFF and started):
