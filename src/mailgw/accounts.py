@@ -14,6 +14,7 @@ import secrets
 import stat
 import threading
 import time
+from collections import deque
 
 from . import config, consent, validate
 from .config import write_json_atomic, write_secret
@@ -82,6 +83,7 @@ class AccountStore:
         self.revoke_kwargs = revoke_kwargs or {}
         self.pec_check = pec_check or self._pec_check
         self.flows: dict[str, Flow] = {}
+        self._expired_flows: deque[str] = deque(maxlen=20)   # solo gli id, per l'avviso dell'app
         self.flash: list[tuple[str, str]] = []
         self._local = threading.local()
         self.port = 0
@@ -213,8 +215,15 @@ class AccountStore:
     def prune_flows(self) -> int:
         now = self.clock()
         before = len(self.flows)
+        self._expired_flows.extend(f.flow_id for f in self.flows.values() if now >= f.expires_at)
         self.flows = {s: f for s, f in self.flows.items() if now < f.expires_at}
         return before - len(self.flows)
+
+    def expired_flow_ids(self) -> list[str]:
+        """Accessi scaduti senza ritorno dal browser; quelli in corso di scambio non ci sono."""
+        now = self.clock()
+        return [*self._expired_flows,
+                *(f.flow_id for f in self.flows.values() if now >= f.expires_at)]
 
     def extend_oauth(self, flow_id: str) -> dict:
         if not isinstance(flow_id, str) or not flow_id or len(flow_id) > 128:

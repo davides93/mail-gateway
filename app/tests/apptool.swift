@@ -86,6 +86,20 @@ enum AppTool {
             }
             return ["announced": posted]
         }
+        if argv[0] == "oauth-expired-notices" {
+            // Stati del servizio in sequenza, come li riceve l'app: l'avviso dopo ciascuno.
+            let replies = try JSONSerialization.jsonObject(with: Data(argv[1].utf8)) as! [[String: Any]]
+            var previous: ServiceState?
+            var notice = ""
+            var notices: [String] = []
+            for reply in replies {
+                let fresh = try ServiceState(reply)
+                notice = oauthExpiredNotice(previous: previous, fresh: fresh, current: notice)
+                previous = fresh
+                notices.append(notice)
+            }
+            return ["notices": notices]
+        }
         if argv[0] == "a11y-oauth-warning" {
             let payload = try JSONSerialization.jsonObject(with: Data(argv[1].utf8)) as! [String: Any]
             let remaining = payload["remaining"] as? Int ?? 45

@@ -5,12 +5,15 @@ import os
 import plistlib
 import shutil
 import subprocess
+import threading
 import time
 from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
-from test_gate import DRAFT, call, channel, keys, make, w  # noqa: F401
+from mailgw import accounts as accounts_mod
+from test_gate import CLIENT_ID, CLIENT_SECRET, DRAFT, admin, call, callback, channel, keys, make, w  # noqa: F401
 from test_flow import attachment_args
 from test_accounts import token_server  # noqa: F401
 
@@ -390,6 +393,87 @@ def test_app_decodes_and_extends_oauth_flows(w, tool):
     [after] = tool("state")["oauth_flows"]
     assert after["expires_epoch"] == extended["expires_epoch"]
     assert after["extensions_remaining"] == 9
+
+
+def expired_notices(apptool, states):
+    """Gli avvisi «accesso scaduto» che l'app mostrerebbe ricevendo questi stati, in ordine."""
+    out = subprocess.run([apptool, "oauth-expired-notices", json.dumps(states)],
+                         check=True, capture_output=True, timeout=60)
+    return json.loads(out.stdout)["notices"]
+
+
+def start_google_flow(w, name):
+    started = admin(w, "app_oauth_start", {"provider": "google", "name": name,
+                                           "address": "me@gmail.com"})["result"]
+    assert started["ok"], started
+    return started["auth_url"], parse_qs(urlsplit(started["auth_url"]).query)["state"][0]
+
+
+def save_google(w):
+    assert admin(w, "app_provider_save", {"provider": "google", "client_id": CLIENT_ID,
+                                          "client_secret": CLIENT_SECRET})["result"]["ok"]
+
+
+def app_state(w):
+    return channel(w, "app_status")["result"]
+
+
+def test_no_expiry_notice_while_the_token_is_exchanged(w, token_server, apptool):  # noqa: F811
+    save_google(w)
+    url, state = start_google_flow(w, "g_ok")
+    before = app_state(w)
+    entered, release = threading.Event(), threading.Event()
+    exchange = w.app._store.exchange_oauth
+
+    def slow(prepared):
+        entered.set()
+        release.wait(10)
+        return exchange(prepared)
+
+    w.app._store.exchange_oauth = slow
+    answer = {}
+    browser = threading.Thread(target=lambda: answer.update(page=callback(url, f"state={state}&code=FINTO-code")))
+    browser.start()
+    try:
+        assert entered.wait(10)
+        during = app_state(w)
+    finally:
+        release.set()
+        browser.join(15)
+    after = app_state(w)
+    assert answer["page"][0] == 200 and after["oauth_flows"] == []
+    assert expired_notices(apptool, [before, during, after]) == ["", "", ""]
+
+
+def test_no_expiry_notice_when_two_outcomes_are_identical(w, token_server, apptool):  # noqa: F811
+    save_google(w)
+    first_url, first = start_google_flow(w, "g_one")
+    second_url, second = start_google_flow(w, "g_two")
+    states = [app_state(w)]
+    for url, state in ((first_url, first), (second_url, second)):
+        callback(url, f"state={state}&error=access_denied")
+        states.append(app_state(w))
+    assert states[1]["last_account_result"] == states[2]["last_account_result"]
+    assert expired_notices(apptool, states) == ["", "", ""]
+
+
+@pytest.mark.parametrize("noticed_by", ["state", "extend", "listener"])
+def test_expiry_notice_for_a_flow_that_really_expired(w, apptool, noticed_by):
+    mono = [10_000.0]
+    w.app._store.clock = lambda: mono[0]
+    save_google(w)
+    start_google_flow(w, "g_exp")
+    before = app_state(w)
+    [flow] = before["oauth_flows"]
+    mono[0] += accounts_mod.FLOW_SECONDS + 10
+    if noticed_by == "extend":
+        assert channel(w, "app_oauth_extend", {"flow_id": flow["flow_id"]})["error"]["code"] == "UNKNOWN_REQUEST"
+    elif noticed_by == "listener":
+        time.sleep(0.6)
+    after = app_state(w)
+    assert after["oauth_flows"] == []
+    notices = expired_notices(apptool, [before, after, after])
+    assert notices[0] == "" and "g_exp è scaduto" in notices[1] and notices[2] == notices[1]
 
 
 def test_oauth_warning_announcement_and_sanitization(apptool):

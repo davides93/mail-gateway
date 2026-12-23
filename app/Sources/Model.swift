@@ -32,6 +32,21 @@ enum ConnectionProblem: Equatable {
     case serviceUnavailable
 }
 
+/// Avviso «accesso scaduto» dopo un nuovo stato del servizio; "" = nessun avviso.
+func oauthExpiredNotice(previous: ServiceState?, fresh: ServiceState, current: String) -> String {
+    let freshFlowIDs = Set(fresh.oauthFlows.map(\.flowID))
+    let disappeared = (previous?.oauthFlows ?? []).filter { !freshFlowIDs.contains($0.flowID) }
+    if !disappeared.isEmpty {
+        // Un flusso sparisce anche al ritorno dal browser: la scadenza la dichiara il servizio.
+        let expired = disappeared.filter { fresh.expiredOAuthFlows.contains($0.flowID) }
+        guard !expired.isEmpty else { return "" }
+        let names = expired.map { $0.name.isEmpty ? $0.address : $0.name }.joined(separator: ", ")
+        return "L'accesso OAuth per \(names) è scaduto prima del completamento nel browser. "
+            + "Riavvia il collegamento dalla scheda Caselle."
+    }
+    return fresh.oauthFlows.isEmpty ? current : ""
+}
+
 @MainActor
 @Observable
 final class Model {
@@ -168,8 +183,7 @@ final class Model {
     private func apply(_ fresh: ServiceState) {
         if connectionProblem != nil { connectionProblem = nil }
         let previousNonces = Set(state?.pending.map(\.nonce) ?? [])
-        let previousFlows = state?.oauthFlows ?? []
-        let previousAccountResult = state?.accountResult ?? []
+        let previousState = state
         let arrived = fresh.pending.contains { !previousNonces.contains($0.nonce) }
         state = fresh
         // La richiesta mostrata resta ferma finché è in attesa: nessuno scambio sotto il dito.
@@ -182,19 +196,7 @@ final class Model {
             NSApplication.shared.dockTile.badgeLabel = nextBadge
         }
         if arrived { NSApplication.shared.requestUserAttention(.informationalRequest) }
-        let freshFlowIDs = Set(fresh.oauthFlows.map(\.flowID))
-        let disappeared = previousFlows.filter { !freshFlowIDs.contains($0.flowID) }
-        if !disappeared.isEmpty {
-            if fresh.accountResult == previousAccountResult {
-                let names = disappeared.map { $0.name.isEmpty ? $0.address : $0.name }.joined(separator: ", ")
-                expiredOAuthMessage = "L'accesso OAuth per \(names) è scaduto prima del completamento nel browser. "
-                    + "Riavvia il collegamento dalla scheda Caselle."
-            } else {
-                expiredOAuthMessage = ""
-            }
-        } else if !fresh.oauthFlows.isEmpty {
-            expiredOAuthMessage = ""
-        }
+        expiredOAuthMessage = oauthExpiredNotice(previous: previousState, fresh: fresh, current: expiredOAuthMessage)
         syncOAuthTimer()
     }
 

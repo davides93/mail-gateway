@@ -248,14 +248,15 @@ class AppApi:
     # ---- canale ------------------------------------------------------------------------------
 
     def _state(self, version) -> dict:
-        oauth_flows = []
+        oauth_flows, expired_flows = [], []
         if self._store is not None:
             with self._admin:
                 oauth_flows = self._store.active_flows()
+                expired_flows = self._store.expired_flow_ids()
         return {"version": version, "pending": self.gate.pending(), "modes": self.gate.modes(),
                 "approved": self.gate.approved(), "expired": self.gate.expired(),
                 "locked": self.gate.locked(), "last_account_result": self._last_result,
-                "oauth_flows": oauth_flows}
+                "oauth_flows": oauth_flows, "expired_oauth_flows": expired_flows}
 
     def _status(self, args):
         return self._state(self.gate.wait_version(-1, 0))

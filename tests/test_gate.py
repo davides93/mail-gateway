@@ -1626,5 +1626,7 @@ def test_app_oauth_extend_status_loopback_survival_and_expired_callback_hint(w, 
         time.sleep(0.05)
     st = channel(w, "app_status")["result"]
     assert st["oauth_flows"] == [] and st["version"] > version_before
+    # solo il flusso davvero scaduto è dichiarato tale: quello completato nel browser no
+    assert st["expired_oauth_flows"] == [flow_id2]
     assert channel(w, "app_oauth_extend", {"flow_id": flow_id2})["error"]["code"] == "UNKNOWN_REQUEST"
 
