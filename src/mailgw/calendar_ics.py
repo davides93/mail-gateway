@@ -311,6 +311,15 @@ def _new_raw_event() -> dict:
     }
 
 
+def _has_fields(event: CalendarEvent) -> bool:
+    """Un campo proprio dell'evento; metodo e fuso possono venire dal calendario e non contano."""
+    return any((
+        event.status, event.uid, event.recurrence_id, event.summary, event.start, event.end,
+        event.duration, event.recurrence, event.location, event.organizer, event.description,
+        event.attendees, event.meeting_urls,
+    ))
+
+
 def _decode_calendar(raw: bytes, charset: str | None) -> str:
     """Il charset lo sceglie il mittente: quelli non sicuri o sconosciuti diventano UTF-8."""
     try:
@@ -329,7 +338,10 @@ def parse_ics(
     content_type_method: str = "",
     limit: int = MAX_CALENDAR_EVENTS,
 ) -> list[CalendarEvent]:
-    """Estrae fino a `limit` eventi VEVENT da un payload iCalendar. Non solleva mai."""
+    """Estrae fino a `limit` eventi VEVENT da un payload iCalendar. Non solleva mai.
+
+    Gli eventi senza alcun campo sono scartati e non contano nel limite.
+    """
     try:
         if not raw or len(raw) > MAX_CALENDAR_PART_BYTES or limit <= 0:
             return []
@@ -359,7 +371,11 @@ def parse_ics(
                 if comp == "VEVENT" and stack and stack[-1] == "VEVENT":
                     stack.pop()
                     if current is not None:
-                        events.append(_build_event(current, cal_method, cal_tz))
+                        # Il primo controllo evita di costruire i VEVENT del tutto vuoti.
+                        if any(v for k, v in current.items() if not k.endswith("_tz")):
+                            event = _build_event(current, cal_method, cal_tz)
+                            if _has_fields(event):
+                                events.append(event)
                         current = None
                         if len(events) >= limit:
                             break
@@ -467,34 +483,53 @@ def _fit_event(event: dict, limit: int) -> dict | None:
     return fitted
 
 
-def cap_calendar_output(contents: list[dict], max_chars: int = MAX_CALENDAR_OUTPUT_CHARS) -> list[bool]:
-    """Fa stare gli eventi di tutti i contenuti in `max_chars`; indica quali ha ridotto.
+def _fit_events(slots: list[tuple[int, list, int]], budget: int) -> tuple[int, bool]:
+    """Fa stare gli eventi di un'email in `budget` caratteri; restituisce (usati, ridotto).
 
-    Modifica le liste `calendar_events` (copie create per la risposta, mai quelle in cache).
     Parte dagli eventi piccoli, così uno enorme non toglie spazio agli altri.
+    Ogni evento costa 2 caratteri in più per il separatore.
     """
-    slots = [
-        (_json_chars(event), owner, events, index)
-        for owner, content in enumerate(contents)
-        for events in _event_lists(content)
-        for index, event in enumerate(events)
-    ]
-    slots.sort(key=lambda slot: slot[0])
-    truncated = [False] * len(contents)
-    remaining = max_chars
-    for position, (size, owner, events, index) in enumerate(slots):
-        share = remaining // (len(slots) - position)
+    left = budget
+    truncated = False
+    for position, (size, events, index) in enumerate(sorted(slots, key=lambda slot: slot[0])):
+        share = left // (len(slots) - position) - 2
         if size > share:
             event = events[index]
             fitted = _fit_event(event, share)
             if fitted is None:
                 core = _event_core(event)
-                fitted = core if _json_chars(core) <= remaining else None
-            truncated[owner] = truncated[owner] or fitted != event
+                fitted = core if _json_chars(core) + 2 <= left else None
+            truncated = truncated or fitted != event
             events[index] = fitted
-            size = 0 if fitted is None else _json_chars(fitted)
-        remaining -= size
-    for content in contents:
-        for events in _event_lists(content):
+            if fitted is None:
+                continue
+            size = _json_chars(fitted)
+        left -= size + 2
+    return budget - left, truncated
+
+
+def cap_calendar_output(contents: list[dict], max_chars: int = MAX_CALENDAR_OUTPUT_CHARS) -> list[bool]:
+    """Fa stare le liste di eventi di tutti i contenuti in `max_chars`; indica quali ha ridotto.
+
+    Modifica le liste `calendar_events` (copie create per la risposta, mai quelle in cache).
+    Il conto è sul JSON delle liste, parentesi e separatori compresi. Se non basta, ogni email
+    ha una quota uguale e quello che non usa passa alle altre.
+    """
+    truncated = [False] * len(contents)
+    lists = [list(_event_lists(content)) for content in contents]
+    if sum(_json_chars(events) for own in lists for events in own) <= max_chars:
+        return truncated
+    slots = [
+        [(_json_chars(event), events, index) for events in own for index, event in enumerate(events)]
+        for own in lists
+    ]
+    demand = [sum(size + 2 for size, _, _ in own) for own in slots]
+    remaining = max_chars - 2 * sum(len(own) for own in lists)  # "[]" di ogni lista
+    # Prima chi chiede meno: chi sta nella sua quota resta intero.
+    for position, owner in enumerate(sorted(range(len(contents)), key=demand.__getitem__)):
+        used, truncated[owner] = _fit_events(slots[owner], remaining // (len(contents) - position))
+        remaining -= used
+    for own in lists:
+        for events in own:
             events[:] = [event for event in events if event is not None]
     return truncated

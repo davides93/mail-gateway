@@ -36,6 +36,7 @@ class Attachment:
     name: str
     content_type: str
     data: bytes
+    unreadable: bool = False  # contenuto non estratto: resta vuoto
 
 
 @dataclass
@@ -97,7 +98,7 @@ class ParsedMessage:
     attachments: list[Attachment] = field(default_factory=list)
     calendar_events: list[CalendarEvent] = field(default_factory=list)
     attached_messages: list[AttachedMessage] = field(default_factory=list)
-    calendar_truncated: bool = False  # parti o eventi calendario saltati per i limiti
+    calendar_truncated: bool = False  # parti non esaminate o eventi saltati per i limiti
 
 
 @dataclass
@@ -152,12 +153,13 @@ def addresses(raw: str) -> list[str]:
     return (found or ([one_line(decode_words(raw), 320)] if raw.strip() else []))[:50]
 
 
-def _leaves(part, depth=0):
+def _leaves(part, budget: _CalendarBudget, depth=0):
     if depth > MAX_DEPTH:
+        budget.truncated = True
         return
     if part.get_content_maintype() == "multipart" and part.is_multipart():
         for child in part.get_payload():
-            yield from _leaves(child, depth + 1)
+            yield from _leaves(child, budget, depth + 1)
     else:
         yield part
 
@@ -243,6 +245,7 @@ def _extract_attached_message(
             attached_messages=parsed.attached_messages,
         )
     except Exception:
+        calendar_budget.truncated = True
         return None
 
 
@@ -261,8 +264,9 @@ def _walk(
     plain, html, attachments = [], [], []
     calendar_events: list[CalendarEvent] = []
     attached_messages: list[AttachedMessage] = []
-    for index, part in enumerate(_leaves(msg)):
+    for index, part in enumerate(_leaves(msg, _calendar_budget)):
         if index >= MAX_PARTS:
+            _calendar_budget.truncated = True
             break
         kind = part.get_content_type().lower()
         name = part.get_filename()
@@ -271,25 +275,25 @@ def _walk(
             (plain if kind == "text/plain" else html).append(_decode(part))
             continue
         decoded_name = decode_words(str(name)) if name else "allegato"
+        unreadable = False
         try:
             data = _payload(part)
-        except Exception:
-            data = b""
+        except Exception:  # per esempio un'allegata annidata oltre il limite di ricorsione
+            data, unreadable = b"", True
         attachments.append(Attachment(
             name=decoded_name,
             content_type=kind if _CONTENT_TYPE.fullmatch(kind) else "application/octet-stream",
             data=data,
+            unreadable=unreadable,
         ))
         if is_calendar_part(kind, decoded_name if name else None):
             # La prima lettura di una busta PEC butta via i suoi eventi: non li analizza.
             if not _skip_attached:
                 calendar_events.extend(_calendar_budget.extract(part, data))
-        elif (
-            kind == "message/rfc822"
-            and not _skip_attached
-            and _attached_depth < MAX_ATTACHED_MESSAGE_DEPTH
-            and _attached_budget[0] > 0
-        ):
+        elif kind == "message/rfc822" and not _skip_attached:
+            if _attached_depth >= MAX_ATTACHED_MESSAGE_DEPTH or _attached_budget[0] <= 0:
+                _calendar_budget.truncated = True
+                continue
             attached = _extract_attached_message(
                 part,
                 data,
@@ -324,7 +328,7 @@ UNREADABLE = "[Messaggio non leggibile: struttura non valida]"
 def _unreadable(raw: bytes) -> ParsedMessage:
     """Solo le intestazioni, se almeno quelle si leggono."""
     head = raw[:65536].replace(b"\r\n", b"\n").split(b"\n\n", 1)[0]
-    parsed = ParsedMessage(body=UNREADABLE)
+    parsed = ParsedMessage(body=UNREADABLE, calendar_truncated=True)  # nessuna parte esaminata
     try:
         msg = email.parser.BytesHeaderParser(policy=policy.compat32).parsebytes(head)
         parsed.subject = decode_words(_raw_header(msg, "subject"))
@@ -351,6 +355,7 @@ def parse(raw: bytes, pec: bool = False) -> ParsedMessage:
             for attachment in outer.attachments:
                 if attachment.name.lower() == "postacert.eml":
                     inner = _walk(email.message_from_bytes(attachment.data, policy=policy.compat32))
+                    inner.calendar_truncated = inner.calendar_truncated or attachment.unreadable
                     inner.body_source = "pec_inner"
                     inner.envelope_from = outer.sender
                     inner.message_id = outer.message_id
