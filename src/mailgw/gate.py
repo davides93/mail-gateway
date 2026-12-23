@@ -324,7 +324,10 @@ class Gate:
                                     threading.Thread(target=self._run, args=(identity, record), daemon=True).start()
                                 elif state in ("done", "failed"):
                                     # resta fino alla scadenza: una risposta persa non rifà la bozza
-                                    if not self._account_binding_valid(identity[1], identity[2], record):
+                                    # conta la casella usata: se poi cambia la predefinita, l'esito resta
+                                    context = record.get("context", {})
+                                    if "account_address" in context and self.service.address_of(
+                                            record["account"]) != context["account_address"]:
                                         del self._jobs[identity]
                                         raise GatewayError("CONTENT_CHANGED")
                                     if state == "failed":

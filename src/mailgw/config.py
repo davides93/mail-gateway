@@ -81,7 +81,7 @@ MAX_DESCRIPTION_BYTES = 4096
 
 def secret_file_ready(directory: str, name: str) -> bool:
     """Verifica locale del file segreto senza rete: file regolare, proprietario del servizio,
-    permessi 0400/0600, UTF-8 non vuoto ed entro MAX_SECRET_BYTES."""
+    nessun diritto a gruppo e altri, UTF-8 non vuoto ed entro MAX_SECRET_BYTES."""
     try:
         validate.account_id(name)
     except GatewayError:
@@ -93,7 +93,7 @@ def secret_file_ready(directory: str, name: str) -> bool:
         info = os.fstat(fd)
         if (not stat.S_ISREG(info.st_mode)
                 or info.st_uid != os.geteuid()
-                or stat.S_IMODE(info.st_mode) not in (0o400, 0o600)
+                or info.st_mode & 0o077
                 or info.st_size <= 0
                 or info.st_size > MAX_SECRET_BYTES):
             return False

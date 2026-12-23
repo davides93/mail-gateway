@@ -54,6 +54,19 @@ def test_update_is_idempotent(root):
     assert len(cfg(root)["accounts"]) == 1
 
 
+def test_update_keeps_description_and_default(root):
+    secrets(root, "gmail1-id", "gmail1-secret", "gmail1-refresh")
+    assert run(root, "gmail", "gmail1", "me@gmail.com").returncode == 0
+    data = cfg(root)
+    data["accounts"]["gmail1"].update(description="Casella di lavoro", default=True)
+    (root / "etc" / "config.json").write_text(json.dumps(data))
+    r = run(root, "gmail", "gmail1", "new@gmail.com")
+    assert r.returncode == 0, r.stderr
+    item = cfg(root)["accounts"]["gmail1"]
+    assert item["address"] == "new@gmail.com"
+    assert (item.get("description"), item.get("default")) == ("Casella di lavoro", True), item
+
+
 def test_outlook_secret_optional(root):
     secrets(root, "o1-id", "o1-refresh")
     assert run(root, "outlook", "o1", "me@outlook.com", "consumers").returncode == 0

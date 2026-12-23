@@ -265,6 +265,12 @@ def test_local_secret_readiness_checks_without_network(tmp_path):
     os.chmod(secrets_dir / "google-client-secret", 0o400)
     assert {a["account_id"]: a["status"] for a in service.list_accounts()["accounts"]}["g1"] == "ready"
 
+    # Stessa regola della lettura vera: basta che gruppo e altri non abbiano diritti
+    os.chmod(secrets_dir / "g1-refresh", 0o700)
+    assert config.file_secret(str(secrets_dir), "g1-refresh")() == "gref"
+    assert {a["account_id"]: a["status"] for a in service.list_accounts()["accounts"]}["g1"] == "ready"
+    os.chmod(secrets_dir / "g1-refresh", 0o400)
+
     # Empty / newline-only secret -> needs_reauth
     _put_secret(secrets_dir, "p1-pec", "\r\n", 0o400)
     assert {a["account_id"]: a["status"] for a in service.list_accounts()["accounts"]}["p1"] == "needs_reauth"
@@ -551,6 +557,14 @@ def test_gate_binds_omitted_account_id_to_history_drop_and_content_changed(tmp_p
         assert len([c for c in imap2.commands if "APPEND" in c.upper()]) == 1
         latest = hist.page(1)[0]
         assert latest["account"] == "personal" and latest["outcome"] == "ok"
+
+        # 4. La predefinita cambia a bozza già creata: la ripetizione non perde l'esito
+        service.reload(accounts, None, 10 * 1024 * 1024, account_meta=meta_work_default)
+        for _ in range(2):
+            assert gate.dispatch("create_draft", draft_no_acc_2, requester="bot-a") == result
+        assert gate.pending() == []
+        assert len([c for c in imap2.commands if "APPEND" in c.upper()]) == 1
+        assert not [c for c in imap1.commands if "APPEND" in c.upper()]
     finally:
         imap1.shutdown()
         imap1.server_close()

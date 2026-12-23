@@ -272,8 +272,10 @@ class AccountStore:
                 if had_secret:
                     old_secret = config.file_secret(secrets_dir, secret_name)()
                 write_secret(secrets_dir, secret_name, secret_value)
-                accounts[name] = item
-                config.check_account_item(name, item, strict=True)
+                # ricollegare non tocca i metadati scritti dall'operatore
+                kept = {k: v for k, v in previous.get(name, {}).items() if k in ("description", "default")}
+                accounts[name] = {**kept, **item}
+                config.check_account_item(name, accounts[name], strict=True)
                 write_json_atomic(accounts_file, {"accounts": accounts})
                 self._load_accounts(accounts_file, allowed_endpoints)
             except (OSError, ConfigError, GatewayError):
