@@ -385,6 +385,25 @@ class _SearchTimedOut(GatewayError):
     """Internal sentinel indicating a batch wait hit the search deadline."""
 
 
+class _MailboxUnavailable(GatewayError):
+    """EXAMINE rifiutato: se l'elenco veniva dalla cache, la cartella può non esistere più."""
+
+
+class _LoginGate:
+    """Per una sola ricerca: il primo LOGIN va da solo e, dopo un rifiuto, non se ne tentano altri."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.accepted = False  # c'è almeno una connessione autenticata
+        self.proven = False    # un LOGIN di questa ricerca è riuscito: i successivi vanno insieme
+        self.refused = False
+
+    def refusal(self) -> GatewayError:
+        # Se c'è già una connessione autenticata (limite del server sulle connessioni in più,
+        # o password cambiata dopo) la ricerca continua con quella.
+        return GatewayError("PROVIDER_UNAVAILABLE" if self.accepted else "AUTH_REQUIRED")
+
+
 @dataclasses.dataclass(frozen=True)
 class _MailboxScan:
     mailbox: str
@@ -518,7 +537,7 @@ class ImapPecProvider:
         except (OSError, ValueError):
             return False
 
-    def _open(self) -> imaplib.IMAP4:
+    def _open(self, gate: _LoginGate | None = None) -> imaplib.IMAP4:
         try:
             conn = self._connect(*self._endpoint)
         except (OSError, imaplib.IMAP4.error):
@@ -529,18 +548,33 @@ class ImapPecProvider:
             conn.drafts_folder = self._folders["drafts"]
             conn.folders = self._current_verified()
             password = self._password()
-            try:
-                conn.login(self.address, password)
-            except (OSError, imaplib.IMAP4.abort):
-                raise GatewayError("PROVIDER_UNAVAILABLE") from None
-            except imaplib.IMAP4.error:
-                raise GatewayError("AUTH_REQUIRED") from None
+            if gate is not None and not gate.proven:
+                with gate.lock:
+                    if not gate.proven:
+                        self._login(conn, password, gate)
+                        return conn
+            self._login(conn, password, gate)
             return conn
         except BaseException:
             self._enqueue_logout(conn)
             raise
 
-    def _checkout_conn(self) -> tuple[imaplib.IMAP4, bool]:
+    def _login(self, conn, password: str, gate: _LoginGate | None) -> None:
+        if gate is not None and gate.refused:
+            raise gate.refusal()
+        try:
+            conn.login(self.address, password)
+        except (OSError, imaplib.IMAP4.abort):
+            raise GatewayError("PROVIDER_UNAVAILABLE") from None
+        except imaplib.IMAP4.error:
+            if gate is None:
+                raise GatewayError("AUTH_REQUIRED") from None
+            gate.refused = True
+            raise gate.refusal() from None
+        if gate is not None:
+            gate.accepted = gate.proven = True
+
+    def _checkout_conn(self, gate: _LoginGate | None = None) -> tuple[imaplib.IMAP4, bool]:
         while True:
             expired: list[imaplib.IMAP4] = []
             conn = None
@@ -558,7 +592,7 @@ class ImapPecProvider:
             for old in expired:
                 self._enqueue_logout(old)
             if conn is None:
-                return self._open(), False
+                return self._open(gate), False
             if not self._socket_healthy(conn):
                 self._enqueue_logout(conn)
                 continue
@@ -574,8 +608,8 @@ class ImapPecProvider:
                 pass
             self._enqueue_logout(conn)
 
-    def _checkout(self) -> imaplib.IMAP4:
-        return self._checkout_conn()[0]
+    def _checkout(self, gate: _LoginGate | None = None) -> imaplib.IMAP4:
+        return self._checkout_conn(gate)[0]
 
     def _release(self, conn: imaplib.IMAP4) -> None:
         discard: list[imaplib.IMAP4] = []
@@ -624,8 +658,8 @@ class ImapPecProvider:
             worker.join(timeout=self._logout_timeout + 1.0)
 
     @contextlib.contextmanager
-    def _session(self):
-        conn = self._checkout()
+    def _session(self, gate: _LoginGate | None = None):
+        conn = self._checkout(gate)
         healthy = False
         try:
             try:
@@ -734,7 +768,7 @@ class ImapPecProvider:
         conn.folders = verified
         status, data = conn.select(_quoted(mailbox), readonly=True)  # EXAMINE
         if status != "OK":
-            raise GatewayError("PROVIDER_UNAVAILABLE")
+            raise _MailboxUnavailable("PROVIDER_UNAVAILABLE")
         exists: int | None = None
         if data:
             for raw in reversed(data):
@@ -879,7 +913,8 @@ class ImapPecProvider:
         ordered += sorted(m for m in names if m not in ordered)
         return ordered[:MAX_ALL_MAILBOXES]
 
-    def _ordered_mailboxes(self, conn=None, *, force_refresh: bool = False) -> tuple[list[str], bool]:
+    def _ordered_mailboxes(self, conn=None, *, force_refresh: bool = False,
+                           gate: _LoginGate | None = None) -> tuple[list[str], bool]:
         if not force_refresh:
             cached = self._cached_mailboxes()
             if cached is not None:
@@ -887,7 +922,7 @@ class ImapPecProvider:
         if conn is not None:
             folders, _ = self._list_mailboxes(conn)
         else:
-            with self._session() as c:
+            with self._session(gate) as c:
                 folders, _ = self._list_mailboxes(c)
         return self._ordered_mailboxes_from(folders), False
 
@@ -896,9 +931,10 @@ class ImapPecProvider:
             raise GatewayError("PROVIDER_UNAVAILABLE")
 
     def _scan_mailbox(self, mailbox: str, criteria: Criteria, uid_limit: int | None,
-                      max_uid: int | None, min_uid: int | None, deadline: float) -> _MailboxScan:
+                      max_uid: int | None, min_uid: int | None, deadline: float,
+                      gate: _LoginGate) -> _MailboxScan:
         self._check_deadline(deadline)
-        with self._session() as conn:
+        with self._session(gate) as conn:
             validity, exists = self._examine_mailbox(conn, mailbox)
             if exists == 0:
                 return _MailboxScan(mailbox, validity, 0, [])
@@ -908,7 +944,8 @@ class ImapPecProvider:
 
     def _scan_batch(self, specs: list[tuple[str, int | None, int | None, int | None]],
                     criteria: Criteria, active_workers: int, deadline: float,
-                    pool: concurrent.futures.ThreadPoolExecutor | None
+                    pool: concurrent.futures.ThreadPoolExecutor | None,
+                    gate: _LoginGate, cached_list: bool
                     ) -> tuple[list[_MailboxScan], int]:
         pending = list(range(len(specs)))
         outcomes: list[_MailboxScan | None] = [None] * len(specs)
@@ -920,7 +957,7 @@ class ImapPecProvider:
                     self._check_deadline(deadline)
                     mailbox, uid_limit, max_uid, min_uid = specs[pos]
                     outcomes[pos] = self._scan_mailbox(
-                        mailbox, criteria, uid_limit, max_uid, min_uid, deadline
+                        mailbox, criteria, uid_limit, max_uid, min_uid, deadline, gate
                     )
                 break
 
@@ -929,6 +966,7 @@ class ImapPecProvider:
                 pool.submit(
                     self._scan_mailbox,
                     specs[pos][0], criteria, specs[pos][1], specs[pos][2], specs[pos][3], deadline,
+                    gate,
                 ): pos
                 for pos in chunk
             }
@@ -947,7 +985,10 @@ class ImapPecProvider:
                     outcomes[pos] = fut.result()
                     succeeded += 1
                 except GatewayError as exc:
-                    if exc.code in ("PROVIDER_UNAVAILABLE", "AUTH_REQUIRED"):
+                    # Credenziali rifiutate non si ritentano. Con un elenco in cache, una cartella
+                    # rifiutata va prima ricontrollata con un LIST fresco.
+                    stale = cached_list and isinstance(exc, _MailboxUnavailable)
+                    if exc.code == "PROVIDER_UNAVAILABLE" and not stale:
                         failed.append((pos, exc))
                     else:
                         raise
@@ -968,6 +1009,22 @@ class ImapPecProvider:
 
     def _search_all(self, criteria: Criteria, limit: int, cursor: str | None):
         deadline = self._clock() + self._search_deadline
+        gate = _LoginGate()
+        with self._pool_lock:
+            cached_at_start = self._folder_cache
+            gate.accepted = bool(self._idle)  # connessioni già autenticate, ancora utilizzabili
+        try:
+            return self._search_all_once(criteria, limit, cursor, deadline, gate)
+        except _MailboxUnavailable:
+            if cached_at_start is None:
+                raise
+            # Cartella cancellata o rinominata da un altro client: un solo giro con l'elenco nuovo.
+            with self._pool_lock:
+                self._folder_cache = None
+            return self._search_all_once(criteria, limit, cursor, deadline, gate)
+
+    def _search_all_once(self, criteria: Criteria, limit: int, cursor: str | None,
+                         deadline: float, gate: _LoginGate):
         start_idx = 0
         target: str | None = None
         resume_validity: str | None = None
@@ -987,11 +1044,11 @@ class ImapPecProvider:
                 raise GatewayError("CURSOR_EXPIRED")
 
         self._check_deadline(deadline)
-        mailboxes, from_cache = self._ordered_mailboxes()
+        mailboxes, from_cache = self._ordered_mailboxes(gate=gate)
         if target is not None:
             if target not in mailboxes and from_cache:
                 self._check_deadline(deadline)
-                mailboxes, _ = self._ordered_mailboxes(force_refresh=True)
+                mailboxes, from_cache = self._ordered_mailboxes(force_refresh=True, gate=gate)
             if target not in mailboxes:
                 raise GatewayError("CURSOR_EXPIRED")
             start_idx = mailboxes.index(target)
@@ -1035,7 +1092,7 @@ class ImapPecProvider:
                     specs.append((mailboxes[b_idx], batch_uid_limit, max_uid, min_uid))
 
                 batch_scans, active_workers = self._scan_batch(
-                    specs, criteria, active_workers, deadline, pool
+                    specs, criteria, active_workers, deadline, pool, gate, from_cache
                 )
 
                 for offset, scan in enumerate(batch_scans):
@@ -1055,7 +1112,7 @@ class ImapPecProvider:
                         if remaining == 0 and not has_date_bounds:
                             return results, json.dumps({"m": mailbox, "v": validity, "u": None})
                         self._check_deadline(deadline)
-                        with self._session() as conn:
+                        with self._session(gate) as conn:
                             cur_validity, cur_exists = self._examine_mailbox(conn, mailbox)
                             if cur_validity != validity:
                                 if (cur_idx == start_idx and resume_validity is not None
@@ -1107,7 +1164,7 @@ class ImapPecProvider:
                         if scan_budget <= 0 or len(results) >= limit:
                             return results, json.dumps({"m": mailbox, "v": validity, "u": None})
                         self._check_deadline(deadline)
-                        with self._session() as conn:
+                        with self._session(gate) as conn:
                             cur_validity, cur_exists = self._examine_mailbox(conn, mailbox)
                             if cur_validity != validity:
                                 if (cur_idx == start_idx and resume_validity is not None

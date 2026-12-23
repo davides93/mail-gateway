@@ -71,7 +71,15 @@ class _ConcurrentImapHandler(socketserver.StreamRequestHandler):
                 if verb == "CAPABILITY":
                     self.send("* CAPABILITY IMAP4rev1")
                 elif verb == "LOGIN":
-                    pass
+                    with srv.lock:
+                        refused = srv.accept_logins == 0
+                        if refused:
+                            srv.refused_logins += 1
+                        elif srv.accept_logins is not None:
+                            srv.accept_logins -= 1
+                    if refused:
+                        self.send(f"{tag} NO [AUTHENTICATIONFAILED] credenziali errate")
+                        continue
                 elif verb == "LIST":
                     with srv.lock:
                         lines = list(srv.list_lines)
@@ -153,6 +161,8 @@ def _concurrent_imap(list_lines: list[str], mailboxes: dict, *,
     server.active_connections = 0
     server.peak_connections = 0
     server.rejected_connections = 0
+    server.accept_logins = None  # quanti LOGIN accettare ancora (None: tutti)
+    server.refused_logins = 0
     threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
     return server
 
@@ -429,5 +439,99 @@ def test_benchmark_50_mailboxes_5ms_delay_speedup():
     finally:
         baseline.close()
         optimized.close()
+        srv.shutdown()
+        srv.server_close()
+
+
+def _six_folders(**kwargs):
+    names = ["INBOX", "Archivio", "Clienti", "Fatture", "Progetti", "Vecchie"]
+    list_lines = [f'(\\HasNoChildren) "/" "{name}"' for name in names]
+    mailboxes = {
+        name: {"validity": i + 1, "messages": {1: _make_email(f"in {name}")}}
+        for i, name in enumerate(names)
+    }
+    return _concurrent_imap(list_lines, mailboxes, **kwargs)
+
+
+def _remove_folder(srv, name: str) -> None:
+    with srv.lock:
+        del srv.mailboxes[name]
+        srv.list_lines[:] = [line for line in srv.list_lines if f'"{name}"' not in line]
+
+
+@pytest.mark.parametrize("has_attachments", [False, True])
+@pytest.mark.parametrize("workers", [1, 4])
+def test_folder_deleted_with_warm_cache_does_not_break_global_search(workers, has_attachments):
+    srv = _six_folders()
+    for box in srv.mailboxes.values():
+        box["messages"] = {1: {"raw": box["messages"][1], "bodystructure": _BS_PDF}}
+    prov = _provider(srv, max_all_workers=workers)
+    criteria = Criteria(folder="all", has_attachments=has_attachments)
+    try:
+        assert len(prov.search(criteria, limit=20, cursor=None)[0]) == 6
+        _remove_folder(srv, "Clienti")
+        for _ in range(2):
+            results, cursor = prov.search(criteria, limit=20, cursor=None)
+            assert len(results) == 5 and cursor is None
+        assert sum(1 for _, cmd in srv.commands if cmd.startswith("LIST ")) == 2
+    finally:
+        prov.close()
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_cursor_on_folder_deleted_with_warm_cache_expires():
+    srv = _six_folders()
+    prov = _provider(srv)
+    try:
+        prov.list_folders()
+        validity = str(srv.mailboxes["Clienti"]["validity"])
+        _remove_folder(srv, "Clienti")
+        cursor = json.dumps({"m": "Clienti", "v": validity, "u": None})
+        with pytest.raises(GatewayError) as exc:
+            prov.search(Criteria(folder="all"), limit=20, cursor=cursor)
+        assert exc.value.code == "CURSOR_EXPIRED"
+    finally:
+        prov.close()
+        srv.shutdown()
+        srv.server_close()
+
+
+@pytest.mark.parametrize("warm_folders", [False, True])
+def test_rejected_password_costs_a_single_login(warm_folders):
+    srv = _six_folders()
+    prov = _provider(srv)
+    try:
+        if warm_folders:
+            prov.search(Criteria(folder="all"), limit=20, cursor=None)
+            with prov._pool_lock:
+                prov._idle.clear()  # come dopo la scadenza delle connessioni inattive
+        with srv.lock:
+            srv.accept_logins = 0
+        with pytest.raises(GatewayError) as exc:
+            prov.search(Criteria(folder="all"), limit=20, cursor=None)
+        assert exc.value.code == "AUTH_REQUIRED"
+        assert srv.refused_logins == 1
+    finally:
+        prov.close()
+        srv.shutdown()
+        srv.server_close()
+
+
+@pytest.mark.parametrize("already_connected", [False, True])
+def test_login_refused_only_for_extra_connections_degrades_to_the_open_one(already_connected):
+    srv = _six_folders(command_delay=0.003)
+    prov = _provider(srv, max_all_workers=4)
+    try:
+        if already_connected:
+            prov.list_folders()
+        with srv.lock:
+            srv.accept_logins = 0 if already_connected else 1
+        results, cursor = prov.search(Criteria(folder="all"), limit=20, cursor=None)
+        assert len(results) == 6 and cursor is None
+        # con una connessione già aperta il primo rifiuto ferma gli altri tentativi
+        assert srv.refused_logins == 1 if already_connected else 1 <= srv.refused_logins <= 3
+    finally:
+        prov.close()
         srv.shutdown()
         srv.server_close()
