@@ -370,6 +370,10 @@ private struct AccountsTab: View {
                         onDisconnect: { removing = $0.name == nil ? nil : $0 })
                 }
                 if model.accounts.isEmpty { verbatim("Nessuna casella.") }
+                let accountResultText = accountResultAnnouncement(model.state?.accountResult, sanitized: true)
+                if !accountResultText.isEmpty {
+                    verbatim(accountResultText).font(.caption)
+                }
                 DisclosureGroup("Collega una casella", isExpanded: $showConnectAccount) {
                     VStack(alignment: .leading, spacing: 10) {
                         GroupBox("Gmail / Outlook (Microsoft 365)") { oauthConnect }
