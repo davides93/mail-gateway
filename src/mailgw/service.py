@@ -331,16 +331,19 @@ class MailService:
             raise GatewayError("NOT_FOUND")
         return stored[1]
 
+    @staticmethod
+    def _parse_fetched(provider, fetched) -> tuple[MessageMeta, mime.ParsedMessage]:
+        if len(fetched.raw) > MAX_MESSAGE_BYTES:
+            raise GatewayError("LIMIT_EXCEEDED")
+        meta = MessageMeta(received_at=fetched.received_at, thread_id=fetched.thread_id)
+        parsed = mime.parse(fetched.raw, pec=provider.kind == "pec")
+        return meta, parsed
+
     def _load(self, account, provider, message_id):
         native_id = self._resolve_message(account, message_id)
 
         def fetch_and_parse():
-            fetched = provider.fetch(native_id)
-            if len(fetched.raw) > MAX_MESSAGE_BYTES:
-                raise GatewayError("LIMIT_EXCEEDED")
-            meta = MessageMeta(received_at=fetched.received_at, thread_id=fetched.thread_id)
-            parsed = mime.parse(fetched.raw, pec=provider.kind == "pec")
-            return meta, parsed
+            return self._parse_fetched(provider, provider.fetch(native_id))
 
         return self._cache.get_or_load((account, native_id), fetch_and_parse)
 
@@ -359,7 +362,7 @@ class MailService:
 
     def _load_batch(self, account, provider, ids: list[str], deadline: float):
         resolved: dict[str, str] = {}
-        outcomes: dict[str, tuple | GatewayError] = {}
+        outcomes: dict[str, tuple[MessageMeta, mime.ParsedMessage] | GatewayError] = {}
         for mid in ids:
             try:
                 resolved[mid] = self._resolve_message(account, mid)
@@ -367,25 +370,55 @@ class MailService:
                 outcomes[mid] = GatewayError(exc.code)
         if not resolved:
             return outcomes
+
+        generation = self._cache.account_generation(account)
+        cached = self._cache.get_many((account, native_id) for native_id in resolved.values())
+        misses: list[tuple[str, str]] = []
+        for mid, native_id in resolved.items():
+            hit = cached.get((account, native_id))
+            if hit is not None:
+                outcomes[mid] = hit
+            else:
+                misses.append((mid, native_id))
+        if not misses:
+            return outcomes
+
         if hasattr(provider, "fetch_many"):
-            raw_map = provider.fetch_many(list(resolved.values()), deadline=deadline, clock=self._monotonic)
-            for mid, native_id in resolved.items():
+            missing_native_ids = list(dict.fromkeys(native_id for _, native_id in misses))
+            raw_map = provider.fetch_many(missing_native_ids, deadline=deadline, clock=self._monotonic)
+            to_cache: list[tuple[tuple[str, str], tuple[MessageMeta, mime.ParsedMessage]]] = []
+            parsed_by_native: dict[str, tuple[MessageMeta, mime.ParsedMessage] | GatewayError] = {}
+            for mid, native_id in misses:
+                if native_id in parsed_by_native:
+                    outcomes[mid] = parsed_by_native[native_id]
+                    continue
                 fetched = raw_map.get(native_id)
                 if fetched is None:
-                    outcomes[mid] = GatewayError("PROVIDER_UNAVAILABLE")
+                    outcome: tuple[MessageMeta, mime.ParsedMessage] | GatewayError = GatewayError("PROVIDER_UNAVAILABLE")
                 elif isinstance(fetched, GatewayError):
-                    outcomes[mid] = GatewayError(fetched.code)
+                    if fetched.code == "AUTH_REQUIRED":
+                        raise fetched
+                    outcome = GatewayError(fetched.code)
                 elif len(fetched.raw) > MAX_MESSAGE_BYTES:
-                    outcomes[mid] = GatewayError("LIMIT_EXCEEDED")
+                    outcome = GatewayError("LIMIT_EXCEEDED")
                 else:
-                    outcomes[mid] = (fetched, mime.parse(fetched.raw, pec=provider.kind == "pec"))
+                    outcome = self._parse_fetched(provider, fetched)
+                    to_cache.append(((account, native_id), outcome))
+                parsed_by_native[native_id] = outcome
+                outcomes[mid] = outcome
+            if to_cache:
+                self._cache.put_many(to_cache, expected_generation=generation)
             return outcomes
-        for mid, native_id in resolved.items():
+
+        for mid, native_id in misses:
             if self._monotonic() >= deadline:
                 outcomes[mid] = GatewayError("PROVIDER_UNAVAILABLE")
                 continue
             try:
-                fetched = provider.fetch(native_id)
+                outcomes[mid] = self._cache.get_or_load(
+                    (account, native_id),
+                    lambda nid=native_id: self._parse_fetched(provider, provider.fetch(nid)),
+                )
             except GatewayError as exc:
                 if exc.code == "AUTH_REQUIRED":
                     raise
@@ -393,10 +426,6 @@ class MailService:
                     outcomes[mid] = GatewayError(exc.code)
                     continue
                 raise
-            if len(fetched.raw) > MAX_MESSAGE_BYTES:
-                outcomes[mid] = GatewayError("LIMIT_EXCEEDED")
-                continue
-            outcomes[mid] = (fetched, mime.parse(fetched.raw, pec=provider.kind == "pec"))
         return outcomes
 
     def _format_attachments(self, account, message_id, attachments):
