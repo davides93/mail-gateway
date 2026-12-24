@@ -252,25 +252,20 @@ def test_50_message_search_runs_concurrently_with_bounded_workers(gmail_stub):
     gmail_stub.meta_barrier = barrier
     provider = _make_provider(gmail_stub.server_address[1])
 
-    start = time.perf_counter()
     try:
         results, cursor = provider.search(Criteria(folder="inbox"), 50, None)
     finally:
         barrier.abort()
-    elapsed_ms = (time.perf_counter() - start) * 1000.0
 
     assert cursor is None
     assert [r.native_id for r in results] == gmail_stub.message_ids
     assert gmail_stub.list_calls == 1
     assert len(gmail_stub.meta_calls) == 50
+    # The barrier opens only with MAX_METADATA_WORKERS requests in flight: no clock needed.
     assert not gmail_stub.barrier_broken, (
         "expected MAX_METADATA_WORKERS concurrent metadata requests"
     )
     assert 1 < gmail_stub.max_conc <= gmail.MAX_METADATA_WORKERS
-    # Serial execution of 51 requests at 50 ms RTT would exceed 2550 ms.
-    assert elapsed_ms < 2000.0, (
-        f"50-message search took {elapsed_ms:.2f} ms (safety-net limit 2000 ms)"
-    )
 
 
 @pytest.mark.parametrize(
