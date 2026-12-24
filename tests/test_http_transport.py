@@ -18,8 +18,16 @@ from mailgw import frames
 from mailgw.service import DEFAULT_MAX_ATTACHMENT_BYTES
 from mailgw_proxy.__main__ import main as proxy_main
 from mailgw_proxy.attachments import AttachmentStore
+from mailgw_proxy import http_transport
 from mailgw_proxy.client import GatewayClient
-from mailgw_proxy.http_transport import StreamableHttpServer, load_auth_token, validate_loopback_host
+from mailgw_proxy.http_transport import (
+    MAX_HEADER_LINE,
+    MAX_HEADERS,
+    MAX_REQUEST_LINE,
+    StreamableHttpServer,
+    load_auth_token,
+    validate_loopback_host,
+)
 from mailgw_proxy.mcp import McpProxy
 
 TEST_TOKEN = "test-secret-bearer-token-9f8e7d6c"
@@ -177,8 +185,13 @@ class FakeUnixGateway:
         self._thread.join(timeout=5)
 
 
-def _start_http_server(proxy: McpProxy, host: str = "127.0.0.1", token: str = TEST_TOKEN):
-    server = StreamableHttpServer((host, 0), proxy, token)
+def _start_http_server(
+    proxy: McpProxy,
+    host: str = "127.0.0.1",
+    token: str = TEST_TOKEN,
+    **server_kwargs,
+):
+    server = StreamableHttpServer((host, 0), proxy, token, **server_kwargs)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     return server, thread
@@ -692,5 +705,424 @@ def test_ipv6_loopback_binding_and_host_origin_validation():
             connect_host="::1",
         )
         assert status == 421
+    finally:
+        _stop_http_server(server, thread)
+
+
+# ---- Hardening: worker cap, header bounds, Slowloris deadlines, keep-alive ----
+
+
+def _wait_active_workers(server: StreamableHttpServer, target: int, timeout: float = 3.0) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        with server._workers_lock:
+            if server._active_workers == target:
+                return
+        time.sleep(0.01)
+
+
+def _read_http_status_line(sock: socket.socket, timeout: float = 2.0) -> bytes:
+    sock.settimeout(timeout)
+    chunks: list[bytes] = []
+    while True:
+        try:
+            data = sock.recv(4096)
+        except ConnectionResetError:
+            break
+        if not data:
+            break
+        chunks.append(data)
+        if b"\r\n\r\n" in b"".join(chunks):
+            break
+    return b"".join(chunks)
+
+
+def test_worker_cap_rejects_excess_unauthenticated_connections_without_unbounded_threads():
+    client = StubClient()
+    proxy = McpProxy(client, AttachmentStore(None, 1024), max_workers=2, max_inflight=2)
+    server, thread = _start_http_server(proxy, max_workers=16, request_timeout=5.0)
+    sockets: list[socket.socket] = []
+    try:
+        assert server.max_workers > proxy._max_inflight
+        port = server.bound_port
+        baseline_threads = threading.active_count()
+        peak_threads = baseline_threads
+        partial_req = f"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n".encode("ascii")
+
+        total_conns = 48
+        for _ in range(total_conns):
+            s = socket.create_connection(("127.0.0.1", port), timeout=2.0)
+            sockets.append(s)
+            try:
+                s.sendall(partial_req)
+            except OSError:
+                pass
+            peak_threads = max(peak_threads, threading.active_count())
+
+        # Give the accept loop a moment to process and reject excess connections.
+        deadline = time.monotonic() + 2.0
+        closed_count = 0
+        while time.monotonic() < deadline:
+            peak_threads = max(peak_threads, threading.active_count())
+            with server._workers_lock:
+                assert server._active_workers <= server.max_workers
+            closed_count = 0
+            for s in sockets:
+                s.settimeout(0.01)
+                try:
+                    data = s.recv(12, socket.MSG_PEEK)
+                    if data == b"" or data.startswith(b"HTTP/1.1 503"):
+                        closed_count += 1
+                except TimeoutError:
+                    pass
+                except OSError:
+                    closed_count += 1
+            if closed_count >= total_conns - server.max_workers:
+                break
+            time.sleep(0.02)
+
+        assert closed_count >= total_conns - server.max_workers
+        busy_threads = http_transport.MAX_BUSY_REPLIES
+        assert peak_threads - baseline_threads <= server.max_workers + busy_threads
+        with server._workers_lock:
+            assert server._active_workers <= server.max_workers
+
+        # Closing the stalled sockets frees all workers for legitimate traffic.
+        for s in sockets:
+            s.close()
+        sockets.clear()
+        _wait_active_workers(server, 0)
+
+        status, _, body = _http_request(
+            port, "POST", body={"jsonrpc": "2.0", "id": 1, "method": "ping"}
+        )
+        assert status == 200
+        assert json.loads(body)["result"] == {}
+        assert client.calls == []
+    finally:
+        for s in sockets:
+            s.close()
+        _stop_http_server(server, thread)
+
+
+def test_oversized_request_line_and_header_limits_fail_cleanly():
+    client = StubClient()
+    proxy = McpProxy(client, AttachmentStore(None, 1024))
+    server, thread = _start_http_server(proxy)
+    try:
+        port = server.bound_port
+
+        # 1. Oversized request line -> 414
+        with socket.create_connection(("127.0.0.1", port), timeout=2.0) as s:
+            long_path = "/mcp?" + ("a" * (MAX_REQUEST_LINE + 64))
+            req = f"POST {long_path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n".encode("ascii")
+            try:
+                s.sendall(req)
+            except OSError:
+                pass
+            resp = _read_http_status_line(s)
+            assert resp.startswith(b"HTTP/1.1 414 ")
+            assert b"Connection: close" in resp
+
+        # 2. Oversized header line -> 431
+        with socket.create_connection(("127.0.0.1", port), timeout=2.0) as s:
+            long_header = "X-Big: " + ("b" * (MAX_HEADER_LINE + 64)) + "\r\n"
+            req = (
+                f"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{long_header}\r\n"
+            ).encode("ascii")
+            try:
+                s.sendall(req)
+            except OSError:
+                pass
+            resp = _read_http_status_line(s)
+            assert resp.startswith(b"HTTP/1.1 431 ")
+            assert b"Connection: close" in resp
+
+        # 3. Too many headers -> 431
+        with socket.create_connection(("127.0.0.1", port), timeout=2.0) as s:
+            extra = "".join(f"X-H-{i}: v\r\n" for i in range(MAX_HEADERS + 2))
+            req = f"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{extra}\r\n".encode("ascii")
+            try:
+                s.sendall(req)
+            except OSError:
+                pass
+            resp = _read_http_status_line(s)
+            assert resp.startswith(b"HTTP/1.1 431 ")
+            assert b"Connection: close" in resp
+
+        assert client.calls == []
+    finally:
+        _stop_http_server(server, thread)
+
+
+def test_slowloris_partial_headers_times_out_at_cumulative_deadline():
+    client = StubClient()
+    proxy = McpProxy(client, AttachmentStore(None, 1024))
+    server, thread = _start_http_server(proxy, request_timeout=0.35)
+    try:
+        port = server.bound_port
+        t0 = time.monotonic()
+        with socket.create_connection(("127.0.0.1", port), timeout=2.0) as s:
+            s.sendall(f"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n".encode("ascii"))
+            closed = False
+            for i in range(20):
+                time.sleep(0.08)
+                try:
+                    s.sendall(f"X-Slow-{i}: a\r\n".encode("ascii"))
+                except OSError:
+                    closed = True
+                    break
+                s.settimeout(0.01)
+                try:
+                    if s.recv(16) == b"":
+                        closed = True
+                        break
+                except TimeoutError:
+                    pass
+                except OSError:
+                    closed = True
+                    break
+            elapsed = time.monotonic() - t0
+            assert closed
+            assert elapsed < 0.85
+
+        _wait_active_workers(server, 0)
+        with server._workers_lock:
+            assert server._active_workers == 0
+        assert client.calls == []
+    finally:
+        _stop_http_server(server, thread)
+
+
+def test_slow_body_trickle_times_out_at_cumulative_deadline():
+    client = StubClient()
+    proxy = McpProxy(client, AttachmentStore(None, 1024))
+    server, thread = _start_http_server(proxy, request_timeout=0.35)
+    try:
+        port = server.bound_port
+        body_len = 64
+        headers = (
+            f"POST /mcp HTTP/1.1\r\n"
+            f"Host: 127.0.0.1:{port}\r\n"
+            f"Authorization: Bearer {TEST_TOKEN}\r\n"
+            f"Content-Type: application/json\r\n"
+            f"Content-Length: {body_len}\r\n"
+            f"\r\n"
+        ).encode("ascii")
+
+        t0 = time.monotonic()
+        with socket.create_connection(("127.0.0.1", port), timeout=2.0) as s:
+            s.sendall(headers)
+            closed = False
+            for _ in range(body_len):
+                time.sleep(0.08)
+                try:
+                    s.sendall(b" ")
+                except OSError:
+                    closed = True
+                    break
+                s.settimeout(0.01)
+                try:
+                    if s.recv(16) == b"":
+                        closed = True
+                        break
+                except TimeoutError:
+                    pass
+                except OSError:
+                    closed = True
+                    break
+            elapsed = time.monotonic() - t0
+            assert closed
+            assert elapsed < 0.85
+
+        _wait_active_workers(server, 0)
+        with server._workers_lock:
+            assert server._active_workers == 0
+        assert client.calls == []
+    finally:
+        _stop_http_server(server, thread)
+
+
+def test_http_keepalive_reuse_max_requests_idle_timeout_and_worker_pressure():
+    client = StubClient()
+    proxy = McpProxy(client, AttachmentStore(None, 1024), max_workers=2, max_inflight=2)
+    server, thread = _start_http_server(
+        proxy,
+        max_workers=4,
+        request_timeout=2.0,
+        keepalive_idle_timeout=0.25,
+        max_keepalive_requests=3,
+    )
+    stalled: list[socket.socket] = []
+    try:
+        port = server.bound_port
+        payload = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "ping"}).encode("utf-8")
+        req_headers = {
+            "Host": f"127.0.0.1:{port}",
+            "Authorization": f"Bearer {TEST_TOKEN}",
+            "Content-Type": "application/json",
+            "Content-Length": str(len(payload)),
+        }
+
+        # 1. Reuse one HTTP/1.1 connection up to max_keepalive_requests, then server closes.
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=3.0)
+        try:
+            local_ports: list[int] = []
+            for idx in range(3):
+                conn.request("POST", "/mcp", body=payload, headers=req_headers)
+                resp = conn.getresponse()
+                data = resp.read()
+                assert resp.status == 200
+                assert json.loads(data)["result"] == {}
+                if idx < 2:
+                    assert (resp.getheader("Connection") or "").lower() != "close"
+                    assert conn.sock is not None
+                    local_ports.append(conn.sock.getsockname()[1])
+                else:
+                    assert (resp.getheader("Connection") or "").lower() == "close"
+            assert len(set(local_ports)) == 1
+        finally:
+            conn.close()
+
+        # 2. Idle keep-alive connection closes at keepalive_idle_timeout (<< request_timeout).
+        conn2 = http.client.HTTPConnection("127.0.0.1", port, timeout=3.0)
+        try:
+            conn2.request("POST", "/mcp", body=payload, headers=req_headers)
+            resp = conn2.getresponse()
+            resp.read()
+            assert resp.status == 200
+            assert conn2.sock is not None
+            t0 = time.monotonic()
+            conn2.sock.settimeout(1.5)
+            try:
+                assert conn2.sock.recv(16) == b""
+            except ConnectionResetError:
+                pass
+            elapsed = time.monotonic() - t0
+            assert elapsed < 0.8
+        finally:
+            conn2.close()
+
+        # 3. Under worker pressure (>= max_workers // 2), responses send Connection: close.
+        partial_req = f"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n".encode("ascii")
+        for _ in range(2):
+            s = socket.create_connection(("127.0.0.1", port), timeout=2.0)
+            s.sendall(partial_req)
+            stalled.append(s)
+        _wait_active_workers(server, 2)
+
+        status, resp_headers, body = _http_request(
+            port, "POST", body={"jsonrpc": "2.0", "id": 9, "method": "ping"}
+        )
+        assert status == 200
+        assert json.loads(body)["result"] == {}
+        assert resp_headers.get("connection", "").lower() == "close"
+    finally:
+        for s in stalled:
+            s.close()
+        _stop_http_server(server, thread)
+
+
+def test_mute_unauthenticated_connections_do_not_block_a_valid_request():
+    proxy = McpProxy(StubClient(), AttachmentStore(None, 1024))
+    server, thread = _start_http_server(proxy)
+    mute: list[socket.socket] = []
+    try:
+        for _ in range(32):
+            mute.append(socket.create_connection(("127.0.0.1", server.bound_port), timeout=2.0))
+        time.sleep(0.2)
+        status, _, _ = _http_request(
+            server.bound_port, "POST", body={"jsonrpc": "2.0", "id": 1, "method": "ping"}
+        )
+        assert status == 200
+    finally:
+        for s in mute:
+            s.close()
+        _stop_http_server(server, thread)
+
+
+def test_burst_of_valid_calls_is_served_like_without_a_cap():
+    proxy = McpProxy(StubClient(), AttachmentStore(None, 1024))
+    server, thread = _start_http_server(proxy)
+    conns = []
+    statuses: list[int | str] = []
+    try:
+        for _ in range(40):
+            conn = http.client.HTTPConnection("127.0.0.1", server.bound_port, timeout=5.0)
+            conn.connect()
+            conns.append(conn)
+        payload = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "ping"})
+        headers = {
+            "Authorization": f"Bearer {TEST_TOKEN}",
+            "Content-Type": "application/json",
+        }
+        for conn in conns:
+            try:
+                conn.request("POST", "/mcp", body=payload, headers=headers)
+                response = conn.getresponse()
+                response.read()
+                statuses.append(response.status)
+            except OSError as exc:
+                statuses.append(type(exc).__name__)
+        assert statuses == [200] * 40
+    finally:
+        for conn in conns:
+            conn.close()
+        _stop_http_server(server, thread)
+
+
+def test_connection_over_the_cap_gets_503_with_retry_after():
+    client = StubClient()
+    proxy = McpProxy(client, AttachmentStore(None, 1024))
+    server, thread = _start_http_server(proxy, max_workers=1)
+    holder = None
+    try:
+        holder = socket.create_connection(("127.0.0.1", server.bound_port), timeout=2.0)
+        _wait_active_workers(server, 1)
+        for _ in range(3):
+            status, headers, body = _http_request(
+                server.bound_port, "POST", body={"jsonrpc": "2.0", "id": 1, "method": "ping"}
+            )
+            assert status == 503
+            assert {k.lower(): v for k, v in headers.items()}["retry-after"] == "1"
+            assert not body
+        assert client.calls == []
+    finally:
+        if holder is not None:
+            holder.close()
+        _stop_http_server(server, thread)
+
+
+def test_headers_have_a_short_deadline_before_authentication(monkeypatch):
+    monkeypatch.setattr(http_transport, "HEADER_TIMEOUT", 0.3, raising=False)
+    proxy = McpProxy(StubClient(), AttachmentStore(None, 1024))
+    server, thread = _start_http_server(proxy)
+    try:
+        port = server.bound_port
+        for partial in (b"", f"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n".encode()):
+            with socket.create_connection(("127.0.0.1", port), timeout=3.0) as s:
+                s.sendall(partial)
+                assert s.recv(16) == b""
+    finally:
+        _stop_http_server(server, thread)
+
+
+def test_short_header_deadline_does_not_apply_to_an_authenticated_body(monkeypatch):
+    monkeypatch.setattr(http_transport, "HEADER_TIMEOUT", 0.3, raising=False)
+    proxy = McpProxy(StubClient(), AttachmentStore(None, 1024))
+    server, thread = _start_http_server(proxy)
+    try:
+        port = server.bound_port
+        payload = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "ping"}).encode()
+        head = (
+            f"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n"
+            f"Authorization: Bearer {TEST_TOKEN}\r\nContent-Type: application/json\r\n"
+            f"Content-Length: {len(payload)}\r\n\r\n"
+        ).encode()
+        with socket.create_connection(("127.0.0.1", port), timeout=3.0) as s:
+            s.sendall(head)
+            time.sleep(0.6)
+            s.sendall(payload)
+            assert _read_http_status_line(s).startswith(b"HTTP/1.1 200 ")
     finally:
         _stop_http_server(server, thread)
