@@ -1630,3 +1630,237 @@ def test_app_oauth_extend_status_loopback_survival_and_expired_callback_hint(w, 
     assert st["expired_oauth_flows"] == [flow_id2]
     assert channel(w, "app_oauth_extend", {"flow_id": flow_id2})["error"]["code"] == "UNKNOWN_REQUEST"
 
+
+def test_modes_cache_hits_and_invalidates_on_fs_changes(short_dir, monkeypatch):
+    state_dir = short_dir / "modes_cache_state"
+    state_dir.mkdir(mode=0o700)
+    modes_path = state_dir / gatemod.MODES_NAME
+
+    reads = 0
+    real_read = config.read_state_file
+
+    def counting_read(path, what):
+        nonlocal reads
+        reads += 1
+        return real_read(path, what)
+
+    monkeypatch.setattr(config, "read_state_file", counting_read)
+
+    # state_dir=None never touches disk
+    mem_gate = gatemod.Gate(MailService({}), lambda: (b"k1", b"k2"), History(None), state_dir=None)
+    assert mem_gate.modes() == gatemod.DEFAULT_MODES
+    assert reads == 0
+
+    gate = gatemod.Gate(MailService({}), lambda: (b"k1", b"k2"), History(None),
+                        state_dir=str(state_dir))
+
+    # Absent modes.json: reads once, then serves from cache; returned dict is a copy
+    first = gate.modes()
+    assert first == gatemod.DEFAULT_MODES
+    assert reads == 1
+    first["read_message"] = gatemod.OFF
+    for _ in range(10):
+        assert gate.modes() == gatemod.DEFAULT_MODES
+    assert reads == 1
+
+    # External file creation invalidates cache
+    config.write_json_atomic(str(modes_path), {"modes": {**gatemod.DEFAULT_MODES, "read_message": gatemod.ASK}})
+    assert gate.modes()["read_message"] == gatemod.ASK
+    assert reads == 2
+    assert gate.modes()["read_message"] == gatemod.ASK
+    assert reads == 2
+
+    # External edit invalidates cache
+    config.write_json_atomic(str(modes_path), {"modes": {**gatemod.DEFAULT_MODES, "read_message": gatemod.OFF}})
+    assert gate.modes()["read_message"] == gatemod.OFF
+    assert reads == 3
+    assert gate.modes()["read_message"] == gatemod.OFF
+    assert reads == 3
+
+    # set_mode refreshes cache so an immediate modes() call does not re-read from disk
+    gate.set_mode("read_message", gatemod.FREE)
+    assert gate.modes()["read_message"] == gatemod.FREE
+    assert reads == 3
+
+    # File permission tamper fails closed and is NOT cached
+    os.chmod(modes_path, 0o644)
+    assert set(gate.modes().values()) == {gatemod.OFF}
+    assert reads == 4
+    assert set(gate.modes().values()) == {gatemod.OFF}
+    assert reads == 5
+    os.chmod(modes_path, 0o600)
+    assert gate.modes()["read_message"] == gatemod.FREE
+    assert reads == 6
+    assert gate.modes()["read_message"] == gatemod.FREE
+    assert reads == 6
+
+    # Symlink replacement fails closed
+    other = short_dir / "other_modes.json"
+    config.write_json_atomic(str(other), {"modes": dict.fromkeys(ALL_TOOLS, gatemod.FREE)})
+    modes_path.unlink()
+    modes_path.symlink_to(other)
+    assert set(gate.modes().values()) == {gatemod.OFF}
+    assert reads == 7
+
+    # Deletion after valid file returns to defaults and caches them
+    modes_path.unlink()
+    assert gate.modes() == gatemod.DEFAULT_MODES
+    assert reads == 8
+    assert gate.modes() == gatemod.DEFAULT_MODES
+    assert reads == 8
+
+    # State directory permission tamper invalidates cached defaults and fails closed
+    os.chmod(state_dir, 0o755)
+    assert set(gate.modes().values()) == {gatemod.OFF}
+    assert reads == 9
+    os.chmod(state_dir, 0o700)
+    assert gate.modes() == gatemod.DEFAULT_MODES
+    assert reads == 10
+
+    # Directory swap (new directory or symlink) invalidates cache
+    alt_dir = short_dir / "alt_modes_state"
+    alt_dir.mkdir(mode=0o700)
+    config.write_json_atomic(str(alt_dir / gatemod.MODES_NAME),
+                             {"modes": {**gatemod.DEFAULT_MODES, "list_accounts": gatemod.OFF}})
+    backup_dir = short_dir / "backup_modes_state"
+    state_dir.rename(backup_dir)
+    alt_dir.rename(state_dir)
+    assert gate.modes()["list_accounts"] == gatemod.OFF
+    assert reads == 11
+
+    state_dir.rename(alt_dir)
+    state_dir.symlink_to(alt_dir)
+    assert set(gate.modes().values()) == {gatemod.OFF}
+    assert reads == 12
+
+
+def test_set_mode_releases_changed_lock_during_atomic_write_and_serializes_writers(short_dir, monkeypatch):
+    state_dir = short_dir / "set_mode_lock_state"
+    state_dir.mkdir(mode=0o700)
+    gate = gatemod.Gate(MailService({}), lambda: (b"k1", b"k2"), History(None),
+                        state_dir=str(state_dir))
+
+    changed_held = []
+    write_lock_held = []
+    real_write = config.write_json_atomic
+
+    def probing_write(path, data):
+        probe_res = [None, None]
+
+        def probe():
+            got_changed = gate.changed.acquire(blocking=False)
+            if got_changed:
+                gate.changed.release()
+            got_write = gate._modes_write_lock.acquire(blocking=False)
+            if got_write:
+                gate._modes_write_lock.release()
+            probe_res[0] = not got_changed
+            probe_res[1] = not got_write
+
+        t = threading.Thread(target=probe)
+        t.start()
+        t.join()
+        changed_held.append(probe_res[0])
+        write_lock_held.append(probe_res[1])
+        return real_write(path, data)
+
+    monkeypatch.setattr(config, "write_json_atomic", probing_write)
+    gate.set_mode("read_message", gatemod.ASK)
+    assert changed_held == [False]
+    assert write_lock_held == [True]
+    assert gate.modes()["read_message"] == gatemod.ASK
+
+    # Concurrent set_mode calls on distinct tools must serialize without losing either update
+    entered = threading.Event()
+    proceed = threading.Event()
+    first_call = [True]
+
+    def slow_first_write(path, data):
+        if first_call[0]:
+            first_call[0] = False
+            entered.set()
+            proceed.wait(timeout=5.0)
+        return real_write(path, data)
+
+    monkeypatch.setattr(config, "write_json_atomic", slow_first_write)
+    errors = []
+
+    def run_set(tool, mode):
+        try:
+            gate.set_mode(tool, mode)
+        except Exception as exc:
+            errors.append(exc)
+
+    t1 = threading.Thread(target=run_set, args=("list_accounts", gatemod.OFF))
+    t2 = threading.Thread(target=run_set, args=("list_folders", gatemod.OFF))
+    t1.start()
+    assert entered.wait(timeout=5.0)
+    t2.start()
+    time.sleep(0.05)
+    proceed.set()
+    t1.join(timeout=5.0)
+    t2.join(timeout=5.0)
+    assert errors == []
+    modes = gate.modes()
+    assert modes["list_accounts"] == gatemod.OFF
+    assert modes["list_folders"] == gatemod.OFF
+
+    # OSError during write_json_atomic raises INTERNAL without dropping jobs or bumping _version
+    job_id = ("bot-a", "create_draft", gatemod.canonical({"account_id": "pec"}))
+    record = {"requester": "bot-a", "op": "create_draft", "tool": "create_draft",
+              "account": "pec", "state": "pending", "nonce": "e" * 32,
+              "expires": int(time.time()) + 60, "deadline": time.monotonic() + 60,
+              "details": b"{}"}
+    with gate.changed:
+        gate._jobs[job_id] = record
+        version_before = gate._version
+
+    def failing_write(path, data):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(config, "write_json_atomic", failing_write)
+    with pytest.raises(GatewayError) as exc:
+        gate.set_mode("create_draft", gatemod.OFF)
+    assert exc.value.code == "INTERNAL"
+    assert exc.value.message == "modo non salvato"
+    with gate.changed:
+        assert gate._jobs.get(job_id) is record
+        assert gate._version == version_before
+
+
+def test_modes_cache_reduces_read_calls_and_latency(short_dir, monkeypatch):
+    state_dir = short_dir / "modes_bench_state"
+    state_dir.mkdir(mode=0o700)
+    gate = gatemod.Gate(MailService({}), lambda: (b"k1", b"k2"), History(None),
+                        state_dir=str(state_dir))
+    gate.set_mode("read_message", gatemod.ASK)
+
+    reads = 0
+    real_read = config.read_state_file
+
+    def counting_read(path, what):
+        nonlocal reads
+        reads += 1
+        return real_read(path, what)
+
+    monkeypatch.setattr(config, "read_state_file", counting_read)
+
+    # Clear cache so the first call measures a cold miss and subsequent calls hit cache
+    gate._invalidate_modes_cache()
+    iterations = 200
+    t0 = time.perf_counter()
+    for _ in range(iterations):
+        assert gate.modes()["read_message"] == gatemod.ASK
+    cached_elapsed = time.perf_counter() - t0
+    assert reads == 1
+
+    # Compare against uncached read_state_file calls
+    reads = 0
+    t1 = time.perf_counter()
+    for _ in range(iterations):
+        gate._invalidate_modes_cache()
+        assert gate.modes()["read_message"] == gatemod.ASK
+    uncached_elapsed = time.perf_counter() - t1
+    assert reads == iterations
+    assert cached_elapsed < uncached_elapsed
+
