@@ -124,6 +124,7 @@ _OUTPUT_SCHEMAS = {
                         "size_bytes": dict(_INT_OR_NULL),
                         "has_attachments": dict(_B_OR_NULL),
                         "is_unread": dict(_B_OR_NULL),
+                        "is_flagged": dict(_B_OR_NULL),
                         "untrusted_content": _untrusted_schema(
                             {
                                 "subject": dict(_S),
@@ -134,7 +135,8 @@ _OUTPUT_SCHEMAS = {
                             ("subject", "from", "to", "snippet"),
                         ),
                     },
-                    ("message_id", "received_at", "size_bytes", "has_attachments", "is_unread", "untrusted_content"),
+                    ("message_id", "received_at", "size_bytes", "has_attachments", "is_unread", "is_flagged",
+                     "untrusted_content"),
                 ),
             },
             "next_cursor": dict(_S_OR_NULL),
@@ -300,6 +302,8 @@ _PROPERTIES = {
     "before": {**_DATE, "description": "Data o timestamp UTC massimo esclusivo nel formato YYYY-MM-DD oppure ISO-8601 con Z o offset ±HH:MM."},
     "unread_only": {"type": "boolean",
                     "description": "Se true, restituisce solo i messaggi non letti (default false)."},
+    "flagged_only": {"type": "boolean",
+                     "description": "Se true, restituisce solo i messaggi contrassegnati o speciali (default false)."},
     "has_attachments": {"type": "boolean",
                         "description": "Se true, restituisce solo i messaggi con allegati (default false)."},
     "folder": {**_S,

@@ -38,7 +38,7 @@ ROUTES = (
     ("POST", r"/v1\.0/me/messages/[A-Za-z0-9_%=-]+/createReply"),
     ("POST", r"/v1\.0/me/messages/[A-Za-z0-9_%=-]+/createReplyAll"),
 )
-_SELECT = "id,subject,from,toRecipients,receivedDateTime,hasAttachments,isRead,bodyPreview"
+_SELECT = "id,subject,from,toRecipients,receivedDateTime,hasAttachments,isRead,flag,bodyPreview"
 
 
 def _term(value: str) -> str:
@@ -75,6 +75,8 @@ def build_filter(criteria: Criteria) -> str:
     clauses = []
     if criteria.unread_only:
         clauses.append("isRead eq false")
+    if criteria.flagged_only:
+        clauses.append("flag/flagStatus eq 'flagged'")
     if criteria.has_attachments:
         clauses.append("hasAttachments eq true")
     if criteria.after:
@@ -88,13 +90,24 @@ def _address(entry) -> str:
     return one_line(((entry or {}).get("emailAddress") or {}).get("address") or "", 320)
 
 
+def _is_flagged(item: dict) -> bool | None:
+    flag = item.get("flag")
+    if not isinstance(flag, dict):
+        return None
+    status = flag.get("flagStatus")
+    if not isinstance(status, str):
+        return None
+    return status == "flagged"
+
+
 def _summary(item: dict) -> Summary:
     return Summary(
         item["id"], item.get("receivedDateTime"), None, item.get("hasAttachments"),
         one_line(item.get("subject") or ""), _address(item.get("from")),
         [_address(r) for r in (item.get("toRecipients") or [])[:50]],
         one_line(item.get("bodyPreview") or "", 300),
-        is_unread=None if item.get("isRead") is None else not bool(item["isRead"]))
+        is_unread=None if item.get("isRead") is None else not bool(item["isRead"]),
+        is_flagged=_is_flagged(item))
 
 
 def _next_page_token(found: dict) -> str | None:
@@ -240,7 +253,11 @@ class OutlookProvider:
                 max_scan=self._max_asc_scan,
                 max_page_size=250,
             )
-            summaries = [s for s in collected if in_range(s.received_at, criteria.after, criteria.before)]
+            summaries = [
+                s for s in collected
+                if in_range(s.received_at, criteria.after, criteria.before)
+                and (not criteria.flagged_only or s.is_flagged is True)
+            ]
             summaries.reverse()
             scan_id, offset = self._asc_cache.store(summaries), 0
 
@@ -276,6 +293,7 @@ class OutlookProvider:
         results = [
             s for s in (_summary(item) for item in items[:limit])
             if in_range(s.received_at, criteria.after, criteria.before)
+            and (not (use_kql and criteria.flagged_only) or s.is_flagged is True)
         ]
         return results, _next_page_token(found)
 
