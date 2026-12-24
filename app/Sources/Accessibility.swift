@@ -488,11 +488,16 @@ func accountStatusLabel(_ status: String?) -> String {
     }
 }
 
-/// Riga casella in «Caselle» con pulsante «Scollega» dotato di etichetta univoca per VoiceOver.
+/// Riga casella in «Caselle» con azioni di ripristino e pulsante «Scollega» dotato di etichetta univoca per VoiceOver.
 struct AccountRow: View {
     let account: AccountItem
     let busy: Bool
+    var statusColor: Color = .secondary
+    var isUpdatingPEC: Bool = false
+    var reconnectPassword: Binding<String>? = nil
     let onReconnect: (String, String, String, String?) -> Void
+    var onTogglePECUpdate: ((String) -> Void)? = nil
+    var onSavePECPassword: ((String, String, String, String, String) -> Void)? = nil
     let onDisconnect: (AccountItem) -> Void
 
     private var oauthProvider: String? {
@@ -504,27 +509,70 @@ struct AccountRow: View {
     }
 
     var body: some View {
-        AdaptiveTrailingRow {
-            verbatim(account.summary)
-                .textSelection(.enabled)
-                .fixedSize(horizontal: false, vertical: true)
-        } trailing: {
-            if account.managed {
-                AdaptiveActionRow {
-                    if account.status == "needs_reauth",
-                       let provider = oauthProvider,
-                       let name = account.name, !name.isEmpty,
-                       let address = account.address, !address.isEmpty {
-                        Button(reconnectButtonLabel) {
-                            onReconnect(provider, name, address, account.tenant)
-                        }
-                        .accessibilityLabel(Text(verbatim: account.reconnectAccessibilityLabel))
-                        .disabled(busy)
-                    }
-                    Button("Scollega") { onDisconnect(account) }
-                        .accessibilityLabel(Text(verbatim: account.disconnectAccessibilityLabel))
-                        .disabled(busy)
+        VStack(alignment: .leading, spacing: 6) {
+            AdaptiveTrailingRow {
+                VStack(alignment: .leading, spacing: 2) {
+                    verbatim(account.detailsSummary)
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                    verbatim(account.displayStatus)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(statusColor)
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
+            } trailing: {
+                if account.managed {
+                    AdaptiveActionRow {
+                        if let provider = oauthProvider,
+                           let name = account.name, !name.isEmpty,
+                           let address = account.address, !address.isEmpty {
+                            Button(reconnectButtonLabel) {
+                                onReconnect(provider, name, address, account.tenant)
+                            }
+                            .accessibilityLabel(Text(verbatim: account.reconnectAccessibilityLabel))
+                            .disabled(busy)
+                        } else if account.type == "pec",
+                                  let name = account.name, !name.isEmpty,
+                                  !(account.address ?? "").isEmpty,
+                                  !(account.host ?? "").isEmpty,
+                                  !(account.draftsFolder ?? "").isEmpty,
+                                  let onTogglePECUpdate {
+                            Button(isUpdatingPEC ? "Annulla" : "Aggiorna password") {
+                                onTogglePECUpdate(name)
+                            }
+                            .accessibilityLabel(Text(verbatim: isUpdatingPEC
+                                ? account.cancelPECAccessibilityLabel
+                                : account.updatePECAccessibilityLabel))
+                            .disabled(busy)
+                        }
+                        Button("Scollega") { onDisconnect(account) }
+                            .accessibilityLabel(Text(verbatim: account.disconnectAccessibilityLabel))
+                            .disabled(busy)
+                    }
+                }
+            }
+            if account.managed,
+               account.type == "pec",
+               isUpdatingPEC,
+               let name = account.name, !name.isEmpty,
+               let address = account.address, !address.isEmpty,
+               let pecHost = account.host, !pecHost.isEmpty,
+               let pecFolder = account.draftsFolder, !pecFolder.isEmpty,
+               let passwordBinding = reconnectPassword,
+               let onSavePECPassword {
+                AdaptiveActionRow {
+                    verbatim("\(account.displayHost) · \(account.displayDraftsFolder)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    SecureField("Nuova password PEC", text: passwordBinding)
+                    Button("Salva password (Touch ID)") {
+                        onSavePECPassword(name, address, pecHost, pecFolder, passwordBinding.wrappedValue)
+                    }
+                    .accessibilityLabel(Text(verbatim: account.savePECAccessibilityLabel))
+                    .disabled(busy || passwordBinding.wrappedValue.isEmpty)
+                }
+                .padding(.leading, 8)
             }
         }
     }

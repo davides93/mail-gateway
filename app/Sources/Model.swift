@@ -502,6 +502,14 @@ final class Model {
                       label: "Salvataggio PEC…", onSuccess: onSuccess)
     }
 
+    func updatePECPassword(name: String, address: String, host: String, folder: String, password: String) {
+        accountAction("app_pec_add", ["name": name, "address": address, "host": host,
+                                      "drafts_folder": folder, "password": password],
+                      reason: "aggiornare la password PEC di «\(shortened(name, 20))» (\(shortened(address, 60))) "
+                          + "su \(shortened(host, 40))",
+                      label: "Aggiornamento password PEC…")
+    }
+
     func remove(_ name: String) {
         accountAction("app_account_remove", ["name": name], reason: "scollegare la casella «\(shortened(name, 20))»",
                       label: "Scollegamento casella…")
@@ -660,10 +668,19 @@ struct AccountItem: Identifiable, Sendable {
     let type: String?
     let address: String?
     let tenant: String?
+    let host: String?
+    let draftsFolder: String?
+    let displayHost: String
+    let displayDraftsFolder: String
     let status: String?
+    let displayStatus: String
     let managed: Bool
     let summary: String
+    let detailsSummary: String
     let reconnectAccessibilityLabel: String
+    let updatePECAccessibilityLabel: String
+    let cancelPECAccessibilityLabel: String
+    let savePECAccessibilityLabel: String
     let disconnectAccessibilityLabel: String
 }
 
@@ -678,6 +695,8 @@ struct AccountList: Sendable {
             let type = item["type"] as? String
             let address = item["address"] as? String
             let tenant = item["tenant"] as? String
+            let host = item["host"] as? String
+            let draftsFolder = item["drafts_folder"] as? String
             let status = item["status"] as? String
             let managed = item["managed"] as? Bool == true
             var parts = [
@@ -688,10 +707,16 @@ struct AccountList: Sendable {
             if type == "outlook", let tenant, !tenant.isEmpty {
                 parts.append(visible(tenant))
             }
-            parts.append(accountStatusLabel(status))
-            let summary = parts.joined(separator: " · ")
+            let detailsSummary = parts.joined(separator: " · ")
+            let displayStatus = accountStatusLabel(status)
+            let summary = (parts + [displayStatus]).joined(separator: " · ")
             let displayName = visible(name ?? "")
+            let displayHost = visible(host ?? "")
+            let displayDraftsFolder = visible(draftsFolder ?? "")
             let reconnectLabel = reconnectButtonAccessibilityLabel(accountName: name, address: address)
+            let updatePECLabel = "Aggiorna password \(displayName)"
+            let cancelPECLabel = "Annulla aggiornamento password \(displayName)"
+            let savePECLabel = "Salva password \(displayName) con Touch ID"
             let disconnectLabel = disconnectButtonAccessibilityLabel(accountName: name, address: address)
             return AccountItem(
                 id: name ?? "#\(index)",
@@ -700,10 +725,19 @@ struct AccountList: Sendable {
                 type: type,
                 address: address,
                 tenant: tenant,
+                host: host,
+                draftsFolder: draftsFolder,
+                displayHost: displayHost,
+                displayDraftsFolder: displayDraftsFolder,
                 status: status,
+                displayStatus: displayStatus,
                 managed: managed,
                 summary: summary,
+                detailsSummary: detailsSummary,
                 reconnectAccessibilityLabel: reconnectLabel,
+                updatePECAccessibilityLabel: updatePECLabel,
+                cancelPECAccessibilityLabel: cancelPECLabel,
+                savePECAccessibilityLabel: savePECLabel,
                 disconnectAccessibilityLabel: disconnectLabel
             )
         }

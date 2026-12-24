@@ -447,9 +447,19 @@ private func isValidAccountName(_ name: String) -> Bool {
     name.range(of: "\\A[a-z0-9_-]{1,20}\\z", options: .regularExpression) != nil
 }
 
+private func accountStatusColor(for status: String?) -> Color {
+    switch status {
+    case "needs_reauth": return StatusColor.warning
+    case "ready": return .green
+    default: return .secondary
+    }
+}
+
 private struct AccountsTab: View {
     let model: Model
     @State private var removing: AccountItem?
+    @State private var updatingPEC: String?
+    @State private var reconnectPassword = ""
     @State private var provider = "google"
     @State private var clientID = ""
     @State private var clientSecret = ""
@@ -492,8 +502,26 @@ private struct AccountsTab: View {
                     AccountRow(
                         account: account,
                         busy: model.state == nil || model.busy,
+                        statusColor: accountStatusColor(for: account.status),
+                        isUpdatingPEC: account.name != nil && updatingPEC == account.name,
+                        reconnectPassword: $reconnectPassword,
                         onReconnect: { provider, name, address, tenant in
                             model.connect(provider, name: name, address: address, tenant: tenant)
+                        },
+                        onTogglePECUpdate: { name in
+                            if updatingPEC == name {
+                                updatingPEC = nil
+                                reconnectPassword = ""
+                            } else {
+                                updatingPEC = name
+                                reconnectPassword = ""
+                            }
+                        },
+                        onSavePECPassword: { name, address, host, folder, pwd in
+                            reconnectPassword = ""
+                            updatingPEC = nil
+                            model.updatePECPassword(name: name, address: address,
+                                                    host: host, folder: folder, password: pwd)
                         },
                         onDisconnect: { removing = $0.name == nil ? nil : $0 })
                 }
@@ -550,7 +578,15 @@ private struct AccountsTab: View {
         }
         .confirmationDialog("Scollegare la casella \(removing?.displayName ?? "")?", isPresented: Binding(
             get: { removing != nil }, set: { if !$0 { removing = nil } })) {
-            Button("Scollega", role: .destructive) { if let name = removing?.name, model.state != nil { model.remove(name) } }
+            Button("Scollega", role: .destructive) {
+                if let name = removing?.name, model.state != nil {
+                    if updatingPEC == name {
+                        updatingPEC = nil
+                        reconnectPassword = ""
+                    }
+                    model.remove(name)
+                }
+            }
         }
     }
 

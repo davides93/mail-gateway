@@ -12,7 +12,7 @@ import sys
 import threading
 from urllib.parse import parse_qs, urlsplit
 
-from . import consent
+from . import config, consent
 from .accounts import FLOW_SECONDS, secret_exists
 from .errors import ConfigError, GatewayError
 from .gate import APP_REQUESTER
@@ -177,20 +177,39 @@ class AppApi:
 
     def _account_list(self):
         app = self._setup()
-        raw, secrets_dir, accounts_file, _, providers = app.ctx()
+        raw, secrets_dir, accounts_file, state_dir, providers = app.ctx()
         allowed_endpoints = app.allowed_imap_endpoints(raw)
         managed = app._load_accounts(accounts_file, allowed_endpoints)
+        health = config.load_health(state_dir, secrets_dir)
         status = {a["account_id"]: a["status"] for a in self.gate.service.list_accounts()["accounts"]}
         ms_default = providers.get("microsoft", {}).get("tenant") or "consumers"
-        accounts = []
+        rows = []
         for n, i in sorted({**raw.get("accounts", {}), **managed}.items()):
-            entry = {"name": n, "type": i.get("type"), "address": i.get("address"),
-                     "managed": n in managed, "status": status.get(n, "unavailable")}
+            is_managed = n in managed
+            sname = config.account_secret_name(i)
+            if is_managed and (not sname or not secret_exists(secrets_dir, sname)):
+                acc_status = "needs_reauth"
+            else:
+                acc_status = status.get(n)
+                if acc_status is None:
+                    acc_status = health.get(n, "unavailable")
+                elif health.get(n) == "needs_reauth" and acc_status == "ready":
+                    acc_status = "needs_reauth"
+            row = {
+                "name": n,
+                "type": i.get("type"),
+                "address": i.get("address"),
+                "managed": is_managed,
+                "status": acc_status,
+            }
             if i.get("type") == "outlook":
-                entry["tenant"] = i.get("tenant") or ms_default
-            accounts.append(entry)
+                row["tenant"] = i.get("tenant") or ms_default
+            if is_managed and i.get("type") == "pec":
+                row["host"] = i.get("host", "")
+                row["drafts_folder"] = i.get("drafts_folder", "")
+            rows.append(row)
         return {
-            "accounts": accounts,
+            "accounts": rows,
             "providers": [{"provider": key, "configured": secret_exists(secrets_dir, p["client_id_name"]),
                            "needs_secret": "client_secret_name" in p} for key, p in providers.items()],
             "pec": {"hosts": sorted(h for h, _ in allowed_endpoints),

@@ -63,7 +63,7 @@ def test_account_row_uses_adaptive_trailing_and_action_rows_with_a11y_labels():
     assert "AdaptiveActionRow" in account_row
     assert "HStack" not in account_row
     assert re.search(
-        r"verbatim\(account\.summary\)\s*\.textSelection\(\.enabled\)\s*\.fixedSize\(horizontal: false, vertical: true\)",
+        r"verbatim\(account\.detailsSummary\)\s*\.textSelection\(\.enabled\)\s*\.fixedSize\(horizontal: false, vertical: true\)",
         account_row,
     )
     assert ".accessibilityLabel(Text(verbatim: account.reconnectAccessibilityLabel))" in account_row
