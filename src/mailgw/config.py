@@ -27,7 +27,6 @@ class Config:
     max_attachment_bytes: int
     accounts: dict
     enabled_tools: frozenset = frozenset(ALL_TOOLS)   # tetto in config.json (root)
-    tools_ceiling: frozenset = frozenset(ALL_TOOLS)   # tetto in config.json (root)
     accounts_file: str | None = None
     keys_file: str | None = None   # chiavi pubbliche dell'app, scritte da root (register_key)
     allowed_imap_endpoints: frozenset = ALLOWED_ENDPOINTS
@@ -347,7 +346,6 @@ def build(raw: dict, extra_accounts: dict | None = None) -> Config:
                                  DEFAULT_MAX_ATTACHMENT_BYTES),
         accounts=accounts,
         enabled_tools=ceiling,
-        tools_ceiling=ceiling,
         accounts_file=raw.get("accounts_file"),
         keys_file=raw.get("keys_file"),
         allowed_imap_endpoints=allowed_endpoints,
