@@ -313,6 +313,7 @@ def test_pkg_builds_only_from_the_expected_source(tmp_path):
                                text=True).stdout.splitlines()
         inside = "./Library/Application Support/mailgw-app/MailGateway.app"
         assert f"{inside}/Contents/MacOS/MailGateway" in files
+        assert f"{inside}/Contents/Resources/it.lproj" in files
         assert not [f for f in files if f.startswith("./Applications") or "apptool" in f]
         expanded = tmp_path / "expanded"
         subprocess.run(["pkgutil", "--expand-full", str(pkg), str(expanded)], check=True)
@@ -320,6 +321,7 @@ def test_pkg_builds_only_from_the_expected_source(tmp_path):
         assert 'overwrite-permissions="false"' in info and "<relocate" not in info.replace("<relocate/>", "")
         assert not (expanded / "Scripts").exists()
         app = expanded / "Payload" / inside
+        assert (app / "Contents" / "Resources" / "it.lproj").is_dir()
         flags = subprocess.run(["codesign", "-d", "--verbose=2", str(app)], capture_output=True, text=True).stderr
         assert "runtime" in flags
         rights = subprocess.run(["codesign", "-d", "--entitlements", "-", "--xml", str(app)],
@@ -327,6 +329,8 @@ def test_pkg_builds_only_from_the_expected_source(tmp_path):
         assert b"get-task-allow" not in rights
         plist = plistlib.loads((app / "Contents" / "Info.plist").read_bytes())
         assert plist["CFBundleIdentifier"] == PARAMS["BUNDLE_ID"] and "MailGWAccessGroup" not in plist
+        assert plist["CFBundleDevelopmentRegion"] == "it"
+        assert plist["CFBundleLocalizations"] == ["it"]
     finally:
         shutil.rmtree(pkg.parent)
 
