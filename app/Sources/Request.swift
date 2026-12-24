@@ -100,8 +100,8 @@ func mailScreen(op: String, requester: String, details: String) throws -> Screen
                           required: ["context", "params"])
     switch op {
     case "create_draft":
-        let params = try object(root["params"], required: ["account_id", "to", "subject", "body_text"],
-                                optional: ["cc", "reply_to_message_id", "quote_original", "reply_all"])
+        let params = try object(root["params"], required: ["account_id", "subject", "body_text"],
+                                optional: ["to", "cc", "reply_to_message_id", "quote_original", "reply_all"])
         let reply = params["reply_to_message_id"] != nil
         let paramQuote = params["quote_original"] != nil ? try boolean(params, "quote_original") : false
         let paramReplyAll = params["reply_all"] != nil ? try boolean(params, "reply_all") : false
