@@ -887,3 +887,120 @@ def test_read_messages_preserves_metadata_under_body_and_attachment_truncation()
     assert m2_full["truncated"] is False and m2_full["next_offset"] is None
     assert m2_full["attachments_truncated"] is True
     assert len(m2_full["attachments"]) == MAX_LISTED_ATTACHMENTS
+
+
+def test_read_messages_metadata_parity_attachments_truncation_and_save_handle():
+    msg1 = EmailMessage()
+    msg1["From"] = "Notifier <noreply@example.test>"
+    msg1["Reply-To"] = "Supporto <support@example.test>"
+    msg1["To"] = "me@example.test"
+    msg1["Subject"] = "Fattura 1"
+    msg1["Date"] = "Mon, 07 Dec 2026 10:00:00 +0100"
+    msg1.set_content("A" * 40)
+    msg1.add_alternative(
+        '<html><body><p>A</p><a href="https://portal.example.test/doc/1">Apri</a>'
+        '<a href="javascript:alert(1)">Bad</a></body></html>',
+        subtype="html",
+    )
+    msg1.add_attachment(b"pdf-bytes-1", maintype="application", subtype="pdf", filename="fattura.pdf")
+    msg1.add_attachment(b"X" * 50, maintype="application", subtype="octet-stream", filename="grosso.bin")
+
+    msg2 = EmailMessage()
+    msg2["From"] = "bulk@example.test"
+    msg2["To"] = "me@example.test"
+    msg2["Subject"] = "Molti allegati"
+    msg2.set_content("B" * 40)
+    for i in range(MAX_LISTED_ATTACHMENTS + 5):
+        msg2.add_attachment(f"f{i}".encode(), maintype="text", subtype="plain", filename=f"a{i}.txt")
+
+    msg3 = EmailMessage()
+    msg3["From"] = "later@example.test"
+    msg3["Reply-To"] = "billing@example.test"
+    msg3["To"] = "me@example.test"
+    msg3["Subject"] = "Dopo budget"
+    msg3.set_content("C" * 40)
+    msg3.add_alternative(
+        '<html><body><a href="https://portal.example.test/doc/3">Dettagli</a></body></html>',
+        subtype="html",
+    )
+    msg3.add_attachment(b"note-bytes-3", maintype="text", subtype="plain", filename="nota.txt")
+
+    raw_by_id = {"n1": msg1.as_bytes(), "n2": msg2.as_bytes(), "n3": msg3.as_bytes()}
+
+    class RichProvider:
+        kind = "gmail"
+        address = "me@example.test"
+        supports_reply = True
+
+        def search(self, criteria, limit, cursor):
+            return [
+                Summary(k, "2026-12-07T10:00:00Z", len(v), True, k, "a@example.test", [], "")
+                for k, v in raw_by_id.items()
+            ], None
+
+        def fetch(self, native_id):
+            return Fetched(raw_by_id[native_id], "2026-12-07T10:00:00Z")
+
+    service = MailService({"g": RichProvider()}, max_attachment_bytes=20)
+    ids = [m["message_id"] for m in service.dispatch("search_messages", {"account_id": "g"})["messages"]]
+
+    # 1. Full metadata parity with read_message + attachment truncation
+    batch = service.dispatch("read_messages", {"account_id": "g", "message_ids": ids})
+    single = service.dispatch("read_message", {"account_id": "g", "message_id": ids[0]})
+    m1, m2, _m3 = batch["messages"]
+
+    m1_without_ok = {k: v for k, v in m1.items() if k != "ok"}
+    assert set(m1_without_ok) == set(single)
+    assert m1_without_ok["attachments_truncated"] is False
+    assert len(m1_without_ok["attachments"]) == 2
+    assert m1_without_ok["attachments"][0]["downloadable"] is True
+    assert m1_without_ok["attachments"][0]["size_bytes"] == len(b"pdf-bytes-1")
+    assert m1_without_ok["attachments"][0]["untrusted_content"]["filename"] == "fattura.pdf"
+    assert m1_without_ok["attachments"][1]["downloadable"] is False
+    assert m1_without_ok["untrusted_content"]["reply_to"] == ["Supporto <support@example.test>"]
+    assert m1_without_ok["untrusted_content"]["links"] == [
+        {"text": "Apri", "url": "https://portal.example.test/doc/1"},
+    ]
+    assert m1_without_ok["untrusted_content"] == single["untrusted_content"]
+
+    assert m2["attachments_truncated"] is True
+    assert len(m2["attachments"]) == MAX_LISTED_ATTACHMENTS
+
+    # 2. Attachment handle from read_messages resolves via save_attachment (McpProxy -> fetch_attachment)
+    saved = []
+
+    class RecordingStore:
+        def validate_root(self) -> None:
+            pass
+
+        def save(self, filename: str, data: bytes) -> str:
+            saved.append((filename, data))
+            return f"mail-attachments/test-{filename}"
+
+    proxy = McpProxy(_DirectClient(service), RecordingStore())
+    save_res = proxy.call_tool("save_attachment", {
+        "account_id": "g",
+        "message_id": ids[0],
+        "attachment_id": m1["attachments"][0]["attachment_id"],
+    })
+    assert save_res["relative_path"] == "mail-attachments/test-fattura.pdf"
+    assert save_res["size_bytes"] == len(b"pdf-bytes-1")
+    assert saved == [("fattura.pdf", b"pdf-bytes-1")]
+
+    # 3. Exhausting max_total_chars mid-batch preserves attachments, reply_to, and links on later items
+    tight = service.dispatch("read_messages", {
+        "account_id": "g", "message_ids": ids, "max_chars": 30, "max_total_chars": 50,
+    })
+    tm1, tm2, tm3 = tight["messages"]
+    assert tm1["untrusted_content"]["body_text"] == "A" * 30
+    assert tm2["untrusted_content"]["body_text"] == "B" * 20
+    assert tm3["untrusted_content"]["body_text"] == ""
+    assert tm3["truncated"] is True and tm3["next_offset"] == 0
+    assert tm3["attachments_truncated"] is False
+    assert len(tm3["attachments"]) == 1
+    assert tm3["attachments"][0]["untrusted_content"]["filename"] == "nota.txt"
+    assert tm3["untrusted_content"]["reply_to"] == ["billing@example.test"]
+    assert tm3["untrusted_content"]["links"] == [
+        {"text": "Dettagli", "url": "https://portal.example.test/doc/3"},
+    ]
+
