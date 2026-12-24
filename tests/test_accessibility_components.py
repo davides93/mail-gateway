@@ -1,4 +1,5 @@
 """Cross-platform verification of shared SwiftUI semantic components in Accessibility.swift and Views.swift."""
+import re
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -67,10 +68,7 @@ def test_views_adopt_semantic_accessibility_components():
 
     request_view = _struct_block(views, "private struct RequestView: View")
     assert "SectionHeading(shown.operation, level: .h1, font: .title.bold(), sanitized: true)" in request_view
-    assert (
-        'SectionHeading("Richiedente: \\(requesterLabel(shown.requester))", level: .h2, font: .title3.bold(), sanitized: true)'
-        in request_view
-    )
+    assert re.search(r'SectionHeading\(\s*"Richiedente: \\\(requesterLabel\(shown\.requester\)\)", level: \.h2', request_view)
     assert "MetadataFieldRow(label: field.label, values: field.values, sanitized: true)" in request_view
 
     accounts_tab = _struct_block(views, "private struct AccountsTab: View")

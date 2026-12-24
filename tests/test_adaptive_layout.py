@@ -49,7 +49,7 @@ def test_accounts_tab_uses_adaptive_scroll_container_and_wraps_status_texts():
     assert "visible(" not in accounts
 
     for snippet in (
-        r'verbatim\("Nessuna casella collegata\.[^"]*"\)(?:\s*\.foregroundStyle\(\.secondary\))?\s*\.fixedSize\(horizontal: false, vertical: true\)',
+        r'verbatim\(\s*"Nessuna casella collegata\.[^"]*"\s*\)(?:\s*\.foregroundStyle\(\.secondary\))?\s*\.fixedSize\(horizontal: false, vertical: true\)',
         r'verbatim\(accountResultText\)\.font\(\.caption\)\s*\.fixedSize\(horizontal: false, vertical: true\)',
         r'verbatim\("App già configurata\."\)\.font\(\.caption\)\s*\.fixedSize\(horizontal: false, vertical: true\)',
     ):
