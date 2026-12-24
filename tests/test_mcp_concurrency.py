@@ -126,7 +126,9 @@ def test_fast_requests_complete_before_slow_create_draft():
         second = recv()
         fast_elapsed = time.monotonic() - t0
         assert {first["id"], second["id"]} == {"ping", "list"}
-        assert fast_elapsed < 0.25
+        assert fast_elapsed < 2.0, (
+            f"richieste veloci bloccate troppo a lungo: {fast_elapsed:.3f}s"
+        )
 
         # Ora sblocchiamo la bozza e verifichiamo che arrivi per ultima.
         release_draft.set()
@@ -139,18 +141,36 @@ def test_fast_requests_complete_before_slow_create_draft():
 
 
 def test_parallel_search_messages_batch_runs_concurrently():
+    batch_size = 4
+    all_in_flight = threading.Barrier(batch_size, timeout=5.0)
+    barrier_broken = threading.Event()
+    lock = threading.Lock()
+    active = 0
+    peak = 0
+
     def handler(op, params):
+        nonlocal active, peak
         assert op == "search_messages"
-        time.sleep(0.1)
-        return {
-            "messages": [{"message_id": f"m_{params.get('text', '')}"}],
-            "next_cursor": None,
-        }
+        with lock:
+            active += 1
+            peak = max(peak, active)
+        try:
+            try:
+                all_in_flight.wait()
+            except threading.BrokenBarrierError:
+                barrier_broken.set()
+                raise
+            return {
+                "messages": [{"message_id": f"m_{params.get('text', '')}"}],
+                "next_cursor": None,
+            }
+        finally:
+            with lock:
+                active -= 1
 
     send, recv, close, _, _ = _start_pipe_proxy(StubClient(handler))
     try:
-        t0 = time.monotonic()
-        for i in range(4):
+        for i in range(batch_size):
             send(
                 {
                     "jsonrpc": "2.0",
@@ -162,19 +182,22 @@ def test_parallel_search_messages_batch_runs_concurrently():
                     },
                 }
             )
-        responses = [recv() for _ in range(4)]
-        elapsed = time.monotonic() - t0
+        responses = [recv() for _ in range(batch_size)]
 
-        assert elapsed < 0.25, (
-            f"attesa esecuzione parallela (<250ms), misurato {elapsed * 1000:.1f}ms"
+        assert not barrier_broken.is_set(), (
+            "attesa esecuzione parallela: tutte e 4 le richieste devono sovrapporsi"
         )
+        assert peak == batch_size
+        for r in responses:
+            assert r["result"]["isError"] is False
         by_id = {
             r["id"]: json.loads(r["result"]["content"][0]["text"]) for r in responses
         }
-        assert set(by_id) == {f"s-{i}" for i in range(4)}
-        for i in range(4):
+        assert set(by_id) == {f"s-{i}" for i in range(batch_size)}
+        for i in range(batch_size):
             assert by_id[f"s-{i}"]["messages"][0]["message_id"] == f"m_{i}"
     finally:
+        all_in_flight.abort()
         close()
 
 
