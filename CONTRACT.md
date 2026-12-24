@@ -49,6 +49,8 @@ Tutto ciò che è scelto da un mittente o dal provider come nome libero (oggetto
 
 ## 4. Tool MCP
 
+Ogni strumento esposto da `tools/list` dichiara sia `inputSchema` sia `outputSchema` statico (`type: "object"`, `additionalProperties: false`, con i contenuti di terzi confinati dentro `untrusted_content`). Ogni `tools/call` riuscito (`isError: false`) restituisce sia `content[0].text` (JSON serializzato per retrocompatibilità MCP `2024-11-05`/`2025-03-26`) sia `structuredContent` (oggetto JSON identico, conforme a `outputSchema`). In caso di errore (`isError: true`), `structuredContent` è omesso e `content[0].text` contiene `{code, message, retryable}`.
+
 ### 4.1 `list_accounts`
 - Input: `{}`
 - Output: `{"accounts":[{"account_id","provider":"gmail|outlook|pec","address","status":"ready|needs_reauth|unavailable"}]}`
@@ -105,6 +107,13 @@ Tutto ciò che è scelto da un mittente o dal provider come nome libero (oggetto
 - `draft_id` è un riferimento opaco del servizio (`d_` + casuale), non l'ID del provider: non è persistito e nessun tool lo accetta.
 - Output: `{"draft_id","account_id","to","cc","note":"Bozza non inviata. Controlla destinatari e testo prima di inviarla a mano."}`
 - Mai ritentata in automatico. Se l'esito è incerto: `DRAFT_STATE_UNKNOWN` (controllare le Bozze prima di riprovare).
+
+### 4.7 Risorse MCP (sola lettura)
+- `initialize` annuncia `"capabilities": {"tools": {}, "resources": {}}`. Sono supportati esclusivamente `resources/list`, `resources/templates/list` e `resources/read` (nessuna sottoscrizione `resources/subscribe`, nessuna risorsa scrivibile, nessuna risorsa di contenuto email).
+- URI esposti (`mimeType: "application/json"`):
+  - `mailgw://accounts`: restituisce lo stesso payload non segreto di `list_accounts` (`{"accounts":[{"account_id","provider","address","status"}]}`).
+  - `mailgw://accounts/{account_id}` (esposto sia come template in `resources/templates/list` sia come singola risorsa per ciascuna casella configurata in `resources/list`): restituisce il record non segreto `{"account_id","provider","address","status"}` della casella richiesta.
+- Sia `resources/list` sia `resources/read` passano dall'operazione socket `list_accounts`: rispettano quindi `enabled_tools`, i modi del gate e i limiti di frequenza, e falliscono con errore JSON-RPC senza esporre metadati se `list_accounts` è disattivato. URI non validi o non supportati danno errore JSON-RPC `-32602`; un `account_id` sconosciuto dà `-32002`.
 
 ## 5. Errori
 
