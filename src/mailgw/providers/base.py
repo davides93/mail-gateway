@@ -1,12 +1,14 @@
 import collections
 from collections.abc import Callable, Iterable
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 import datetime
 from dataclasses import dataclass, field
 from email.message import EmailMessage
 from email.policy import SMTP
 import secrets
 import threading
-from typing import Protocol
+import time
+from typing import Protocol, TypeVar
 
 from ..errors import GatewayError
 from ..sanitize import clean_text, one_line
@@ -19,8 +21,13 @@ MAX_ASC_CURSORS = 64
 ASC_LIMIT_EXCEEDED_MESSAGE = (
     "troppi messaggi per l'ordinamento crescente: restringere l'intervallo di date"
 )
+DEFAULT_FETCH_WORKERS = 4
 FOLDERS = ("inbox", "sent", "drafts", "all")
 ORDERS = ("desc", "asc")
+_PER_ITEM_FETCH_ERRORS = frozenset({"NOT_FOUND", "LIMIT_EXCEEDED", "PROVIDER_UNAVAILABLE"})
+
+_K = TypeVar("_K")
+_V = TypeVar("_V")
 
 
 @dataclass
@@ -247,3 +254,93 @@ def build_rfc822(sender: str, draft: Draft) -> bytes:
         msg["References"] = " ".join(references)
     msg.set_content(draft.body)  # solo text/plain
     return msg.as_bytes(policy=SMTP)
+
+
+def run_concurrent_batch(
+    tasks: list[tuple[_K, Callable[[], _V]]],
+    *,
+    max_workers: int = DEFAULT_FETCH_WORKERS,
+    deadline: float | None = None,
+    clock: Callable[[], float] | None = None,
+    thread_name_prefix: str = "mailgw-fetch",
+) -> dict[_K, _V | GatewayError]:
+    """Esegue un batch di task in parallelo con concorrenza limitata e rispetto della deadline."""
+    if not tasks:
+        return {}
+    now = clock or time.monotonic
+    if deadline is not None and now() >= deadline:
+        return {key: GatewayError("PROVIDER_UNAVAILABLE") for key, _ in tasks}
+
+    workers = max(1, min(max_workers, len(tasks)))
+    if workers == 1:
+        results: dict[_K, _V | GatewayError] = {}
+        for key, fn in tasks:
+            if deadline is not None and now() >= deadline:
+                results[key] = GatewayError("PROVIDER_UNAVAILABLE")
+                continue
+            try:
+                results[key] = fn()
+            except GatewayError as exc:
+                if exc.code in _PER_ITEM_FETCH_ERRORS:
+                    results[key] = GatewayError(exc.code)
+                else:
+                    raise
+        return results
+
+    results = {}
+    abort_event = threading.Event()
+
+    def _run(fn: Callable[[], _V]) -> _V | GatewayError | None:
+        if abort_event.is_set():
+            return None
+        if deadline is not None and now() >= deadline:
+            return GatewayError("PROVIDER_UNAVAILABLE")
+        try:
+            return fn()
+        except GatewayError as exc:
+            if exc.code in _PER_ITEM_FETCH_ERRORS:
+                return GatewayError(exc.code)
+            abort_event.set()
+            raise
+
+    executor = ThreadPoolExecutor(
+        max_workers=workers,
+        thread_name_prefix=thread_name_prefix,
+    )
+    timed_out = False
+    try:
+        future_to_key = {executor.submit(_run, fn): key for key, fn in tasks}
+        pending = set(future_to_key)
+        while pending:
+            if deadline is not None:
+                remaining = deadline - now()
+                if remaining <= 0:
+                    timed_out = True
+                    break
+                done, pending = wait(pending, timeout=remaining, return_when=FIRST_COMPLETED)
+                if not done:
+                    timed_out = True
+                    break
+            else:
+                done, pending = wait(pending, return_when=FIRST_COMPLETED)
+            for future in done:
+                key = future_to_key[future]
+                try:
+                    outcome = future.result()
+                except BaseException:
+                    abort_event.set()
+                    for f in pending:
+                        f.cancel()
+                    raise
+                if outcome is not None:
+                    results[key] = outcome
+        if timed_out:
+            abort_event.set()
+            for f in pending:
+                f.cancel()
+    finally:
+        executor.shutdown(wait=not timed_out, cancel_futures=True)
+
+    for key, _ in tasks:
+        results.setdefault(key, GatewayError("PROVIDER_UNAVAILABLE"))
+    return results
