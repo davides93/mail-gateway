@@ -26,12 +26,12 @@ enum AsyncTool {
             approvalSign: { message, _ in try approval.signature(for: message).derRepresentation })
         switch argv[4] {
         case "cancel-events":
-            let status = try await api.channelAsync("app_status")
+            let status = try await api.channel("app_status")
             guard let version = status["version"] as? Int else {
                 throw ServiceError(code: "versione assente")
             }
             let poll = Task {
-                _ = try await api.channelAsync("app_events", ["since": version], seconds: 45)
+                _ = try await api.channel("app_events", ["since": version], seconds: 45)
             }
             try await Task.sleep(for: .milliseconds(150))
             let start = DispatchTime.now().uptimeNanoseconds
@@ -54,7 +54,7 @@ enum AsyncTool {
                 previous?.cancel()
                 let task = Task { () -> (Int, Bool, Int, String) in
                     do {
-                        let reply = try await api.channelAsync("app_accounts")
+                        let reply = try await api.channel("app_accounts")
                         if Task.isCancelled { return (generation, true, 0, "") }
                         let count = (reply["accounts"] as? [[String: Any]] ?? []).count
                         return (generation, false, count, "")
