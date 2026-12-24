@@ -224,6 +224,26 @@ def test_tool_picker_accessibility_label(apptool, label, expected):
 
 
 @pytest.mark.parametrize("name,address,expected", [
+    ("gmail1", "user@gmail.com", "Ricollega (Touch ID) gmail1"),
+    ("  gmail1  ", "user@gmail.com", "Ricollega (Touch ID) gmail1"),
+    ("", "user@gmail.com", "Ricollega (Touch ID) user@gmail.com"),
+    (None, "user@gmail.com", "Ricollega (Touch ID) user@gmail.com"),
+    ("   ", "user@gmail.com", "Ricollega (Touch ID) user@gmail.com"),
+    ("", "", "Ricollega (Touch ID)"),
+    (None, None, "Ricollega (Touch ID)"),
+    ("   ", "   ", "Ricollega (Touch ID)"),
+    ("pec\u202e1\n", "user@pec.it", "Ricollega (Touch ID) pec‹U+202E›1‹U+A›"),
+    ("", "a\u200db@pec.it", "Ricollega (Touch ID) a‹U+200D›b@pec.it"),
+    ("\u0000", "fallback@pec.it", "Ricollega (Touch ID) ‹U+0›"),
+])
+def test_reconnect_button_accessibility_label(apptool, name, address, expected):
+    out = subprocess.run(
+        [apptool, "a11y-reconnect-label", json.dumps({"name": name, "address": address})],
+        check=True, capture_output=True)
+    assert json.loads(out.stdout) == {"label": expected}
+
+
+@pytest.mark.parametrize("name,address,expected", [
     ("gmail1", "user@gmail.com", "Scollega gmail1"),
     ("", "user@gmail.com", "Scollega user@gmail.com"),
     (None, "user@gmail.com", "Scollega user@gmail.com"),

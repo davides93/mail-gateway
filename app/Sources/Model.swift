@@ -358,7 +358,7 @@ struct AccountList: Sendable {
                 + [status]
             let summary = fields.map { visible($0 ?? "—") }.joined(separator: " · ")
             let displayName = visible(name ?? "")
-            let reconnectLabel = "Ricollega \(displayName) con Touch ID"
+            let reconnectLabel = reconnectButtonAccessibilityLabel(accountName: name, address: address)
             let disconnectLabel = disconnectButtonAccessibilityLabel(accountName: name, address: address)
             return AccountItem(
                 id: name ?? "#\(index)",
