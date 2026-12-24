@@ -106,7 +106,6 @@ struct ContentView: View {
         .padding(16)
         .frame(minWidth: 420, minHeight: 480)
         .onChange(of: model.activeTab) { model.dismissBanner() }
-        .announceOnChange(of: model.banner) { $0?.text ?? "" }
     }
 }
 
@@ -548,9 +547,6 @@ private struct AccountsTab: View {
             address = ""
             msTenantMode = "consumers"
             msCustomTenant = ""
-        }
-        .announceOnChange(of: model.state?.accountResult ?? [], sanitized: true) {
-            accountResultAnnouncement($0, sanitized: true)
         }
         .confirmationDialog("Scollegare la casella \(removing?.displayName ?? "")?", isPresented: Binding(
             get: { removing != nil }, set: { if !$0 { removing = nil } })) {

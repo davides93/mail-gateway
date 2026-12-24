@@ -516,6 +516,84 @@ def test_metadata_field_row_value_text(apptool, values, sanitized, expected):
     assert json.loads(out.stdout) == {"text": expected}
 
 
+def test_voiceover_announcer_force_repeats_and_skips_empty(apptool):
+    out = subprocess.run([apptool, "a11y-announce-force"], check=True, capture_output=True)
+    assert json.loads(out.stdout) == {
+        "results": [True, False, True, False, True],
+        "events": [
+            {"text": "Copiato.", "priority": "medium"},
+            {"text": "Copiato.", "priority": "medium"},
+            {"text": "Copiato.", "priority": "low"},
+        ],
+    }
+
+
+def test_model_centralized_voiceover_announcements(apptool):
+    def run_scenario(name):
+        out = subprocess.run([apptool, "a11y-model", name], check=True, capture_output=True)
+        return json.loads(out.stdout)["events"]
+
+    assert run_scenario("pending_single_readable") == [
+        {"text": "Nuova richiesta in attesa: Elenco caselle da bot-a.", "priority": "high"},
+    ]
+
+    unreadable = run_scenario("pending_single_unreadable")
+    assert len(unreadable) == 1
+    assert unreadable[0]["priority"] == "high"
+    assert unreadable[0]["text"].startswith("Richiesta non leggibile da bot‹U+202E›bad: ")
+    assert "\u202e" not in unreadable[0]["text"]
+
+    assert run_scenario("pending_burst_and_clear") == [
+        {"text": "Nuove richieste in attesa: 2.", "priority": "high"},
+        {"text": "Nessuna richiesta in attesa.", "priority": "low"},
+    ]
+
+    assert run_scenario("expired") == [
+        {
+            "text": "Richiesta scaduta senza essere eseguita (era approvata): Crea bozza da bot-a.",
+            "priority": "high",
+        },
+        {
+            "text": "Richiesta scaduta senza risposta: Leggi messaggio da bot-b.",
+            "priority": "medium",
+        },
+        {
+            "text": "2 richieste scadute senza risposta.",
+            "priority": "medium",
+        },
+    ]
+
+    assert run_scenario("connection_polling") == [
+        {"text": "Chiave dell'app non ancora registrata nel servizio.", "priority": "medium"},
+        {"text": "Comando copiato negli appunti. Incollalo in Terminale per registrare la chiave.", "priority": "medium"},
+        {"text": "Servizio _mailgw non raggiungibile.", "priority": "medium"},
+        {"text": "Connesso al servizio _mailgw.", "priority": "medium"},
+    ]
+
+    assert run_scenario("copy_register_command") == [
+        {"text": "Comando copiato negli appunti. Incollalo in Terminale per registrare la chiave.", "priority": "medium"},
+        {"text": "Comando copiato negli appunti. Incollalo in Terminale per registrare la chiave.", "priority": "medium"},
+    ]
+
+    assert run_scenario("startup_errors") == [
+        {"text": "Chiavi non disponibili: chiave bloccata", "priority": "high"},
+        {"text": "Servizio non installato su questo Mac.", "priority": "high"},
+    ]
+
+    assert run_scenario("action_failure_and_delete") == [
+        {"text": "Non fatto: permesso negato", "priority": "high"},
+        {"text": "Chiavi eliminate. Chiudi l'app.", "priority": "medium"},
+    ]
+
+    assert run_scenario("account_result") == [
+        {"text": "Ultimo esito: Casella collegata.", "priority": "medium"},
+        {"text": "Ultimo esito: Esito‹U+202E›ok", "priority": "medium"},
+    ]
+
+    views_src = (APP / "Sources" / "Views.swift").read_text()
+    assert ".announceOnChange(" not in views_src
+
+
 def environment(**extra):
     return {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "HOME": os.environ["HOME"],
             "TMPDIR": os.environ.get("TMPDIR", "/tmp"), **PARAMS, **extra}

@@ -1,3 +1,4 @@
+import AppKit
 @preconcurrency import LocalAuthentication
 import Observation
 import SwiftUI
@@ -72,13 +73,19 @@ final class Model {
     var fingerprintText = ""
     var registerCommand = ""
     @ObservationIgnored private var historyEnd: Int?
-    private let keys: KeyStore = KeychainKeys()
+    @ObservationIgnored private let keys: KeyStore
+    @ObservationIgnored private let announcer: VoiceOverAnnouncer
+    @ObservationIgnored private let serverProvider: () -> Server?
     @ObservationIgnored private var api: Api?
     @ObservationIgnored private var listenTask: Task<Void, Never>?
     @ObservationIgnored private var accountsTask: Task<Void, Never>?
     @ObservationIgnored private var accountsGeneration = 0
     @ObservationIgnored private var historyTask: Task<Void, Never>?
     @ObservationIgnored private var historyGeneration = 0
+    @ObservationIgnored private var hadListenError = false
+    @ObservationIgnored private var knownPendingNonces: Set<String> = []
+    @ObservationIgnored private var knownExpiredNonces: Set<String> = []
+    @ObservationIgnored private var lastAnnouncedAccountResult: [String] = []
 
     var activeOperation: String? {
         if busy { return busyLabel.isEmpty ? "Operazione in corso…" : busyLabel }
@@ -87,7 +94,17 @@ final class Model {
         return nil
     }
 
-    init(autoStart: Bool = true) {
+    init(
+        autoStart: Bool = true,
+        keys: KeyStore = KeychainKeys(),
+        announcer: VoiceOverAnnouncer? = nil,
+        serverProvider: @escaping () -> Server? = installedServer,
+        api: Api? = nil
+    ) {
+        self.keys = keys
+        self.announcer = announcer ?? .shared
+        self.serverProvider = serverProvider
+        self.api = api
         if autoStart { start() }
     }
 
@@ -104,13 +121,17 @@ final class Model {
                 registerCommand = "/usr/bin/sudo " + quoted("/Library/Application Support/mailgw/app/register-key.sh")
                     + " \(approval.base64EncodedString()) \(channel.base64EncodedString())"
             } catch {
-                status = "Chiavi non disponibili: \(error.localizedDescription)"
+                let text = "Chiavi non disponibili: \(error.localizedDescription)"
+                status = text
                 startupFailed = true
+                announcer.announce(text, priority: .high)
                 return
             }
-            guard let server = installedServer() else {
-                status = "Servizio non installato su questo Mac."
+            guard let server = serverProvider() else {
+                let text = "Servizio non installato su questo Mac."
+                status = text
                 startupFailed = true
+                announcer.announce(text, priority: .high, sanitized: true)
                 return
             }
             let keys = keys
@@ -170,23 +191,7 @@ final class Model {
             } catch {
                 if Task.isCancelled { return }
                 version = nil
-                if state != nil { state = nil }
-                resetRemoteViews()
-                let nextProblem: ConnectionProblem?
-                let nextStatus: String
-                switch (error as? ServiceError)?.errorCode {
-                case "APPROVAL_UNAVAILABLE":
-                    nextProblem = .unregisteredKey
-                    nextStatus = "Chiave dell'app non ancora registrata nel servizio."
-                case "SERVICE_UNAVAILABLE":
-                    nextProblem = .serviceUnavailable
-                    nextStatus = "Servizio _mailgw non raggiungibile."
-                default:
-                    nextProblem = nil
-                    nextStatus = "Servizio: \(error.localizedDescription)"
-                }
-                if connectionProblem != nextProblem { connectionProblem = nextProblem }
-                if status != nextStatus { status = nextStatus }
+                handleListenError(error)
                 do {
                     try await Task.sleep(for: .seconds(3))
                 } catch {
@@ -211,56 +216,177 @@ final class Model {
         if historyLoaded { historyLoaded = false }
     }
 
-    private func apply(_ fresh: ServiceState) {
+    func handleListenError(_ error: Error) {
+        let wasConnected = state != nil
+        let previousProblem = connectionProblem
+        let previousStatus = status
+        if state != nil { state = nil }
+        resetRemoteViews()
+        let nextProblem: ConnectionProblem?
+        let nextStatus: String
+        switch (error as? ServiceError)?.errorCode {
+        case "APPROVAL_UNAVAILABLE":
+            nextProblem = .unregisteredKey
+            nextStatus = "Chiave dell'app non ancora registrata nel servizio."
+        case "SERVICE_UNAVAILABLE":
+            nextProblem = .serviceUnavailable
+            nextStatus = "Servizio _mailgw non raggiungibile."
+        default:
+            nextProblem = nil
+            nextStatus = "Servizio: \(error.localizedDescription)"
+        }
+        if connectionProblem != nextProblem { connectionProblem = nextProblem }
+        if status != nextStatus { status = nextStatus }
+        hadListenError = true
+
+        if let nextProblem {
+            if previousProblem != nextProblem {
+                announcer.announce(nextStatus, priority: .medium, sanitized: true)
+            }
+        } else if wasConnected || previousProblem != nil || previousStatus != nextStatus {
+            announcer.announce(nextStatus, priority: .high)
+        }
+    }
+
+    func apply(_ fresh: ServiceState) {
+        let wasDisconnected = connectionProblem != nil || hadListenError
+        let hadPending = !knownPendingNonces.isEmpty
+        let newPending = fresh.pending.filter { !knownPendingNonces.contains($0.nonce) }
+        let newExpired = fresh.expired.filter { !knownExpiredNonces.contains($0.nonce) }
+        let accountResultChanged = fresh.accountResult != lastAnnouncedAccountResult
+
         if connectionProblem != nil { connectionProblem = nil }
-        let previousNonces = Set(state?.pending.map(\.nonce) ?? [])
-        let arrived = fresh.pending.contains { !previousNonces.contains($0.nonce) }
+        hadListenError = false
         state = fresh
+        knownPendingNonces = Set(fresh.pending.map(\.nonce))
+        knownExpiredNonces.formUnion(fresh.expired.map(\.nonce))
+        lastAnnouncedAccountResult = fresh.accountResult
+
         // La richiesta mostrata resta ferma finché è in attesa: nessuno scambio sotto il dito.
         let nextSelected = fresh.pending.contains(where: { $0.nonce == selected }) ? selected : fresh.pending.first?.nonce
         if selected != nextSelected { selected = nextSelected }
         let nextStatus = fresh.pending.isEmpty ? "Nessuna richiesta in attesa." : "Richieste in attesa: \(fresh.pending.count)."
         if status != nextStatus { status = nextStatus }
         let nextBadge = fresh.pending.isEmpty ? nil : "\(fresh.pending.count)"
-        if NSApplication.shared.dockTile.badgeLabel != nextBadge {
-            NSApplication.shared.dockTile.badgeLabel = nextBadge
+        if let app = NSApp {
+            if app.dockTile.badgeLabel != nextBadge {
+                app.dockTile.badgeLabel = nextBadge
+            }
+            if !newPending.isEmpty {
+                app.requestUserAttention(.informationalRequest)
+            }
         }
-        if arrived { NSApplication.shared.requestUserAttention(.informationalRequest) }
+
+        if wasDisconnected {
+            announcer.announce("Connesso al servizio _mailgw.", priority: .medium, sanitized: true)
+        }
+
+        if !newPending.isEmpty {
+            let announcement: String
+            if newPending.count == 1, let item = newPending.first {
+                let requester = visible(item.requester)
+                if item.screen == nil {
+                    let problem = visible(item.problem ?? "Richiesta non leggibile")
+                    announcement = "Richiesta non leggibile da \(requester): \(problem)"
+                } else {
+                    announcement = "Nuova richiesta in attesa: \(toolName(item.op)) da \(requester)."
+                }
+            } else {
+                let unreadableCount = newPending.filter { $0.screen == nil }.count
+                if unreadableCount == 0 {
+                    announcement = "Nuove richieste in attesa: \(newPending.count)."
+                } else if unreadableCount == newPending.count {
+                    announcement = "Nuove richieste non leggibili in attesa: \(newPending.count)."
+                } else {
+                    announcement = "Nuove richieste in attesa: \(newPending.count) (\(unreadableCount) non leggibili)."
+                }
+            }
+            announcer.announce(announcement, priority: .high, sanitized: true)
+        } else if hadPending && fresh.pending.isEmpty {
+            announcer.announce("Nessuna richiesta in attesa.", priority: .low, sanitized: true)
+        }
+
+        let newExpiredApproved = newExpired.filter(\.approved)
+        if !newExpiredApproved.isEmpty {
+            let announcement: String
+            if newExpiredApproved.count == 1, let item = newExpiredApproved.first {
+                announcement = "Richiesta scaduta senza essere eseguita (era approvata): \(toolName(item.op)) da \(visible(item.requester))."
+            } else {
+                announcement = "\(newExpiredApproved.count) richieste approvate scadute senza essere eseguite."
+            }
+            announcer.announce(announcement, priority: .high, sanitized: true)
+        }
+
+        let newExpiredUnanswered = newExpired.filter { !$0.approved }
+        if !newExpiredUnanswered.isEmpty {
+            let announcement: String
+            if newExpiredUnanswered.count == 1, let item = newExpiredUnanswered.first {
+                announcement = "Richiesta scaduta senza risposta: \(toolName(item.op)) da \(visible(item.requester))."
+            } else {
+                announcement = "\(newExpiredUnanswered.count) richieste scadute senza risposta."
+            }
+            announcer.announce(announcement, priority: .medium, sanitized: true)
+        }
+
+        if accountResultChanged {
+            let text = accountResultAnnouncement(fresh.accountResult, sanitized: true)
+            if !text.isEmpty {
+                announcer.announce(text, priority: .medium, sanitized: true)
+            }
+        }
     }
 
     func dismissBanner() {
         banner = nil
     }
 
-    private func showBanner(_ text: String, severity: FeedbackSeverity, tab: AppTab) {
+    private func showBanner(_ text: String, severity: FeedbackSeverity, tab: AppTab, force: Bool = false) {
         guard !text.isEmpty else {
             banner = nil
             return
         }
         banner = FeedbackBanner(severity: severity, text: text, tab: tab)
+        announcer.announce(text, priority: severity == .error ? .high : .medium, force: force)
     }
 
     /// Esegue fuori dal thread principale (Touch ID e rete bloccano) e riporta l'esito.
     private func run<T: Sendable>(tab: AppTab, label: String,
                                   _ work: @escaping @Sendable (Api) async throws -> T,
                                   then: @escaping @MainActor (T) -> Void = { (_: T) in }) {
-        guard let api, !busy else { return }
+        guard api != nil, !busy else { return }
+        beginRun(label: label)
+        Task { await finishRun(tab: tab, work, then: then) }
+    }
+
+    func performRun<T: Sendable>(tab: AppTab = .requests, label: String = "",
+                                 _ work: @escaping @Sendable (Api) async throws -> T,
+                                 then: @escaping @MainActor (T) -> Void = { (_: T) in }) async {
+        guard api != nil, !busy else { return }
+        beginRun(label: label)
+        await finishRun(tab: tab, work, then: then)
+    }
+
+    private func beginRun(label: String) {
         busy = true
         busyLabel = label
         banner = nil
-        Task {
-            defer {
-                busy = false
-                busyLabel = ""
-            }
-            do {
-                let value = try await work(api)
-                then(value)
-            } catch is CancellationError {
-                return
-            } catch {
-                showBanner("Non fatto: \(error.localizedDescription)", severity: .error, tab: tab)
-            }
+        announcer.reset()
+    }
+
+    private func finishRun<T: Sendable>(tab: AppTab, _ work: @escaping @Sendable (Api) async throws -> T,
+                                        then: @escaping @MainActor (T) -> Void) async {
+        defer {
+            busy = false
+            busyLabel = ""
+        }
+        guard let api else { return }
+        do {
+            let value = try await work(api)
+            then(value)
+        } catch is CancellationError {
+            return
+        } catch {
+            showBanner("Non fatto: \(error.localizedDescription)", severity: .error, tab: tab)
         }
     }
 
@@ -436,7 +562,7 @@ final class Model {
         NSPasteboard.general.clearContents()
         if NSPasteboard.general.setString(registerCommand, forType: .string) {
             showBanner("Comando copiato negli appunti. Incollalo in Terminale per registrare la chiave.",
-                       severity: .success, tab: activeTab)
+                       severity: .success, tab: activeTab, force: true)
         } else {
             showBanner("Impossibile copiare il comando negli appunti.", severity: .error, tab: activeTab)
         }
@@ -478,7 +604,7 @@ final class Model {
             startupFailed = false
             resetRemoteViews()
             historyEnd = nil
-            NSApplication.shared.dockTile.badgeLabel = nil
+            NSApp?.dockTile.badgeLabel = nil
             fingerprintText = ""
             registerCommand = ""
             status = "Chiavi eliminate."

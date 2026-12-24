@@ -1,7 +1,42 @@
 // Solo per i test: il codice dell'app (messaggi firmati, schermata, client) contro il servizio di
 // prova, con chiavi software da file. Non entra nell'app: build-app.sh compila solo Sources/.
+import AppKit
 import CryptoKit
 import Foundation
+@preconcurrency import LocalAuthentication
+
+private final class MockKeyStore: KeyStore {
+    let kind = "mock"
+    let failPublicDER: Bool
+    let failDelete: Bool
+
+    init(failPublicDER: Bool = false, failDelete: Bool = false) {
+        self.failPublicDER = failPublicDER
+        self.failDelete = failDelete
+    }
+
+    func publicDER(_ role: KeyRole) throws -> Data {
+        if failPublicDER { throw KeyFailure(text: "chiave bloccata") }
+        return Data([0x01, 0x02, 0x03])
+    }
+
+    func sign(_ role: KeyRole, _ message: Data, context: LAContext) throws -> Data {
+        Data()
+    }
+
+    func deleteAll() throws {
+        if failDelete { throw KeyFailure(text: "eliminazione fallita") }
+    }
+}
+
+private func priorityName(_ priority: NSAccessibilityPriorityLevel) -> String {
+    switch priority {
+    case .high: return "high"
+    case .medium: return "medium"
+    case .low: return "low"
+    @unknown default: return "raw(\(priority.rawValue))"
+    }
+}
 
 private func key(_ path: String) throws -> P256.Signing.PrivateKey {
     try P256.Signing.PrivateKey(pemRepresentation: String(contentsOfFile: path, encoding: .utf8))
@@ -122,6 +157,14 @@ enum AppTool {
             }
             return ["announced": posted]
         }
+        if argv[0] == "a11y-announce-force" {
+            let (results, events) = await runAnnouncerForceTest()
+            return ["results": results, "events": events]
+        }
+        if argv[0] == "a11y-model" {
+            let events = try await runModelA11y(argv[1])
+            return ["events": events]
+        }
         let approval = try key(argv[2]), channel = try key(argv[3])
         let api = Api(server: Server(socket: argv[0], uid: uid_t(argv[1])!),
                       channelSign: { try channel.signature(for: $0).derRepresentation },
@@ -170,5 +213,162 @@ enum AppTool {
         default: throw ServiceError(message: "comando sconosciuto")
         }
         return [:]
+    }
+
+    @MainActor
+    private static func runAnnouncerForceTest() -> ([Bool], [[String: String]]) {
+        var events: [[String: String]] = []
+        let announcer = VoiceOverAnnouncer { text, priority in
+            events.append(["text": text, "priority": priorityName(priority)])
+        }
+        let r1 = announcer.announce("Copiato.", priority: .medium)
+        let r2 = announcer.announce("Copiato.", priority: .medium)
+        let r3 = announcer.announce("Copiato.", priority: .medium, force: true)
+        let r4 = announcer.announce("   ", priority: .high, force: true)
+        let r5 = announcer.announce("Copiato.", priority: .low)
+        return ([r1, r2, r3, r4, r5], events)
+    }
+
+    @MainActor
+    private static func runModelA11y(_ scenario: String) async throws -> [[String: String]] {
+        var events: [[String: String]] = []
+        let announcer = VoiceOverAnnouncer { text, priority in
+            events.append(["text": text, "priority": priorityName(priority)])
+        }
+
+        func makeState(
+            version: Int,
+            pending: [[String: Any]] = [],
+            expired: [[String: Any]] = [],
+            accountResult: [String] = []
+        ) throws -> ServiceState {
+            var reply: [String: Any] = [
+                "version": version,
+                "pending": pending,
+                "expired": expired,
+                "modes": ["create_draft": "ask"],
+            ]
+            if !accountResult.isEmpty {
+                reply["last_account_result"] = ["messages": accountResult]
+            }
+            return try ServiceState(reply)
+        }
+
+        let validDetails = "{\"context\":{},\"params\":{}}"
+
+        switch scenario {
+        case "pending_single_readable":
+            let model = Model(autoStart: false, keys: MockKeyStore(), announcer: announcer)
+            let state = try makeState(version: 1, pending: [[
+                "nonce": "n1", "op": "list_accounts", "requester": "bot-a",
+                "details": validDetails, "expires": 1_800_000_000,
+            ]])
+            model.apply(state)
+            return events
+
+        case "pending_single_unreadable":
+            let model = Model(autoStart: false, keys: MockKeyStore(), announcer: announcer)
+            let state = try makeState(version: 1, pending: [[
+                "nonce": "n-bad", "op": "create_draft", "requester": "bot\u{202E}bad",
+                "details": "not-json", "expires": 1_800_000_000,
+            ]])
+            model.apply(state)
+            return events
+
+        case "pending_burst_and_clear":
+            let model = Model(autoStart: false, keys: MockKeyStore(), announcer: announcer)
+            let p1: [String: Any] = [
+                "nonce": "n1", "op": "list_accounts", "requester": "bot-a",
+                "details": validDetails, "expires": 1_800_000_000,
+            ]
+            let p2: [String: Any] = [
+                "nonce": "n2", "op": "list_accounts", "requester": "bot-b",
+                "details": validDetails, "expires": 1_800_000_000,
+            ]
+            model.apply(try makeState(version: 1, pending: [p1, p2]))
+            model.apply(try makeState(version: 2, pending: [p1, p2]))
+            model.apply(try makeState(version: 3, pending: []))
+            model.apply(try makeState(version: 4, pending: []))
+            return events
+
+        case "expired":
+            let model = Model(autoStart: false, keys: MockKeyStore(), announcer: announcer)
+            let expApproved: [String: Any] = [
+                "nonce": "e1", "op": "create_draft", "requester": "bot-a",
+                "expires": 1_800_000_000, "approved": true,
+            ]
+            let expUnanswered: [String: Any] = [
+                "nonce": "e2", "op": "read_message", "requester": "bot-b",
+                "expires": 1_800_000_001, "approved": false,
+            ]
+            let expBurst1: [String: Any] = [
+                "nonce": "e3", "op": "list_accounts", "requester": "bot-c",
+                "expires": 1_800_000_002, "approved": false,
+            ]
+            let expBurst2: [String: Any] = [
+                "nonce": "e4", "op": "list_folders", "requester": "bot-d",
+                "expires": 1_800_000_003, "approved": false,
+            ]
+            model.apply(try makeState(version: 1, expired: [expApproved]))
+            model.apply(try makeState(version: 2, expired: [expApproved, expUnanswered]))
+            model.apply(try makeState(version: 3, expired: [expApproved, expUnanswered, expBurst1, expBurst2]))
+            return events
+
+        case "connection_polling":
+            let model = Model(autoStart: false, keys: MockKeyStore(), announcer: announcer)
+            model.registerCommand = "sudo register-key.sh a b"
+            let unregistered = ServiceError(code: "APPROVAL_UNAVAILABLE")
+            let unavailable = ServiceError(code: "SERVICE_UNAVAILABLE")
+            model.handleListenError(unregistered)
+            model.handleListenError(unregistered)
+            model.copyRegisterCommand()
+            model.handleListenError(unregistered)
+            model.handleListenError(unavailable)
+            model.handleListenError(unavailable)
+            model.apply(try makeState(version: 1))
+            return events
+
+        case "copy_register_command":
+            let model = Model(autoStart: false, keys: MockKeyStore(), announcer: announcer)
+            model.registerCommand = "sudo register-key.sh a b"
+            model.copyRegisterCommand()
+            model.copyRegisterCommand()
+            return events
+
+        case "startup_errors":
+            let modelKeyFail = Model(autoStart: false, keys: MockKeyStore(failPublicDER: true), announcer: announcer)
+            modelKeyFail.start()
+            let modelNoService = Model(
+                autoStart: false,
+                keys: MockKeyStore(failPublicDER: false),
+                announcer: announcer,
+                serverProvider: { nil }
+            )
+            modelNoService.start()
+            return events
+
+        case "action_failure_and_delete":
+            let dummyApi = Api(
+                server: Server(socket: "/nonexistent.sock", uid: 0),
+                channelSign: { _ in Data() },
+                approvalSign: { _, _ in Data() }
+            )
+            let model = Model(autoStart: false, keys: MockKeyStore(), announcer: announcer, api: dummyApi)
+            await model.performRun({ (_: Api) async throws -> Void in
+                throw ServiceError(message: "permesso negato")
+            })
+            model.deleteKeys()
+            return events
+
+        case "account_result":
+            let model = Model(autoStart: false, keys: MockKeyStore(), announcer: announcer)
+            model.apply(try makeState(version: 1, accountResult: ["Casella collegata."]))
+            model.apply(try makeState(version: 2, accountResult: ["Casella collegata."]))
+            model.apply(try makeState(version: 3, accountResult: ["Esito\u{202E}ok"]))
+            return events
+
+        default:
+            throw ServiceError(message: "scenario sconosciuto")
+        }
     }
 }

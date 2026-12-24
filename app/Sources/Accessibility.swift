@@ -222,7 +222,8 @@ final class VoiceOverAnnouncer {
     func announce(
         _ text: String,
         priority: NSAccessibilityPriorityLevel = .medium,
-        sanitized: Bool = false
+        sanitized: Bool = false,
+        force: Bool = false
     ) -> Bool {
         let cleaned = (sanitized ? text : visible(text))
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -230,12 +231,17 @@ final class VoiceOverAnnouncer {
             lastAnnouncement = nil
             return false
         }
-        guard cleaned != lastAnnouncement else {
+        guard force || cleaned != lastAnnouncement else {
             return false
         }
         lastAnnouncement = cleaned
         poster(cleaned, priority)
         return true
+    }
+
+    /// Dimentica l'ultimo annuncio: lo stesso esito di una nuova azione va ripetuto.
+    func reset() {
+        lastAnnouncement = nil
     }
 
     private static func postToSystem(_ text: String, priority: NSAccessibilityPriorityLevel) {
@@ -254,39 +260,6 @@ final class VoiceOverAnnouncer {
                 .priority: priority.rawValue,
             ]
         )
-    }
-}
-
-private struct AnnounceOnChangeModifier<Value: Equatable>: ViewModifier {
-    let value: Value
-    let priority: NSAccessibilityPriorityLevel
-    let sanitized: Bool
-    let message: (Value) -> String
-
-    func body(content: Content) -> some View {
-        content.onChange(of: value) { _, newValue in
-            VoiceOverAnnouncer.shared.announce(
-                message(newValue),
-                priority: priority,
-                sanitized: sanitized
-            )
-        }
-    }
-}
-
-extension View {
-    func announceOnChange<Value: Equatable>(
-        of value: Value,
-        priority: NSAccessibilityPriorityLevel = .medium,
-        sanitized: Bool = false,
-        message: @escaping (Value) -> String
-    ) -> some View {
-        modifier(AnnounceOnChangeModifier(
-            value: value,
-            priority: priority,
-            sanitized: sanitized,
-            message: message
-        ))
     }
 }
 
