@@ -789,3 +789,160 @@ def test_one_user_rotates_backup_and_restores_plist_and_setup_app(box):
     calls = launchctl_log.read_text().splitlines()
     assert any(c.startswith("bootout system/it.mailgw") for c in calls), calls
     assert any(c.startswith(f"bootstrap system {plist}") for c in calls), calls
+
+
+def _prepare_test_secrets(
+    box: Path,
+    *,
+    dir_stat: str = "_mailgw 700",
+    symlink_dir: bool = False,
+    chown_fail: bool = False,
+):
+    """Prepara test-secrets.sh in una cartella di staging con comandi privilegiati simulati."""
+    base = box / "base"
+    stage = box / "stage"
+    stubs = box / "bin"
+    for d in ("app", "python/bin"):
+        (base / d).mkdir(parents=True, exist_ok=True)
+    stage.mkdir(parents=True, exist_ok=True)
+    stubs.mkdir(parents=True, exist_ok=True)
+    shutil.copytree(ROOT / "src/mailgw", base / "app/mailgw")
+    (base / "python/bin/python3").symlink_to(sys.executable)
+
+    secrets_dir = base / "secrets"
+    if symlink_dir:
+        real_dir = box / "real-secrets"
+        real_dir.mkdir(mode=0o700)
+        secrets_dir.symlink_to(real_dir)
+    else:
+        secrets_dir.mkdir(mode=0o700)
+        os.chmod(secrets_dir, 0o700)
+
+    chown_log = box / "chown.log"
+    sudo_log = box / "sudo.log"
+    chown_body = (
+        f'printf "%s\\n" "$*" >> "{chown_log}"\n'
+        + ("exit 1" if chown_fail else "exit 0")
+    )
+    sudo_body = (
+        f'printf "%s\\n" "$*" >> "{sudo_log}"\n'
+        'if [ "$1" = "-u" ] && [ "$2" = "_mailgw" ]; then\n'
+        '  shift 2\n'
+        '  exec "$@"\n'
+        'fi\n'
+        'exit 1'
+    )
+    stat_body = (
+        'case "$2" in '
+        '%u) echo 0;; '
+        f'*) echo "{dir_stat}";; '
+        'esac'
+    )
+    stub_defs = {
+        "id": "echo 0",
+        "stat": stat_body,
+        "chown": chown_body,
+        "sudo": sudo_body,
+        "uuidgen": "echo 11111111-2222-3333-4444-555555555555",
+    }
+    for name, body in stub_defs.items():
+        (stubs / name).write_text(f"#!/bin/bash\n{body}\n")
+        (stubs / name).chmod(0o755)
+
+    text = (DEPLOY / "test-secrets.sh").read_text()
+    for old, new in (
+        ("export PATH=", f"export PATH={stubs}:"),
+        ('BASE="/Library/Application Support/mailgw"', f'BASE="{base}"'),
+    ):
+        assert old in text, old
+        text = text.replace(old, new)
+    target = stage / "test-secrets.sh"
+    target.write_text(text)
+    target.chmod(0o755)
+
+    def run(action: str):
+        return subprocess.run(
+            ["/bin/bash", str(target), action],
+            env={"PATH": "/usr/bin:/bin", "SUDO_USER": "client"},
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+
+    return secrets_dir, stage, chown_log, sudo_log, run
+
+
+def test_test_secrets_setup_stages_in_script_dir_and_succeeds(box):
+    secrets_dir, stage, chown_log, _sudo_log, run = _prepare_test_secrets(box)
+    res = run("setup")
+    assert res.returncode == 0, res.stderr
+    secret = secrets_dir / "test-finto"
+    assert secret.exists() and not secret.is_symlink()
+    assert oct(secret.stat().st_mode & 0o777) == "0o400"
+    assert secret.read_text() == "FINTO-11111111-2222-3333-4444-555555555555"
+    assert "OK _mailgw legge il segreto" in res.stdout
+    assert "Prova completata." in res.stdout
+    chown_calls = chown_log.read_text().splitlines()
+    assert len(chown_calls) == 1
+    assert f"{stage}/.tmp-test-finto." in chown_calls[0]
+    assert str(secret) not in chown_calls[0]
+    assert list(stage.glob(".tmp-test-finto.*")) == []
+
+    verify_res = run("verify")
+    assert verify_res.returncode == 0, verify_res.stderr
+    assert "Prova completata." in verify_res.stdout
+
+    cleanup_res = run("cleanup")
+    assert cleanup_res.returncode == 0, cleanup_res.stderr
+    assert not secret.exists() and not secret.is_symlink()
+
+
+def test_test_secrets_setup_rejects_dangling_symlink_without_creating_target(box):
+    secrets_dir, stage, chown_log, sudo_log, run = _prepare_test_secrets(box)
+    outside_target = box / "outside-target"
+    (secrets_dir / "test-finto").symlink_to(outside_target)
+
+    res = run("setup")
+    assert res.returncode != 0
+    assert "test-finto esiste già" in res.stderr
+    assert not outside_target.exists()
+    assert not chown_log.exists()
+    assert not sudo_log.exists()
+    assert list(stage.glob(".tmp-test-finto.*")) == []
+
+
+def test_test_secrets_verify_rejects_symlink(box):
+    secrets_dir, _stage, _chown_log, sudo_log, run = _prepare_test_secrets(box)
+    real_target = box / "real-target"
+    real_target.write_text("FINTO-from-elsewhere")
+    (secrets_dir / "test-finto").symlink_to(real_target)
+
+    res = run("verify")
+    assert res.returncode != 0
+    assert "manca test-finto" in res.stderr
+    assert not sudo_log.exists()
+
+
+@pytest.mark.parametrize("bad_case", ["symlink_dir", "bad_owner_or_mode"])
+@pytest.mark.parametrize("action", ["setup", "verify", "cleanup"])
+def test_test_secrets_rejects_invalid_secrets_dir(box, bad_case, action):
+    secrets_dir, _stage, chown_log, sudo_log, run = _prepare_test_secrets(
+        box,
+        dir_stat="root 755" if bad_case == "bad_owner_or_mode" else "_mailgw 700",
+        symlink_dir=(bad_case == "symlink_dir"),
+    )
+    res = run(action)
+    assert res.returncode != 0
+    assert f"cartella dei segreti non conforme: {secrets_dir}" in res.stderr
+    assert not chown_log.exists()
+    assert not sudo_log.exists()
+
+
+def test_test_secrets_setup_cleans_up_temp_file_on_failure(box):
+    secrets_dir, stage, _chown_log, _sudo_log, run = _prepare_test_secrets(
+        box, chown_fail=True
+    )
+    res = run("setup")
+    assert res.returncode != 0
+    assert not (secrets_dir / "test-finto").exists()
+    assert list(stage.glob(".tmp-test-finto.*")) == []

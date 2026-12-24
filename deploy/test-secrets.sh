@@ -11,17 +11,25 @@ CLIENT=${SUDO_USER:?lancia con sudo da utente normale}
 [ "$CLIENT" != root ] || { echo "SUDO_USER non valido" >&2; exit 1; }
 BASE="/Library/Application Support/mailgw"
 DIR="$BASE/secrets"; F="$DIR/test-finto"
+[ -d "$DIR" ] && [ ! -L "$DIR" ] && [ "$(stat -f '%Su %Lp' "$DIR")" = "_mailgw 700" ] \
+  || { echo "cartella dei segreti non conforme: $DIR" >&2; exit 1; }
 PY="$BASE/python/bin/python3"
 fail() { echo "FALLITO: $*" >&2; exit 1; }
 
 case "${1:-}" in
 setup)
-  [ ! -e "$F" ] || fail "test-finto esiste già (esegui cleanup)"
-  (umask 077; printf 'FINTO-%s' "$(uuidgen)" > "$F")
-  chown _mailgw:_mailgw "$F"; chmod 0400 "$F"
+  [ ! -e "$F" ] && [ ! -L "$F" ] || fail "test-finto esiste già (esegui cleanup)"
+  # R12: il file si prepara in area di root (non scrivibile da _mailgw), poi si sposta con un rename.
+  STAGE="$(dirname "$0")"
+  TMP=$(mktemp "$STAGE/.tmp-test-finto.XXXXXX")
+  trap 'rm -f "$TMP"' EXIT
+  (umask 077; printf 'FINTO-%s' "$(uuidgen)" > "$TMP")
+  chown _mailgw:_mailgw "$TMP"; chmod 0400 "$TMP"
+  [ ! -d "$F" ] || fail "esiste una cartella chiamata test-finto in $DIR"
+  mv -f "$TMP" "$F"
   echo "creato $F (finto)";;
 verify)
-  [ -f "$F" ] || fail "manca test-finto (esegui setup)";;
+  [ -f "$F" ] && [ ! -L "$F" ] || fail "manca test-finto (esegui setup)";;
 cleanup)
   rm -f "$F"; echo "rimosso test-finto"; exit 0;;
 *) sed -n '2,5p' "$0"; exit 2;;
