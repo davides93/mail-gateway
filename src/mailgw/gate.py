@@ -22,7 +22,7 @@ from . import config
 from .errors import ConfigError, GatewayError
 from .history import DECISION, REQUEST, ROUTINE
 from .limits import Window
-from .service import ALL_TOOLS, SCHEMA, TOOL_OF_OP, MailService, check_keys
+from .service import ALL_TOOLS, SCHEMA, TOOL_OF_OP, UNSET_ACCOUNT, MailService, check_keys
 from .verify import KeyError_, verify
 
 APPROVAL_PREFIX = "mailgw-approval-v2"   # firma dell'approvatore su una richiesta di un bot
@@ -324,8 +324,13 @@ class Gate:
         if len(frozen) > MAX_PARAMS_BYTES:
             raise GatewayError("LIMIT_EXCEEDED")
         tool = TOOL_OF_OP[op]
-        account = params.get("account_id")
-        account = account if self.service.has_account(account) else "-"
+        if op == "list_accounts":
+            account = "-"
+        else:
+            try:
+                account, _ = self._resolve_account(params)
+            except GatewayError:
+                account = "-"
         mode = self.modes()[tool]
         if op == "read_messages" and mode != OFF:
             ids, _, _ = MailService._batch_of(params)
@@ -399,6 +404,7 @@ class Gate:
                                     threading.Thread(target=self._run, args=(identity, record), daemon=True).start()
                                 elif state in ("done", "failed"):
                                     # resta fino alla scadenza: una risposta persa non rifà la bozza
+                                    # conta la casella usata: se poi cambia la predefinita, l'esito resta
                                     context = record.get("context", {})
                                     if "account_address" in context and self.service.address_of(
                                             record["account"]) != context["account_address"]:
@@ -457,18 +463,48 @@ class Gate:
         record["expires"] = int(self._clock()) + self._ttl
         record["deadline"] = self._monotonic() + self._ttl
 
+    def _resolve_account(self, params: dict) -> tuple[str, str | None]:
+        if hasattr(self.service, "resolve_account"):
+            account, provider = self.service.resolve_account(
+                params["account_id"] if "account_id" in params else UNSET_ACCOUNT
+            )
+            return account, provider.address
+        account = params.get("account_id")
+        if self.service.has_account(account):
+            return account, self.service.address_of(account)
+        raise GatewayError("UNKNOWN_ACCOUNT")
+
+    def _account_binding_valid(self, op: str, frozen: bytes, record: dict) -> bool:
+        context = record.get("context", {})
+        if "account_address" not in context or op == "list_accounts":
+            return True
+        raw_params = json.loads(frozen)
+        try:
+            current_account, current_address = self._resolve_account(raw_params)
+        except GatewayError:
+            return False
+        return (current_account == record["account"]
+                and current_address == context["account_address"])
+
     def _prepare(self, identity, record) -> None:
         """Valida PRIMA di chiedere, con le regole del servizio. Può parlare col provider."""
         _, op, frozen = identity
         try:
-            context = self.service.precheck(op, json.loads(frozen))
-            details = canonical({"context": context, "params": json.loads(frozen)})
+            raw_params = json.loads(frozen)
+            resolved_account = "-"
+            if op != "list_accounts":
+                resolved_account, _ = self._resolve_account(raw_params)
+                check_params = {**raw_params, "account_id": resolved_account}
+            else:
+                check_params = raw_params
+            context = self.service.precheck(op, check_params)
+            details = canonical({"context": context, "params": check_params})
         except Exception as exc:
             return self._finish(identity, record, "preparing", error=_safe(exc, op))
         with self.changed:
             if self._jobs.get(identity) is not record:
                 return
-            record.update(state="pending", context=context, details=details)
+            record.update(state="pending", account=resolved_account, context=context, details=details)
             self._renew(record)
             entry = (record["account"], record["tool"], record["requester"],
                      "APPROVAL_PENDING", REQUEST)
@@ -479,11 +515,13 @@ class Gate:
         _, op, frozen = identity
         try:
             context = record["context"]
-            if "account_address" in context and self.service.address_of(
-                    record["account"]) != context["account_address"]:
-                raise GatewayError("CONTENT_CHANGED")  # il nome ora indica un'altra casella
+            if not self._account_binding_valid(op, frozen, record):
+                raise GatewayError("CONTENT_CHANGED")  # il nome o il default ora indica un'altra casella
+            raw_params = json.loads(frozen)
+            if op != "list_accounts" and record["account"] != "-":
+                raw_params = {**raw_params, "account_id": record["account"]}
             # approvata dall'utente: il limite al minuto, riempibile da altri, non la può bruciare
-            result = self.service.dispatch(op, json.loads(frozen), approved=True)
+            result = self.service.dispatch(op, raw_params, approved=True)
             if op == "fetch_attachment" and result.get("sha256") != context.get("sha256"):
                 raise GatewayError("CONTENT_CHANGED")
         except Exception as exc:

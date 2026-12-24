@@ -200,13 +200,18 @@ class AppApi:
                     acc_status = health.get(n, "unavailable")
                 elif health.get(n) == "needs_reauth" and acc_status == "ready":
                     acc_status = "needs_reauth"
+                if acc_status != "unavailable" and not config.account_secrets_ready(i, secrets_dir, providers):
+                    acc_status = "needs_reauth"
             row = {
                 "name": n,
                 "type": i.get("type"),
                 "address": i.get("address"),
                 "managed": is_managed,
+                "default": bool(i.get("default", False)),
                 "status": acc_status,
             }
+            if "description" in i:
+                row["description"] = i["description"]
             if i.get("type") == "outlook":
                 row["tenant"] = i.get("tenant") or ms_default
             if is_managed and i.get("type") == "pec":

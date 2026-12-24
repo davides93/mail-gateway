@@ -665,7 +665,7 @@ def test_account_resources_list_templates_read_and_disabled_guard(world):
         assert item[0]["mimeType"] == "application/json"
         parsed = json.loads(item[0]["text"])
         assert parsed == expected_record
-        assert set(parsed) == {"account_id", "provider", "address", "status"}
+        assert set(parsed) == {"account_id", "provider", "address", "status", "default"}
 
     # Unknown account -> JSON-RPC resource not found (-32002)
     missing = world.proxy.rpc("resources/read", {"uri": "mailgw://accounts/sconosciuto"})

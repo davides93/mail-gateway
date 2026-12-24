@@ -8,7 +8,8 @@ import os
 import re
 import secrets as _random
 import stat
-from dataclasses import dataclass
+import unicodedata
+from dataclasses import dataclass, field
 
 from . import validate
 from .errors import ConfigError, GatewayError
@@ -35,6 +36,7 @@ class Config:
     secrets_dir: str | None = None
     missing_secrets: frozenset = frozenset()
     allowed_imap_endpoints: frozenset = ALLOWED_ENDPOINTS
+    account_meta: dict = field(default_factory=dict)
 
 
 _DNS_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
@@ -78,6 +80,80 @@ def parse_allowed_imap_hosts(raw) -> frozenset[tuple[str, int]]:
 
 
 MAX_SECRET_BYTES = 8192
+MAX_DESCRIPTION_BYTES = 4096
+
+
+def secret_file_ready(directory: str, name: str) -> bool:
+    """Verifica locale del file segreto senza rete: file regolare, proprietario del servizio,
+    nessun diritto a gruppo e altri, UTF-8 non vuoto ed entro MAX_SECRET_BYTES."""
+    try:
+        validate.account_id(name)
+    except GatewayError:
+        return False
+    path = os.path.join(directory, name)
+    fd = -1
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode)
+                or info.st_uid != os.geteuid()
+                or info.st_mode & 0o077
+                or info.st_size <= 0
+                or info.st_size > MAX_SECRET_BYTES):
+            return False
+        data = b""
+        while len(data) <= MAX_SECRET_BYTES:
+            chunk = os.read(fd, 4096)
+            if not chunk:
+                break
+            data += chunk
+        if len(data) > MAX_SECRET_BYTES:
+            return False
+        return bool(data.decode("utf-8").rstrip("\r\n"))
+    except (OSError, UnicodeDecodeError):
+        return False
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
+def account_secret_names(item: dict, providers: dict | None = None) -> tuple[str, ...] | None:
+    """Restituisce i nomi dei file segreti richiesti per la casella, oppure None se incompleti."""
+    kind = item.get("type")
+    if kind == "pec":
+        name = item.get("secret_name")
+        return (name,) if isinstance(name, str) else None
+    if kind in ("gmail", "outlook"):
+        refresh_name = item.get("refresh_token_name")
+        if not isinstance(refresh_name, str):
+            return None
+        app = item if "client_id_name" in item else (providers or {}).get(PROVIDER_OF[kind])
+        if not isinstance(app, dict):
+            return None
+        client_id_name = app.get("client_id_name")
+        if not isinstance(client_id_name, str):
+            return None
+        names = [refresh_name, client_id_name]
+        if kind == "gmail":
+            client_secret_name = app.get("client_secret_name")
+            if not isinstance(client_secret_name, str):
+                return None
+            names.append(client_secret_name)
+        elif "client_secret_name" in app:
+            client_secret_name = app.get("client_secret_name")
+            if not isinstance(client_secret_name, str):
+                return None
+            names.append(client_secret_name)
+        return tuple(names)
+    return None
+
+
+def account_secrets_ready(item: dict, secrets_dir: str, providers: dict | None = None) -> bool:
+    """Verifica locale senza rete che tutti i segreti della casella (e del provider OAuth) siano pronti."""
+    names = account_secret_names(item, providers)
+    if not names:
+        return False
+    return all(secret_file_ready(secrets_dir, name) for name in names)
 
 
 def file_secret(directory: str, name: str):
@@ -182,17 +258,42 @@ ALLOWED_HEALTH_STATUSES = frozenset({"needs_reauth"})
 # Campi ammessi per ciascun tipo di casella in accounts.json (file di stato del servizio): un campo
 # sconosciuto è un rifiuto e le app OAuth NON si scelgono da lì (solo providers di config.json, di root).
 ACCOUNT_KEYS = {
-    "gmail": ({"type", "address", "refresh_token_name"}, set()),
-    "outlook": ({"type", "address", "refresh_token_name"}, {"tenant"}),
+    "gmail": ({"type", "address", "refresh_token_name"}, {"description", "default"}),
+    "outlook": ({"type", "address", "refresh_token_name"}, {"tenant", "description", "default"}),
     "pec": ({"type", "address", "host", "port", "drafts_folder", "secret_name"},
-            {"sent_folder"}),
+            {"sent_folder", "description", "default"}),
 }
+
+
+def _validate_account_metadata(name: str, item: dict) -> None:
+    if "description" in item:
+        desc = item["description"]
+        if not isinstance(desc, str):
+            raise ConfigError(f"account {name}: description deve essere una stringa")
+        try:
+            encoded = desc.encode("utf-8")
+        except UnicodeEncodeError:
+            raise ConfigError(f"account {name}: description non è UTF-8 valido") from None
+        if len(encoded) > MAX_DESCRIPTION_BYTES:
+            raise ConfigError(f"account {name}: description supera {MAX_DESCRIPTION_BYTES} byte")
+        if any(unicodedata.category(c)[0] == "C" or unicodedata.category(c) in ("Zl", "Zp")
+               for c in desc):
+            raise ConfigError(f"account {name}: description contiene caratteri non ammessi")
+    if "default" in item and type(item["default"]) is not bool:
+        raise ConfigError(f"account {name}: default deve essere un booleano")
+
+
+def _check_single_default(entries: dict, what: str) -> None:
+    defaults = [name for name, item in entries.items() if item.get("default") is True]
+    if len(defaults) > 1:
+        raise ConfigError(f"{what}: più di un account con default=true")
 
 
 def check_account_item(name: str, item, strict: bool = False) -> None:
     validate.account_id(name)
     if not isinstance(item, dict) or item.get("type") not in ACCOUNT_KEYS:
         raise ConfigError(f"account {name}: tipo non supportato")
+    _validate_account_metadata(name, item)
     if not strict:   # config.json è di root: resta la vecchia forma, con i suoi campi
         return
     required, optional = ACCOUNT_KEYS[item["type"]]
@@ -322,6 +423,7 @@ def load_accounts_file(path: str, allowed_endpoints=ALLOWED_ENDPOINTS) -> dict:
         check_account_item(name, item, strict=True)
         if item["type"] == "pec":
             validate_pec_item(name, item, allowed_endpoints=allowed_endpoints)
+    _check_single_default(raw["accounts"], "accounts.json")
     return raw["accounts"]
 
 
@@ -442,6 +544,17 @@ def build(raw: dict, extra_accounts: dict | None = None) -> Config:
         name for name, item in entries.items()
         if secrets_dir and (sname := account_secret_name(item)) and not secret_exists(secrets_dir, sname)
     )
+    _check_single_default(entries, "configurazione")
+    account_meta = {}
+    for name, item in entries.items():
+        meta = {
+            "default": bool(item.get("default", False)),
+            "secrets_ready": (lambda _item=dict(item), _dir=secrets_dir, _prov=providers:
+                              account_secrets_ready(_item, _dir, _prov)),
+        }
+        if "description" in item:
+            meta["description"] = item["description"]
+        account_meta[name] = meta
     return Config(
         socket_path=raw["socket_path"],
         socket_gid=raw.get("socket_gid"),
@@ -455,6 +568,7 @@ def build(raw: dict, extra_accounts: dict | None = None) -> Config:
         secrets_dir=secrets_dir,
         missing_secrets=missing_secrets,
         allowed_imap_endpoints=allowed_endpoints,
+        account_meta=account_meta,
     )
 
 

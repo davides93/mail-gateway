@@ -70,6 +70,7 @@ if kind == "gmail" or os.path.exists(os.path.join(secrets, f"{name}-secret")):
     item["client_secret_name"] = f"{name}-secret"
 if kind == "outlook":
     item["tenant"] = tenant
+item.update({k: v for k, v in accounts.get(name, {}).items() if k in ("description", "default")})
 accounts[name] = item
 with open(dst, "w", encoding="utf-8") as fh:
     json.dump(cfg, fh, indent=2, sort_keys=True); fh.write("\n")

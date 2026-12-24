@@ -682,6 +682,32 @@ def test_pec_added_after_check_and_password_stored_0400(store):
     assert "FINTA-PASSWORD" not in flash_text(store)
 
 
+def mark_as_default(s, name):
+    path = s.root / "state" / "accounts.json"
+    accounts = saved_accounts(s)
+    accounts[name].update(description="Casella di lavoro", default=True)
+    path.write_text(json.dumps({"accounts": accounts}))
+
+
+def test_reconnecting_oauth_account_keeps_description_and_default(store):
+    configure_google(store)
+    finish(store, start(store, address="me@gmail.com"))
+    mark_as_default(store, "gmail1")
+    finish(store, start(store, address="me@gmail.com"))
+    item = saved_accounts(store)["gmail1"]
+    assert (item.get("description"), item.get("default")) == ("Casella di lavoro", True), item
+
+
+def test_adding_pec_account_again_keeps_description_and_default(store):
+    store.app.pec_check = lambda item, secrets_dir, probe: True
+    store.app.add_pec(PEC)
+    mark_as_default(store, "pec1")
+    store.app.add_pec({**PEC, "password": "NUOVA-PASSWORD"})
+    item = saved_accounts(store)["pec1"]
+    assert (item.get("description"), item.get("default")) == ("Casella di lavoro", True), item
+    assert (store.root / "secrets" / "pec1-pec").read_text() == "NUOVA-PASSWORD"
+
+
 def test_pec_wrong_login_saves_nothing_and_removes_probe(store):
     store.app.pec_check = lambda *a: False
     store.app.add_pec(PEC)

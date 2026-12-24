@@ -36,19 +36,21 @@ BATCH_DEADLINE_SECONDS = 45.0
 # operazione -> (obbligatori, facoltativi)
 SCHEMA = {
     "list_accounts": ((), ()),
-    "list_folders": (("account_id",), ()),
-    "search_messages": (("account_id",),
-                        ("folder", "text", "from", "to", "subject", "after", "before",
+    "list_folders": ((), ("account_id",)),
+    "search_messages": ((),
+                        ("account_id", "folder", "text", "from", "to", "subject", "after", "before",
                          "order", "unread_only", "flagged_only", "has_attachments", "limit", "cursor")),
-    "read_message": (("account_id", "message_id"), ("offset", "max_chars")),
-    "read_messages": (("account_id", "message_ids"), ("max_chars", "max_total_chars")),
-    "list_attachments": (("account_id", "message_id"), ()),
-    "fetch_attachment": (("account_id", "message_id", "attachment_id"), ()),
-    "create_draft": (("account_id", "subject", "body_text"),
-                     ("to", "cc", "reply_to_message_id", "quote_original", "reply_all")),
+    "read_message": (("message_id",), ("account_id", "offset", "max_chars")),
+    "read_messages": (("message_ids",), ("account_id", "max_chars", "max_total_chars")),
+    "list_attachments": (("message_id",), ("account_id",)),
+    "fetch_attachment": (("message_id", "attachment_id"), ("account_id",)),
+    "create_draft": (("subject", "body_text"),
+                     ("account_id", "to", "cc", "reply_to_message_id", "quote_original", "reply_all")),
     # Interna, di sola lettura: NON è uno strumento MCP (il proxy la usa per tools/list).
     "get_capabilities": ((), ()),
 }
+
+UNSET_ACCOUNT = object()
 
 # I otto strumenti MCP di CONTRACT.md. `save_attachment` è servito dall'operazione `fetch_attachment`.
 TOOL_OF_OP = {"list_accounts": "list_accounts", "list_folders": "list_folders",
@@ -85,12 +87,13 @@ class MailService:
                  cache_max_bytes: int = DEFAULT_CACHE_MAX_BYTES,
                  cache_ttl_seconds: float = DEFAULT_CACHE_TTL_SECONDS,
                  clock=None, monotonic=None, *, state_dir: str | None = None,
-                 secrets_dir: str | None = None, initial_status: dict[str, str] | None = None):
+                 secrets_dir: str | None = None, initial_status: dict[str, str] | None = None, account_meta: dict | None = None):
         if monotonic is None:
             monotonic = clock or time.monotonic
         if clock is None:
             clock = monotonic
         self._accounts = accounts
+        self._account_meta: dict = dict(account_meta or {})
         self._enabled = parse_enabled_tools(enabled_tools)
         self._max_attachment = max_attachment_bytes
         self._monotonic = monotonic
@@ -160,6 +163,29 @@ class MailService:
         """Per l'app: non passa dal gate né dai limiti dei bot."""
         return self._list_accounts()
 
+    def resolve_account(self, account_id=UNSET_ACCOUNT):
+        """Risolve l'account esplicito o, se omesso, l'unica casella o quella con default=true."""
+        if account_id is not UNSET_ACCOUNT:
+            account = validate.account_id(account_id)
+            provider = self._accounts.get(account)
+            if provider is None:
+                raise GatewayError("UNKNOWN_ACCOUNT")
+            return account, provider
+        if len(self._accounts) == 1:
+            account = next(iter(self._accounts))
+            return account, self._accounts[account]
+        defaults = [
+            name for name in sorted(self._accounts)
+            if (self._account_meta.get(name) or {}).get("default") is True
+        ]
+        if len(defaults) == 1:
+            account = defaults[0]
+            return account, self._accounts[account]
+        if not self._accounts:
+            raise GatewayError("INVALID_ARGUMENT", "account_id obbligatorio: nessuna casella configurata")
+        available = ", ".join(sorted(self._accounts))
+        raise GatewayError("INVALID_ARGUMENT", f"account_id obbligatorio: caselle configurate: {available}")
+
     def precheck(self, operation: str, params: dict) -> dict:
         """Valida come `dispatch`, senza eseguire, e restituisce il contesto da mostrare all'utente
         (coperto dalla firma). Può leggere dal provider. Chiavi sconosciute = rifiuto."""
@@ -167,10 +193,7 @@ class MailService:
         if operation == "list_accounts":
             return {}
         params = dict(params)
-        account = validate.account_id(params.pop("account_id"))
-        provider = self._accounts.get(account)
-        if provider is None:
-            raise GatewayError("UNKNOWN_ACCOUNT")
+        account, provider = self.resolve_account(params.pop("account_id", UNSET_ACCOUNT))
         context = {"account_address": provider.address}
         if operation == "list_folders":
             return context
@@ -223,8 +246,8 @@ class MailService:
                            resolved_to=resolved_to, resolved_cc=resolved_cc)
         return context
 
-    def reload(self, accounts: dict, enabled_tools, max_attachment_bytes: int, *,
-               missing_secrets=()) -> None:
+    def reload(self, accounts: dict, enabled_tools, max_attachment_bytes: int,
+               account_meta: dict | None = None, *, missing_secrets=()) -> None:
         """Sostituisce account e strumenti con riferimenti nuovi (nessun lock: una richiesta in volo
         finisce con quelli vecchi). Lo stato delle caselle sparite si scorda."""
         enabled = parse_enabled_tools(enabled_tools)
@@ -244,6 +267,7 @@ class MailService:
                 new_status[name] = "needs_reauth"
         self._status = new_status
         self._max_attachment = max_attachment_bytes
+        self._account_meta = dict(account_meta or {})
         self._accounts = accounts
         self._enabled = enabled
         changed = {name for name, old in old_accounts.items() if accounts.get(name) is not old}
@@ -275,10 +299,7 @@ class MailService:
         if operation == "list_accounts":
             return self._list_accounts()
         params = dict(params)
-        account = validate.account_id(params.pop("account_id"))
-        provider = self._accounts.get(account)
-        if provider is None:
-            raise GatewayError("UNKNOWN_ACCOUNT")
+        account, provider = self.resolve_account(params.pop("account_id", UNSET_ACCOUNT))
         if not approved:
             if operation == "read_messages":
                 ids, _, _ = self._batch_of(params)
@@ -297,11 +318,28 @@ class MailService:
         self._clear_needs_reauth(account)
         return result
 
+    def _account_status(self, name: str) -> str:
+        meta = self._account_meta.get(name) or {}
+        check = meta.get("secrets_ready")
+        if callable(check) and not check():
+            return "needs_reauth"
+        return self._status.get(name, "ready")
+
     def _list_accounts(self):
-        return {"accounts": [
-            {"account_id": name, "provider": p.kind, "address": p.address,
-             "status": self._status.get(name, "ready")}
-            for name, p in sorted(self._accounts.items())]}
+        items = []
+        for name, p in sorted(self._accounts.items()):
+            meta = self._account_meta.get(name) or {}
+            entry = {
+                "account_id": name,
+                "provider": p.kind,
+                "address": p.address,
+                "default": bool(meta.get("default", False)),
+                "status": self._account_status(name),
+            }
+            if "description" in meta and meta["description"] is not None:
+                entry["description"] = meta["description"]
+            items.append(entry)
+        return {"accounts": items}
 
     def _list_folders(self, account, provider, params):
         found, truncated = provider.list_folders()

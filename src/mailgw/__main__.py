@@ -48,7 +48,7 @@ def reload_all(service, load) -> bool:
     try:
         cfg = load()
         service.reload(cfg.accounts, sorted(cfg.enabled_tools), cfg.max_attachment_bytes,
-                       missing_secrets=cfg.missing_secrets)
+                       missing_secrets=cfg.missing_secrets, account_meta=cfg.account_meta)
     except Exception as exc:
         log.error("ricarico fallito (%s): resta la configurazione precedente", type(exc).__name__)
         return False
@@ -79,7 +79,7 @@ def main(argv=None) -> int:
         state_dir = os.path.dirname(cfg.accounts_file) if cfg.accounts_file else None
         service = MailService(
             cfg.accounts, cfg.max_attachment_bytes, enabled_tools=sorted(cfg.enabled_tools),
-            state_dir=state_dir, secrets_dir=cfg.secrets_dir,
+            state_dir=state_dir, secrets_dir=cfg.secrets_dir, account_meta=cfg.account_meta,
             initial_status={n: "needs_reauth" for n in cfg.missing_secrets},
         )
         app = build_app(args.config, cfg, service)

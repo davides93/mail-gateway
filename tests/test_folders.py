@@ -773,7 +773,7 @@ def test_mcp_schema_and_precheck_for_list_folders():
     assert "list_folders" in by_name
     schema = by_name["list_folders"]["inputSchema"]
     assert schema["additionalProperties"] is False
-    assert schema["required"] == ["account_id"]
+    assert schema["required"] == []
     assert list(schema["properties"]) == ["account_id"]
     assert "enum" not in by_name["search_messages"]["inputSchema"]["properties"]["folder"]
 

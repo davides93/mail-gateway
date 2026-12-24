@@ -221,7 +221,7 @@ def test_mcp_tools_list_exposes_read_messages_schema():
     assert tool["annotations"]["destructiveHint"] is False
     schema = tool["inputSchema"]
     assert schema["additionalProperties"] is False
-    assert schema["required"] == ["account_id", "message_ids"]
+    assert schema["required"] == ["message_ids"]
     props = schema["properties"]
     assert set(props) == {"account_id", "message_ids", "max_chars", "max_total_chars"}
     assert props["message_ids"]["type"] == "array"
@@ -231,7 +231,7 @@ def test_mcp_tools_list_exposes_read_messages_schema():
     assert props["max_chars"]["minimum"] == 1 and props["max_chars"]["maximum"] == 20000
     assert props["max_total_chars"]["minimum"] == 1 and props["max_total_chars"]["maximum"] == 20000
     desc_lower = tool["description"].lower()
-    assert "allegati" in desc_lower
+    assert "attachment" in desc_lower
     assert "reply_to" in desc_lower
     assert "link" in desc_lower
     save_att_props = tools["save_attachment"]["inputSchema"]["properties"]

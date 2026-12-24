@@ -526,7 +526,7 @@ def test_connect_and_remove_pec(w, caplog):
     listed = channel(w, "app_accounts")["result"]
     expected_pec = pec_form()
     assert {"name": "pec2", "type": "pec", "address": PEC["address"], "managed": True,
-            "status": "ready", "host": expected_pec["host"],
+            "default": False, "status": "ready", "host": expected_pec["host"],
             "drafts_folder": expected_pec["drafts_folder"]} in listed["accounts"]
     assert w.service.has_account("pec2")
     removed = admin(w, "app_account_remove", {"name": "pec2"})
