@@ -45,7 +45,7 @@ jobs:
           else
             echo "macos=false" >> "$GITHUB_OUTPUT"
           fi
-          if grep -Eq '^(app/|deploy/|src/|\.github/workflows/ci\.yml$|\.github/workflows/release\.yml$)' <<< "$changed"; then
+          if grep -Eq '^(app/|deploy/|\.github/workflows/ci\.yml$|\.github/workflows/release\.yml$)' <<< "$changed"; then
             echo "release=true" >> "$GITHUB_OUTPUT"
           else
             echo "release=false" >> "$GITHUB_OUTPUT"
