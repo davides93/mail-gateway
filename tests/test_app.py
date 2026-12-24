@@ -840,3 +840,114 @@ def test_oauth_warning_announcement_and_sanitization(apptool):
         check=True, capture_output=True).stdout)
     assert out2["countdown"] == "0:20"
     assert "Nessuna ulteriore estensione disponibile." in out2["announcement"]
+
+
+def test_labeled_input_row_accessibility_formatting(apptool):
+    out = subprocess.run(
+        [apptool, "a11y-labeled-input", json.dumps({
+            "label": "Tenant ID o dominio",
+            "is_required": True,
+            "hint": "ID tenant Entra ID (UUID) o dominio verificato, es. contoso.onmicrosoft.com",
+            "error": "Tenant Microsoft non valido.",
+        })],
+        check=True, capture_output=True)
+    res = json.loads(out.stdout)
+    assert res["display_label"] == "Tenant ID o dominio *"
+    assert res["a11y_label"] == "Tenant ID o dominio, obbligatorio"
+    assert res["error_message"] == "Errore: Tenant Microsoft non valido."
+    assert "Errore: Tenant Microsoft non valido." in res["a11y_hint"]
+    assert "contoso.onmicrosoft.com" in res["a11y_hint"]
+
+    optional = json.loads(subprocess.run(
+        [apptool, "a11y-labeled-input", json.dumps({
+            "label": "Fornitore",
+            "is_required": False,
+            "hint": None,
+            "error": None,
+        })],
+        check=True, capture_output=True).stdout)
+    assert optional["display_label"] == "Fornitore"
+    assert optional["a11y_label"] == "Fornitore"
+    assert optional["a11y_hint"] == ""
+    assert optional["error_message"] is None
+
+
+def test_client_form_validation_helpers_and_secret_safety(apptool):
+    provider_bad = json.loads(subprocess.run(
+        [apptool, "validate-provider", json.dumps({
+            "client_id": "",
+            "client_secret": "bad secret value",
+            "needs_secret": True,
+            "configured": True,
+            "replace": False,
+        })],
+        check=True, capture_output=True).stdout)
+    assert provider_bad["valid"] is False
+    assert set(provider_bad["field_errors"]) == {"client_id", "client_secret", "replace"}
+    assert provider_bad["first_invalid"] == "client_id"
+    assert "bad secret value" not in json.dumps(provider_bad)
+    assert provider_bad["announcement"]
+
+    oauth_bad = json.loads(subprocess.run(
+        [apptool, "validate-oauth", json.dumps({
+            "provider": "microsoft",
+            "name": "Bad Name",
+            "address": "invalid-email",
+            "ms_tenant_mode": "custom",
+            "ms_custom_tenant": "   ",
+        })],
+        check=True, capture_output=True).stdout)
+    assert oauth_bad["valid"] is False
+    assert set(oauth_bad["field_errors"]) == {"name", "address", "tenant"}
+    assert oauth_bad["first_invalid"] == "name"
+
+    pec_bad = json.loads(subprocess.run(
+        [apptool, "validate-pec", json.dumps({
+            "name": "",
+            "address": "",
+            "host": "",
+            "folder": "",
+            "password": "secret\nline",
+        })],
+        check=True, capture_output=True).stdout)
+    assert pec_bad["valid"] is False
+    assert set(pec_bad["field_errors"]) == {"name", "address", "host", "drafts_folder", "password"}
+    assert pec_bad["first_invalid"] == "name"
+    assert "secret\nline" not in json.dumps(pec_bad)
+
+    pec_ok = json.loads(subprocess.run(
+        [apptool, "validate-pec", json.dumps({
+            "name": "pec1",
+            "address": "me@pec.it",
+            "host": "mail.postecert.it",
+            "folder": "Bozze",
+            "password": "valid-password",
+        })],
+        check=True, capture_output=True).stdout)
+    assert pec_ok["valid"] is True
+    assert pec_ok["field_errors"] == {}
+    assert pec_ok["first_invalid"] is None
+
+
+def test_account_outcome_decodes_field_errors_and_legacy_fallback(apptool):
+    with_fields = json.loads(subprocess.run(
+        [apptool, "account-outcome", json.dumps({
+            "ok": False,
+            "messages": ["Nome già usato."],
+            "field_errors": {"name": "Nome\u202egià usato."},
+        })],
+        check=True, capture_output=True).stdout)
+    assert with_fields["ok"] is False
+    assert with_fields["field_errors"] == {"name": "Nome‹U+202E›già usato."}
+
+    legacy = json.loads(subprocess.run(
+        [apptool, "account-outcome", json.dumps({
+            "ok": False,
+            "messages": ["Errore generico."],
+        })],
+        check=True, capture_output=True).stdout)
+    assert legacy["ok"] is False
+    assert legacy["field_errors"] == {}
+    assert legacy["messages"] == ["Errore generico."]
+
+

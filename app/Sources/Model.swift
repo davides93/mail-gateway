@@ -58,6 +58,12 @@ func oauthExpiredNotice(previous: ServiceState?, fresh: ServiceState, current: S
     return fresh.oauthFlows.isEmpty ? current : ""
 }
 
+struct AccountValidationFailure: Equatable, Sendable {
+    let id: Int
+    let form: AccountFormID
+    let fieldErrors: [String: String]
+}
+
 @MainActor
 @Observable
 final class Model {
@@ -82,6 +88,8 @@ final class Model {
     var providers: [(name: String, configured: Bool, needsSecret: Bool)] = []
     var pecHosts: [String] = []
     var draftFolders: [String] = []
+    var fieldErrors: [AccountFormID: [String: String]] = [:]
+    var validationFailureEvent: AccountValidationFailure?
     var history: [HistoryRow] = []
     var historyError: String?
     var historyLoaded = false
@@ -90,6 +98,7 @@ final class Model {
     var oauthNow = Date()
     var expiredOAuthMessage = ""
     var oauthFlows: [OAuthFlowStatus] { state?.oauthFlows ?? [] }
+    @ObservationIgnored private var validationFailureCounter = 0
     @ObservationIgnored private var historyEnd: Int?
     @ObservationIgnored private let keys: KeyStore
     @ObservationIgnored private let announcer: VoiceOverAnnouncer
@@ -533,10 +542,39 @@ final class Model {
         }
     }
 
+    func fieldError(_ form: AccountFormID, field: String) -> String? {
+        fieldErrors[form]?[field]
+    }
+
+    func setFieldErrors(_ form: AccountFormID, errors: [String: String]) {
+        if errors.isEmpty {
+            fieldErrors.removeValue(forKey: form)
+        } else {
+            fieldErrors[form] = errors
+        }
+    }
+
+    func clearFieldError(_ form: AccountFormID, field: String) {
+        guard var current = fieldErrors[form] else { return }
+        current.removeValue(forKey: field)
+        if current.isEmpty {
+            fieldErrors.removeValue(forKey: form)
+        } else {
+            fieldErrors[form] = current
+        }
+    }
+
+    func clearFormErrors(_ form: AccountFormID) {
+        fieldErrors.removeValue(forKey: form)
+    }
+
     private func accountAction(
         _ op: String, _ args: [String: String], reason: String, label: String,
-        onSuccess: @escaping @MainActor () -> Void = {}
+        form: AccountFormID? = nil, onSuccess: @escaping @MainActor () -> Void = {}
     ) {
+        if let form {
+            clearFormErrors(form)
+        }
         run(
             tab: .accounts, label: label,
             { api -> AccountOutcome in AccountOutcome(try await api.admin(op, args, reason: reason)) }
@@ -546,6 +584,21 @@ final class Model {
                 !outcome.ok
                 ? .error
                 : (text.contains("il servizio non ha risposto") ? .warning : .success)
+            if let form {
+                if outcome.ok {
+                    self.clearFormErrors(form)
+                } else {
+                    self.setFieldErrors(form, errors: outcome.fieldErrors)
+                    if !outcome.fieldErrors.isEmpty {
+                        self.validationFailureCounter += 1
+                        self.validationFailureEvent = AccountValidationFailure(
+                            id: self.validationFailureCounter,
+                            form: form,
+                            fieldErrors: outcome.fieldErrors
+                        )
+                    }
+                }
+            }
             if outcome.ok {
                 onSuccess()
             }
@@ -572,12 +625,12 @@ final class Model {
         if replace { args["replace"] = "yes" }
         accountAction(
             "app_provider_save", args, reason: "salvare la configurazione dell'app \(provider)",
-            label: "Salvataggio fornitore…", onSuccess: onSuccess)
+            label: "Salvataggio fornitore…", form: .provider, onSuccess: onSuccess)
     }
 
     func connect(
         _ provider: String, name: String, address: String, tenant: String? = nil,
-        onSuccess: @escaping @MainActor () -> Void = {}
+        form: AccountFormID? = .oauth, onSuccess: @escaping @MainActor () -> Void = {}
     ) {
         expiredOAuthMessage = ""
         var args = ["provider": provider, "name": name, "address": address]
@@ -589,7 +642,7 @@ final class Model {
         }
         accountAction(
             "app_oauth_start", args, reason: reason, label: "Avvio collegamento…",
-            onSuccess: onSuccess)
+            form: form, onSuccess: onSuccess)
     }
 
     func extendOAuth(_ flowID: String) {
@@ -628,7 +681,7 @@ final class Model {
             ],
             reason: "aggiungere la PEC «\(shortened(name, 20))» (\(shortened(address, 60))) "
                 + "su \(shortened(host, 40))",
-            label: "Salvataggio PEC…", onSuccess: onSuccess)
+            label: "Salvataggio PEC…", form: .pec, onSuccess: onSuccess)
     }
 
     func updatePECPassword(name: String, address: String, host: String, folder: String, password: String) {
@@ -891,13 +944,24 @@ struct AccountList: Sendable {
     }
 }
 
-private struct AccountOutcome: Sendable {
+struct AccountOutcome: Sendable {
     let ok: Bool
-    let messages: [String], authURL: String?
+    let messages: [String]
+    let fieldErrors: [String: String]
+    let authURL: String?
 
     init(_ reply: [String: Any]) {
         ok = reply["ok"] as? Bool ?? false
         messages = reply["messages"] as? [String] ?? []
+        let rawErrors = reply["field_errors"] as? [String: String] ?? [:]
+        var cleaned: [String: String] = [:]
+        for (key, value) in rawErrors {
+            let text = visible(value).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !text.isEmpty {
+                cleaned[key] = text
+            }
+        }
+        fieldErrors = cleaned
         authURL = reply["auth_url"] as? String
     }
 }

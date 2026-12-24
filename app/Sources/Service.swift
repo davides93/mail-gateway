@@ -140,6 +140,7 @@ struct ServiceState: Sendable {
     let accountResult: [String]
     let oauthFlows: [OAuthFlowStatus]
     let expiredOAuthFlows: Set<String>
+    let accountResultOk: Bool
 
     init(_ reply: [String: Any]) throws {
         guard let version = reply["version"] as? Int, let pending = reply["pending"] as? [[String: Any]],
@@ -151,10 +152,12 @@ struct ServiceState: Sendable {
         approved = (reply["approved"] as? [[String: Any]] ?? []).compactMap(Summary.init)
         expired = (reply["expired"] as? [[String: Any]] ?? []).compactMap(Summary.init)
         locked = reply["locked"] as? [String] ?? []
-        accountResult = ((reply["last_account_result"] as? [String: Any])?["messages"] as? [String] ?? [])
+        let lastResult = reply["last_account_result"] as? [String: Any]
+        accountResult = (lastResult?["messages"] as? [String] ?? [])
             .map { visible($0) }
         oauthFlows = (reply["oauth_flows"] as? [[String: Any]] ?? []).compactMap(OAuthFlowStatus.init)
         expiredOAuthFlows = Set(reply["expired_oauth_flows"] as? [String] ?? [])
+        accountResultOk = lastResult?["ok"] as? Bool ?? true
     }
 }
 
