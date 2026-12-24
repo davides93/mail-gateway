@@ -21,7 +21,15 @@ from .http_transport import (
 )
 from .mcp import McpProxy
 
-DEFAULT_SOCKET = "/var/db/mailgw-run/mailgw.sock"
+
+def default_socket(platform: str | None = None) -> str:
+    plat = sys.platform if platform is None else platform
+    if plat.startswith("linux"):
+        return "/run/mailgw/mailgw.sock"
+    return "/var/db/mailgw-run/mailgw.sock"
+
+
+DEFAULT_SOCKET = default_socket()
 SERVICE_USER = "_mailgw"
 SERVER_NAME = "mail-gateway"
 CONFIG_CLIENTS = ("claude-desktop", "cursor", "claude-code", "openmausbot", "codex")

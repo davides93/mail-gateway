@@ -16,8 +16,8 @@ Il **servizio** è il confine di sicurezza: rivalida tutto. Il proxy gira con l'
 - Il servizio non ha nel codice `send`, `delete`, `trash`, `modify`, `move`, `STORE`, `COPY`, `MOVE`, `EXPUNGE`, `SELECT`, SMTP.
 
 ## 2. Trasporto proxy <-> servizio
-- Socket: `/var/db/mailgw-run/mailgw.sock` (non sotto `/var/run`, che macOS svuota al riavvio: `_mailgw` non potrebbe ricreare la cartella). Cartella `_mailgw:mailgwclients` 0750, socket 0660. Nei test il percorso è un argomento di avvio, mai un argomento di tool.
-- Il servizio verifica l'UID del chiamante (`LOCAL_PEERCRED`) contro un elenco fisso. Il proxy verifica che il socket appartenga a `_mailgw`.
+- Socket: su macOS `/var/db/mailgw-run/mailgw.sock` (non sotto `/var/run`, che macOS svuota al riavvio: `_mailgw` non potrebbe ricreare la cartella); su Linux `/run/mailgw/mailgw.sock` (creato e gestito da systemd tramite `RuntimeDirectory=mailgw` e `RuntimeDirectoryMode=0750`). Cartella `_mailgw:mailgwclients` 0750, socket 0660. Nei test il percorso è un argomento di avvio, mai un argomento di tool.
+- Il servizio verifica l'UID del chiamante (`LOCAL_PEERCRED` su macOS, `SO_PEERCRED` su Linux) contro un elenco fisso. Il proxy verifica che il socket appartenga a `_mailgw`.
 - Una richiesta per connessione. Frame: lunghezza 4 byte big-endian + JSON UTF-8. Richiesta massimo 256 KiB, risposta massimo 15 MiB.
 - Richiesta: `{"v":1,"id":"<uuid>","op":"<nome>","params":{}}`
 - Risposta: `{"v":1,"id":"<uuid>","ok":true,"result":{}}` oppure `{"v":1,"id":"<uuid>","ok":false,"error":{"code":"...","message":"...","retryable":false}}`
@@ -92,8 +92,8 @@ Ogni strumento esposto da `tools/list` dichiara sia `inputSchema` sia `outputSch
 - `fetch_attachment` (interna) risponde `{filename, mime_type, size_bytes, sha256, data_base64}`. Massimo 10 MiB decodificati. I byte non arrivano mai al modello.
 - Radice: argomento `--attachments-root` fissato all'avvio del proxy, dentro la cartella del task. Se manca o non è valida: `ATTACHMENTS_DISABLED` (nessun ripiego su cwd, home o /tmp). Sottocartella `mail-attachments/` (0700).
 - Nome: lo calcola il proxy come `<primi 8 di sha256>-<basename ripulito>`; NFC, solo lettere, cifre, spazio, `. _ -`, senza punti iniziali, ≤120 byte, ripiego `allegato`.
-- Estensioni eseguibili, installabili o che aprono indirizzi (`app applescript command dmg fileloc inetloc jar mobileconfig mpkg pkg prefpane scpt sh terminal tool url webloc workflow`): il nome riceve il suffisso `.bloccato`. È un elenco di esclusione, non garantisce che gli altri file siano innocui.
-- Quarantena macOS (`com.apple.quarantine`) su **ogni** allegato, impostata prima di scrivere i byte; se fallisce, il file appena creato viene rimosso (`INTERNAL`).
+- Estensioni eseguibili, installabili o che aprono indirizzi (`app appimage applescript command deb desktop dmg fileloc inetloc jar mobileconfig mpkg pkg prefpane rpm run scpt sh terminal tool url webloc workflow`): il nome riceve il suffisso `.bloccato`. È un elenco di esclusione, non garantisce che gli altri file siano innocui.
+- Quarantena su **ogni** allegato, impostata prima di scrivere i byte: su macOS `com.apple.quarantine` obbligatoria (fail-closed: se fallisce, il file appena creato viene rimosso con `INTERNAL`); su Linux attributo esteso `user.xdg.origin.url` tramite `os.setxattr` sul descrittore aperto (fallback sicuro su filesystem privi di xattr che restituiscono `EOPNOTSUPP`, `ENOTSUP` o `ENOSYS`, fail-closed su ogni altro `OSError`), sempre affiancato da permessi `0600` non eseguibili (`os.fchmod`).
 - Scrittura: `openat` relativo alla cartella aperta con `O_NOFOLLOW`; file con `O_CREAT|O_EXCL|O_NOFOLLOW`, 0600. Non sovrascrive, non apre, non estrae archivi, non esegue.
 - Output: `{"relative_path":"mail-attachments/…","size_bytes","sha256","untrusted_content":{source,notice,filename,mime_type}}`. Anche il contenuto del file è non fidato.
 

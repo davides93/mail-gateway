@@ -5,6 +5,7 @@ import errno
 import hashlib
 import os
 import stat
+import sys
 import time
 import unicodedata
 
@@ -14,17 +15,34 @@ SUBDIR = "mail-attachments"
 MAX_NAME_BYTES = 120
 BLOCKED_SUFFIX = ".bloccato"
 # Estensioni che un doppio clic può eseguire, installare o usare per aprire indirizzi.
-ACTIVE = frozenset("""app applescript command dmg fileloc inetloc jar mobileconfig mpkg pkg
-    prefpane scpt sh terminal tool url webloc workflow""".split())
+ACTIVE = frozenset({
+    "app", "appimage", "applescript", "command", "deb", "desktop", "dmg", "fileloc",
+    "inetloc", "jar", "mobileconfig", "mpkg", "pkg", "prefpane", "rpm", "run", "scpt",
+    "sh", "terminal", "tool", "url", "webloc", "workflow",
+})
 QUARANTINE = b"com.apple.quarantine"
+LINUX_QUARANTINE = "user.xdg.origin.url"
+LINUX_QUARANTINE_VALUE = b"mailgw://attachment"
+_XATTR_UNSUPPORTED_ERRNOS = frozenset((errno.EOPNOTSUPP, errno.ENOTSUP, errno.ENOSYS))
 
 
 def _quarantine(fd: int) -> None:
-    libc = ctypes.CDLL(None, use_errno=True)
-    value = f"0081;{int(time.time()):08x};mailgw;".encode()
-    # int fsetxattr(fd, name, value, size, position, options) su macOS
-    if libc.fsetxattr(fd, QUARANTINE, value, ctypes.c_size_t(len(value)), 0, 0) != 0:
-        raise OSError(ctypes.get_errno(), "quarantena non impostata")
+    if sys.platform == "darwin":
+        libc = ctypes.CDLL(None, use_errno=True)
+        value = f"0081;{int(time.time()):08x};mailgw;".encode()
+        # int fsetxattr(fd, name, value, size, position, options) su macOS
+        if libc.fsetxattr(fd, QUARANTINE, value, ctypes.c_size_t(len(value)), 0, 0) != 0:
+            raise OSError(ctypes.get_errno(), "quarantena non impostata")
+        return
+    if sys.platform.startswith("linux"):
+        try:
+            os.setxattr(fd, LINUX_QUARANTINE, LINUX_QUARANTINE_VALUE)
+        except OSError as exc:
+            if exc.errno in _XATTR_UNSUPPORTED_ERRNOS:
+                return
+            raise
+        return
+    raise OSError(errno.ENOSYS, "quarantena non supportata su questa piattaforma")
 
 
 def safe_name(name: str) -> str:
