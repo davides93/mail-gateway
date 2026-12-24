@@ -73,6 +73,7 @@ class Draft:
     subject: str
     body: str
     in_reply_to: str = ""
+    references: list[str] = field(default_factory=list)
     thread_id: str | None = None
     reply_to_native_id: str | None = None
     quote_original: bool = False
@@ -178,7 +179,9 @@ def build_rfc822(sender: str, draft: Draft) -> bytes:
     msg["Subject"] = draft.subject
     if draft.in_reply_to:
         msg["In-Reply-To"] = draft.in_reply_to
-        msg["References"] = draft.in_reply_to
+    references = draft.references or ([draft.in_reply_to] if draft.in_reply_to else [])
+    if references:
+        msg["References"] = " ".join(references)
     msg.set_content(draft.body)  # solo text/plain
     return msg.as_bytes(policy=SMTP)
 

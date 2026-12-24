@@ -5,12 +5,15 @@ import ssl
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlsplit
 
 import pytest
 
 from fakes import _serve
+from mailgw import config
 from mailgw.errors import GatewayError
-from mailgw.providers import http as http_mod
+from mailgw.providers import gmail, http as http_mod
+from mailgw.providers.base import Criteria
 from mailgw.providers.http import HttpTransport, open_connection
 
 ROUTES = (
@@ -377,3 +380,104 @@ def test_401_refresh_preserves_single_retry_with_keep_alive(keepalive_server):
         assert keepalive_server.accepted_connections == 1
     finally:
         transport.close()
+
+
+class _GmailKeepAliveHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *args):
+        pass
+
+    def _reply(self, payload: dict):
+        body = json.dumps(payload).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        path = urlsplit(self.path).path
+        if path == "/gmail/v1/users/me/messages":
+            messages = [{"id": f"m{i}"} for i in range(self.server.message_count)]
+            return self._reply({"messages": messages})
+        if self.server.delay:
+            time.sleep(self.server.delay)
+        msg_id = path.rsplit("/", 1)[-1]
+        self._reply({
+            "id": msg_id,
+            "internalDate": "1796634000000",
+            "sizeEstimate": 512,
+            "snippet": f"Snippet {msg_id}",
+            "payload": {
+                "headers": [
+                    {"name": "Subject", "value": f"Subject {msg_id}"},
+                    {"name": "From", "value": f"Sender <{msg_id}@example.test>"},
+                    {"name": "To", "value": "me@example.test"},
+                ]
+            },
+        })
+
+
+@pytest.mark.parametrize("limit", [20, 50])
+def test_gmail_consecutive_searches_reuse_all_pooled_connections(limit):
+    server = _KeepAliveServer(_GmailKeepAliveHandler)
+    server.message_count = limit
+    server.delay = 0.02
+    _serve(server)
+    port = server.server_address[1]
+    transport = HttpTransport(
+        f"http://127.0.0.1:{port}",
+        frozenset({("127.0.0.1", port)}),
+        gmail.ROUTES,
+        lambda: "tok",
+        allow_loopback_http=True,
+    )
+    provider = gmail.GmailProvider("me@example.test", transport)
+    try:
+        deltas = []
+        previous = 0
+        for _ in range(3):
+            results, _ = provider.search(Criteria(), limit=limit, cursor=None)
+            assert len(results) == limit
+            current = server.accepted_connections
+            deltas.append(current - previous)
+            previous = current
+        assert deltas == [gmail.MAX_METADATA_WORKERS, 0, 0]
+        assert len(transport._pool) == gmail.MAX_METADATA_WORKERS
+    finally:
+        provider.close()
+        server.close_active_sockets()
+        server.shutdown()
+        server.server_close()
+
+
+def test_oauth_account_wires_gmail_pool_cap_to_metadata_workers(tmp_path, monkeypatch):
+    secrets_dir = str(tmp_path)
+    gmail_item = {
+        "type": "gmail",
+        "address": "me@example.test",
+        "client_id_name": "google_cid",
+        "client_secret_name": "google_csec",
+        "refresh_token_name": "gmail_rt",
+    }
+    outlook_item = {
+        "type": "outlook",
+        "address": "me@outlook.test",
+        "tenant": "consumers",
+        "client_id_name": "ms_cid",
+        "refresh_token_name": "ms_rt",
+    }
+
+    gmail_provider = config.oauth_account("gmail", gmail_item, secrets_dir)
+    outlook_provider = config.oauth_account("outlook", outlook_item, secrets_dir)
+    assert gmail_provider._http._max_connections == gmail.MAX_METADATA_WORKERS
+    assert outlook_provider._http._max_connections == 8
+
+    # Verify oauth_account explicitly tracks gmail.MAX_METADATA_WORKERS for Gmail only.
+    monkeypatch.setattr(gmail, "MAX_METADATA_WORKERS", 12)
+    gmail_provider_custom = config.oauth_account("gmail", gmail_item, secrets_dir)
+    outlook_provider_default = config.oauth_account("outlook", outlook_item, secrets_dir)
+    assert gmail_provider_custom._http._max_connections == 12
+    assert outlook_provider_default._http._max_connections == 8
+

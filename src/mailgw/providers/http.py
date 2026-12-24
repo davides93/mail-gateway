@@ -83,7 +83,7 @@ class HttpTransport:
     def __init__(self, base_url: str, allowed_hosts: frozenset, routes: tuple,
                  token: Callable[[], str], allow_loopback_http: bool = False,
                  refresh: Callable[[str], str] | None = None,
-                 max_connections: int = 4, idle_ttl: float = 30.0,
+                 max_connections: int = 8, idle_ttl: float = 30.0,
                  timeout: float = 30.0,
                  clock: Callable[[], float] = time.monotonic):
         url, port = check_endpoint(base_url, allowed_hosts, allow_loopback_http)
