@@ -14,6 +14,13 @@ from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
+from mailgw.http_hardening import (
+    MAX_HEADER_LINE,
+    MAX_HEADERS,
+    MAX_HTTP_WORKERS,
+    MAX_REQUEST_LINE,
+)
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 import google_consent as gc  # noqa: E402
 from fakes import _serve  # noqa: E402
@@ -266,3 +273,167 @@ def test_production_endpoint_is_fixed_to_google():
     for url in ("https://evil.example/token", "http://oauth2.googleapis.com/token"):
         with pytest.raises(Exception):
             gc.exchange("c", "v", "r", "i", "s", url=url)
+
+
+def test_stalled_connections_cap_worker_threads():
+    server = gc.listen()
+    port = server.server_address[1]
+    result, errors = [], []
+
+    def run_wait():
+        try:
+            result.append(gc.wait_for_redirect(server, state="stato-flood", timeout=5.0))
+        except gc.ConsentError as exc:
+            errors.append(str(exc))
+
+    worker = threading.Thread(target=run_wait, daemon=True)
+    worker.start()
+
+    sockets = []
+    try:
+        baseline = threading.active_count()
+        sockets = [socket.create_connection(("127.0.0.1", port), timeout=2.0) for _ in range(32)]
+        for s in sockets:
+            try:
+                s.sendall(b"GET /callback HTTP/1.0\r\nX-Pad: ")
+            except OSError:
+                pass
+        time.sleep(0.4)
+        assert threading.active_count() - baseline <= MAX_HTTP_WORKERS
+        assert server._workers._value == 0
+
+        for s in sockets:
+            s.close()
+        sockets.clear()
+
+        deadline = time.monotonic() + 2.0
+        while server._workers._value < MAX_HTTP_WORKERS and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert server._workers._value == MAX_HTTP_WORKERS
+
+        ok_req = (
+            f"GET /callback?state=stato-flood&code=FINTO-after-flood HTTP/1.1\r\n"
+            f"Host: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+        ).encode()
+        ok_resp = _raw_http(port, ok_req)
+        assert ok_resp.startswith(b"HTTP/1.0 200 ")
+
+        worker.join(timeout=2.0)
+        assert not worker.is_alive()
+        assert errors == []
+        assert result == ["FINTO-after-flood"]
+    finally:
+        for s in sockets:
+            s.close()
+        server.done.set()
+        worker.join(timeout=2.0)
+
+
+def test_slow_header_trickle_hits_cumulative_deadline_without_do_get(monkeypatch):
+    assert gc._Catcher.timeout == 5
+    do_get_called = []
+    orig_do_get = gc._Catcher.do_GET
+
+    def tracked_do_get(self):
+        do_get_called.append(True)
+        return orig_do_get(self)
+
+    monkeypatch.setattr(gc._Catcher, "do_GET", tracked_do_get)
+
+    server = gc.listen()
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05},
+                              daemon=True)
+    thread.start()
+    slow = socket.create_connection(("127.0.0.1", port), timeout=2.0)
+    try:
+        slow.sendall(b"GET /callback?state=wrong HTTP/1.0\r\nX-Slow: ")
+        disconnected = False
+        resp = b""
+        try:
+            for _ in range(4):
+                time.sleep(1.5)
+                slow.sendall(b"a")
+            slow.sendall(b"\r\n\r\n")
+            resp = slow.recv(4096)
+        except OSError:
+            disconnected = True
+        assert disconnected or resp == b""
+        assert not do_get_called
+    finally:
+        slow.close()
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2.0)
+
+
+def test_oversized_request_line_and_headers_rejected_before_do_get(monkeypatch):
+    do_get_calls = 0
+    orig_do_get = gc._Catcher.do_GET
+
+    def tracked_do_get(self):
+        nonlocal do_get_calls
+        do_get_calls += 1
+        return orig_do_get(self)
+
+    monkeypatch.setattr(gc._Catcher, "do_GET", tracked_do_get)
+
+    server = gc.listen()
+    port = server.server_address[1]
+    result, errors = [], []
+
+    def run_wait():
+        try:
+            result.append(gc.wait_for_redirect(server, state="stato-limits", timeout=3.0))
+        except gc.ConsentError as exc:
+            errors.append(str(exc))
+
+    worker = threading.Thread(target=run_wait, daemon=True)
+    worker.start()
+    try:
+        # Request line > MAX_REQUEST_LINE -> 414
+        resp = _raw_http(
+            port,
+            b"GET /" + b"a" * (MAX_REQUEST_LINE + 16) + b" HTTP/1.0\r\n\r\n",
+        )
+        assert b"414" in resp
+        assert do_get_calls == 0
+
+        # Header line > MAX_HEADER_LINE -> 431
+        resp = _raw_http(
+            port,
+            b"GET /callback HTTP/1.0\r\n"
+            + f"Host: 127.0.0.1:{port}\r\n".encode("ascii")
+            + b"X-Big: " + b"b" * (MAX_HEADER_LINE + 16) + b"\r\n\r\n",
+        )
+        assert b"431" in resp
+        assert do_get_calls == 0
+
+        # Header count > MAX_HEADERS -> 431
+        headers = "".join(f"X-H-{i}: v\r\n" for i in range(MAX_HEADERS + 2)).encode("ascii")
+        resp = _raw_http(
+            port,
+            b"GET /callback HTTP/1.0\r\n"
+            + f"Host: 127.0.0.1:{port}\r\n".encode("ascii")
+            + headers + b"\r\n",
+        )
+        assert b"431" in resp
+        assert do_get_calls == 0
+
+        # Listener remains usable for a legitimate callback
+        ok_req = (
+            f"GET /callback?state=stato-limits&code=FINTO-limits-ok HTTP/1.1\r\n"
+            f"Host: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+        ).encode()
+        ok_resp = _raw_http(port, ok_req)
+        assert ok_resp.startswith(b"HTTP/1.0 200 ")
+        assert do_get_calls == 1
+
+        worker.join(timeout=2.0)
+        assert not worker.is_alive()
+        assert errors == []
+        assert result == ["FINTO-limits-ok"]
+    finally:
+        server.done.set()
+        worker.join(timeout=2.0)
+
