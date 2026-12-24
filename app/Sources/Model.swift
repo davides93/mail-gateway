@@ -45,6 +45,9 @@ enum ConnectionProblem: Equatable {
 @MainActor
 @Observable
 final class Model {
+    static let historyPageSize = 100
+    static let renewScriptPath = "/Library/Application Support/mailgw-app/Rinnova.command"
+
     var status = "Avvio…"
     var activeTab: AppTab = .requests
     var connectionProblem: ConnectionProblem?
@@ -58,10 +61,14 @@ final class Model {
     var isLoadingHistory = false
     var hasMoreHistory = false
     var accounts: [AccountItem] = []
+    var accountsError: String?
+    var accountsLoaded = false
     var providers: [(name: String, configured: Bool, needsSecret: Bool)] = []
     var pecHosts: [String] = []
     var draftFolders: [String] = []
     var history: [HistoryRow] = []
+    var historyError: String?
+    var historyLoaded = false
     var fingerprintText = ""
     var registerCommand = ""
     @ObservationIgnored private var historyEnd: Int?
@@ -164,6 +171,7 @@ final class Model {
                 if Task.isCancelled { return }
                 version = nil
                 if state != nil { state = nil }
+                resetRemoteViews()
                 let nextProblem: ConnectionProblem?
                 let nextStatus: String
                 switch (error as? ServiceError)?.errorCode {
@@ -186,6 +194,21 @@ final class Model {
                 }
             }
         }
+    }
+
+    /// Senza servizio non restano caricamenti in corso né esiti di elenchi ormai vecchi.
+    private func resetRemoteViews() {
+        accountsTask?.cancel()
+        accountsTask = nil
+        historyTask?.cancel()
+        historyTask = nil
+        if isLoadingAccounts { isLoadingAccounts = false }
+        if isLoadingHistory { isLoadingHistory = false }
+        if accountsError != nil { accountsError = nil }
+        if accountsLoaded { accountsLoaded = false }
+        if hasMoreHistory { hasMoreHistory = false }
+        if historyError != nil { historyError = nil }
+        if historyLoaded { historyLoaded = false }
     }
 
     private func apply(_ fresh: ServiceState) {
@@ -270,7 +293,7 @@ final class Model {
     }
 
     func loadAccounts() {
-        guard let api else { return }
+        guard let api, state != nil else { return }
         accountsTask?.cancel()
         accountsGeneration += 1
         let generation = accountsGeneration
@@ -281,16 +304,20 @@ final class Model {
             }
             do {
                 let list = AccountList(try await api.channel("app_accounts"))
-                guard !Task.isCancelled, generation == accountsGeneration, self.api != nil else { return }
+                guard !Task.isCancelled, generation == accountsGeneration, self.api != nil, state != nil else { return }
                 accounts = list.accounts
                 providers = list.providers.map { ($0.name, $0.configured, $0.needsSecret) }
                 pecHosts = list.hosts
                 draftFolders = list.folders
+                accountsError = nil
+                accountsLoaded = true
             } catch is CancellationError {
                 return
             } catch {
-                guard !Task.isCancelled, generation == accountsGeneration, self.api != nil else { return }
-                showBanner("Caselle non leggibili: \(error.localizedDescription)", severity: .error, tab: .accounts)
+                guard !Task.isCancelled, generation == accountsGeneration, self.api != nil, state != nil else { return }
+                let text = "Caselle non leggibili: \(error.localizedDescription)"
+                accountsError = text
+                showBanner(text, severity: .error, tab: .accounts)
             }
         }
     }
@@ -355,21 +382,30 @@ final class Model {
     }
 
     func loadHistory(more: Bool = false) {
-        guard let api, !isLoadingHistory else { return }
+        guard let api, state != nil else {
+            hasMoreHistory = false
+            return
+        }
+        if isLoadingHistory { return }
         if more && (!hasMoreHistory || historyEnd == nil) { return }
         historyTask?.cancel()
         historyGeneration += 1
         let generation = historyGeneration
         let before = more ? historyEnd : nil
+        let pageSize = Self.historyPageSize
         isLoadingHistory = true
         historyTask = Task {
             defer {
                 if generation == historyGeneration { isLoadingHistory = false }
             }
             do {
-                let args: [String: Any] = before.map { ["before_id": $0, "limit": 100] } ?? ["limit": 100]
+                let args: [String: Any] = before.map { ["before_id": $0, "limit": pageSize] } ?? ["limit": pageSize]
                 let page = HistoryPage(try await api.channel("app_history", args))
                 guard !Task.isCancelled, generation == historyGeneration, self.api != nil else { return }
+                guard state != nil else {
+                    hasMoreHistory = false
+                    return
+                }
                 var seen = more ? Set(history.map(\.id).filter { $0 >= 0 }) : Set<Int>()
                 let unique = page.rows.filter { row in
                     guard row.id >= 0 else { return true }
@@ -377,12 +413,20 @@ final class Model {
                 }
                 history = more ? history + unique : unique
                 historyEnd = page.last ?? (more ? historyEnd : nil)
-                hasMoreHistory = page.rows.count >= 100
+                hasMoreHistory = page.rows.count >= pageSize && historyEnd != nil
+                historyError = nil
+                historyLoaded = true
             } catch is CancellationError {
                 return
             } catch {
                 guard !Task.isCancelled, generation == historyGeneration, self.api != nil else { return }
-                showBanner("Cronologia non leggibile: \(error.localizedDescription)", severity: .error, tab: .history)
+                guard state != nil else {
+                    hasMoreHistory = false
+                    return
+                }
+                let text = "Cronologia non leggibile: \(error.localizedDescription)"
+                historyError = text
+                showBanner(text, severity: .error, tab: .history)
             }
         }
     }
@@ -398,13 +442,22 @@ final class Model {
         }
     }
 
+    var canRenewSignature: Bool {
+        FileManager.default.fileExists(atPath: Self.renewScriptPath)
+    }
+
     func renewSignature() {
-        let renew = URL(filePath: "/Library/Application Support/mailgw-app/Rinnova.command", directoryHint: .notDirectory)
+        guard canRenewSignature else {
+            showBanner("Rinnovo automatico non disponibile: \(Self.renewScriptPath) non trovato.",
+                       severity: .error, tab: .key)
+            return
+        }
+        let renew = URL(filePath: Self.renewScriptPath, directoryHint: .notDirectory)
         if NSWorkspace.shared.open(renew) {
             NSApplication.shared.terminate(nil)
         } else {
-            showBanner("Impossibile aprire Rinnova.command: verifica che il file esista in "
-                       + "/Library/Application Support/mailgw-app/.", severity: .error, tab: .key)
+            showBanner("Impossibile aprire \(Self.renewScriptPath). Aprilo manualmente in Terminale per rinnovare la firma.",
+                       severity: .error, tab: .key)
         }
     }
 
@@ -423,7 +476,7 @@ final class Model {
             selected = nil
             connectionProblem = nil
             startupFailed = false
-            hasMoreHistory = false
+            resetRemoteViews()
             historyEnd = nil
             NSApplication.shared.dockTile.badgeLabel = nil
             fingerprintText = ""
