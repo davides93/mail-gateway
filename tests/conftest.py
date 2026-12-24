@@ -1,6 +1,7 @@
 import json
 import os
 import shutil
+import socketserver
 import subprocess
 import sys
 import tempfile
@@ -18,6 +19,10 @@ from mailgw.service import MailService
 
 SRC = Path(__file__).resolve().parents[1] / "src"
 FAKE_SECRET = "segreto-finto"
+
+# The default queue holds 5 connections: when a test opens more at once, macOS resets the extra ones
+# and the client sees a false "provider unreachable".
+socketserver.TCPServer.request_queue_size = 128
 
 
 def http_provider(module, cls, server):
