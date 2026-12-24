@@ -96,15 +96,6 @@ final class Model {
         }
     }
 
-    func stop() {
-        listenTask?.cancel()
-        listenTask = nil
-        accountsTask?.cancel()
-        accountsTask = nil
-        historyTask?.cancel()
-        historyTask = nil
-    }
-
     /// Attesa lunga: il servizio risponde appena qualcosa cambia.
     private func listen(_ api: Api) async {
         var version: Int?
