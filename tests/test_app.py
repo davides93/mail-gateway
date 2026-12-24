@@ -596,3 +596,12 @@ def test_poll_result_ignores_unchanged_without_mail_screen_and_rows_pre_sanitize
     assert "ForEach(model.accounts)" in accounts_section
     assert "List(model.history)" in history_section
 
+
+
+def test_account_result_stays_visible_in_accounts_tab():
+    """L'esito (anche del ritorno dal browser) è testo a video, fuori dalle sezioni richiudibili."""
+    views = (APP / "Sources" / "Views.swift").read_text()
+    body = views.split("private struct AccountsTab: View")[1].split("private var resolvedMicrosoftTenant")[0]
+    always_visible = body.split("var body: some View")[1].split("DisclosureGroup(")[0]
+    assert "accountResultAnnouncement(model.state?.accountResult, sanitized: true)" in always_visible
+    assert "verbatim(accountResultText)" in always_visible
