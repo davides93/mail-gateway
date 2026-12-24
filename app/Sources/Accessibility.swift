@@ -28,6 +28,157 @@ func reconnectButtonAccessibilityLabel(accountName: String?, address: String? = 
     return reconnectButtonLabel
 }
 
+/// Etichetta accessibile per un contenitore scorrevole navigabile da tastiera.
+func scrollContainerAccessibilityLabel(_ label: String) -> String {
+    let sanitized = visible(label).trimmingCharacters(in: .whitespacesAndNewlines)
+    return sanitized.isEmpty ? "Area scorrevole" : sanitized
+}
+
+private enum VerticalScrollAction {
+    case lineUp
+    case lineDown
+    case pageUp
+    case pageDown
+    case top
+    case bottom
+}
+
+@MainActor
+private final class ScrollViewReference {
+    weak var scrollView: NSScrollView?
+}
+
+private final class ScrollViewLocatorView: NSView {
+    var onResolve: ((NSScrollView?) -> Void)?
+
+    override func viewDidMoveToSuperview() {
+        super.viewDidMoveToSuperview()
+        onResolve?(enclosingScrollView)
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        onResolve?(enclosingScrollView)
+    }
+}
+
+private struct ScrollViewLocator: NSViewRepresentable {
+    let reference: ScrollViewReference
+
+    func makeNSView(context: Context) -> ScrollViewLocatorView {
+        let view = ScrollViewLocatorView(frame: .zero)
+        view.onResolve = { [weak reference] scrollView in
+            if let scrollView {
+                reference?.scrollView = scrollView
+            }
+        }
+        return view
+    }
+
+    func updateNSView(_ nsView: ScrollViewLocatorView, context: Context) {
+        if let scrollView = nsView.enclosingScrollView {
+            reference.scrollView = scrollView
+        }
+    }
+}
+
+/// Contenitore scorrevole verticale focalizzabile da tastiera con supporto a frecce, Pagina Su/Giù, Inizio/Fine e Spazio.
+struct KeyboardScrollView<Content: View>: View {
+    private let label: String
+    private let content: Content
+    @State private var scrollViewRef = ScrollViewReference()
+
+    init(label: String, @ViewBuilder content: () -> Content) {
+        self.label = scrollContainerAccessibilityLabel(label)
+        self.content = content()
+    }
+
+    var body: some View {
+        ScrollView(.vertical) {
+            content
+                .background(
+                    ScrollViewLocator(reference: scrollViewRef)
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
+                )
+        }
+        .focusable()
+        .focusEffectDisabled(false)
+        .onKeyPress { press in
+            handleKeyPress(press)
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(Text(verbatim: label))
+    }
+
+    private func handleKeyPress(_ press: KeyPress) -> KeyPress.Result {
+        if press.key == .return || press.key == .tab {
+            return .ignored
+        }
+        guard press.modifiers.intersection([.command, .control, .option]).isEmpty else {
+            return .ignored
+        }
+        let action: VerticalScrollAction
+        switch press.key {
+        case .upArrow where !press.modifiers.contains(.shift):
+            action = .lineUp
+        case .downArrow where !press.modifiers.contains(.shift):
+            action = .lineDown
+        case .pageUp:
+            action = .pageUp
+        case .pageDown:
+            action = .pageDown
+        case .home:
+            action = .top
+        case .end:
+            action = .bottom
+        case .space:
+            action = press.modifiers.contains(.shift) ? .pageUp : .pageDown
+        default:
+            return .ignored
+        }
+        scroll(action)
+        return .handled
+    }
+
+    private func scroll(_ action: VerticalScrollAction) {
+        guard let scrollView = scrollViewRef.scrollView,
+              let documentView = scrollView.documentView else { return }
+        let clipView = scrollView.contentView
+        let visibleHeight = clipView.bounds.height
+        let docRect = documentView.frame
+        let minY = docRect.minY
+        let maxY = max(minY, docRect.maxY - visibleHeight)
+        guard maxY > minY else { return }
+
+        let lineStep = max(scrollView.verticalLineScroll, 24)
+        let pageStep = max(visibleHeight - max(scrollView.verticalPageScroll, lineStep), lineStep)
+        let currentY = clipView.bounds.origin.y
+        let flipped = documentView.isFlipped
+
+        let targetY: CGFloat
+        switch action {
+        case .lineUp:
+            targetY = flipped ? max(minY, currentY - lineStep) : min(maxY, currentY + lineStep)
+        case .lineDown:
+            targetY = flipped ? min(maxY, currentY + lineStep) : max(minY, currentY - lineStep)
+        case .pageUp:
+            targetY = flipped ? max(minY, currentY - pageStep) : min(maxY, currentY + pageStep)
+        case .pageDown:
+            targetY = flipped ? min(maxY, currentY + pageStep) : max(minY, currentY - pageStep)
+        case .top:
+            targetY = flipped ? minY : maxY
+        case .bottom:
+            targetY = flipped ? maxY : minY
+        }
+
+        let proposed = NSRect(origin: NSPoint(x: clipView.bounds.origin.x, y: targetY), size: clipView.bounds.size)
+        let constrained = clipView.constrainBoundsRect(proposed)
+        clipView.scroll(to: constrained.origin)
+        scrollView.reflectScrolledClipView(clipView)
+    }
+}
+
 /// Etichetta accessibile univoca per il pulsante «Scollega» di una casella.
 func disconnectButtonAccessibilityLabel(accountName: String?, address: String? = nil) -> String {
     if let accountName {

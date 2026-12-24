@@ -399,6 +399,22 @@ def test_tool_picker_accessibility_label(apptool, label, expected):
     assert json.loads(out.stdout) == {"label": expected}
 
 
+@pytest.mark.parametrize("label,expected", [
+    ("Campi e destinatari della richiesta", "Campi e destinatari della richiesta"),
+    ("Corpo del messaggio (testo non fidato)", "Corpo del messaggio (testo non fidato)"),
+    ("  Corpo del messaggio  ", "Corpo del messaggio"),
+    ("", "Area scorrevole"),
+    ("   ", "Area scorrevole"),
+    ("Corpo\u202edel messaggio\n", "Corpo‹U+202E›del messaggio‹U+A›"),
+    ("\u0000", "‹U+0›"),
+])
+def test_scroll_container_accessibility_label(apptool, label, expected):
+    out = subprocess.run(
+        [apptool, "a11y-scroll-label", json.dumps({"label": label})],
+        check=True, capture_output=True)
+    assert json.loads(out.stdout) == {"label": expected}
+
+
 @pytest.mark.parametrize("name,address,expected", [
     ("gmail1", "user@gmail.com", "Ricollega (Touch ID) gmail1"),
     ("  gmail1  ", "user@gmail.com", "Ricollega (Touch ID) gmail1"),
