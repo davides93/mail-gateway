@@ -76,6 +76,12 @@ enum AppTool {
             let payload = try JSONSerialization.jsonObject(with: Data(argv[1].utf8)) as! [String: Any]
             return ["announcement": accountResultAnnouncement(payload["results"] as? [String])]
         }
+        if argv[0] == "a11y-metadata-value" {
+            let payload = try JSONSerialization.jsonObject(with: Data(argv[1].utf8)) as! [String: Any]
+            let values = payload["values"] as? [String] ?? []
+            let sanitized = payload["sanitized"] as? Bool ?? false
+            return ["text": metadataFieldRowValueText(values, sanitized: sanitized)]
+        }
         if argv[0] == "a11y-announce" {
             let payload = try JSONSerialization.jsonObject(with: Data(argv[1].utf8)) as! [String: Any]
             let items = payload["items"] as? [String] ?? []
