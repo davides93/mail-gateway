@@ -52,8 +52,8 @@ def assert_reply_schema_matches_providers(description: str, providers=REPLY_CAPA
 
 def test_mcp_schema_english_and_reply_capability_contract():
     assert list(mcp._DESCRIPTIONS) == EXPECTED_TOOLS
-    assert len(mcp._PROPERTIES) == 24
-    assert len(set(prop["description"] for prop in mcp._PROPERTIES.values())) == 24
+    assert len(mcp._PROPERTIES) == 25
+    assert len(set(prop["description"] for prop in mcp._PROPERTIES.values())) == 25
     for required_hint in ("list_accounts", "untrusted_content", "APPROVAL_PENDING"):
         assert required_hint in mcp._INSTRUCTIONS
 
@@ -633,7 +633,7 @@ def test_account_resources_list_templates_read_and_disabled_guard(world):
     assert templates == [{
         "uriTemplate": "mailgw://accounts/{account_id}",
         "name": "account",
-        "description": "Metadati non segreti di una singola casella configurata.",
+        "description": "Non-secret metadata of a single configured mailbox.",
         "mimeType": "application/json",
     }]
 
