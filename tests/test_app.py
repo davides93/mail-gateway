@@ -113,6 +113,8 @@ def test_app_deny_modes_accounts_and_wrong_peer(w, tool):
     [item] = tool("state")["pending"]
     shown = values(item["screen"])
     assert shown["SHA-256"] and shown["Nome file"]
+    assert "Dimensione" in shown and "Byte" not in shown
+    assert shown["Dimensione"] and not shown["Dimensione"][0].isdigit()
     assert tool("deny", item["nonce"]) == {}
     assert tool("state")["pending"] == []
     assert tool("mode", "read_message", "ask") == {}
@@ -382,6 +384,21 @@ def test_app_single_flight_accounts_cancels_prior_loads(w, async_tool):
 def test_app_opens_only_the_two_login_pages(apptool, url, ok):
     out = subprocess.run([apptool, "login-url", url], check=True, capture_output=True)
     assert json.loads(out.stdout) == {"ok": ok}
+
+
+def test_app_service_error_presents_plain_italian_without_raw_code(apptool):
+    from mailgw.errors import MESSAGES
+    for code in MESSAGES:
+        out = subprocess.run([apptool, "error-desc", code], check=True, capture_output=True)
+        parsed = json.loads(out.stdout)
+        assert parsed["code"] == code
+        assert code not in parsed["description"]
+        assert parsed["description"] and parsed["description"] != "errore del servizio"
+    out = subprocess.run([apptool, "error-desc", "AUTH_REQUIRED", "l'account va ricollegato dall'amministratore"],
+                         check=True, capture_output=True)
+    parsed = json.loads(out.stdout)
+    assert parsed["code"] == "AUTH_REQUIRED"
+    assert parsed["description"] == "l'account va ricollegato dall'amministratore"
 
 
 @pytest.mark.parametrize("label,expected", [

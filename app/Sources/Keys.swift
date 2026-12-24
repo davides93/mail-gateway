@@ -32,6 +32,72 @@ struct KeyFailure: LocalizedError {
     var errorDescription: String? { text }
 }
 
+func keychainErrorMessage(_ status: OSStatus) -> String {
+    switch status {
+    case errSecUserCanceled:
+        return "Operazione annullata dall'utente."
+    case errSecAuthFailed:
+        return "Autenticazione non riuscita. Riprova con Touch ID."
+    case errSecInteractionNotAllowed:
+        return "Portachiavi bloccato: sblocca il Mac e riprova."
+    case errSecMissingEntitlement:
+        return "Permessi dell'app non validi per il portachiavi. Reinstalla o rinnova la firma dell'app."
+    case errSecItemNotFound:
+        return "Chiave non trovata nel portachiavi. Riavvia l'app per generarne una nuova."
+    case errSecDuplicateItem:
+        return "Esiste già una chiave con questo identificativo nel portachiavi."
+    case errSecNotAvailable:
+        return "Portachiavi o Secure Enclave non disponibile su questo Mac."
+    case errSecParam:
+        return "Configurazione della chiave non valida."
+    case errSecDecode:
+        return "Impossibile leggere la chiave dal portachiavi."
+    default:
+        return "Errore del portachiavi. Verifica che il Mac sia sbloccato e riprova."
+    }
+}
+
+func keyErrorMessage(_ error: Error) -> String {
+    if let failure = error as? KeyFailure { return failure.text }
+    let nsError = error as NSError
+    if nsError.domain == LAError.errorDomain {
+        switch LAError.Code(rawValue: nsError.code) {
+        case .authenticationFailed:
+            return "Touch ID non riconosciuto. Riprova."
+        case .userCancel:
+            return "Richiesta Touch ID annullata."
+        case .userFallback:
+            return "È richiesto Touch ID: la password non è consentita per questa operazione."
+        case .systemCancel:
+            return "Richiesta Touch ID interrotta dal sistema. Riprova."
+        case .passcodeNotSet:
+            return "Imposta una password di accesso sul Mac per usare le chiavi di sicurezza."
+        case .biometryNotAvailable:
+            return "Touch ID non disponibile su questo Mac."
+        case .biometryNotEnrolled:
+            return "Touch ID non configurato: aggiungi un'impronta nelle Impostazioni di Sistema."
+        case .biometryLockout:
+            return "Touch ID bloccato dopo troppi tentativi: sblocca il Mac con la password e riprova."
+        case .appCancel:
+            return "Richiesta Touch ID annullata dall'app."
+        case .invalidContext:
+            return "Sessione di autenticazione non valida. Riprova."
+        case .notInteractive:
+            return "Impossibile mostrare la richiesta Touch ID in questo momento."
+        default:
+            return "Autenticazione Touch ID non riuscita. Riprova."
+        }
+    }
+    if nsError.domain == NSOSStatusErrorDomain {
+        return keychainErrorMessage(OSStatus(nsError.code))
+    }
+    if let underlying = nsError.userInfo[NSUnderlyingErrorKey] as? NSError,
+       underlying.domain == LAError.errorDomain || underlying.domain == NSOSStatusErrorDomain {
+        return keyErrorMessage(underlying)
+    }
+    return "Operazione sulla chiave non riuscita. Verifica Touch ID e portachiavi e riprova."
+}
+
 func accessControl(_ role: KeyRole) throws -> SecAccessControl {
     var error: Unmanaged<CFError>?
     // .biometryCurrentSet: niente password; aggiungere o togliere un'impronta invalida la chiave.
@@ -39,7 +105,10 @@ func accessControl(_ role: KeyRole) throws -> SecAccessControl {
         ? [.privateKeyUsage, .biometryCurrentSet] : [.privateKeyUsage]
     guard let control = SecAccessControlCreateWithFlags(
         nil, kSecAttrAccessibleWhenUnlockedThisDeviceOnly, flags, &error) else {
-        throw error!.takeRetainedValue() as Error
+        if let err = error?.takeRetainedValue() {
+            throw KeyFailure(text: keyErrorMessage(err as Error))
+        }
+        throw KeyFailure(text: "Configurazione di accesso della chiave non riuscita.")
     }
     return control
 }
@@ -110,7 +179,9 @@ final class KeychainKeys: KeyStore {
         var result: CFTypeRef?
         let status = SecItemCopyMatching(query as CFDictionary, &result)
         if status == errSecItemNotFound { return nil }
-        guard status == errSecSuccess, let result else { throw KeyFailure(text: "portachiavi: errore \(status)") }
+        guard status == errSecSuccess, let result else {
+            throw KeyFailure(text: keychainErrorMessage(status))
+        }
         return (result as! SecKey)
     }
 
@@ -129,7 +200,10 @@ final class KeychainKeys: KeyStore {
         ]
         var error: Unmanaged<CFError>?
         guard let key = SecKeyCreateRandomKey(attributes as CFDictionary, &error) else {
-            throw error!.takeRetainedValue() as Error
+            if let err = error?.takeRetainedValue() {
+                throw KeyFailure(text: keyErrorMessage(err as Error))
+            }
+            throw KeyFailure(text: "Creazione della chiave nel Secure Enclave non riuscita.")
         }
         return key
     }
@@ -149,7 +223,10 @@ final class KeychainKeys: KeyStore {
         var error: Unmanaged<CFError>?
         guard let signature = SecKeyCreateSignature(
             key, .ecdsaSignatureMessageX962SHA256, message as CFData, &error) else {
-            throw error!.takeRetainedValue() as Error
+            if let err = error?.takeRetainedValue() {
+                throw KeyFailure(text: keyErrorMessage(err as Error))
+            }
+            throw KeyFailure(text: "Firma con Touch ID non riuscita. Riprova.")
         }
         return signature as Data
     }
@@ -158,7 +235,7 @@ final class KeychainKeys: KeyStore {
         for role in [KeyRole.approval, .channel] {
             let status = SecItemDelete(try query(role) as CFDictionary)
             guard status == errSecSuccess || status == errSecItemNotFound else {
-                throw KeyFailure(text: "portachiavi: errore \(status)")
+                throw KeyFailure(text: keychainErrorMessage(status))
             }
         }
     }

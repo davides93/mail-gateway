@@ -495,6 +495,26 @@ struct ToolModeRow: View {
     }
 }
 
+func accountTypeLabel(_ type: String?) -> String {
+    switch type {
+    case "gmail": return "Gmail"
+    case "outlook": return "Outlook"
+    case "pec": return "PEC"
+    case let other?: return visible(other)
+    case nil: return "—"
+    }
+}
+
+func accountStatusLabel(_ status: String?) -> String {
+    switch status {
+    case "ready": return "Pronta"
+    case "needs_reauth": return "Da ricollegare"
+    case "unavailable": return "Non raggiungibile"
+    case let other?: return visible(other)
+    case nil: return "—"
+    }
+}
+
 /// Riga casella in «Caselle» con pulsante «Scollega» dotato di etichetta univoca per VoiceOver.
 struct AccountRow: View {
     let account: AccountItem

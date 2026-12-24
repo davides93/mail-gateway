@@ -28,7 +28,7 @@ enum AsyncTool {
         case "cancel-events":
             let status = try await api.channel("app_status")
             guard let version = status["version"] as? Int else {
-                throw ServiceError(code: "versione assente")
+                throw ServiceError(message: "versione assente")
             }
             let poll = Task {
                 _ = try await api.channel("app_events", ["since": version], seconds: 45)
@@ -90,7 +90,7 @@ enum AsyncTool {
             ]
 
         default:
-            throw ServiceError(code: "comando sconosciuto")
+            throw ServiceError(message: "comando sconosciuto")
         }
     }
 }

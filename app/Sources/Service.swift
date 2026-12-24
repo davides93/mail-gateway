@@ -40,7 +40,7 @@ struct Api: Sendable {
         let raw = try encoded(args)
         guard let challenge = try await channel("app_challenge")["challenge"] as? String,
               challenge.range(of: "^[0-9a-f]{32}$", options: .regularExpression) != nil else {
-            throw ServiceError(code: "sfida non valida")
+            throw ServiceError(message: "sfida non valida")
         }
         let signature = try await approvalSign(adminMessage(op: op, args: raw, challenge: challenge), reason)
         // Aprire il login o salvare una PEC può parlare con la rete: attesa più lunga.
@@ -49,7 +49,7 @@ struct Api: Sendable {
     }
 
     func approve(_ item: PendingItem) async throws {
-        guard let shown = item.screen else { throw ServiceError(code: "richiesta non leggibile: non si firma") }
+        guard let shown = item.screen else { throw ServiceError(message: "richiesta non leggibile: non si firma") }
         let message = approvalMessage(requester: item.requester, op: item.op, details: item.details,
                                       nonce: item.nonce, expires: item.expires)
         let signature = try await approvalSign(message, shown.touchID)
@@ -103,7 +103,7 @@ struct ServiceState: Sendable {
 
     init(_ reply: [String: Any]) throws {
         guard let version = reply["version"] as? Int, let pending = reply["pending"] as? [[String: Any]],
-              let modes = reply["modes"] as? [String: String] else { throw ServiceError(code: "stato non valido") }
+              let modes = reply["modes"] as? [String: String] else { throw ServiceError(message: "stato non valido") }
         self.version = version
         self.modes = modes
         self.pending = pending.compactMap(PendingItem.init)
@@ -120,7 +120,7 @@ enum PollResult: Sendable {
     case state(ServiceState)
 
     init(_ reply: [String: Any], since: Int? = nil) throws {
-        guard let version = reply["version"] as? Int else { throw ServiceError(code: "stato non valido") }
+        guard let version = reply["version"] as? Int else { throw ServiceError(message: "stato non valido") }
         if reply["unchanged"] as? Bool == true || version == since {
             self = .unchanged(version: version)
             return

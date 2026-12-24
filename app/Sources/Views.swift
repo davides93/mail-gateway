@@ -577,7 +577,7 @@ private struct AccountsTab: View {
                 }
             }
             LabeledInputRow("Nome breve", caption: shortNameFormatHint) {
-                TextField("Nome breve", text: $name, prompt: verbatim("es. gmail1"))
+                TextField("Nome breve", text: $name, prompt: verbatim(provider == "google" ? "es. gmail1" : "es. outlook1"))
                     .labelsHidden()
                     .accessibilityHint(verbatim(shortNameFormatHint))
             }

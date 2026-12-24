@@ -1,6 +1,6 @@
 #!/bin/bash
 # Elenco con hash di tutto ciò che l'installazione copierà. Non richiede privilegi.
-# Rigel lo genera dopo la review; l'hash dell'elenco va passato a install.sh / install-linux.sh.
+# Generarlo dopo la verifica di sicurezza; l'hash dell'elenco va passato a install.sh / install-linux.sh.
 set -euo pipefail
 cd -- "${1:-$(dirname "$0")/..}"
 [ -z "$(find src/mailgw -name '*[[:space:]]*')" ] || { echo "nome di file non ammesso in src/mailgw" >&2; exit 1; }

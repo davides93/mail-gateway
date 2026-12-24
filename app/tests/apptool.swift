@@ -37,6 +37,12 @@ enum AppTool {
             let screen = try mailScreen(op: op, requester: requester, details: details)
             return ["screen": try json(screen)]
         }
+        if argv[0] == "error-desc" {
+            let code = argv.count > 1 ? argv[1] : nil
+            let msg = argv.count > 2 ? argv[2] : nil
+            let err = ServiceError(code: code, message: msg)
+            return ["code": err.code ?? "", "description": err.localizedDescription]
+        }
         if argv[0] == "poll-unchanged" {
             let poisoned: [[String: Any]] = [[
                 "nonce": "n", "op": "INVALID", "requester": "BAD!", "details": "not-json", "expires": 1,
@@ -45,7 +51,7 @@ enum AppTool {
             let r2 = try PollResult(["version": 7, "pending": poisoned], since: 7)
             let r3 = try PollResult(["version": 8, "pending": [], "modes": ["create_draft": "ask"]], since: 7)
             guard case .unchanged(let v1) = r1, case .unchanged(let v2) = r2, case .state(let s3) = r3 else {
-                throw ServiceError(code: "poll-result-mismatch")
+                throw ServiceError(message: "poll-result-mismatch")
             }
             return ["unchanged_flag": v1, "same_version": v2, "bumped_version": s3.version]
         }
@@ -63,7 +69,7 @@ enum AppTool {
                 ]],
             ])
             guard let acc = accounts.accounts.first, let row = history.rows.first else {
-                throw ServiceError(code: "rows-empty")
+                throw ServiceError(message: "rows-empty")
             }
             return [
                 "account_id": acc.id, "account_display": acc.displayName, "account_summary": acc.summary,
@@ -127,7 +133,7 @@ enum AppTool {
         }
         func item(_ nonce: String) async throws -> PendingItem {
             guard let found = try await state().pending.first(where: { $0.nonce == nonce }) else {
-                throw ServiceError(code: "non in attesa")
+                throw ServiceError(message: "non in attesa")
             }
             return found
         }
@@ -161,7 +167,7 @@ enum AppTool {
             let args = try JSONSerialization.jsonObject(with: Data(rest[1].utf8)) as! [String: Any]
             return try await api.admin(rest[0], args, reason: "prova")
         case "channel": return try await api.channel(rest[0])
-        default: throw ServiceError(code: "comando sconosciuto")
+        default: throw ServiceError(message: "comando sconosciuto")
         }
         return [:]
     }

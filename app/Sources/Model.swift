@@ -492,11 +492,39 @@ final class Model {
 // Le risposte del servizio ridotte a valori che possono passare tra thread.
 
 private let outcomeNames = [
-    "ok": "eseguita", "APPROVAL_PENDING": "in attesa di approvazione", "APPROVAL_DENIED": "rifiutata",
-    "APPROVAL_EXPIRED": "scaduta senza risposta", "APPROVAL_UNUSED": "approvata ma mai eseguita",
-    "MODE_OFF": "impostato su Spento", "MODE_FREE": "impostato su Libero", "MODE_ASK": "impostato su Chiedi",
-    "PROVIDER_SAVED": "app del fornitore salvata", "ACCOUNT_SAVED": "casella collegata",
+    "ok": "eseguita",
+    "APPROVAL_PENDING": "in attesa di approvazione",
+    "APPROVAL_DENIED": "rifiutata",
+    "APPROVAL_EXPIRED": "scaduta senza risposta",
+    "APPROVAL_UNUSED": "approvata ma mai eseguita",
+    "MODE_OFF": "impostato su Spento",
+    "MODE_FREE": "impostato su Libero",
+    "MODE_ASK": "impostato su Chiedi",
+    "PROVIDER_SAVED": "app del fornitore salvata",
+    "ACCOUNT_SAVED": "casella collegata",
     "ACCOUNT_REMOVED": "casella scollegata",
+    "INVALID_ARGUMENT": "argomento non valido",
+    "UNKNOWN_ACCOUNT": "account non configurato",
+    "NOT_FOUND": "messaggio o allegato non trovato",
+    "CURSOR_EXPIRED": "cursore scaduto",
+    "LIMIT_EXCEEDED": "dimensione o lunghezza oltre il limite",
+    "RATE_LIMITED": "troppe richieste",
+    "AUTH_REQUIRED": "account da ricollegare",
+    "PROVIDER_UNAVAILABLE": "provider non raggiungibile",
+    "ATTACHMENTS_DISABLED": "cartella allegati non disponibile",
+    "FILE_EXISTS": "file già presente",
+    "DRAFT_STATE_UNKNOWN": "bozza forse creata: controllare le Bozze",
+    "SERVICE_UNAVAILABLE": "servizio non disponibile",
+    "UNSUPPORTED_VERSION": "versione non supportata",
+    "TOOL_DISABLED": "strumento disattivato",
+    "APPROVAL_UNAVAILABLE": "app non registrata",
+    "CONTENT_CHANGED": "contenuto cambiato dopo l'approvazione",
+    "UNAUTHORIZED": "app non autenticata",
+    "BAD_SIGNATURE": "firma non valida",
+    "UNKNOWN_REQUEST": "richiesta inesistente o scaduta",
+    "ALREADY_DECIDED": "richiesta già decisa",
+    "TOOL_LOCKED": "strumento bloccato dalla configurazione di sistema",
+    "INTERNAL": "errore interno",
 ]
 
 struct AccountItem: Identifiable, Sendable {
@@ -526,10 +554,16 @@ struct AccountList: Sendable {
             let tenant = item["tenant"] as? String
             let status = item["status"] as? String
             let managed = item["managed"] as? Bool == true
-            let fields: [String?] = [name, type, address]
-                + (type == "outlook" && !(tenant ?? "").isEmpty ? [tenant] : [])
-                + [status]
-            let summary = fields.map { visible($0 ?? "—") }.joined(separator: " · ")
+            var parts = [
+                visible(name ?? "—"),
+                accountTypeLabel(type),
+                visible(address ?? "—"),
+            ]
+            if type == "outlook", let tenant, !tenant.isEmpty {
+                parts.append(visible(tenant))
+            }
+            parts.append(accountStatusLabel(status))
+            let summary = parts.joined(separator: " · ")
             let displayName = visible(name ?? "")
             let reconnectLabel = reconnectButtonAccessibilityLabel(accountName: name, address: address)
             let disconnectLabel = disconnectButtonAccessibilityLabel(accountName: name, address: address)

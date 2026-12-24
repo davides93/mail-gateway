@@ -138,7 +138,7 @@ def exchange_microsoft(code, verifier, redirect_uri, client_id, client_secret, t
     if any(s.startswith("mail.send") for s in scopes):
         raise ConsentError("il consenso permette di inviare posta: rifiutato")
     if MS_REQUIRED not in scopes:
-        raise ConsentError("permessi mancanti: serve Mail.ReadWrite")
+        raise ConsentError("permessi mancanti: servono lettura e bozze")
     if set(scopes) - MS_HARMLESS - {MS_REQUIRED}:
         raise ConsentError("permessi più ampi del previsto: consenso rifiutato")
     return _refresh_token(reply), identity_email(reply)
