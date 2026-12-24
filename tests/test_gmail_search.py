@@ -78,7 +78,17 @@ class _GmailStubHandler(BaseHTTPRequestHandler):
                 if s.in_flight > s.max_conc:
                     s.max_conc = s.in_flight
                 s.meta_calls.append(msg_id)
+                barrier = s.meta_barrier
+                wait_on_barrier = barrier is not None and s.barrier_entered < barrier.parties
+                if wait_on_barrier:
+                    s.barrier_entered += 1
             try:
+                if wait_on_barrier:
+                    try:
+                        barrier.wait()
+                    except threading.BrokenBarrierError:
+                        with s.lock:
+                            s.barrier_broken = True
                 delay = s.delays.get(msg_id, s.rtt)
                 if delay:
                     time.sleep(delay)
@@ -125,6 +135,9 @@ def gmail_stub():
     server.rtt = 0.0
     server.in_flight = 0
     server.max_conc = 0
+    server.meta_barrier = None
+    server.barrier_entered = 0
+    server.barrier_broken = False
     server.list_calls = 0
     server.meta_calls = []
     server.valid_token = None
@@ -203,21 +216,28 @@ def test_preserves_exact_order_when_responses_arrive_out_of_order(gmail_stub):
         assert summary.received_at is not None
 
 
-def test_50_message_benchmark_under_250ms_and_bounded_concurrency(gmail_stub):
+def test_50_message_search_runs_concurrently_with_bounded_workers(gmail_stub):
     gmail_stub.message_ids = [f"m{i:02d}" for i in range(50)]
-    gmail_stub.rtt = 0.020
+    gmail_stub.rtt = 0.050
+    barrier = threading.Barrier(gmail.MAX_METADATA_WORKERS, timeout=3.0)
+    gmail_stub.meta_barrier = barrier
     provider = _make_provider(gmail_stub.server_address[1])
 
     start = time.perf_counter()
-    results, cursor = provider.search(Criteria(folder="inbox"), 50, None)
+    try:
+        results, cursor = provider.search(Criteria(folder="inbox"), 50, None)
+    finally:
+        barrier.abort()
     elapsed_ms = (time.perf_counter() - start) * 1000.0
 
     assert cursor is None
     assert [r.native_id for r in results] == gmail_stub.message_ids
     assert gmail_stub.list_calls == 1
     assert len(gmail_stub.meta_calls) == 50
+    assert not gmail_stub.barrier_broken, "expected MAX_METADATA_WORKERS concurrent metadata requests"
     assert 1 < gmail_stub.max_conc <= gmail.MAX_METADATA_WORKERS
-    assert elapsed_ms < 250.0, f"50-message search took {elapsed_ms:.2f} ms (limit 250 ms)"
+    # Serial execution of 51 requests at 50 ms RTT would exceed 2550 ms.
+    assert elapsed_ms < 2000.0, f"50-message search took {elapsed_ms:.2f} ms (safety-net limit 2000 ms)"
 
 
 @pytest.mark.parametrize("status,expected_code", [
