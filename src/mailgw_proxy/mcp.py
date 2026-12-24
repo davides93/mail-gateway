@@ -74,6 +74,11 @@ _ATTACHMENT_ITEM_SCHEMA = _obj_schema(
     ("attachment_id", "size_bytes", "downloadable", "untrusted_content"),
 )
 
+_TRIAGE_SCHEMA = {
+    "type": "object", "additionalProperties": False,
+    "properties": {name: {"type": "string"} for name in (
+        "list_unsubscribe", "list_unsubscribe_post", "list_id", "auto_submitted", "precedence")},
+}
 _LINK_ITEM_SCHEMA = _obj_schema({"text": dict(_S), "url": dict(_S)}, ("text", "url"))
 
 _BATCH_ERROR_SCHEMA = _obj_schema(
@@ -163,9 +168,12 @@ _OUTPUT_SCHEMAS = {
                     "date_header": dict(_S),
                     "body_text": dict(_S),
                     "links": {"type": "array", "items": _LINK_ITEM_SCHEMA},
+                    "auth_headers": dict(_S_ARRAY),
+                    "triage_headers": dict(_TRIAGE_SCHEMA),
                     "envelope_from": dict(_S),
                 },
-                ("subject", "from", "to", "cc", "reply_to", "date_header", "body_text", "links"),
+                ("subject", "from", "to", "cc", "reply_to", "date_header", "body_text", "links",
+                 "auth_headers", "triage_headers"),
             ),
         },
         (
@@ -210,9 +218,12 @@ _OUTPUT_SCHEMAS = {
                                         "date_header": dict(_S),
                                         "body_text": dict(_S),
                                         "links": {"type": "array", "items": _LINK_ITEM_SCHEMA},
+                                        "auth_headers": dict(_S_ARRAY),
+                                        "triage_headers": dict(_TRIAGE_SCHEMA),
                                         "envelope_from": dict(_S),
                                     },
-                                    ("subject", "from", "to", "cc", "reply_to", "date_header", "body_text", "links"),
+                                    ("subject", "from", "to", "cc", "reply_to", "date_header", "body_text", "links",
+                 "auth_headers", "triage_headers"),
                                 ),
                             },
                             (

@@ -201,22 +201,22 @@ class _RichImapHandler(socketserver.StreamRequestHandler):
                 self.send("* SEARCH " + " ".join(str(u) for u in uids))
             elif command.startswith("UID FETCH"):
                 parts = command.split()
-                uid = int(parts[2])
-                raw = self.server.mailboxes[selected]["messages"][uid]
-                if "RFC822.SIZE" in command:
-                    self.send(f'* 1 FETCH (UID {uid} RFC822.SIZE {len(raw)} '
-                              'INTERNALDATE " 7-Dec-2026 10:00:00 +0100")')
-                elif "BODYSTRUCTURE" in command:
-                    if b"Content-Disposition: attachment" in raw:
-                        bs = ('(("TEXT" "PLAIN" ("CHARSET" "UTF-8") NIL NIL "7BIT" 10 1)'
-                              '("APPLICATION" "PDF" ("NAME" "doc.pdf") NIL NIL "BASE64" 100 NIL '
-                              '("ATTACHMENT" ("FILENAME" "doc.pdf"))) "MIXED")')
+                for uid in (int(u) for u in parts[2].split(",")):
+                    raw = self.server.mailboxes[selected]["messages"][uid]
+                    if "RFC822.SIZE" in command:
+                        self.send(f'* 1 FETCH (UID {uid} RFC822.SIZE {len(raw)} '
+                                  'INTERNALDATE " 7-Dec-2026 10:00:00 +0100")')
+                    elif "BODYSTRUCTURE" in command:
+                        if b"Content-Disposition: attachment" in raw:
+                            bs = ('(("TEXT" "PLAIN" ("CHARSET" "UTF-8") NIL NIL "7BIT" 10 1)'
+                                  '("APPLICATION" "PDF" ("NAME" "doc.pdf") NIL NIL "BASE64" 100 NIL '
+                                  '("ATTACHMENT" ("FILENAME" "doc.pdf"))) "MIXED")')
+                        else:
+                            bs = '("TEXT" "PLAIN" ("CHARSET" "UTF-8") NIL NIL "7BIT" 10 1 NIL NIL NIL)'
+                        self.send(f"* 1 FETCH (UID {uid} BODYSTRUCTURE {bs})")
                     else:
-                        bs = '("TEXT" "PLAIN" ("CHARSET" "UTF-8") NIL NIL "7BIT" 10 1 NIL NIL NIL)'
-                    self.send(f"* 1 FETCH (UID {uid} BODYSTRUCTURE {bs})")
-                else:
-                    data = raw if "BODY.PEEK[]" in command else raw.split(b"\r\n\r\n")[0] + b"\r\n\r\n"
-                    self.wfile.write(b"* 1 FETCH (UID %d BODY[] {%d}\r\n" % (uid, len(data)) + data + b")\r\n")
+                        data = raw if "BODY.PEEK[]" in command else raw.split(b"\r\n\r\n")[0] + b"\r\n\r\n"
+                        self.wfile.write(b"* 1 FETCH (UID %d BODY[] {%d}\r\n" % (uid, len(data)) + data + b")\r\n")
             elif verb == "LOGOUT":
                 self.send("* BYE")
                 self.send(f"{tag} OK")
@@ -513,6 +513,11 @@ def test_imap_list_folders_all_mail_pagination_and_uidvalidity():
         fake.server_close()
 
 
+def _scanned_uids(commands) -> int:
+    """UID esaminati con BODYSTRUCTURE (un comando può chiederne più di uno)."""
+    return sum(len(c.split()[2].split(",")) for c in commands if "BODYSTRUCTURE" in c)
+
+
 def test_imap_all_mail_has_attachments_scan_budget_and_cursor_pagination():
     from mailgw.providers.base import Criteria
 
@@ -549,7 +554,7 @@ def test_imap_all_mail_has_attachments_scan_budget_and_cursor_pagination():
         })
         assert [m["untrusted_content"]["subject"] for m in p1["messages"]] == ["Inbox Att 2"]
         assert p1["next_cursor"] is not None
-        assert sum(1 for c in fake.commands if "BODYSTRUCTURE" in c) == 2
+        assert _scanned_uids(fake.commands) == 2
 
         # Page 2: finishes INBOX UID 1 (budget used=1), then scans Sent UID 5 (budget used=2)
         fake.commands.clear()
@@ -559,7 +564,7 @@ def test_imap_all_mail_has_attachments_scan_budget_and_cursor_pagination():
         })
         assert p2["messages"] == []
         assert p2["next_cursor"] is not None
-        assert sum(1 for c in fake.commands if "BODYSTRUCTURE" in c) == 2
+        assert _scanned_uids(fake.commands) == 2
 
         # Page 3: finishes Sent UID 4 (budget used=1), skips empty Bozze, scans Archive UID 8
         fake.commands.clear()
@@ -569,7 +574,7 @@ def test_imap_all_mail_has_attachments_scan_budget_and_cursor_pagination():
         })
         assert [m["untrusted_content"]["subject"] for m in p3["messages"]] == ["Sent Att 4", "Archive Att 8"]
         assert p3["next_cursor"] is None
-        assert sum(1 for c in fake.commands if "BODYSTRUCTURE" in c) == 2
+        assert _scanned_uids(fake.commands) == 2
 
         # Mailbox-boundary exhaustion emits a JSON cursor with u=None for the next mailbox
         mailboxes["INBOX"]["messages"].pop(3)  # INBOX now has exactly 2 UIDs (2, 1)
@@ -579,14 +584,14 @@ def test_imap_all_mail_has_attachments_scan_budget_and_cursor_pagination():
         assert [s.subject for s in res1] == ["Inbox Att 2"]
         assert raw_cursor1 is not None
         assert json.loads(raw_cursor1) == {"m": "Sent", "v": "20", "u": None}
-        assert sum(1 for c in fake.commands if "BODYSTRUCTURE" in c) == 2
+        assert _scanned_uids(fake.commands) == 2
 
         fake.commands.clear()
         res2, raw_cursor2 = provider.search(criteria, limit=5, cursor=raw_cursor1)
         assert [s.subject for s in res2] == ["Sent Att 4"]
         assert raw_cursor2 is not None
         assert json.loads(raw_cursor2) == {"m": "Archive", "v": "40", "u": None}
-        assert sum(1 for c in fake.commands if "BODYSTRUCTURE" in c) == 2
+        assert _scanned_uids(fake.commands) == 2
 
         res3, raw_cursor3 = provider.search(criteria, limit=5, cursor=raw_cursor2)
         assert [s.subject for s in res3] == ["Archive Att 8"]
