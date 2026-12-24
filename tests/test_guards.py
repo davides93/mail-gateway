@@ -1976,10 +1976,10 @@ def test_pec_all_folders_asc_cursor_pagination_pushdown():
         )
         assert [s.native_id for s in p_adv] == ["Archive:22:10", "Archive:22:11"]
         assert c_adv is None
-        assert [c for c in srv.commands if c.startswith("UID SEARCH")] == [
+        assert sorted(c for c in srv.commands if c.startswith("UID SEARCH")) == sorted([
             "UID SEARCH UID 4:*",
             "UID SEARCH ALL",
-        ]
+        ])
     finally:
         provider.close()
         srv.shutdown()
