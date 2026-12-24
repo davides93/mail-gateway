@@ -1947,16 +1947,18 @@ def test_pec_all_folders_asc_cursor_pagination_pushdown():
         p1, c1 = provider.search(Criteria(folder="all", order="asc"), 2, None)
         assert [s.native_id for s in p1] == ["INBOX:11:1", "INBOX:11:2"]
         assert json.loads(c1) == {"m": "INBOX", "v": "11", "u": 2}
-        assert [c for c in srv.commands if c.startswith("UID SEARCH")] == ["UID SEARCH ALL"]
+        # La ricerca parallela interroga anche Archive già dalla prima pagina.
+        assert [c for c in srv.commands if c.startswith("UID SEARCH")] == ["UID SEARCH ALL"] * 2
 
         # Page 2: resumes INBOX with UID 3:*, then moves to Archive with ALL
         srv.commands.clear()
         p2, c2 = provider.search(Criteria(folder="all", order="asc"), 2, c1)
         assert [s.native_id for s in p2] == ["INBOX:11:3", "Archive:22:10"]
         assert json.loads(c2) == {"m": "Archive", "v": "22", "u": 10}
-        assert [c for c in srv.commands if c.startswith("UID SEARCH")] == [
-            "UID SEARCH UID 3:*",
+        # Le due ricerche partono insieme: l'ordine sul filo non è fisso.
+        assert sorted(c for c in srv.commands if c.startswith("UID SEARCH")) == [
             "UID SEARCH ALL",
+            "UID SEARCH UID 3:*",
         ]
 
         # Page 3: resumes Archive with UID 11:* and finishes

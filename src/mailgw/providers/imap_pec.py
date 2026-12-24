@@ -3,7 +3,9 @@
 Il vincolo è imposto in `_command`, il punto da cui imaplib invia ogni comando.
 """
 import collections
+import concurrent.futures
 import contextlib
+import dataclasses
 import datetime
 import heapq
 import imaplib
@@ -44,6 +46,9 @@ ALLOWED_SENT = frozenset({
     "Inviata", "Posta inviata", "INBOX.Sent", "INBOX.Inviata", "INBOX.Posta inviata",
 })
 MAX_ALL_MAILBOXES = 50
+DEFAULT_FOLDER_CACHE_TTL = 60.0
+DEFAULT_MAX_ALL_WORKERS = 4
+SEARCH_ALL_DEADLINE_SECONDS = 45.0
 _EXCLUDED_FLAGS = frozenset({"\\noselect", "\\trash", "\\junk"})
 _EXCLUDED_MAILBOX_NAMES = frozenset({
     "trash", "spam", "junk", "deleted items", "deleted messages",
@@ -484,6 +489,37 @@ def _bodystructure_has_attachments_batch(data) -> dict[int, bool | None]:
     return results
 
 
+class _SearchTimedOut(GatewayError):
+    """Internal sentinel indicating a batch wait hit the search deadline."""
+
+
+class _MailboxUnavailable(GatewayError):
+    """EXAMINE rifiutato: se l'elenco veniva dalla cache, la cartella può non esistere più."""
+
+
+class _LoginGate:
+    """Per una sola ricerca: il primo LOGIN va da solo e, dopo un rifiuto, non se ne tentano altri."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.accepted = False  # c'è almeno una connessione autenticata
+        self.proven = False    # un LOGIN di questa ricerca è riuscito: i successivi vanno insieme
+        self.refused = False
+
+    def refusal(self) -> GatewayError:
+        # Se c'è già una connessione autenticata (limite del server sulle connessioni in più,
+        # o password cambiata dopo) la ricerca continua con quella.
+        return GatewayError("PROVIDER_UNAVAILABLE" if self.accepted else "AUTH_REQUIRED")
+
+
+@dataclasses.dataclass(frozen=True)
+class _MailboxScan:
+    mailbox: str
+    validity: str
+    exists: int | None
+    uids: list[int]
+
+
 class ImapPecProvider:
     kind = "pec"
 
@@ -494,7 +530,10 @@ class ImapPecProvider:
                  max_idle: int = 4, idle_ttl: float = 60.0,
                  clock: Callable[[], float] = time.monotonic,
                  probe_after: float = 5.0, logout_timeout: float = 2.0,
-                 max_bodystructure_scan: int = MAX_BODYSTRUCTURE_SCAN):
+                 max_bodystructure_scan: int = MAX_BODYSTRUCTURE_SCAN,
+                 folder_cache_ttl: float = DEFAULT_FOLDER_CACHE_TTL,
+                 max_all_workers: int = DEFAULT_MAX_ALL_WORKERS,
+                 search_deadline: float = SEARCH_ALL_DEADLINE_SECONDS):
         if (host, port) not in allowed_endpoints:
             raise ConfigError("host IMAP non in allowlist")
         if sent_folder is None:
@@ -513,6 +552,10 @@ class ImapPecProvider:
         self._probe_after = probe_after
         self._logout_timeout = logout_timeout
         self._max_bodystructure_scan = max_bodystructure_scan
+        self._folder_cache_ttl = folder_cache_ttl
+        self._max_all_workers = max_all_workers
+        self._search_deadline = search_deadline
+        self._folder_cache: tuple[tuple[Folder, ...], bool, float] | None = None
         self._idle: collections.deque[tuple[imaplib.IMAP4, float]] = collections.deque()
         self._pool_lock = threading.Lock()
         self._closed = False
@@ -602,7 +645,7 @@ class ImapPecProvider:
         except (OSError, ValueError):
             return False
 
-    def _open(self) -> imaplib.IMAP4:
+    def _open(self, gate: _LoginGate | None = None) -> imaplib.IMAP4:
         try:
             conn = self._connect(*self._endpoint)
         except (OSError, imaplib.IMAP4.error):
@@ -613,18 +656,33 @@ class ImapPecProvider:
             conn.drafts_folder = self._folders["drafts"]
             conn.folders = self._current_verified()
             password = self._password()
-            try:
-                conn.login(self.address, password)
-            except (OSError, imaplib.IMAP4.abort):
-                raise GatewayError("PROVIDER_UNAVAILABLE") from None
-            except imaplib.IMAP4.error:
-                raise GatewayError("AUTH_REQUIRED") from None
+            if gate is not None and not gate.proven:
+                with gate.lock:
+                    if not gate.proven:
+                        self._login(conn, password, gate)
+                        return conn
+            self._login(conn, password, gate)
             return conn
         except BaseException:
             self._enqueue_logout(conn)
             raise
 
-    def _checkout_conn(self) -> tuple[imaplib.IMAP4, bool]:
+    def _login(self, conn, password: str, gate: _LoginGate | None) -> None:
+        if gate is not None and gate.refused:
+            raise gate.refusal()
+        try:
+            conn.login(self.address, password)
+        except (OSError, imaplib.IMAP4.abort):
+            raise GatewayError("PROVIDER_UNAVAILABLE") from None
+        except imaplib.IMAP4.error:
+            if gate is None:
+                raise GatewayError("AUTH_REQUIRED") from None
+            gate.refused = True
+            raise gate.refusal() from None
+        if gate is not None:
+            gate.accepted = gate.proven = True
+
+    def _checkout_conn(self, gate: _LoginGate | None = None) -> tuple[imaplib.IMAP4, bool]:
         while True:
             expired: list[imaplib.IMAP4] = []
             conn = None
@@ -642,7 +700,7 @@ class ImapPecProvider:
             for old in expired:
                 self._enqueue_logout(old)
             if conn is None:
-                return self._open(), False
+                return self._open(gate), False
             if not self._socket_healthy(conn):
                 self._enqueue_logout(conn)
                 continue
@@ -658,8 +716,8 @@ class ImapPecProvider:
                 pass
             self._enqueue_logout(conn)
 
-    def _checkout(self) -> imaplib.IMAP4:
-        return self._checkout_conn()[0]
+    def _checkout(self, gate: _LoginGate | None = None) -> imaplib.IMAP4:
+        return self._checkout_conn(gate)[0]
 
     def _release(self, conn: imaplib.IMAP4) -> None:
         discard: list[imaplib.IMAP4] = []
@@ -679,6 +737,7 @@ class ImapPecProvider:
     def close(self) -> None:
         with self._pool_lock:
             self._closed = True
+            self._folder_cache = None
             idle = list(self._idle)
             self._idle.clear()
         to_shutdown: list[imaplib.IMAP4] = []
@@ -707,8 +766,8 @@ class ImapPecProvider:
             worker.join(timeout=self._logout_timeout + 1.0)
 
     @contextlib.contextmanager
-    def _session(self):
-        conn = self._checkout()
+    def _session(self, gate: _LoginGate | None = None):
+        conn = self._checkout(gate)
         healthy = False
         try:
             try:
@@ -729,7 +788,7 @@ class ImapPecProvider:
         try:
             try:
                 try:
-                    validity = self._examine_mailbox(conn, mailbox)
+                    validity, _ = self._examine_mailbox(conn, mailbox)
                 except (OSError, imaplib.IMAP4.error):
                     if not unprobed:
                         raise
@@ -737,7 +796,7 @@ class ImapPecProvider:
                     conn = None
                     self._enqueue_logout(old)
                     conn = self._open()
-                    validity = self._examine_mailbox(conn, mailbox)
+                    validity, _ = self._examine_mailbox(conn, mailbox)
                 yield conn, validity
             except (OSError, imaplib.IMAP4.error):
                 raise GatewayError("PROVIDER_UNAVAILABLE") from None
@@ -748,6 +807,18 @@ class ImapPecProvider:
                     self._release(conn)
                 else:
                     self._enqueue_logout(conn)
+
+    def _cached_mailboxes(self) -> tuple[list[Folder], bool] | None:
+        if self._folder_cache_ttl <= 0:
+            return None
+        now = self._clock()
+        with self._pool_lock:
+            if self._folder_cache is None:
+                return None
+            folders, truncated, cached_at = self._folder_cache
+            if now - cached_at >= self._folder_cache_ttl:
+                return None
+            return list(folders), truncated
 
     def _list_mailboxes(self, conn) -> tuple[list[Folder], bool]:
         status, data = conn.list('""', "*")
@@ -789,22 +860,34 @@ class ImapPecProvider:
                 if parent in kept_names:
                     parent_native_id = parent
             folders.append(Folder(name, one_line(name), role, parent_native_id))
+        cached_at = self._clock()
+        with self._pool_lock:
+            self._folder_cache = (tuple(folders), truncated, cached_at)
         return folders, truncated
 
     def list_folders(self) -> tuple[list[Folder], bool]:
         with self._session() as conn:
             return self._list_mailboxes(conn)
 
-    def _examine_mailbox(self, conn, mailbox: str) -> str:
+    def _examine_mailbox(self, conn, mailbox: str) -> tuple[str, int | None]:
         verified = self._current_verified()
         if mailbox not in verified:
             raise GatewayError("NOT_FOUND")
         conn.folders = verified
-        status, _ = conn.select(_quoted(mailbox), readonly=True)  # EXAMINE
+        status, data = conn.select(_quoted(mailbox), readonly=True)  # EXAMINE
         if status != "OK":
-            raise GatewayError("PROVIDER_UNAVAILABLE")
+            raise _MailboxUnavailable("PROVIDER_UNAVAILABLE")
+        exists: int | None = None
+        if data:
+            for raw in reversed(data):
+                if raw is None:
+                    continue
+                with contextlib.suppress(ValueError, TypeError):
+                    exists = int(raw)
+                    break
         _, validity = conn.response("UIDVALIDITY")
-        return validity[0].decode("ascii") if validity and validity[0] else "0"
+        validity_str = validity[0].decode("ascii") if validity and validity[0] else "0"
+        return validity_str, exists
 
     def probe(self) -> None:
         """Verifica credenziali e accesso in sola lettura a INBOX senza cercare o scaricare messaggi."""
@@ -857,10 +940,13 @@ class ImapPecProvider:
 
     def _filter_uids_by_date(
         self, conn, uids: list[int], criteria: Criteria, target: int,
+        deadline: float | None = None,
     ) -> tuple[list[tuple[int, tuple[int | None, str | None, bool | None, bool | None]]], bool]:
         """Filtra gli UID per intervallo UTC in lotti di metadati, fermandosi a target + 1."""
         matched: list[tuple[int, tuple[int | None, str | None, bool | None, bool | None]]] = []
         for i in range(0, len(uids), META_BATCH_SIZE):
+            if deadline is not None:
+                self._check_deadline(deadline)
             chunk = uids[i:i + META_BATCH_SIZE]
             batch = self._meta_batch(conn, chunk)
             for uid in chunk:
@@ -992,12 +1078,23 @@ class ImapPecProvider:
             limit=None if has_date_bounds else scan_budget,
             max_uid=max_uid, min_uid=min_uid,
         )
+        return self._scan_attachment_uids(
+            conn, mailbox, validity, criteria, uids, limit, scan_budget, results)
+
+    def _scan_attachment_uids(
+        self, conn, mailbox: str, validity: str, criteria: Criteria,
+        uids: list[int], limit: int, scan_budget: int,
+        results: list[Summary], *, deadline: float | None = None,
+    ) -> tuple[int, int | None, bool]:
+        has_date_bounds = criteria.after is not None or criteria.before is not None
         scanned = 0
         last_scanned: int | None = None
         pos = 0
         while pos < len(uids):
             if len(results) >= limit or scanned >= scan_budget:
                 return scanned, last_scanned, True
+            if deadline is not None:
+                self._check_deadline(deadline)
             chunk = uids[pos:pos + min(FETCH_BATCH_SIZE, scan_budget - scanned)]
             pos += len(chunk)
 
@@ -1022,10 +1119,11 @@ class ImapPecProvider:
                     results.append(self._build_summary(
                         conn, mailbox, validity, str(uid),
                         known_has_attachments=True, meta=metas.get(uid)))
+                    if deadline is not None:
+                        self._check_deadline(deadline)
         return scanned, last_scanned, False
 
-    def _ordered_mailboxes(self, conn) -> list[str]:
-        folders, _ = self._list_mailboxes(conn)
+    def _ordered_mailboxes_from(self, folders: list[Folder]) -> list[str]:
         names = [f.native_id for f in folders]
         if not names:
             names = list(self._folders.values())
@@ -1034,9 +1132,120 @@ class ImapPecProvider:
         ordered += sorted(m for m in names if m not in ordered)
         return ordered[:MAX_ALL_MAILBOXES]
 
-    def _search_all(self, conn, criteria: Criteria, limit: int, cursor: str | None):
-        mailboxes = self._ordered_mailboxes(conn)
+    def _ordered_mailboxes(self, conn=None, *, force_refresh: bool = False,
+                           gate: _LoginGate | None = None) -> tuple[list[str], bool]:
+        if not force_refresh:
+            cached = self._cached_mailboxes()
+            if cached is not None:
+                return self._ordered_mailboxes_from(cached[0]), True
+        if conn is not None:
+            folders, _ = self._list_mailboxes(conn)
+        else:
+            with self._session(gate) as c:
+                folders, _ = self._list_mailboxes(c)
+        return self._ordered_mailboxes_from(folders), False
+
+    def _check_deadline(self, deadline: float) -> None:
+        if self._clock() >= deadline:
+            raise GatewayError("PROVIDER_UNAVAILABLE")
+
+    def _scan_mailbox(self, mailbox: str, criteria: Criteria, uid_limit: int | None,
+                      max_uid: int | None, min_uid: int | None, deadline: float,
+                      gate: _LoginGate) -> _MailboxScan:
+        self._check_deadline(deadline)
+        with self._session(gate) as conn:
+            validity, exists = self._examine_mailbox(conn, mailbox)
+            if exists == 0:
+                return _MailboxScan(mailbox, validity, 0, [])
+            self._check_deadline(deadline)
+            uids = self._uids(conn, criteria, limit=uid_limit, max_uid=max_uid, min_uid=min_uid)
+            return _MailboxScan(mailbox, validity, exists, uids)
+
+    def _scan_batch(self, specs: list[tuple[str, int | None, int | None, int | None]],
+                    criteria: Criteria, active_workers: int, deadline: float,
+                    pool: concurrent.futures.ThreadPoolExecutor | None,
+                    gate: _LoginGate, cached_list: bool
+                    ) -> tuple[list[_MailboxScan], int]:
+        pending = list(range(len(specs)))
+        outcomes: list[_MailboxScan | None] = [None] * len(specs)
+
+        while pending:
+            self._check_deadline(deadline)
+            if active_workers <= 1 or len(pending) == 1 or pool is None:
+                for pos in pending:
+                    self._check_deadline(deadline)
+                    mailbox, uid_limit, max_uid, min_uid = specs[pos]
+                    outcomes[pos] = self._scan_mailbox(
+                        mailbox, criteria, uid_limit, max_uid, min_uid, deadline, gate
+                    )
+                break
+
+            chunk = pending[:active_workers]
+            future_to_pos = {
+                pool.submit(
+                    self._scan_mailbox,
+                    specs[pos][0], criteria, specs[pos][1], specs[pos][2], specs[pos][3], deadline,
+                    gate,
+                ): pos
+                for pos in chunk
+            }
+            remaining_time = max(0.0, deadline - self._clock())
+            done, not_done = concurrent.futures.wait(future_to_pos, timeout=remaining_time)
+            if not_done or self._clock() >= deadline:
+                for fut in not_done:
+                    fut.cancel()
+                raise _SearchTimedOut("PROVIDER_UNAVAILABLE")
+
+            failed: list[tuple[int, GatewayError]] = []
+            succeeded = 0
+            for fut in done:
+                pos = future_to_pos[fut]
+                try:
+                    outcomes[pos] = fut.result()
+                    succeeded += 1
+                except GatewayError as exc:
+                    # Credenziali rifiutate non si ritentano. Con un elenco in cache, una cartella
+                    # rifiutata va prima ricontrollata con un LIST fresco.
+                    stale = cached_list and isinstance(exc, _MailboxUnavailable)
+                    if exc.code == "PROVIDER_UNAVAILABLE" and not stale:
+                        failed.append((pos, exc))
+                    else:
+                        raise
+            if not failed:
+                pending = pending[len(chunk):]
+                continue
+            self._check_deadline(deadline)
+            if active_workers <= 1:
+                raise failed[0][1]
+            if succeeded > 0:
+                active_workers = max(1, min(active_workers - 1, succeeded))
+            else:
+                active_workers = max(1, active_workers // 2)
+            failed_positions = sorted(pos for pos, _ in failed)
+            pending = failed_positions + pending[len(chunk):]
+
+        return [item for item in outcomes if item is not None], active_workers
+
+    def _search_all(self, criteria: Criteria, limit: int, cursor: str | None):
+        deadline = self._clock() + self._search_deadline
+        gate = _LoginGate()
+        with self._pool_lock:
+            cached_at_start = self._folder_cache
+            gate.accepted = bool(self._idle)  # connessioni già autenticate, ancora utilizzabili
+        try:
+            return self._search_all_once(criteria, limit, cursor, deadline, gate)
+        except _MailboxUnavailable:
+            if cached_at_start is None:
+                raise
+            # Cartella cancellata o rinominata da un altro client: un solo giro con l'elenco nuovo.
+            with self._pool_lock:
+                self._folder_cache = None
+            return self._search_all_once(criteria, limit, cursor, deadline, gate)
+
+    def _search_all_once(self, criteria: Criteria, limit: int, cursor: str | None,
+                         deadline: float, gate: _LoginGate):
         start_idx = 0
+        target: str | None = None
         resume_validity: str | None = None
         resume_uid: int | None = None
         if cursor:
@@ -1047,6 +1256,18 @@ class ImapPecProvider:
                 resume_uid = state["u"]
             except (ValueError, KeyError, TypeError):
                 raise GatewayError("CURSOR_EXPIRED") from None
+            if (not isinstance(target, str)
+                    or not isinstance(resume_validity, str)
+                    or (resume_uid is not None
+                        and (not isinstance(resume_uid, int) or isinstance(resume_uid, bool)))):
+                raise GatewayError("CURSOR_EXPIRED")
+
+        self._check_deadline(deadline)
+        mailboxes, from_cache = self._ordered_mailboxes(gate=gate)
+        if target is not None:
+            if target not in mailboxes and from_cache:
+                self._check_deadline(deadline)
+                mailboxes, from_cache = self._ordered_mailboxes(force_refresh=True, gate=gate)
             if target not in mailboxes:
                 raise GatewayError("CURSOR_EXPIRED")
             start_idx = mailboxes.index(target)
@@ -1054,67 +1275,143 @@ class ImapPecProvider:
         results: list[Summary] = []
         scanned = 0
         has_date_bounds = criteria.after is not None or criteria.before is not None
-        for idx in range(start_idx, len(mailboxes)):
-            mailbox = mailboxes[idx]
-            validity = self._examine_mailbox(conn, mailbox)
-            if idx == start_idx and resume_validity is not None and validity != resume_validity:
-                raise GatewayError("CURSOR_EXPIRED")
-            max_uid = None
-            min_uid = None
-            if idx == start_idx and resume_uid is not None:
-                if criteria.order == "asc":
-                    min_uid = resume_uid + 1
+        pool_cap = self._max_idle if self._max_idle > 0 else 1
+        active_workers = max(1, min(self._max_all_workers, pool_cap))
+        total_remaining = len(mailboxes) - start_idx
+        pool = (
+            concurrent.futures.ThreadPoolExecutor(
+                max_workers=active_workers, thread_name_prefix="imap-pec-search"
+            )
+            if active_workers > 1 and total_remaining > 1
+            else None
+        )
+        timed_out = False
+        try:
+            idx = start_idx
+            while idx < len(mailboxes):
+                self._check_deadline(deadline)
+                batch_size = active_workers
+                batch_end = min(len(mailboxes), idx + batch_size)
+                specs: list[tuple[str, int | None, int | None, int | None]] = []
+                if not criteria.has_attachments:
+                    batch_uid_limit = None if has_date_bounds else max(1, limit - len(results))
                 else:
-                    max_uid = resume_uid - 1
-            if not criteria.has_attachments:
-                remaining = limit - len(results)
-                if remaining == 0:
-                    if not has_date_bounds:
-                        if self._uids(conn, criteria, limit=1, max_uid=max_uid, min_uid=min_uid):
-                            return results, json.dumps({"m": mailbox, "v": validity, "u": None})
-                        continue
-                    uids = self._uids(conn, criteria, limit=None, max_uid=max_uid, min_uid=min_uid)
-                    _, has_more = self._filter_uids_by_date(conn, uids, criteria, 0)
-                    if has_more:
-                        return results, json.dumps({"m": mailbox, "v": validity, "u": None})
-                    continue
-                if not has_date_bounds:
-                    uids = self._uids(conn, criteria, limit=remaining, max_uid=max_uid, min_uid=min_uid)
+                    batch_uid_limit = (
+                        None if has_date_bounds
+                        else max(1, self._max_bodystructure_scan - scanned)
+                    )
+                for b_idx in range(idx, batch_end):
+                    max_uid = None
+                    min_uid = None
+                    if b_idx == start_idx and resume_uid is not None:
+                        if criteria.order == "asc":
+                            min_uid = resume_uid + 1
+                        else:
+                            max_uid = resume_uid - 1
+                    specs.append((mailboxes[b_idx], batch_uid_limit, max_uid, min_uid))
+
+                batch_scans, active_workers = self._scan_batch(
+                    specs, criteria, active_workers, deadline, pool, gate, from_cache
+                )
+
+                for offset, scan in enumerate(batch_scans):
+                    cur_idx = idx + offset
+                    mailbox = scan.mailbox
+                    validity = scan.validity
+                    if cur_idx == start_idx and resume_validity is not None and validity != resume_validity:
+                        raise GatewayError("CURSOR_EXPIRED")
+                    uids = scan.uids
                     if not uids:
                         continue
-                    taken = uids[:remaining]
-                    for uid in taken:
-                        results.append(self._build_summary(conn, mailbox, validity, str(uid)))
-                    if len(uids) > len(taken):
-                        return results, json.dumps({"m": mailbox, "v": validity, "u": taken[-1]})
-                    continue
-                uids = self._uids(conn, criteria, limit=None, max_uid=max_uid, min_uid=min_uid)
-                if not uids:
-                    continue
-                metas, has_more = self._filter_uids_by_date(conn, uids, criteria, remaining)
-                for uid, meta in metas:
-                    results.append(self._build_summary(conn, mailbox, validity, str(uid), meta=meta))
-                if has_more and metas:
-                    return results, json.dumps({"m": mailbox, "v": validity, "u": metas[-1][0]})
-            else:
-                scan_budget = self._max_bodystructure_scan - scanned
-                if scan_budget <= 0 or len(results) >= limit:
-                    if self._uids(conn, criteria, limit=1, max_uid=max_uid, min_uid=min_uid):
-                        return results, json.dumps({"m": mailbox, "v": validity, "u": None})
-                    continue
-                step_scanned, last_scanned, stopped_early = self._scan_attachments(
-                    conn, mailbox, validity, criteria, max_uid, limit, scan_budget, results,
-                    min_uid=min_uid,
-                )
-                scanned += step_scanned
-                if stopped_early:
-                    return results, json.dumps({"m": mailbox, "v": validity, "u": last_scanned})
-        return results, None
+
+                    max_uid = specs[offset][2]
+                    min_uid = specs[offset][3]
+                    if not criteria.has_attachments:
+                        remaining = limit - len(results)
+                        if remaining == 0 and not has_date_bounds:
+                            return results, json.dumps({"m": mailbox, "v": validity, "u": None})
+                        self._check_deadline(deadline)
+                        with self._session(gate) as conn:
+                            cur_validity, cur_exists = self._examine_mailbox(conn, mailbox)
+                            if cur_validity != validity:
+                                if (cur_idx == start_idx and resume_validity is not None
+                                        and cur_validity != resume_validity):
+                                    raise GatewayError("CURSOR_EXPIRED")
+                                validity = cur_validity
+                                if cur_exists == 0:
+                                    continue
+                                uids = self._uids(
+                                    conn, criteria,
+                                    limit=None if has_date_bounds else max(1, remaining),
+                                    max_uid=max_uid, min_uid=min_uid,
+                                )
+                                if not uids:
+                                    continue
+                            if remaining == 0:
+                                _, has_more = self._filter_uids_by_date(
+                                    conn, uids, criteria, 0, deadline)
+                                if has_more:
+                                    return results, json.dumps({"m": mailbox, "v": validity, "u": None})
+                                continue
+                            if not has_date_bounds:
+                                taken = uids[:remaining]
+                                for uid in taken:
+                                    self._check_deadline(deadline)
+                                    results.append(self._build_summary(conn, mailbox, validity, str(uid)))
+                                if len(uids) > len(taken):
+                                    return results, json.dumps({"m": mailbox, "v": validity, "u": taken[-1]})
+                                continue
+                            metas, has_more = self._filter_uids_by_date(
+                                conn, uids, criteria, remaining, deadline)
+                            for uid, meta in metas:
+                                self._check_deadline(deadline)
+                                results.append(self._build_summary(conn, mailbox, validity, str(uid), meta=meta))
+                            if has_more and metas:
+                                return results, json.dumps({"m": mailbox, "v": validity, "u": metas[-1][0]})
+                    else:
+                        scan_budget = self._max_bodystructure_scan - scanned
+                        if scan_budget <= 0 or len(results) >= limit:
+                            return results, json.dumps({"m": mailbox, "v": validity, "u": None})
+                        self._check_deadline(deadline)
+                        with self._session(gate) as conn:
+                            cur_validity, cur_exists = self._examine_mailbox(conn, mailbox)
+                            if cur_validity != validity:
+                                if (cur_idx == start_idx and resume_validity is not None
+                                        and cur_validity != resume_validity):
+                                    raise GatewayError("CURSOR_EXPIRED")
+                                validity = cur_validity
+                                if cur_exists == 0:
+                                    continue
+                                uids = self._uids(
+                                    conn, criteria,
+                                    limit=None if has_date_bounds else scan_budget,
+                                    max_uid=max_uid, min_uid=min_uid,
+                                )
+                                if not uids:
+                                    continue
+                            step_scanned, last_scanned, stopped_early = self._scan_attachment_uids(
+                                conn, mailbox, validity, criteria, uids, limit, scan_budget,
+                                results, deadline=deadline,
+                            )
+                            scanned += step_scanned
+                            if stopped_early:
+                                return results, json.dumps({"m": mailbox, "v": validity, "u": last_scanned})
+                idx = batch_end
+            return results, None
+        except _SearchTimedOut:
+            timed_out = True
+            raise GatewayError("PROVIDER_UNAVAILABLE") from None
+        except GatewayError:
+            if self._clock() >= deadline:
+                timed_out = True
+            raise
+        finally:
+            if pool is not None:
+                pool.shutdown(wait=not timed_out, cancel_futures=timed_out)
 
     def search(self, criteria: Criteria, limit: int, cursor: str | None):
         if criteria.folder == "all" and criteria.folder_native_id is None:
-            with self._session() as conn:
-                return self._search_all(conn, criteria, limit, cursor)
+            return self._search_all(criteria, limit, cursor)
         mailbox = (criteria.folder_native_id
                    if criteria.folder_native_id is not None
                    else self._folders[criteria.folder])

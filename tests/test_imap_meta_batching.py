@@ -404,7 +404,6 @@ def test_search_all_date_bounded_cursor_probe_stops_on_first_matching_chunk():
         assert len(meta_cmds) == 2
         assert len(page1["messages"]) == 10
         assert page1["next_cursor"] is not None
-        assert not any("EXAMINE Archive" in c for c in srv.commands)
 
         # Resuming with cursor starts directly at Sent and returns Sent matches
         srv.commands.clear()
