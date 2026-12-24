@@ -66,8 +66,6 @@ class AccountStore:
         self.field_errors: dict[str, str] = {}
         self._local = threading.local()
         self.port = 0
-        # Senza l'indirizzo confermato dal provider non si salva.
-        self.require_identity = True
 
     # ---- configurazione (sola lettura di root + file di stato del servizio) ----
     def raw(self) -> dict:
@@ -174,10 +172,7 @@ class AccountStore:
         except GatewayError:
             return self.say(f"Prima configura l'app {PROVIDER_LABEL[key]} (una sola volta).", "err")
         if key == "microsoft":
-            custom_tenant = form.get("custom_tenant", "").strip()
-            if custom_tenant:
-                tenant = custom_tenant
-            elif "tenant" in form and form["tenant"] != "":
+            if "tenant" in form and form["tenant"] != "":
                 tenant = form["tenant"].strip()
             else:
                 tenant = app.get("tenant") or "consumers"
@@ -243,14 +238,11 @@ class AccountStore:
         except (GatewayError, ConfigError, OSError, KeyError):
             self.say("Configurazione non leggibile: il provider è configurato?", "err")
             return None
-        if self.require_identity and not found:
+        if not found:
             self.say("Il provider non ha confermato l'indirizzo: nulla salvato.", "err")
             return None
-        address = found or flow.address
-        if not address:
-            self.say("Il provider non ha comunicato l'indirizzo: indicalo nel modulo.", "err")
-            return None
-        if flow.address and found and found != flow.address:
+        address = found
+        if flow.address and found != flow.address:
             self.say(f"Hai fatto il login con {found}, non con {flow.address}: nulla salvato.", "err")
             return None
         if not validate.ADDRESS.fullmatch(address):
@@ -393,8 +385,8 @@ class AccountStore:
         name = form.get("name", "")
         accounts = self._load_accounts(accounts_file, allowed_endpoints)
         item = accounts.get(name)
-        if item is None or form.get("confirm") != "yes":
-            return self.say("Spunta la conferma per scollegare (solo caselle di questa app).", "err")
+        if item is None:
+            return self.say("Casella non trovata (solo caselle di questa app).", "err")
         secret_name = item.get("refresh_token_name") or item["secret_name"]
         token = None
         if item["type"] == "gmail":

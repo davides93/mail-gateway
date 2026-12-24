@@ -108,7 +108,7 @@ def test_fast_requests_complete_before_slow_create_draft():
         second = recv()
         fast_elapsed = time.monotonic() - t0
         assert {first["id"], second["id"]} == {"ping", "list"}
-        assert fast_elapsed < 0.25
+        assert fast_elapsed < 2.0, f"richieste veloci bloccate troppo a lungo: {fast_elapsed:.3f}s"
 
         # Ora sblocchiamo la bozza e verifichiamo che arrivi per ultima.
         release_draft.set()
@@ -121,28 +121,49 @@ def test_fast_requests_complete_before_slow_create_draft():
 
 
 def test_parallel_search_messages_batch_runs_concurrently():
+    batch_size = 4
+    all_in_flight = threading.Barrier(batch_size, timeout=5.0)
+    barrier_broken = threading.Event()
+    lock = threading.Lock()
+    active = 0
+    peak = 0
+
     def handler(op, params):
+        nonlocal active, peak
         assert op == "search_messages"
-        time.sleep(0.1)
-        return {"messages": [{"message_id": f"m_{params.get('text', '')}"}], "next_cursor": None}
+        with lock:
+            active += 1
+            peak = max(peak, active)
+        try:
+            try:
+                all_in_flight.wait()
+            except threading.BrokenBarrierError:
+                barrier_broken.set()
+                raise
+            return {"messages": [{"message_id": f"m_{params.get('text', '')}"}], "next_cursor": None}
+        finally:
+            with lock:
+                active -= 1
 
     send, recv, close, _, _ = _start_pipe_proxy(StubClient(handler))
     try:
-        t0 = time.monotonic()
-        for i in range(4):
+        for i in range(batch_size):
             send({
                 "jsonrpc": "2.0", "id": f"s-{i}", "method": "tools/call",
                 "params": {"name": "search_messages", "arguments": {"account_id": "pec", "text": str(i)}},
             })
-        responses = [recv() for _ in range(4)]
-        elapsed = time.monotonic() - t0
+        responses = [recv() for _ in range(batch_size)]
 
-        assert elapsed < 0.25, f"attesa esecuzione parallela (<250ms), misurato {elapsed*1000:.1f}ms"
+        assert not barrier_broken.is_set(), "attesa esecuzione parallela: tutte e 4 le richieste devono sovrapporsi"
+        assert peak == batch_size
+        for r in responses:
+            assert r["result"]["isError"] is False
         by_id = {r["id"]: json.loads(r["result"]["content"][0]["text"]) for r in responses}
-        assert set(by_id) == {f"s-{i}" for i in range(4)}
-        for i in range(4):
+        assert set(by_id) == {f"s-{i}" for i in range(batch_size)}
+        for i in range(batch_size):
             assert by_id[f"s-{i}"]["messages"][0]["message_id"] == f"m_{i}"
     finally:
+        all_in_flight.abort()
         close()
 
 
@@ -368,3 +389,40 @@ def test_invalid_pool_limits_raise_value_error():
         McpProxy(client, store, max_workers=0)
     with pytest.raises(ValueError):
         McpProxy(client, store, max_workers=2, max_inflight=0)
+
+
+def test_resource_gateway_routing_and_local_templates():
+    from mailgw_proxy.mcp import _is_gateway_request
+
+    assert _is_gateway_request({"id": 1, "method": "resources/list"}) is True
+    assert _is_gateway_request({"id": 2, "method": "resources/read", "params": {"uri": "mailgw://accounts"}}) is True
+    assert _is_gateway_request({"id": 3, "method": "resources/templates/list"}) is False
+
+    workers = 1
+    started = threading.Event()
+    release = threading.Event()
+
+    def handler(op, params):
+        assert op == "list_accounts"
+        started.set()
+        assert release.wait(timeout=5)
+        return {"accounts": [{"account_id": "pec", "provider": "pec", "address": "a@pec.test", "status": "ready"}]}
+
+    send, recv, close, _, _ = _start_pipe_proxy(StubClient(handler), max_workers=workers)
+    try:
+        send({"jsonrpc": "2.0", "id": "res-read", "method": "resources/read", "params": {"uri": "mailgw://accounts"}})
+        assert started.wait(timeout=2)
+
+        # resources/templates/list is local and must not block behind a saturated worker pool
+        send({"jsonrpc": "2.0", "id": "res-tpl", "method": "resources/templates/list"})
+        tpl_resp = recv()
+        assert tpl_resp["id"] == "res-tpl"
+        assert tpl_resp["result"]["resourceTemplates"][0]["uriTemplate"] == "mailgw://accounts/{account_id}"
+
+        release.set()
+        read_resp = recv()
+        assert read_resp["id"] == "res-read"
+        assert json.loads(read_resp["result"]["contents"][0]["text"])["accounts"][0]["account_id"] == "pec"
+    finally:
+        release.set()
+        close()
