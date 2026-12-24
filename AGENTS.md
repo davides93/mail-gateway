@@ -16,10 +16,10 @@ Run the exact commands used in `.github/workflows/ci.yml` before opening a pull 
   uv run --locked --python 3.12 pytest -q -m "not macos"
   ```
 
-- **Shell script linting (all scripts in `app/` and `deploy/`, matching `.github/workflows/shellcheck.yml` and `.github/workflows/release.yml`)**:
+- **Shell script linting (all scripts in `app/` and `deploy/`, matching `.github/workflows/ci.yml` and `.github/workflows/release.yml`)**:
 
   ```bash
-  shellcheck app/*.sh deploy/*.sh
+  uv run --locked --python 3.12 shellcheck --severity=style app/*.sh deploy/*.sh
   ```
 
   Or via `pre-commit` (configured in `.pre-commit-config.yaml` with `shellcheck-py`):
@@ -47,11 +47,12 @@ Tests that depend on macOS-only APIs or tools (`LOCAL_PEERCRED` in `src/mailgw/p
 
 - `changes` detects modified paths on pull requests and sets `macos` and `release` outputs (both are always `true` on pushes to `main`).
 - `lint-workflows` runs on `ubuntu-latest` for every pull request and `main` push, validating `.github/workflows/*.yml` with `actionlint` and `shellcheck`.
+- `shellcheck` runs on `ubuntu-latest` for every pull request and `main` push, linting `app/*.sh` and `deploy/*.sh` with pinned `shellcheck-py` (`--severity=style`).
 - `test-linux` runs on `ubuntu-latest` for every pull request and `main` push.
-- `test-macos` depends on Linux and runs on `macos-15` for every `main` push and for pull requests modifying `src/**`, `app/**`, `tests/**`, `deploy/**`, `pyproject.toml`, `uv.lock`, `.github/workflows/ci.yml`, or `.github/workflows/release.yml`.
-- When `release` is `true` (every `main` push and pull requests modifying `app/**`, `deploy/**`, `src/**`, `.github/workflows/ci.yml`, or `.github/workflows/release.yml`), `test-macos` also verifies a clean git tree across `app`, `deploy`, and `src`, runs `app/release.sh "$RUNNER_TEMP/release"` without a tag argument, verifies `shasum -a 256 -c SHA256SUMS` and the generated artifacts on macOS, and uploads them as `ci-release-dry-run` (`retention-days: 1`).
+- `test-macos` depends on Linux and runs on `macos-15` for every `main` push and for pull requests where `macos` (`app/**`, `deploy/**`, `src/mailgw/peercred.py`, `src/mailgw/verify.py`, `src/mailgw_proxy/attachments.py`, `tests/test_app.py`, `tests/test_deploy.py`, `tests/test_guards.py`, `tests/test_review.py`, `tests/test_gate.py`, `tests/test_flow.py`, `pyproject.toml`, `uv.lock`, or `.github/workflows/ci.yml`) or `release` is `true`.
+- When `release` is `true` (every `main` push and pull requests modifying `app/**`, `deploy/**`, `.github/workflows/ci.yml`, or `.github/workflows/release.yml`), `test-macos` also verifies a clean git tree across `app`, `deploy`, and `src`, runs `app/release.sh "$RUNNER_TEMP/release"` without a tag argument, verifies `shasum -a 256 -c SHA256SUMS` and the generated artifacts on macOS, and uploads them as `ci-release-dry-run` (`retention-days: 1`).
 - `verify-release-linux` runs on `ubuntu-latest` whenever `release` is `true`, downloads `ci-release-dry-run`, verifies `sha256sum -c SHA256SUMS`, and checks that `IMPRONTE.txt` contains `versione:`, `commit:`, and `impronta-app:` entries.
-- `ci-gate` aggregates `changes`, `lint-workflows`, `test-linux`, `test-macos`, and `verify-release-linux` results and is the required status check for branch protection so documentation-only pull requests pass cleanly when `test-macos` and `verify-release-linux` are skipped.
+- `ci-gate` aggregates `changes`, `lint-workflows`, `shellcheck`, `test-linux`, `test-macos`, and `verify-release-linux` results and is the required status check for branch protection so documentation-only pull requests pass cleanly when `test-macos` and `verify-release-linux` are skipped.
 
 To reproduce the CI release dry run locally (on macOS for packaging, and on macOS/Linux for checksum verification):
 
@@ -60,7 +61,7 @@ app/release.sh /tmp/mailgw-release
 cd /tmp/mailgw-release && sha256sum -c SHA256SUMS
 ```
 
-`.github/workflows/shellcheck.yml` runs `shellcheck app/*.sh deploy/*.sh` on `ubuntu-latest` for every pull request targeting `main` and push to `main`. `.github/workflows/release.yml` also runs `shellcheck` as a prerequisite (`needs: shellcheck`) before the `build` job.
+`.github/workflows/release.yml` also runs the same pinned `shellcheck` command as a prerequisite (`needs: shellcheck`) before the `build` job.
 
 ## Main branch ruleset
 
