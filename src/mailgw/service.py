@@ -3,7 +3,9 @@ import base64
 import hashlib
 import re
 import secrets
+import threading
 import time
+from collections import OrderedDict
 from email.utils import getaddresses
 
 from . import mime, validate
@@ -14,7 +16,7 @@ from .cache import (
     MessageMeta,
 )
 from .errors import GatewayError
-from .handles import Handles
+from .handles import MAX_HANDLES, Handles
 from .limits import Window
 from .providers.base import FOLDERS, MAX_FOLDERS, MAX_MESSAGE_BYTES, ORDERS, Criteria, Draft, build_quoted_body
 from .sanitize import MAX_BODY_CHARS, one_line, untrusted_content
@@ -92,6 +94,8 @@ class MailService:
         self._fetches = fetches or Window(120, 60, clock=monotonic)
         self._drafts = drafts or Window(10, 3600, clock=monotonic)
         self._handles = Handles()
+        self._folder_names: OrderedDict[str, str] = OrderedDict()
+        self._folder_names_lock = threading.Lock()
         self._cache = MessageCache(
             max_bytes=cache_max_bytes,
             ttl_seconds=cache_ttl_seconds,
@@ -131,6 +135,11 @@ class MailService:
             return context
         if operation == "search_messages":
             self._criteria(account, params)
+            folder = params.get("folder")
+            if isinstance(folder, str) and _FOLDER_HANDLE.fullmatch(folder):
+                with self._folder_names_lock:
+                    display_name = self._folder_names.get(folder, "")
+                context["folder_display_name"] = display_name
         elif operation in ("read_message", "list_attachments"):
             if operation == "read_message":
                 self._page_of(params)
@@ -243,10 +252,18 @@ class MailService:
         if len(found) > MAX_FOLDERS:
             found = found[:MAX_FOLDERS]
             truncated = True
-        handles = {
-            folder.native_id: self._handles.issue("f", account, folder.native_id)
-            for folder in found
-        }
+        handles = {}
+        names = {}
+        for folder in found:
+            handle = self._handles.issue("f", account, folder.native_id)
+            handles[folder.native_id] = handle
+            names[handle] = one_line(folder.display_name)[:MAX_SHOWN]
+        with self._folder_names_lock:
+            for handle, display_name in names.items():
+                self._folder_names[handle] = display_name
+                self._folder_names.move_to_end(handle)
+            while len(self._folder_names) > MAX_HANDLES:
+                self._folder_names.popitem(last=False)
         items = []
         for folder in found:
             entry = {

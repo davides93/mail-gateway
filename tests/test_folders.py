@@ -796,3 +796,66 @@ def test_mcp_schema_and_precheck_for_list_folders():
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_precheck_search_messages_includes_sanitized_custom_folder_name_without_network():
+    from mailgw.providers.base import Folder
+    from mailgw.service import MAX_SHOWN
+
+    list_calls = 0
+
+    class StubProvider:
+        kind = "gmail"
+        address = "io@example.test"
+
+        def list_folders(self):
+            nonlocal list_calls
+            list_calls += 1
+            return (
+                [
+                    Folder(native_id="Label_1", display_name="Fatture\r\n\u202e2026", role="custom"),
+                    Folder(native_id="Label_long", display_name="X" * (MAX_SHOWN + 50), role="custom"),
+                ],
+                False,
+            )
+
+    service = MailService({"gm": StubProvider()})
+    listed = service.dispatch("list_folders", {"account_id": "gm"})
+    assert list_calls == 1
+    fid_sanitized = listed["folders"][0]["folder_id"]
+    fid_long = listed["folders"][1]["folder_id"]
+
+    # Built-in roles and omitted folder omit folder_display_name
+    assert service.precheck("search_messages", {"account_id": "gm"}) == {
+        "account_address": "io@example.test",
+    }
+    for role in ("inbox", "sent", "drafts", "all"):
+        assert service.precheck("search_messages", {"account_id": "gm", "folder": role}) == {
+            "account_address": "io@example.test",
+        }
+
+    # Custom folder handle includes sanitized display name without extra list_folders calls
+    ctx = service.precheck("search_messages", {"account_id": "gm", "folder": fid_sanitized})
+    assert ctx == {
+        "account_address": "io@example.test",
+        "folder_display_name": "Fatture 2026",
+    }
+    assert list_calls == 1
+
+    # Display name is truncated to MAX_SHOWN
+    ctx_long = service.precheck("search_messages", {"account_id": "gm", "folder": fid_long})
+    assert ctx_long["folder_display_name"] == "X" * MAX_SHOWN
+    assert len(ctx_long["folder_display_name"]) == MAX_SHOWN
+
+    # Safe fallback to empty string if a handle exists in _handles without a cached name
+    orphan_fid = service._handles.issue("f", "gm", "Label_orphan")
+    assert service.precheck("search_messages", {"account_id": "gm", "folder": orphan_fid}) == {
+        "account_address": "io@example.test",
+        "folder_display_name": "",
+    }
+    assert list_calls == 1
+
+    # Unknown custom folder handle still raises NOT_FOUND
+    with pytest.raises(GatewayError) as exc:
+        service.precheck("search_messages", {"account_id": "gm", "folder": "f_" + "0" * 32})
+    assert exc.value.code == "NOT_FOUND"

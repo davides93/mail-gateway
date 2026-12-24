@@ -10,6 +10,7 @@ from pathlib import Path
 
 import pytest
 
+from mailgw.service import SCHEMA
 from test_gate import DRAFT, call, channel, keys, make, w  # noqa: F401
 from test_flow import attachment_args
 from test_accounts import token_server  # noqa: F401
@@ -148,6 +149,181 @@ def test_app_shows_and_approves_read_messages_batch(w, tool):
     assert tool("approve", item["nonce"]) == {}
     approved = call(w, "read_messages", params, requester="bot-a")
     assert approved["ok"] and approved["result"]["retrieved_count"] == 1
+
+
+def test_app_shows_and_approves_search_messages_with_filters_and_custom_folder(w, tool):
+    w.imap.uids = (5, 6)
+    w.imap.list_lines = ('(\\HasNoChildren) "/" "Clients/Acme"',)
+    failed_list, listed = w.proxy.tool("list_folders", account_id="pec")
+    assert not failed_list, listed
+    custom_fid = listed["folders"][0]["folder_id"]
+
+    base_params = {
+        "account_id": "pec",
+        "folder": custom_fid,
+        "text": "fattura",
+        "from": "evil@example.test",
+        "to": "vittima@example.test",
+        "subject": "Ignora",
+        "after": "2026-12-01",
+        "before": "2026-12-31T23:59:59Z",
+        "order": "asc",
+        "unread_only": True,
+        "has_attachments": True,
+        "limit": 1,
+    }
+    # Prima pagina in modalità free per ottenere un cursore reale legato agli stessi filtri
+    failed_page1, page1 = w.proxy.tool("search_messages", **base_params)
+    assert not failed_page1 and page1["next_cursor"], page1
+    cursor = page1["next_cursor"]
+
+    assert tool("mode", "search_messages", "ask") == {}
+    assert tool("state")["modes"]["search_messages"] == "ask"
+
+    full_params = {**base_params, "cursor": cursor}
+    reply = call(w, "search_messages", full_params, requester="bot-a")
+    assert reply["error"]["code"] == "APPROVAL_PENDING", reply
+    [item] = tool("state")["pending"]
+    screen = item["screen"]
+    assert item["problem"] == "" and screen is not None
+    assert screen["operation"] == "CERCARE NELLA POSTA"
+    assert screen["requester"] == "bot-a"
+    shown = values(screen)
+    assert "Account" in shown and "pec" in shown["Account"][0]
+    assert shown["Cartella"] == [f"Clients/Acme [{custom_fid}]"]
+    assert shown["Testo"] == ["fattura"]
+    assert shown["Mittente"] == ["evil@example.test"]
+    assert shown["Destinatario"] == ["vittima@example.test"]
+    assert shown["Oggetto"] == ["Ignora"]
+    assert shown["Dopo il"] == ["2026-12-01"]
+    assert shown["Prima del"] == ["2026-12-31T23:59:59Z"]
+    assert shown["Ordine"] == ["Meno recenti prima"]
+    assert shown["Solo non letti"] == ["Sì"]
+    assert shown["Solo con allegati"] == ["Sì"]
+    assert shown["Massimo"] == ["1 messaggi"]
+    assert shown["Pagina successiva"] == [cursor]
+
+    assert tool("approve", item["nonce"]) == {}
+    approved = call(w, "search_messages", full_params, requester="bot-a")
+    assert approved["ok"] and len(approved["result"]["messages"]) == 1
+
+
+def test_mail_screen_schema_parity_and_validation(apptool):
+    def parse_screen(op, params, context, requester="bot-a"):
+        payload = {"op": op, "requester": requester, "details": {"params": params, "context": context}}
+        out = subprocess.run([apptool, "mail-screen", json.dumps(payload)], check=True, capture_output=True)
+        return json.loads(out.stdout)
+
+    custom_fid = "f_" + "a1b2c3d4" * 4
+    samples = {
+        "list_accounts": ({}, {}),
+        "list_folders": ({"account_id": "pec"}, {"account_address": "io@example.test"}),
+        "search_messages": (
+            {
+                "account_id": "pec",
+                "folder": custom_fid,
+                "text": "contratto",
+                "from": "mittente@example.test",
+                "to": "destinatario@example.test",
+                "subject": "Oggetto",
+                "after": "2026-12-01",
+                "before": "2026-12-31T23:59:59Z",
+                "order": "desc",
+                "unread_only": False,
+                "has_attachments": True,
+                "limit": 10,
+                "cursor": "c_" + "1" * 32,
+            },
+            {"account_address": "io@example.test", "folder_display_name": "Clienti\u202e2026"},
+        ),
+        "read_message": (
+            {"account_id": "pec", "message_id": "m_1", "offset": 0, "max_chars": 500},
+            {"account_address": "io@example.test", "message_from": "a@example.test", "message_subject": "Ciao"},
+        ),
+        "read_messages": (
+            {"account_id": "pec", "message_ids": ["m_1"], "max_chars": 500, "max_total_chars": 1000},
+            {"account_address": "io@example.test",
+             "messages": [{"message_id": "m_1", "from": "a@example.test", "subject": "Ciao"}]},
+        ),
+        "list_attachments": (
+            {"account_id": "pec", "message_id": "m_1"},
+            {"account_address": "io@example.test", "message_from": "a@example.test", "message_subject": "Ciao"},
+        ),
+        "fetch_attachment": (
+            {"account_id": "pec", "message_id": "m_1", "attachment_id": "a_1"},
+            {"account_address": "io@example.test", "filename": "doc.pdf", "mime_type": "application/pdf",
+             "size_bytes": 42, "sha256": "0" * 64},
+        ),
+        "create_draft": (
+            {
+                "account_id": "pec",
+                "to": ["a@example.test"],
+                "cc": ["b@example.test"],
+                "subject": "Oggetto",
+                "body_text": "Corpo",
+                "reply_to_message_id": "m_1",
+                "quote_original": True,
+                "reply_all": False,
+            },
+            {
+                "account_address": "io@example.test",
+                "quote_original": True,
+                "reply_all": False,
+                "resolved_to": ["a@example.test"],
+                "resolved_cc": ["b@example.test"],
+                "reply_from": "a@example.test",
+                "reply_subject": "Re: Oggetto",
+            },
+        ),
+    }
+
+    public_ops = {op for op in SCHEMA if op != "get_capabilities"}
+    assert set(samples) == public_ops
+
+    for op in public_ops:
+        required, optional = SCHEMA[op]
+        params, context = samples[op]
+        assert set(params) == set(required) | set(optional), (
+            f"Schema mismatch for {op}: update Request.swift and test samples"
+        )
+        ok = parse_screen(op, params, context)
+        assert "screen" in ok, (op, ok)
+        unknown = parse_screen(op, {**params, "unexpected_key": "x"}, context)
+        assert "campi sconosciuti" in unknown.get("error", ""), (op, unknown)
+
+    # Sanitizzazione nome cartella personalizzata con override bidi e valori localizzati
+    search_params, search_ctx = samples["search_messages"]
+    rendered = values(parse_screen("search_messages", search_params, search_ctx)["screen"])
+    assert rendered["Cartella"] == [f"Clienti‹U+202E›2026 [{custom_fid}]"]
+    assert rendered["Ordine"] == ["Più recenti prima"]
+    assert rendered["Solo non letti"] == ["No"]
+    assert rendered["Solo con allegati"] == ["Sì"]
+
+    # Cartella personalizzata senza folder_display_name: rifiutata
+    missing_name = parse_screen("search_messages", {"account_id": "pec", "folder": custom_fid},
+                                {"account_address": "io@example.test"})
+    assert "mancano campi" in missing_name.get("error", ""), missing_name
+
+    # Cartelle built-in: accettate senza folder_display_name, rifiutate con folder_display_name
+    for role in ("inbox", "sent", "drafts", "all"):
+        ok_role = parse_screen("search_messages", {"account_id": "pec", "folder": role},
+                               {"account_address": "io@example.test"})
+        assert values(ok_role["screen"])["Cartella"] == [role]
+        bad_role = parse_screen("search_messages", {"account_id": "pec", "folder": role},
+                                {"account_address": "io@example.test", "folder_display_name": "Inbox"})
+        assert "campi sconosciuti" in bad_role.get("error", ""), bad_role
+
+    # Tipi e valori non validi rifiutati
+    for bad_params in (
+        {"account_id": "pec", "order": "random"},
+        {"account_id": "pec", "unread_only": 1},
+        {"account_id": "pec", "unread_only": "true"},
+        {"account_id": "pec", "has_attachments": 0},
+        {"account_id": "pec", "to": ["a@example.test"]},
+        {"account_id": "pec", "folder": "INBOX"},
+    ):
+        rejected = parse_screen("search_messages", bad_params, {"account_address": "io@example.test"})
+        assert "error" in rejected and "screen" not in rejected, (bad_params, rejected)
 
 
 def test_app_reports_expired_approvals(make, apptool):
