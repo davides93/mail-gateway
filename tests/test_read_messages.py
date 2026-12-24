@@ -1,5 +1,6 @@
 """Tests for the bounded `read_messages` batch MCP tool across Gmail, Outlook, and IMAP PEC."""
 import base64
+import hashlib
 import json
 import re
 import socketserver
@@ -26,7 +27,14 @@ from mailgw.providers.gmail import GmailProvider
 from mailgw.providers.http import HttpTransport
 from mailgw.providers.imap_pec import GuardedIMAP4, ImapPecProvider
 from mailgw.providers.outlook import OutlookProvider
-from mailgw.service import ALL_TOOLS, BATCH_DEADLINE_SECONDS, MailService
+from mailgw.service import (
+    ALL_TOOLS,
+    BATCH_DEADLINE_SECONDS,
+    MAX_LISTED_ATTACHMENTS,
+    MailService,
+)
+from mailgw_proxy import attachments as attachments_mod
+from mailgw_proxy.attachments import AttachmentStore
 from mailgw_proxy.mcp import McpProxy
 
 
@@ -222,6 +230,12 @@ def test_mcp_tools_list_exposes_read_messages_schema():
     assert props["message_ids"]["uniqueItems"] is True
     assert props["max_chars"]["minimum"] == 1 and props["max_chars"]["maximum"] == 20000
     assert props["max_total_chars"]["minimum"] == 1 and props["max_total_chars"]["maximum"] == 20000
+    desc_lower = tool["description"].lower()
+    assert "allegati" in desc_lower
+    assert "reply_to" in desc_lower
+    assert "link" in desc_lower
+    save_att_props = tools["save_attachment"]["inputSchema"]["properties"]
+    assert "read_messages" in save_att_props["attachment_id"]["description"]
 
     # Disabled read_messages is hidden from tools/list
     service.set_enabled_tools(["list_accounts", "read_message"])
@@ -614,3 +628,262 @@ def test_imap_pec_fetch_many_isolates_not_found_and_limit_exceeded_in_one_examin
         if p_provider is not None:
             p_provider.close()
         imap_srv.shutdown()
+
+
+def _make_rich_email_message(
+    sender: str,
+    subject: str,
+    *,
+    reply_to: str,
+    html_body: str,
+    attachments: list[tuple[str, str, str, bytes]],
+    to: str = "me@example.test",
+    cc: str = "team@example.test",
+) -> EmailMessage:
+    msg = EmailMessage()
+    msg["From"] = sender
+    msg["To"] = to
+    msg["Cc"] = cc
+    msg["Reply-To"] = reply_to
+    msg["Subject"] = subject
+    msg["Date"] = "Mon, 07 Dec 2026 10:00:00 +0100"
+    msg.set_content(html_body, subtype="html")
+    for filename, maintype, subtype, data in attachments:
+        msg.add_attachment(data, maintype=maintype, subtype=subtype, filename=filename)
+    return msg
+
+
+def _make_rich_email(
+    sender: str,
+    subject: str,
+    *,
+    reply_to: str,
+    html_body: str,
+    attachments: list[tuple[str, str, str, bytes]],
+    to: str = "me@example.test",
+    cc: str = "team@example.test",
+) -> bytes:
+    return _make_rich_email_message(
+        sender,
+        subject,
+        reply_to=reply_to,
+        html_body=html_body,
+        attachments=attachments,
+        to=to,
+        cc=cc,
+    ).as_bytes()
+
+
+def _make_rich_pec_email(
+    envelope_from: str,
+    inner_from: str,
+    inner_subject: str,
+    *,
+    reply_to: str,
+    html_body: str,
+    attachments: list[tuple[str, str, str, bytes]],
+) -> bytes:
+    inner = _make_rich_email_message(
+        inner_from,
+        inner_subject,
+        reply_to=reply_to,
+        html_body=html_body,
+        attachments=attachments,
+        to="me@pec.test",
+    )
+    outer = EmailMessage()
+    outer["From"] = envelope_from
+    outer["To"] = "me@pec.test"
+    outer["Subject"] = "POSTA CERTIFICATA: " + inner_subject
+    outer["X-Trasporto"] = "posta-certificata"
+    outer.set_content("Busta PEC")
+    outer.add_attachment(inner, filename="postacert.eml")
+    return outer.as_bytes()
+
+
+def test_read_messages_parity_with_read_message_across_providers(tmp_path, monkeypatch):
+    monkeypatch.setattr(attachments_mod, "_quarantine", lambda fd: None)
+
+    gmail_pdf = b"%PDF-1.4 gmail-invoice"
+    outlook_pdf = b"%PDF-1.4 outlook-invoice"
+    pec_pdf = b"%PDF-1.4 pec-atto"
+
+    gmail_msgs = {
+        "gm1": _make_rich_email(
+            "billing@gmail.test",
+            "Fattura Gmail",
+            reply_to="support@gmail.test",
+            html_body='<p>Apri <a href="https://example.test/gmail">portale Gmail</a></p>',
+            attachments=[("fattura-gmail.pdf", "application", "pdf", gmail_pdf)],
+        ),
+    }
+    outlook_msgs = {
+        "ol1": _make_rich_email(
+            "billing@outlook.test",
+            "Fattura Outlook",
+            reply_to="support@outlook.test",
+            html_body='<p>Apri <a href="https://example.test/outlook">portale Outlook</a></p>',
+            attachments=[("fattura-outlook.pdf", "application", "pdf", outlook_pdf)],
+        ),
+    }
+    http_srv = _multi_http(gmail_msgs, outlook_msgs)
+    imap_srv = _multi_imap({
+        "INBOX": {
+            10: _make_rich_pec_email(
+                "posta-certificata@pec.test",
+                "mittente@pec.test",
+                "Atto PEC",
+                reply_to="risposta@pec.test",
+                html_body='<p>Consulta <a href="https://example.test/pec">portale PEC</a></p>',
+                attachments=[("atto-pec.pdf", "application", "pdf", pec_pdf)],
+            ),
+        },
+    })
+    p_provider = None
+    try:
+        host, port = http_srv.server_address
+        g_provider = GmailProvider(
+            "me@gmail.test",
+            HttpTransport(f"http://{host}:{port}", frozenset({(host, port)}),
+                          gmail_mod.ROUTES, lambda: "tok", allow_loopback_http=True))
+        o_provider = OutlookProvider(
+            "me@outlook.test",
+            HttpTransport(f"http://{host}:{port}", frozenset({(host, port)}),
+                          outlook_mod.ROUTES, lambda: "tok", allow_loopback_http=True))
+        ihost, iport = imap_srv.server_address
+        p_provider = ImapPecProvider(
+            "me@pec.test", ihost, iport, "Bozze", lambda: "pw",
+            allowed_endpoints={(ihost, iport)},
+            connect=lambda h, p: GuardedIMAP4(h, p))
+        service = MailService({"gmail": g_provider, "outlook": o_provider, "pec": p_provider})
+
+        store = AttachmentStore(str(tmp_path), 1024 * 1024)
+        proxy = McpProxy(_DirectClient(service), store)
+
+        cases = [
+            ("gmail", "support@gmail.test", "https://example.test/gmail", "fattura-gmail.pdf", gmail_pdf, "message"),
+            ("outlook", "support@outlook.test", "https://example.test/outlook", "fattura-outlook.pdf", outlook_pdf, "message"),
+            ("pec", "risposta@pec.test", "https://example.test/pec", "atto-pec.pdf", pec_pdf, "pec_inner"),
+        ]
+        for account, expected_reply_to, expected_url, expected_filename, expected_bytes, expected_source in cases:
+            ids = [m["message_id"] for m in service.dispatch("search_messages", {"account_id": account})["messages"]]
+            batch_res = service.dispatch("read_messages", {"account_id": account, "message_ids": ids})
+            assert batch_res["retrieved_count"] == 1 and batch_res["failed_count"] == 0
+            batch_item = batch_res["messages"][0]
+            assert batch_item["ok"] is True
+
+            # Direct fetch_attachment and save_attachment handoff using batch-issued attachment_id
+            # BEFORE calling read_message or list_attachments.
+            target_att = next(
+                a for a in batch_item["attachments"]
+                if a["untrusted_content"]["filename"] == expected_filename
+            )
+            expected_sha = hashlib.sha256(expected_bytes).hexdigest()
+            fetched = service.dispatch("fetch_attachment", {
+                "account_id": account,
+                "message_id": ids[0],
+                "attachment_id": target_att["attachment_id"],
+            })
+            assert base64.b64decode(fetched["data_base64"]) == expected_bytes
+            assert fetched["sha256"] == expected_sha
+
+            saved = proxy.call_tool("save_attachment", {
+                "account_id": account,
+                "message_id": ids[0],
+                "attachment_id": target_att["attachment_id"],
+            })
+            assert saved["sha256"] == expected_sha
+            assert (tmp_path / saved["relative_path"]).read_bytes() == expected_bytes
+
+            # Exact key and value parity with single read_message
+            single_item = service.dispatch("read_message", {"account_id": account, "message_id": ids[0]})
+            batch_without_ok = {k: v for k, v in batch_item.items() if k != "ok"}
+            assert set(batch_without_ok) == set(single_item)
+            assert set(batch_without_ok["untrusted_content"]) == set(single_item["untrusted_content"])
+            assert batch_without_ok == single_item
+
+            # Explicit field checks
+            assert batch_item["body_source"] == expected_source
+            assert batch_item["attachments_truncated"] is False
+            uc = batch_item["untrusted_content"]
+            assert uc["reply_to"] == [expected_reply_to]
+            assert any(link["url"] == expected_url for link in uc["links"])
+            assert not {"reply_to", "links"} & set(batch_item)
+            if expected_source == "pec_inner":
+                assert uc["envelope_from"] == "posta-certificata@pec.test"
+            else:
+                assert "envelope_from" not in uc
+    finally:
+        if p_provider is not None:
+            p_provider.close()
+        http_srv.shutdown()
+        imap_srv.shutdown()
+
+
+def test_read_messages_preserves_metadata_under_body_and_attachment_truncation():
+    many_attachments = [
+        (f"doc-{i}.bin", "application", "octet-stream", b"x")
+        for i in range(MAX_LISTED_ATTACHMENTS + 3)
+    ]
+    raw_first = _make_rich_email(
+        "first@example.test",
+        "First",
+        reply_to="reply1@example.test",
+        html_body='<p>' + ("A" * 60) + ' <a href="https://example.test/first">uno</a></p>',
+        attachments=[("first.txt", "text", "plain", b"hello")],
+    )
+    raw_second = _make_rich_email(
+        "second@example.test",
+        "Second",
+        reply_to="reply2@example.test",
+        html_body='<p>' + ("B" * 60) + ' <a href="https://example.test/second">due</a></p>',
+        attachments=many_attachments,
+    )
+
+    class RichProvider:
+        kind = "gmail"
+        address = "me@example.test"
+        supports_reply = True
+
+        def search(self, criteria, limit, cursor):
+            return [
+                Summary("n1", "2026-12-07T10:00:00Z", len(raw_first), True, "First", "first@example.test", [], ""),
+                Summary("n2", "2026-12-07T10:01:00Z", len(raw_second), True, "Second", "second@example.test", [], ""),
+            ], None
+
+        def fetch(self, native_id):
+            raw = raw_first if native_id == "n1" else raw_second
+            return Fetched(raw, "2026-12-07T10:00:00Z")
+
+    service = MailService({"g": RichProvider()})
+    ids = [m["message_id"] for m in service.dispatch("search_messages", {"account_id": "g"})["messages"]]
+
+    # Exhaust max_total_chars on the first message so the second gets body_text=""
+    res = service.dispatch("read_messages", {
+        "account_id": "g", "message_ids": ids, "max_chars": 40, "max_total_chars": 40,
+    })
+    m1, m2 = res["messages"]
+
+    # First message: body truncated, attachments NOT truncated
+    assert m1["truncated"] is True and m1["next_offset"] == 40
+    assert m1["attachments_truncated"] is False
+    assert len(m1["attachments"]) == 1
+    assert m1["untrusted_content"]["reply_to"] == ["reply1@example.test"]
+    assert m1["untrusted_content"]["links"] == [{"text": "uno", "url": "https://example.test/first"}]
+
+    # Second message: body truncated to empty string, still preserves reply_to, links, and 50 capped attachments
+    assert m2["truncated"] is True and m2["next_offset"] == 0
+    assert m2["untrusted_content"]["body_text"] == ""
+    assert m2["attachments_truncated"] is True
+    assert len(m2["attachments"]) == MAX_LISTED_ATTACHMENTS
+    assert m2["untrusted_content"]["reply_to"] == ["reply2@example.test"]
+    assert m2["untrusted_content"]["links"] == [{"text": "due", "url": "https://example.test/second"}]
+
+    # With large budget: body NOT truncated, attachments STILL truncated (independent flags)
+    res_full = service.dispatch("read_messages", {
+        "account_id": "g", "message_ids": [ids[1]], "max_chars": 2000, "max_total_chars": 2000,
+    })
+    m2_full = res_full["messages"][0]
+    assert m2_full["truncated"] is False and m2_full["next_offset"] is None
+    assert m2_full["attachments_truncated"] is True
+    assert len(m2_full["attachments"]) == MAX_LISTED_ATTACHMENTS
