@@ -9,6 +9,25 @@ func toolPickerAccessibilityLabel(_ label: String) -> String {
     return sanitized.isEmpty ? "Strumento" : sanitized
 }
 
+private let reconnectButtonLabel = "Ricollega (Touch ID)"
+
+/// Etichetta accessibile univoca per il pulsante «Ricollega (Touch ID)» di una casella.
+func reconnectButtonAccessibilityLabel(accountName: String?, address: String? = nil) -> String {
+    if let accountName {
+        let sanitized = visible(accountName).trimmingCharacters(in: .whitespacesAndNewlines)
+        if !sanitized.isEmpty {
+            return "\(reconnectButtonLabel) \(sanitized)"
+        }
+    }
+    if let address {
+        let sanitized = visible(address).trimmingCharacters(in: .whitespacesAndNewlines)
+        if !sanitized.isEmpty {
+            return "\(reconnectButtonLabel) \(sanitized)"
+        }
+    }
+    return reconnectButtonLabel
+}
+
 /// Etichetta accessibile univoca per il pulsante «Scollega» di una casella.
 func disconnectButtonAccessibilityLabel(accountName: String?, address: String? = nil) -> String {
     if let accountName {
@@ -68,10 +87,6 @@ final class VoiceOverAnnouncer {
         return true
     }
 
-    func reset() {
-        lastAnnouncement = nil
-    }
-
     private static func postToSystem(_ text: String, priority: NSAccessibilityPriorityLevel) {
         guard let app = NSApp else { return }
         let element: Any
@@ -124,6 +139,170 @@ extension View {
     }
 }
 
+/// Formatta i valori di una riga di metadati sanitizzandoli se necessario (vuoto → «—»).
+func metadataFieldRowValueText(_ values: [String], sanitized: Bool = false) -> String {
+    guard !values.isEmpty else { return "—" }
+    let items = sanitized ? values : values.map { visible($0) }
+    return items.joined(separator: "\n")
+}
+
+/// Intestazione semantica esposta al rotore Intestazioni di VoiceOver.
+struct SectionHeading: View {
+    let text: String
+    let level: AccessibilityHeadingLevel
+    let font: Font
+    let sanitized: Bool
+
+    init(
+        _ text: String,
+        level: AccessibilityHeadingLevel = .h1,
+        font: Font = .headline,
+        sanitized: Bool = false
+    ) {
+        self.text = text
+        self.level = level
+        self.font = font
+        self.sanitized = sanitized
+    }
+
+    var body: some View {
+        verbatim(sanitized ? text : visible(text))
+            .font(font)
+            .fixedSize(horizontal: false, vertical: true)
+            .accessibilityAddTraits(.isHeader)
+            .accessibilityHeading(level)
+    }
+}
+
+/// Riga di metadati di sola lettura (etichetta in grassetto + valore selezionabile) esposta come unico elemento VoiceOver.
+struct MetadataFieldRow: View {
+    let label: String
+    let values: [String]
+    let labelWidth: CGFloat
+    let minContentWidth: CGFloat?
+    let sanitized: Bool
+
+    init(
+        label: String,
+        values: [String],
+        labelWidth: CGFloat = 130,
+        minContentWidth: CGFloat? = 240,
+        sanitized: Bool = false
+    ) {
+        self.label = label
+        self.values = values
+        self.labelWidth = labelWidth
+        self.minContentWidth = minContentWidth
+        self.sanitized = sanitized
+    }
+
+    init(
+        label: String,
+        value: String,
+        labelWidth: CGFloat = 130,
+        minContentWidth: CGFloat? = 240,
+        sanitized: Bool = false
+    ) {
+        self.init(
+            label: label,
+            values: value.isEmpty ? [] : [value],
+            labelWidth: labelWidth,
+            minContentWidth: minContentWidth,
+            sanitized: sanitized
+        )
+    }
+
+    private var renderedLabel: String {
+        sanitized ? label : visible(label)
+    }
+
+    private var renderedValue: String {
+        metadataFieldRowValueText(values, sanitized: sanitized)
+    }
+
+    var body: some View {
+        AdaptiveLabeledRow(labelWidth: labelWidth, alignment: .top, minContentWidth: minContentWidth) {
+            verbatim(renderedLabel).bold()
+        } content: {
+            verbatim(renderedValue)
+                .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .accessibilityElement(children: .combine)
+    }
+}
+
+/// Indicatore di stato con punto colorato decorativo nascosto a VoiceOver e testo visibile.
+struct StatusDot: View {
+    let color: Color
+    let label: String
+    let font: Font
+    let sanitized: Bool
+    @ScaledMetric private var dotSize: CGFloat
+
+    init(
+        color: Color,
+        label: String,
+        size: CGFloat = 9,
+        relativeTo textStyle: Font.TextStyle = .subheadline,
+        font: Font = .subheadline.weight(.medium),
+        sanitized: Bool = false
+    ) {
+        self.color = color
+        self.label = label
+        self.font = font
+        self.sanitized = sanitized
+        self._dotSize = ScaledMetric(wrappedValue: size, relativeTo: textStyle)
+    }
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Circle()
+                .fill(color)
+                .frame(width: dotSize, height: dotSize)
+                .accessibilityHidden(true)
+            verbatim(sanitized ? label : visible(label))
+                .font(font)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+}
+
+/// Selettore segmentato con etichetta visiva nascosta ma nome accessibile sempre esposto a VoiceOver.
+struct AccessibleSegmentedPicker<SelectionValue: Hashable, Content: View>: View {
+    let label: String
+    @Binding var selection: SelectionValue
+    let sanitized: Bool
+    let content: Content
+
+    init(
+        _ label: String,
+        selection: Binding<SelectionValue>,
+        sanitized: Bool = false,
+        @ViewBuilder content: () -> Content
+    ) {
+        self.label = label
+        self._selection = selection
+        self.sanitized = sanitized
+        self.content = content()
+    }
+
+    private var accessibleLabel: String {
+        sanitized ? label : visible(label)
+    }
+
+    var body: some View {
+        Picker(selection: $selection) {
+            content
+        } label: {
+            verbatim(accessibleLabel)
+        }
+        .pickerStyle(.segmented)
+        .labelsHidden()
+        .accessibilityLabel(Text(verbatim: accessibleLabel))
+    }
+}
+
 /// Riga strumento in «Strumenti» con etichetta e stato di blocco esposti a VoiceOver.
 struct ToolModeRow: View {
     let label: String
@@ -138,17 +317,12 @@ struct ToolModeRow: View {
 
     var body: some View {
         // Il selettore mostra ciò che dice il servizio, mai ciò che si è appena cliccato.
-        let picker = Picker(selection: selection) {
+        let picker = AccessibleSegmentedPicker(accessibleLabel, selection: selection, sanitized: true) {
             ForEach(modes, id: \.0) { mode in
                 verbatim(visible(mode.1)).tag(mode.0)
             }
-        } label: {
-            verbatim(accessibleLabel)
         }
-        .pickerStyle(.segmented)
-        .labelsHidden()
         .disabled(disabled)
-        .accessibilityLabel(Text(verbatim: accessibleLabel))
         .accessibilityHint(Text(verbatim: locked ? "Bloccato dalla configurazione di sistema" : ""))
 
         AdaptiveLabeledRow(labelWidth: 180) {
@@ -197,7 +371,7 @@ struct AccountRow: View {
                        let provider = oauthProvider,
                        let name = account.name, !name.isEmpty,
                        let address = account.address, !address.isEmpty {
-                        Button("Ricollega (Touch ID)") {
+                        Button(reconnectButtonLabel) {
                             onReconnect(provider, name, address, account.tenant)
                         }
                         .accessibilityLabel(Text(verbatim: account.reconnectAccessibilityLabel))
