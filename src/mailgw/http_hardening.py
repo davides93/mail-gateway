@@ -119,6 +119,7 @@ class BoundedThreadingHTTPServer(ThreadingHTTPServer):
             super().process_request(request, client_address)
         except BaseException:
             self._workers.release()
+            self.shutdown_request(request)
             raise
 
     def process_request_thread(self, request, client_address):
