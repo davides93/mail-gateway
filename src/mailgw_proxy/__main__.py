@@ -7,6 +7,7 @@ import pwd
 import shlex
 import sys
 
+from mailgw.gate import APP_REQUESTER, REQUESTER, validate_requester
 from mailgw.service import DEFAULT_MAX_ATTACHMENT_BYTES
 
 from .attachments import AttachmentStore
@@ -41,10 +42,12 @@ def render_client_config(
     requester: str | None = None,
     read_only: bool = False,
 ) -> str:
+    if requester is not None:
+        requester = validate_requester(requester)
     proxy_args: list[str] = ["--read-only"] if read_only else []
     if attachments_root:
         proxy_args.extend(["--attachments-root", attachments_root])
-    if requester:
+    if requester is not None:
         proxy_args.extend(["--requester", requester])
     if socket and socket != DEFAULT_SOCKET:
         proxy_args.extend(["--socket", socket])
@@ -74,7 +77,14 @@ def main(argv=None, server_uid=service_uid) -> int:
     parser.add_argument("--read-only", action="store_true", help="Esclude bozze e salvataggio allegati")
     parser.add_argument("--socket", default=os.environ.get("MAILGW_SOCKET", DEFAULT_SOCKET))
     parser.add_argument("--attachments-root", default=os.environ.get("MAILGW_ATTACHMENTS_ROOT"))
-    parser.add_argument("--requester", default=os.environ.get("MAILGW_REQUESTER"))
+    parser.add_argument(
+        "--requester",
+        default=os.environ.get("MAILGW_REQUESTER"),
+        help=(
+            f"Etichetta del client ({REQUESTER.pattern}; '{APP_REQUESTER}' è riservato). "
+            "Predefinito: MAILGW_REQUESTER o sconosciuto."
+        ),
+    )
     parser.add_argument("--transport", choices=("stdio", "streamable-http"), default="stdio")
     parser.add_argument("--host", default=DEFAULT_HOST)
     parser.add_argument("--port", type=int, default=DEFAULT_PORT)
@@ -85,6 +95,12 @@ def main(argv=None, server_uid=service_uid) -> int:
         help="Stampa la configurazione MCP pronta da incollare per il client scelto ed esce.",
     )
     args = parser.parse_args(argv)
+    if args.requester is not None:
+        try:
+            args.requester = validate_requester(args.requester)
+        except ValueError as exc:
+            print(f"mailgw_proxy: {exc}", file=sys.stderr)
+            return 2
     if args.print_config:
         sys.stdout.write(
             render_client_config(
