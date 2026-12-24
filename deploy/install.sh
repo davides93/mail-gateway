@@ -1,13 +1,14 @@
 #!/bin/bash
 # Prima installazione (segreti in file di _mailgw, niente Portachiavi) - eseguire solo dopo la verifica di sicurezza.
 #
-#   sudo ./install.sh --esegui PROGETTO MANIFEST_SHA256 PYTHON_TAR_GZ PYTHON_SHA256 UID_CLIENT
+#   sudo ./install.sh --execute PROJECT MANIFEST_SHA256 PYTHON_TAR_GZ PYTHON_SHA256 CLIENT_UID
+#   (alias italiano: --esegui)
 #
-# PROGETTO        cartella mail-gateway
+# PROJECT         cartella mail-gateway
 # MANIFEST_SHA256 `deploy/manifest.sh | shasum -a 256` annotato alla review
 # PYTHON_TAR_GZ   build "install_only" di python-build-standalone (Python >= 3.12)
 # PYTHON_SHA256   hash pubblicato dall'editore, verificato alla review
-# UID_CLIENT      uid dell'utente dei bot (id -u)
+# CLIENT_UID      uid dell'utente dei bot (id -u)
 #
 # Eseguire una COPIA di questo script letta e conservata in una cartella di root:
 # l'originale è modificabile da chi ha il tuo utente.
@@ -15,7 +16,7 @@ set -euo pipefail
 export PATH=/usr/bin:/bin:/usr/sbin:/sbin
 umask 022
 
-[ "${1:-}" = "--esegui" ] && [ $# -eq 6 ] || { sed -n '2,14p' "$0"; exit 2; }
+{ [ "${1:-}" = "--execute" ] || [ "${1:-}" = "--esegui" ]; } && [ $# -eq 6 ] || { sed -n '2,15p' "$0"; exit 2; }
 SRC=$2 MANIFEST_SHA=$3 PY_TAR=$4 PY_SHA=$5 CLIENT_UID=$6
 [ "$(id -u)" -eq 0 ] || { echo "serve root" >&2; exit 1; }
 # Contro le sviste (il vero controllo è lo SHA-256 sulla copia): niente avvio dal progetto.

@@ -89,12 +89,12 @@ def _prepare_installer(box: Path, script: str, *, manifest_uid: int = 0,
             shutil.copy2(DEPLOY / "commit-config.sh", commit_dst)
             commit_dst.chmod(0o755)
 
-    def run(src: Path, digest: str):
+    def run(src: Path, digest: str, flag: str = "--execute"):
         if script == "install.sh":
-            args = ["/bin/bash", str(target), "--esegui", str(src), digest,
+            args = ["/bin/bash", str(target), flag, str(src), digest,
                     str(box / "python.tar.gz"), "0" * 64, "501"]
         else:
-            args = ["/bin/bash", str(target), "--esegui", str(src), digest]
+            args = ["/bin/bash", str(target), flag, str(src), digest]
         return subprocess.run(args, capture_output=True, text=True, timeout=30)
 
     return run
@@ -502,6 +502,192 @@ def test_commit_config_chmod_before_chown_and_verify_account(box):
     assert res2.returncode != 0
     assert not work2.exists()
     assert cfg.read_text() == before
+
+
+@pytest.mark.parametrize("script", ["install.sh", "upgrade.sh"])
+@pytest.mark.parametrize("flag", ["--execute", "--esegui"])
+def test_install_and_upgrade_accept_english_and_italian_flags(box, script, flag):
+    src = _copy_project(box / "src")
+    shutil.copy2(DEPLOY / "manifest.sh", box / "manifest.sh")
+    (box / "manifest.sh").chmod(0o755)
+    run = _prepare_installer(box, script)
+    manifest = subprocess.run(["/bin/bash", str(DEPLOY / "manifest.sh"), str(src)],
+                              capture_output=True, check=True).stdout
+    digest = hashlib.sha256(manifest).hexdigest()
+
+    res = run(src, digest, flag=flag)
+    assert res.returncode != 2, res.stdout + res.stderr
+    assert "il codice non coincide con quello revisionato" not in res.stderr
+
+    bad_flag = run(src, digest, flag="--invalid")
+    assert bad_flag.returncode == 2
+    assert "--execute" in bad_flag.stdout and "--esegui" in bad_flag.stdout
+
+
+@pytest.mark.parametrize("flag", ["--execute", "--esegui"])
+def test_uninstall_accepts_english_and_italian_flags(box, flag):
+    stubs = box / "bin"
+    stubs.mkdir(parents=True, exist_ok=True)
+    for name, body in {
+        "id": "echo 0",
+        "stat": "echo 0",
+        "launchctl": "exit 0",
+        "security": "exit 0",
+        "dscl": "exit 1",
+        "dseditgroup": "exit 0",
+    }.items():
+        (stubs / name).write_text(f"#!/bin/bash\n{body}\n")
+        (stubs / name).chmod(0o755)
+
+    plist = box / "it.mailgw.plist"
+    log = box / "mailgw.log"
+    expected = box / "mailgw-test.expected"
+    base = box / "mailgw"
+    run_dir = box / "mailgw-run"
+    legacy_app = box / "Legacy.app"
+    for p in (plist, log, expected):
+        p.write_text("x")
+    (base / "Configura Mail Gateway.app").mkdir(parents=True)
+    run_dir.mkdir()
+    legacy_app.mkdir()
+
+    text = (DEPLOY / "uninstall.sh").read_text()
+    for old, new in (
+        ("export PATH=", f"export PATH={stubs}:"),
+        ("/Library/LaunchDaemons/it.mailgw.plist", str(plist)),
+        ("/var/log/mailgw.log", str(log)),
+        ("/var/root/mailgw-test.expected", str(expected)),
+        ('"/Library/Application Support/mailgw/Configura Mail Gateway.app"', f'"{base}/Configura Mail Gateway.app"'),
+        ('"/Library/Application Support/mailgw"', f'"{base}"'),
+        ("/var/db/mailgw-run", str(run_dir)),
+        ('LEGACY_APP="/Applications/Configura Mail Gateway.app"', f'LEGACY_APP="{legacy_app}"'),
+    ):
+        assert old in text, old
+        text = text.replace(old, new)
+    target = box / "uninstall.sh"
+    target.write_text(text)
+    target.chmod(0o755)
+
+    res = subprocess.run(["/bin/bash", str(target), flag], capture_output=True, text=True, timeout=30)
+    assert res.returncode == 0, res.stdout + res.stderr
+    for p in (plist, log, expected, base, run_dir, legacy_app):
+        assert not p.exists()
+
+    bad = subprocess.run(["/bin/bash", str(target), "--invalid"], capture_output=True, text=True, timeout=30)
+    assert bad.returncode == 2
+    assert "--execute" in bad.stdout and "--esegui" in bad.stdout
+
+
+def test_one_user_app_hash_english_and_italian_aliases():
+    en = subprocess.run(["/bin/bash", str(DEPLOY / "one-user.sh"), "app-hash", str(ROOT)],
+                        capture_output=True, text=True, timeout=30)
+    it = subprocess.run(["/bin/bash", str(DEPLOY / "one-user.sh"), "impronta-app", str(ROOT)],
+                        capture_output=True, text=True, timeout=30)
+    assert en.returncode == 0, en.stderr
+    assert it.returncode == 0, it.stderr
+    assert re.fullmatch(r"[0-9a-f]{64}", en.stdout.strip())
+    assert en.stdout == it.stdout
+
+
+@pytest.mark.parametrize("commands", [
+    ("prepare", "upgrade", "restore", "remove-app"),
+    ("prepara", "aggiorna", "ripristina", "rimuovi-app"),
+])
+def test_one_user_privileged_subcommands_english_and_italian_aliases(box, commands):
+    cmd_prepare, cmd_upgrade, cmd_restore, cmd_remove = commands
+    stubs = box / "bin"
+    stubs.mkdir(parents=True, exist_ok=True)
+    for name, body in {
+        "id": "echo 0",
+        "stat": "echo 0",
+        "chown": "exit 0",
+        "install": 'a=(); while [ $# -gt 0 ]; do case "$1" in -o|-g) shift 2;; *) a+=("$1"); shift;; esac; done; exec /usr/bin/install "${a[@]}"',
+        "sudo": 'shift 2; exec "$@"',
+        "launchctl": 'case "$1" in print) echo "state = running";; *) exit 0;; esac',
+        "sleep": "exit 0",
+    }.items():
+        (stubs / name).write_text(f"#!/bin/bash\n{body}\n")
+        (stubs / name).chmod(0o755)
+
+    base = box / "base"
+    appdir = box / "appdir"
+    backup = box / "backup"
+    plist = box / "it.mailgw.plist"
+    (base / "app").mkdir(parents=True)
+    (base / "etc").mkdir(parents=True)
+    (base / "state").mkdir(parents=True)
+    (base / "app/marker").write_text("original")
+    (base / "etc/config.json").write_text('{"version": 1}\n')
+    (base / "etc/keys.json").write_text("{}\n")
+
+    upgrade_args = box / "upgrade.args"
+    (box / "upgrade.sh").write_text(
+        f"#!/bin/bash\nprintf '%s\\n' \"$@\" > '{upgrade_args}'\n"
+    )
+    (box / "upgrade.sh").chmod(0o755)
+
+    text = (DEPLOY / "one-user.sh").read_text()
+    for old, new in (
+        ("export PATH=", f"export PATH={stubs}:"),
+        ('BASE="/Library/Application Support/mailgw"', f'BASE="{base}"'),
+        ('APPDIR="/Library/Application Support/mailgw-app"', f'APPDIR="{appdir}"'),
+        ("PLIST=/Library/LaunchDaemons/it.mailgw.plist", f"PLIST={plist}"),
+        ("BACKUP=/var/root/mailgw-backup", f"BACKUP={backup}"),
+        ("/var/root/mailgw-setup", f"{box}/setup"),
+        ("/var/root/mailgw-backup-new", f"{box}/backup-new"),
+    ):
+        assert old in text, old
+        text = text.replace(old, new)
+    target = box / "one-user.sh"
+    target.write_text(text)
+    target.chmod(0o755)
+
+    app_hash = subprocess.run(
+        ["/bin/bash", str(target), "app-hash", str(ROOT)],
+        capture_output=True, text=True, check=True, timeout=30,
+    ).stdout.strip()
+
+    res_prepare = subprocess.run(
+        ["/bin/bash", str(target), cmd_prepare, str(ROOT), app_hash, "ABCDE12345", "A" * 40],
+        capture_output=True, text=True, timeout=30,
+    )
+    assert res_prepare.returncode == 0, res_prepare.stdout + res_prepare.stderr
+    assert (appdir / "conf").is_file()
+    assert (appdir / "Rinnova.command").is_file()
+    assert (appdir / "installa.sh").is_file()
+
+    res_upgrade = subprocess.run(
+        ["/bin/bash", str(target), cmd_upgrade, str(ROOT), "f" * 64],
+        capture_output=True, text=True, timeout=30,
+    )
+    assert res_upgrade.returncode == 0, res_upgrade.stdout + res_upgrade.stderr
+    assert (backup / "app/marker").read_text() == "original"
+    assert upgrade_args.read_text().splitlines() == ["--execute", str(ROOT), "f" * 64]
+
+    (base / "app/marker").write_text("modified")
+    (base / "etc/config.json").write_text('{"version": 2}\n')
+    res_restore = subprocess.run(
+        ["/bin/bash", str(target), cmd_restore],
+        capture_output=True, text=True, timeout=30,
+    )
+    assert res_restore.returncode == 0, res_restore.stdout + res_restore.stderr
+    assert (base / "app/marker").read_text() == "original"
+    assert json.loads((base / "etc/config.json").read_text()) == {"version": 1}
+
+    res_remove = subprocess.run(
+        ["/bin/bash", str(target), cmd_remove],
+        capture_output=True, text=True, timeout=30,
+    )
+    assert res_remove.returncode == 0, res_remove.stdout + res_remove.stderr
+    assert not appdir.exists()
+    assert not (base / "etc/keys.json").exists()
+
+    bad = subprocess.run(
+        ["/bin/bash", str(target), "unknown-cmd"],
+        capture_output=True, text=True, timeout=30,
+    )
+    assert bad.returncode == 2
+    assert "prepare" in bad.stdout and "prepara" in bad.stdout
 
 
 def test_app_scripts_pass_sh_syntax_check_and_use_uname_m():
