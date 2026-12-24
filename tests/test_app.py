@@ -232,6 +232,7 @@ def test_mail_screen_schema_parity_and_validation(apptool):
                 "before": "2026-12-31T23:59:59Z",
                 "order": "desc",
                 "unread_only": False,
+                "flagged_only": True,
                 "has_attachments": True,
                 "limit": 10,
                 "cursor": "c_" + "1" * 32,

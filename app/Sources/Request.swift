@@ -182,7 +182,7 @@ func mailScreen(op: String, requester: String, details: String) throws -> Screen
         let textFilters = [("text", "Testo"), ("from", "Mittente"), ("to", "Destinatario"), ("subject", "Oggetto"),
                            ("after", "Dopo il"), ("before", "Prima del")]
         let params = try object(root["params"], required: ["account_id"],
-                                optional: Set(["folder", "order", "unread_only", "has_attachments", "limit", "cursor"]
+                                optional: Set(["folder", "order", "unread_only", "flagged_only", "has_attachments", "limit", "cursor"]
                                     + textFilters.map(\.0)))
         let folder = params["folder"] != nil ? try string(params, "folder") : nil
         let isCustomFolder = folder.map { $0.range(of: "\\Af_[0-9a-f]{32}\\z", options: .regularExpression) != nil } ?? false
@@ -218,6 +218,10 @@ func mailScreen(op: String, requester: String, details: String) throws -> Screen
         }
         if params["unread_only"] != nil {
             fields.append(Field(label: "Solo non letti", values: [try boolean(params, "unread_only") ? "Sì" : "No"]))
+        }
+        if params["flagged_only"] != nil {
+            fields.append(Field(label: "Solo contrassegnati",
+                                values: [try boolean(params, "flagged_only") ? "Sì" : "No"]))
         }
         if params["has_attachments"] != nil {
             fields.append(Field(label: "Solo con allegati",
