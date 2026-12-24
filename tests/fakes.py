@@ -83,6 +83,11 @@ class _ImapHandler(socketserver.StreamRequestHandler):
                     if bound := re.search(r"\bUID 1:(\d+)\b", command):
                         hi = int(bound[1])
                         matched = [u for u in matched if u <= hi]
+                    elif bound := re.search(r"\bUID (\d+):\*(?=\s|$)", command):
+                        lo = int(bound[1])
+                        if messages:
+                            max_uid = max(messages)
+                            matched = [u for u in matched if u >= lo or u == max_uid]
                 self.send("* SEARCH " + " ".join(map(str, matched)) if matched else "* SEARCH")
             elif command.startswith("UID FETCH"):
                 parts = command.split()

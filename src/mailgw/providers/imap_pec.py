@@ -67,7 +67,7 @@ _MAX_BS_PARTS = 200
 _LITERAL_LEN = re.compile(rb"\{\d+\}\s*$")
 _MONTHS = "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split()
 _DATE = r"\d{2}-[A-Z][a-z]{2}-\d{4}"
-_UID_RANGE = r"UID 1:[1-9]\d*"
+_UID_RANGE = r"UID (?:1:[1-9]\d*|[1-9]\d*:\*)"
 _DATES = rf"(?:SINCE {_DATE}(?: BEFORE {_DATE})?|BEFORE {_DATE})"
 _SEARCH = re.compile(
     rf"ALL"
@@ -759,6 +759,8 @@ class ImapPecProvider:
         base: list[str] = []
         if max_uid is not None:
             base += ["UID", f"1:{max_uid}"]
+        elif min_uid is not None:
+            base += ["UID", f"{max(min_uid, 1)}:*"]
         subday = is_subday(criteria.after) or is_subday(criteria.before)
         if criteria.after:
             after_day = as_utc(criteria.after).date()

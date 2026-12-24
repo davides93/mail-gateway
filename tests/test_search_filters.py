@@ -598,7 +598,16 @@ def test_imap_command_guard_allows_to_and_blocks_disallowed_search_keys():
         assert status == "OK"
         assert b'partner@example.test" OR FROM boss' in fake.literals
 
-        # Disallowed: CC, BCC, HEADER, STORE, SELECT
+        # Allowed: ascending and descending positive-integer UID ranges
+        status, _ = conn.uid("SEARCH", "UID", "51:*")
+        assert status == "OK"
+        conn.literal = b"alice@example.test"
+        status, _ = conn.uid("SEARCH", "CHARSET", "UTF-8", "UID", "51:*", "FROM")
+        assert status == "OK"
+        status, _ = conn.uid("SEARCH", "UID", "1:50")
+        assert status == "OK"
+
+        # Disallowed: CC, BCC, HEADER, STORE, SELECT, zero/wildcard/comma/arbitrary UID ranges
         sent = list(fake.commands)
         for bad_call in (
             lambda: conn.uid("SEARCH", "CHARSET", "UTF-8", "CC"),
@@ -606,6 +615,12 @@ def test_imap_command_guard_allows_to_and_blocks_disallowed_search_keys():
             lambda: conn.uid("SEARCH", "OR", "ALL", "ALL"),
             lambda: conn.uid("STORE", "5", "+FLAGS", "\\Seen"),
             lambda: conn.select("INBOX"),
+            lambda: conn.uid("SEARCH", "UID", "0:*"),
+            lambda: conn.uid("SEARCH", "UID", "*:*"),
+            lambda: conn.uid("SEARCH", "UID", "1:10,20"),
+            lambda: conn.uid("SEARCH", "UID", "10:20"),
+            lambda: conn.uid("SEARCH", "UID", "01:*"),
+            lambda: conn.uid("SEARCH", "CHARSET", "UTF-8", "UID", "0:*", "FROM"),
         ):
             with pytest.raises((GatewayError, imaplib.IMAP4.error)):
                 bad_call()
@@ -657,7 +672,8 @@ def test_imap_pec_recipient_asc_pagination_and_subday_internaldate_filtering():
         )
         assert tricky_to.encode("utf-8") in srv.literals
 
-        # Next ascending page returns UID 13 and stops cleanly (no empty trailing page)
+        # Next ascending page pushes UID 13:* with widened SINCE/BEFORE and TO, returns UID 13 and stops cleanly
+        srv.commands.clear()
         page2 = service.dispatch("search_messages", {
             "account_id": "pec",
             "folder": "sent",
@@ -670,6 +686,10 @@ def test_imap_pec_recipient_asc_pagination_and_subday_internaldate_filtering():
         })
         assert [m["untrusted_content"]["subject"] for m in page2["messages"]] == ["Late included"]
         assert page2["next_cursor"] is None
+        assert any(
+            "UID SEARCH CHARSET UTF-8 UID 13:* SINCE 15-Dec-2026 BEFORE 18-Dec-2026 TO" in c
+            for c in srv.commands
+        )
 
         # Cursor from asc rejected when order=desc
         with pytest.raises(GatewayError) as exc:
