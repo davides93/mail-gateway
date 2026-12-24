@@ -97,31 +97,31 @@ class _ImapHandler(socketserver.StreamRequestHandler):
                 self.send("* SEARCH " + " ".join(map(str, matched)) if matched else "* SEARCH")
             elif command.startswith("UID FETCH"):
                 parts = command.split()
-                uid = int(parts[2])
-                msg = messages.get(uid)
-                if msg is None and self.server.messages is None:
-                    raw = self.server.raw
-                    msg = {"raw": raw, "size": len(raw), "flags": (),
-                           "bodystructure": _default_bodystructure(raw)}
-                if msg is None:
-                    self.send(f"{tag} OK fatto")
-                    continue
-                raw = msg["raw"]
-                if "RFC822.SIZE" in command:
-                    size = msg.get("size", len(raw))
-                    date = msg.get("date", " 7-Dec-2026 10:00:00 +0100")
-                    flags = " ".join(msg.get("flags", ()))
-                    self.send(f'* 1 FETCH (UID {uid} RFC822.SIZE {size} '
-                              f'INTERNALDATE "{date}" FLAGS ({flags}))')
-                elif "BODYSTRUCTURE" in command:
-                    bs = msg.get("bodystructure") or _default_bodystructure(raw)
-                    self.send(f"* 1 FETCH (UID {uid} BODYSTRUCTURE {bs})")
-                else:
-                    data = (raw if "BODY.PEEK[]" in command
-                            else raw.replace(b"\r\n", b"\n").split(b"\n\n", 1)[0] + b"\n\n")
-                    self.wfile.write(
-                        f"* 1 FETCH (UID {uid} BODY[] {{{len(data)}}}\r\n".encode("ascii")
-                        + data + b")\r\n")
+                uids = [int(u) for u in parts[2].split(",")]
+                for seq, uid in enumerate(uids, 1):
+                    msg = messages.get(uid)
+                    if msg is None and self.server.messages is None:
+                        raw = self.server.raw
+                        msg = {"raw": raw, "size": len(raw), "flags": (),
+                               "bodystructure": _default_bodystructure(raw)}
+                    if msg is None:
+                        continue
+                    raw = msg["raw"]
+                    if "RFC822.SIZE" in command:
+                        size = msg.get("size", len(raw))
+                        date = msg.get("date", " 7-Dec-2026 10:00:00 +0100")
+                        flags = " ".join(msg.get("flags", ()))
+                        self.send(f'* {seq} FETCH (UID {uid} RFC822.SIZE {size} '
+                                  f'INTERNALDATE "{date}" FLAGS ({flags}))')
+                    elif "BODYSTRUCTURE" in command:
+                        bs = msg.get("bodystructure") or _default_bodystructure(raw)
+                        self.send(f"* {seq} FETCH (UID {uid} BODYSTRUCTURE {bs})")
+                    else:
+                        data = (raw if "BODY.PEEK[]" in command
+                                else raw.replace(b"\r\n", b"\n").split(b"\n\n", 1)[0] + b"\n\n")
+                        self.wfile.write(
+                            f"* {seq} FETCH (UID {uid} BODY[] {{{len(data)}}}\r\n".encode("ascii")
+                            + data + b")\r\n")
             elif verb == "LOGOUT":
                 self.send("* BYE")
                 self.send(f"{tag} OK")

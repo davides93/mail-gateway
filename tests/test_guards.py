@@ -14,7 +14,15 @@ from mailgw.peercred import peer_uid
 from mailgw.providers import gmail, outlook
 from mailgw.providers.base import Criteria
 from mailgw.providers.http import HttpTransport
-from mailgw.providers.imap_pec import GuardedIMAP4, ImapPecProvider
+from mailgw.providers.imap_pec import (
+    FETCH_BATCH_SIZE,
+    FETCH_BODYSTRUCTURE,
+    FETCH_FULL,
+    FETCH_HEADERS,
+    FETCH_META,
+    GuardedIMAP4,
+    ImapPecProvider,
+)
 from mailgw.server import UnixServer
 from mailgw.service import MailService
 from mailgw_proxy.attachments import AttachmentStore, safe_name
@@ -48,6 +56,63 @@ def test_imap_guard_blocks_before_sending(action):
         sent = list(fake.commands)
         with pytest.raises((GatewayError, imaplib.IMAP4.error)):
             action(conn)
+        assert fake.commands == sent
+        conn.shutdown()
+    finally:
+        fake.shutdown()
+        fake.server_close()
+
+
+def test_imap_guard_bodystructure_batch_uid_set_rules():
+    max_batch = ",".join(str(i) for i in range(1, FETCH_BATCH_SIZE + 1))
+    oversized_batch = ",".join(str(i) for i in range(1, FETCH_BATCH_SIZE + 2))
+    fake = fake_imap(b"", uids=tuple(range(1, FETCH_BATCH_SIZE + 1)))
+    try:
+        conn = GuardedIMAP4("127.0.0.1", fake.server_address[1], timeout=5)
+        conn.drafts_folder = "Bozze"
+        conn.folders = frozenset({"INBOX", "Bozze"})
+        conn.login("a", "b")
+        conn.state = "SELECTED"
+
+        # Allowed: single positive UID for all four items, and comma-separated batch up to FETCH_BATCH_SIZE for BODYSTRUCTURE
+        for uid_set, item in (
+            ("5", FETCH_META),
+            ("5", FETCH_HEADERS),
+            ("5", FETCH_FULL),
+            ("5", FETCH_BODYSTRUCTURE),
+            ("1,2,3", FETCH_BODYSTRUCTURE),
+            (max_batch, FETCH_BODYSTRUCTURE),
+        ):
+            status, _ = conn.uid("FETCH", uid_set, item)
+            assert status == "OK"
+
+        # Blocked before sending: wildcards, ranges, leading zeros, zero, whitespace, empty segments, oversized batches,
+        # and multi-UID FETCH_META / FETCH_HEADERS / FETCH_FULL.
+        sent = list(fake.commands)
+        for uid_set, item in (
+            ("*", FETCH_BODYSTRUCTURE),
+            ("1:*", FETCH_BODYSTRUCTURE),
+            ("1,*", FETCH_BODYSTRUCTURE),
+            ("1:5", FETCH_BODYSTRUCTURE),
+            ("1,2:5", FETCH_BODYSTRUCTURE),
+            (oversized_batch, FETCH_BODYSTRUCTURE),
+            ("0", FETCH_BODYSTRUCTURE),
+            ("01", FETCH_BODYSTRUCTURE),
+            ("1,02", FETCH_BODYSTRUCTURE),
+            ("1,0", FETCH_BODYSTRUCTURE),
+            ("1, 2", FETCH_BODYSTRUCTURE),
+            (" 1", FETCH_BODYSTRUCTURE),
+            ("1,", FETCH_BODYSTRUCTURE),
+            (",1", FETCH_BODYSTRUCTURE),
+            ("1,,2", FETCH_BODYSTRUCTURE),
+            ("", FETCH_BODYSTRUCTURE),
+            ("1,2", FETCH_META),
+            ("1,2", FETCH_HEADERS),
+            ("1,2", FETCH_FULL),
+            ("01", FETCH_FULL),
+        ):
+            with pytest.raises((GatewayError, imaplib.IMAP4.error)):
+                conn.uid("FETCH", uid_set, item)
         assert fake.commands == sent
         conn.shutdown()
     finally:

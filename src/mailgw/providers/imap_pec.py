@@ -62,8 +62,11 @@ FETCH_HEADERS = "(BODY.PEEK[HEADER])"
 FETCH_FULL = "(BODY.PEEK[])"
 SNIPPET_MAX_BYTES = 256 * 1024
 MAX_BODYSTRUCTURE_SCAN = 200
+FETCH_BATCH_SIZE = 50
 _MAX_BS_DEPTH = 32
 _MAX_BS_PARTS = 200
+_UID_TOKEN = re.compile(r"[1-9]\d*", re.ASCII)
+_UID_RE = re.compile(rb"\bUID\s+([1-9]\d*)\b", re.IGNORECASE)
 _LITERAL_LEN = re.compile(rb"\{\d+\}\s*$")
 _MONTHS = "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split()
 _DATE = r"\d{2}-[A-Z][a-z]{2}-\d{4}"
@@ -87,6 +90,13 @@ def _plain(arg) -> str:
     return text
 
 
+def _is_valid_uid_set(uid_set: str, *, allow_batch: bool) -> bool:
+    if not allow_batch:
+        return bool(_UID_TOKEN.fullmatch(uid_set))
+    parts = uid_set.split(",")
+    return 1 <= len(parts) <= FETCH_BATCH_SIZE and all(_UID_TOKEN.fullmatch(p) for p in parts)
+
+
 class _CommandGuard:
     drafts_folder = ""
     folders: frozenset = frozenset()
@@ -104,8 +114,9 @@ class _CommandGuard:
             if plain[0] == "SEARCH":
                 allowed = bool(_SEARCH.fullmatch(" ".join(plain[1:])))
             elif plain[0] == "FETCH":
-                allowed = (len(plain) == 3 and plain[1].isdigit()
-                           and plain[2] in (FETCH_META, FETCH_BODYSTRUCTURE, FETCH_HEADERS, FETCH_FULL))
+                allowed = (len(plain) == 3
+                           and plain[2] in (FETCH_META, FETCH_BODYSTRUCTURE, FETCH_HEADERS, FETCH_FULL)
+                           and _is_valid_uid_set(plain[1], allow_batch=(plain[2] == FETCH_BODYSTRUCTURE)))
         if not allowed:
             raise GatewayError("INTERNAL", "comando IMAP non consentito")
         return super()._command(name, *args)
@@ -336,13 +347,7 @@ def _has_param(params, key: str) -> bool:
     return False
 
 
-def _bodystructure_has_attachments(data) -> bool | None:
-    parsed = _parse_imap_sexp(data)
-    if parsed is None:
-        return None
-    bs = _find_bodystructure(parsed)
-    if bs is None:
-        return None
+def _bs_node_has_attachments(bs: list) -> bool:
     stack = [bs]
     seen = 0
     while stack:
@@ -375,6 +380,67 @@ def _bodystructure_has_attachments(data) -> bool | None:
             if len(node[9]) > 1 and _has_param(node[9][1], "filename"):
                 return True
     return False
+
+
+def _bodystructure_has_attachments(data) -> bool | None:
+    parsed = _parse_imap_sexp(data)
+    if parsed is None:
+        return None
+    bs = _find_bodystructure(parsed)
+    if bs is None:
+        return None
+    return _bs_node_has_attachments(bs)
+
+
+def _split_fetch_responses(data) -> list[list]:
+    groups: list[list] = []
+    current: list = []
+    for part in data:
+        if part is None:
+            continue
+        if isinstance(part, tuple):
+            current.append(part)
+        elif isinstance(part, bytes):
+            current.append(part)
+            groups.append(current)
+            current = []
+    if current:
+        groups.append(current)
+    return groups
+
+
+def _find_fetch_uid(nodes) -> int | None:
+    for item in nodes:
+        if isinstance(item, list):
+            for i in range(len(item) - 1):
+                key = item[i]
+                if (isinstance(key, tuple) and key[0] == "ATOM"
+                        and key[1].upper() == "UID"):
+                    val = _token_str(item[i + 1])
+                    if val and _UID_TOKEN.fullmatch(val):
+                        return int(val)
+    return None
+
+
+def _bodystructure_has_attachments_batch(data) -> dict[int, bool | None]:
+    results: dict[int, bool | None] = {}
+    for group in _split_fetch_responses(data):
+        parsed = _parse_imap_sexp(group)
+        if parsed is None:
+            for part in group:
+                chunk = part[0] if isinstance(part, tuple) else part
+                if isinstance(chunk, bytes):
+                    match = _UID_RE.search(chunk)
+                    if match:
+                        results[int(match[1])] = None
+                        break
+            continue
+        uid = _find_fetch_uid(parsed)
+        if uid is None:
+            continue
+        bs = _find_bodystructure(parsed)
+        results[uid] = _bs_node_has_attachments(bs) if bs is not None else None
+    return results
 
 
 class ImapPecProvider:
@@ -738,6 +804,20 @@ class ImapPecProvider:
     def _has_attachments(self, conn, uid: str) -> bool | None:
         return _bodystructure_has_attachments(self._fetch(conn, uid, FETCH_BODYSTRUCTURE))
 
+    def _has_attachments_batch(self, conn, uids: list[int]) -> dict[int, bool | None]:
+        if not uids:
+            return {}
+        out: dict[int, bool | None] = {}
+        for i in range(0, len(uids), FETCH_BATCH_SIZE):
+            batch = uids[i:i + FETCH_BATCH_SIZE]
+            uid_set = ",".join(str(uid) for uid in batch)
+            status, data = conn.uid("FETCH", uid_set, FETCH_BODYSTRUCTURE)
+            if status != "OK":
+                raise GatewayError("PROVIDER_UNAVAILABLE")
+            if data:
+                out.update(_bodystructure_has_attachments_batch(data))
+        return out
+
     def _uids(self, conn, criteria: Criteria, limit: int | None = None,
               max_uid: int | None = None, min_uid: int | None = None) -> list[int]:
         if max_uid is not None and max_uid < 1:
@@ -842,20 +922,33 @@ class ImapPecProvider:
         )
         scanned = 0
         last_scanned: int | None = None
-        for uid in uids:
+        pos = 0
+        while pos < len(uids):
             if len(results) >= limit or scanned >= scan_budget:
                 return scanned, last_scanned, True
-            scanned += 1
-            last_scanned = uid
-            meta = None
+            chunk = uids[pos:pos + min(FETCH_BATCH_SIZE, scan_budget - scanned)]
+            pos += len(chunk)
+
+            metas: dict[int, tuple] = {}
+            targets = chunk
             if has_date_bounds:
-                meta = self._meta(conn, str(uid))
-                if not in_range(meta[1], criteria.after, criteria.before):
-                    continue
-            if self._has_attachments(conn, str(uid)) is True:
-                results.append(self._build_summary(
-                    conn, mailbox, validity, str(uid),
-                    known_has_attachments=True, meta=meta))
+                for uid in chunk:
+                    meta = self._meta(conn, str(uid))
+                    if in_range(meta[1], criteria.after, criteria.before):
+                        metas[uid] = meta
+                targets = list(metas)
+
+            attached = self._has_attachments_batch(conn, targets)
+
+            for uid in chunk:
+                if len(results) >= limit:
+                    return scanned, last_scanned, True
+                scanned += 1
+                last_scanned = uid
+                if attached.get(uid) is True:
+                    results.append(self._build_summary(
+                        conn, mailbox, validity, str(uid),
+                        known_has_attachments=True, meta=metas.get(uid)))
         return scanned, last_scanned, False
 
     def _ordered_mailboxes(self, conn) -> list[str]:
