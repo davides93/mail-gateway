@@ -585,3 +585,142 @@ struct AccountRow: View {
         }
     }
 }
+
+/// Soglia di preavviso in secondi prima della scadenza di un accesso OAuth (WCAG 2.2 SC 2.2.1).
+let oauthWarningThresholdSeconds = 60
+
+func oauthRemainingSeconds(expiresEpoch: Int, now: Date = Date()) -> Int {
+    max(0, Int(ceil(TimeInterval(expiresEpoch) - now.timeIntervalSince1970)))
+}
+
+func oauthCountdownText(remainingSeconds: Int) -> String {
+    let clamped = max(0, remainingSeconds)
+    return String(format: "%d:%02d", clamped / 60, clamped % 60)
+}
+
+func oauthProviderLabel(_ provider: String) -> String {
+    switch provider {
+    case "google": return "Google"
+    case "microsoft": return "Microsoft"
+    default: return provider
+    }
+}
+
+/// Testo dell'annuncio VoiceOver per l'avviso di scadenza imminente di un accesso OAuth.
+func oauthExpiryWarningAnnouncement(flow: OAuthFlowStatus, remainingSeconds: Int) -> String {
+    let target = flow.name.isEmpty ? flow.address : flow.name
+    let clamped = max(0, remainingSeconds)
+    if flow.extensionsRemaining > 0 {
+        return "Attenzione: l'accesso OAuth per \(target) scade tra \(clamped) secondi. "
+            + "Usa Estendi (5 min) per aggiungere 5 minuti (estensioni rimaste: \(flow.extensionsRemaining))."
+    }
+    return "Attenzione: l'accesso OAuth per \(target) scade tra \(clamped) secondi. "
+        + "Nessuna ulteriore estensione disponibile."
+}
+
+/// Banner riutilizzabile per gli accessi OAuth in sospeso, con conto alla rovescia, avviso e pulsante di estensione.
+struct OAuthFlowBanner: View {
+    let flows: [OAuthFlowStatus]
+    let now: Date
+    let busy: Bool
+    let expiredMessage: String
+    let onExtend: (String) -> Void
+    @State private var announcedCycles: Set<String> = []
+
+    var body: some View {
+        if !flows.isEmpty {
+            VStack(alignment: .leading, spacing: 8) {
+                ForEach(flows) { flow in
+                    flowCard(flow)
+                }
+            }
+        } else if !expiredMessage.isEmpty {
+            GroupBox("Accesso OAuth scaduto") {
+                VStack(alignment: .leading, spacing: 4) {
+                    verbatim(expiredMessage)
+                        .foregroundStyle(StatusColor.warning)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(6)
+            }
+            .onAppear {
+                VoiceOverAnnouncer.shared.announce(expiredMessage, priority: .high)
+            }
+            .onChange(of: expiredMessage) { _, updated in
+                if !updated.isEmpty {
+                    VoiceOverAnnouncer.shared.announce(updated, priority: .high)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func flowCard(_ flow: OAuthFlowStatus) -> some View {
+        let remaining = oauthRemainingSeconds(expiresEpoch: flow.expiresEpoch, now: now)
+        let warningActive = (1...oauthWarningThresholdSeconds).contains(remaining)
+        let cycleKey = "\(flow.flowID):\(flow.expiresEpoch)"
+        let target = flow.name.isEmpty ? flow.address : "\(flow.name) (\(flow.address))"
+        let extendLabel = flow.name.isEmpty ? "Estendi (5 min)" : "Estendi (5 min) per \(flow.name)"
+
+        GroupBox("Accesso nel browser in corso") {
+            VStack(alignment: .leading, spacing: 6) {
+                verbatim(
+                    "\(oauthProviderLabel(flow.provider)) · \(target) · tempo rimasto: \(oauthCountdownText(remainingSeconds: remaining))"
+                )
+                .fixedSize(horizontal: false, vertical: true)
+                if warningActive {
+                    let suffix =
+                        flow.extensionsRemaining > 0
+                        ? "Usa «Estendi (5 min)» per aggiungere altri 5 minuti (estensioni rimaste: \(flow.extensionsRemaining))."
+                        : "Nessuna ulteriore estensione disponibile."
+                    verbatim("⚠️ L'accesso OAuth scade tra \(remaining) s. \(suffix)")
+                        .foregroundStyle(StatusColor.warning)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else {
+                    verbatim("Completa il login nel browser. Estensioni rimaste: \(flow.extensionsRemaining).")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                AdaptiveActionRow {
+                    Button("Estendi (5 min)") {
+                        onExtend(flow.flowID)
+                    }
+                    .accessibilityLabel(Text(verbatim: extendLabel))
+                    .accessibilityHint(
+                        Text(
+                            verbatim: flow.extensionsRemaining > 0
+                                ? "Aggiunge 5 minuti all'accesso OAuth in corso"
+                                : "Limite massimo di estensioni raggiunto")
+                    )
+                    .disabled(busy || flow.extensionsRemaining <= 0)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(6)
+        }
+        .overlay(
+            RoundedRectangle(cornerRadius: 6)
+                .stroke(warningActive ? StatusColor.warning : Color.clear, lineWidth: warningActive ? 1.5 : 0)
+        )
+        .onAppear {
+            announceWarningIfNeeded(flow: flow, warningActive: warningActive, remaining: remaining, cycleKey: cycleKey)
+        }
+        .onChange(of: warningActive) { _, active in
+            announceWarningIfNeeded(flow: flow, warningActive: active, remaining: remaining, cycleKey: cycleKey)
+        }
+        .onChange(of: cycleKey) { _, key in
+            announceWarningIfNeeded(flow: flow, warningActive: warningActive, remaining: remaining, cycleKey: key)
+        }
+    }
+
+    private func announceWarningIfNeeded(flow: OAuthFlowStatus, warningActive: Bool, remaining: Int, cycleKey: String) {
+        guard warningActive, announcedCycles.insert(cycleKey).inserted else { return }
+        VoiceOverAnnouncer.shared.announce(
+            oauthExpiryWarningAnnouncement(flow: flow, remainingSeconds: remaining),
+            priority: .high,
+            sanitized: true
+        )
+    }
+}

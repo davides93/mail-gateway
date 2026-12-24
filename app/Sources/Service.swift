@@ -105,6 +105,32 @@ struct Summary: Identifiable, Sendable {
     }
 }
 
+/// Accesso OAuth in sospeso nel servizio (senza mai esporre `state` o verificatore PKCE).
+struct OAuthFlowStatus: Identifiable, Sendable, Equatable {
+    let flowID: String
+    let provider: String
+    let name: String
+    let address: String
+    let expiresEpoch: Int
+    let extensionsRemaining: Int
+    var id: String { flowID }
+
+    init?(_ item: [String: Any]) {
+        guard let flowID = item["flow_id"] as? String, !flowID.isEmpty,
+            let provider = item["provider"] as? String,
+            let name = item["name"] as? String,
+            let address = item["address"] as? String,
+            let expiresEpoch = item["expires_epoch"] as? Int
+        else { return nil }
+        self.flowID = flowID
+        self.provider = visible(provider)
+        self.name = visible(name)
+        self.address = visible(address)
+        self.expiresEpoch = expiresEpoch
+        self.extensionsRemaining = item["extensions_remaining"] as? Int ?? 0
+    }
+}
+
 struct ServiceState: Sendable {
     let version: Int
     let pending: [PendingItem]
@@ -112,6 +138,8 @@ struct ServiceState: Sendable {
     let modes: [String: String]
     let locked: [String]
     let accountResult: [String]
+    let oauthFlows: [OAuthFlowStatus]
+    let expiredOAuthFlows: Set<String>
 
     init(_ reply: [String: Any]) throws {
         guard let version = reply["version"] as? Int, let pending = reply["pending"] as? [[String: Any]],
@@ -125,6 +153,8 @@ struct ServiceState: Sendable {
         locked = reply["locked"] as? [String] ?? []
         accountResult = ((reply["last_account_result"] as? [String: Any])?["messages"] as? [String] ?? [])
             .map { visible($0) }
+        oauthFlows = (reply["oauth_flows"] as? [[String: Any]] ?? []).compactMap(OAuthFlowStatus.init)
+        expiredOAuthFlows = Set(reply["expired_oauth_flows"] as? [String] ?? [])
     }
 }
 

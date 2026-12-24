@@ -5,13 +5,16 @@ import os
 import plistlib
 import shutil
 import subprocess
+import threading
 import time
 from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
+from mailgw import accounts as accounts_mod
 from mailgw.service import SCHEMA
-from test_gate import DRAFT, call, channel, keys, make, w  # noqa: F401
+from test_gate import CLIENT_ID, CLIENT_SECRET, DRAFT, admin, call, callback, channel, keys, make, w  # noqa: F401
 from test_flow import attachment_args
 from test_accounts import token_server  # noqa: F401
 
@@ -32,7 +35,8 @@ def apptool(tmp_path_factory):
     folder = tmp_path_factory.mktemp("apptool")
     binary = folder / "apptool"
     sources = [APP / "Sources" / f"{name}.swift"
-               for name in ("Messages", "Request", "Client", "Service", "Keys", "Model", "AdaptiveLayout", "Accessibility")]
+               for name in ("Messages", "Request", "Client", "Service", "Keys", "Model",
+                            "AdaptiveLayout", "Accessibility", "Views")]
     subprocess.run(["xcrun", "swiftc", "-warnings-as-errors", "-parse-as-library", "-module-cache-path", str(folder / "modules"),
                     *map(str, sources), str(APP / "tests" / "apptool.swift"), "-o", str(binary)], check=True)
     return str(binary)
@@ -701,3 +705,138 @@ def test_account_result_stays_visible_in_accounts_tab():
     always_visible = body.split("var body: some View")[1].split("DisclosureGroup(")[0]
     assert "accountResultAnnouncement(model.state?.accountResult, sanitized: true)" in always_visible
     assert "verbatim(accountResultText)" in always_visible
+
+
+def test_app_decodes_and_extends_oauth_flows(w, tool):
+    saved = tool("admin", "app_provider_save",
+                 json.dumps({"provider": "google", "client_id": "x.apps.googleusercontent.com",
+                             "client_secret": "valore-finto"}))
+    assert saved["ok"], saved
+    started = tool("admin", "app_oauth_start",
+                   json.dumps({"provider": "google", "name": "g_swift", "address": "me@gmail.com"}))
+    assert started["ok"] and "flow_id" in started and "expires_at" in started, started
+    flow_id = started["flow_id"]
+    [flow] = tool("state")["oauth_flows"]
+    assert flow["flow_id"] == flow_id
+    assert flow["provider"] == "google"
+    assert flow["name"] == "g_swift"
+    assert flow["address"] == "me@gmail.com"
+    assert flow["expires_epoch"] == started["expires_at"]
+    assert flow["extensions_remaining"] == 10
+
+    extended = tool("oauth-extend", flow_id)
+    assert extended["flow_id"] == flow_id
+    assert extended["expires_epoch"] == started["expires_at"] + 300
+    assert extended["extensions_remaining"] == 9
+    [after] = tool("state")["oauth_flows"]
+    assert after["expires_epoch"] == extended["expires_epoch"]
+    assert after["extensions_remaining"] == 9
+
+
+def expired_notices(apptool, states):
+    """Gli avvisi «accesso scaduto» che l'app mostrerebbe ricevendo questi stati, in ordine."""
+    out = subprocess.run([apptool, "oauth-expired-notices", json.dumps(states)],
+                         check=True, capture_output=True, timeout=60)
+    return json.loads(out.stdout)["notices"]
+
+
+def start_google_flow(w, name):
+    started = admin(w, "app_oauth_start", {"provider": "google", "name": name,
+                                           "address": "me@gmail.com"})["result"]
+    assert started["ok"], started
+    return started["auth_url"], parse_qs(urlsplit(started["auth_url"]).query)["state"][0]
+
+
+def save_google(w):
+    assert admin(w, "app_provider_save", {"provider": "google", "client_id": CLIENT_ID,
+                                          "client_secret": CLIENT_SECRET})["result"]["ok"]
+
+
+def app_state(w):
+    return channel(w, "app_status")["result"]
+
+
+def test_no_expiry_notice_while_the_token_is_exchanged(w, token_server, apptool):  # noqa: F811
+    save_google(w)
+    url, state = start_google_flow(w, "g_ok")
+    before = app_state(w)
+    entered, release = threading.Event(), threading.Event()
+    exchange = w.app._store.exchange_oauth
+
+    def slow(prepared):
+        entered.set()
+        release.wait(10)
+        return exchange(prepared)
+
+    w.app._store.exchange_oauth = slow
+    answer = {}
+    browser = threading.Thread(target=lambda: answer.update(page=callback(url, f"state={state}&code=FINTO-code")))
+    browser.start()
+    try:
+        assert entered.wait(10)
+        during = app_state(w)
+    finally:
+        release.set()
+        browser.join(15)
+    after = app_state(w)
+    assert answer["page"][0] == 200 and after["oauth_flows"] == []
+    assert expired_notices(apptool, [before, during, after]) == ["", "", ""]
+
+
+def test_no_expiry_notice_when_two_outcomes_are_identical(w, token_server, apptool):  # noqa: F811
+    save_google(w)
+    first_url, first = start_google_flow(w, "g_one")
+    second_url, second = start_google_flow(w, "g_two")
+    states = [app_state(w)]
+    for url, state in ((first_url, first), (second_url, second)):
+        callback(url, f"state={state}&error=access_denied")
+        states.append(app_state(w))
+    assert states[1]["last_account_result"] == states[2]["last_account_result"]
+    assert expired_notices(apptool, states) == ["", "", ""]
+
+
+@pytest.mark.parametrize("noticed_by", ["state", "extend", "listener"])
+def test_expiry_notice_for_a_flow_that_really_expired(w, apptool, noticed_by):
+    mono = [10_000.0]
+    w.app._store.clock = lambda: mono[0]
+    save_google(w)
+    start_google_flow(w, "g_exp")
+    before = app_state(w)
+    [flow] = before["oauth_flows"]
+    mono[0] += accounts_mod.FLOW_SECONDS + 10
+    if noticed_by == "extend":
+        assert channel(w, "app_oauth_extend", {"flow_id": flow["flow_id"]})["error"]["code"] == "UNKNOWN_REQUEST"
+    elif noticed_by == "listener":
+        time.sleep(0.6)
+    after = app_state(w)
+    assert after["oauth_flows"] == []
+    notices = expired_notices(apptool, [before, after, after])
+    assert notices[0] == "" and "g_exp è scaduto" in notices[1] and notices[2] == notices[1]
+
+
+def test_oauth_warning_announcement_and_sanitization(apptool):
+    payload = {
+        "flow_id": "a" * 32,
+        "provider": "google",
+        "name": "gmail\u202e1",
+        "address": "me@gmail.com",
+        "expires_epoch": 1_700_000_045,
+        "extensions_remaining": 3,
+        "remaining": 45,
+    }
+    out = json.loads(subprocess.run(
+        [apptool, "a11y-oauth-warning", json.dumps(payload)],
+        check=True, capture_output=True).stdout)
+    assert out["countdown"] == "0:45"
+    assert "\u202e" not in out["name"] and "‹U+202E›" in out["name"]
+    assert "45 secondi" in out["announcement"]
+    assert "Estendi (5 min)" in out["announcement"]
+    assert "estensioni rimaste: 3" in out["announcement"]
+    assert out["announced"] == [out["announcement"]]
+
+    exhausted = {**payload, "extensions_remaining": 0, "remaining": 20}
+    out2 = json.loads(subprocess.run(
+        [apptool, "a11y-oauth-warning", json.dumps(exhausted)],
+        check=True, capture_output=True).stdout)
+    assert out2["countdown"] == "0:20"
+    assert "Nessuna ulteriore estensione disponibile." in out2["announcement"]

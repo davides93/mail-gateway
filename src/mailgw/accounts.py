@@ -13,6 +13,7 @@ import re
 import secrets
 import threading
 import time
+from collections import deque
 
 from . import config, consent, validate
 from .config import secret_exists, write_json_atomic, write_secret
@@ -21,6 +22,7 @@ from .providers import oauth
 from .providers.imap_pec import ALLOWED_DRAFTS, ALLOWED_ENDPOINTS
 
 FLOW_SECONDS = 300
+MAX_FLOW_EXTENSIONS = 10
 MAX_FLOWS = 8
 MAX_FIELD = 512
 PROVIDER_LABEL = {"google": "Gmail (Google)", "microsoft": "Outlook / Hotmail (Microsoft)"}
@@ -35,24 +37,44 @@ def remove_secret(directory: str, name: str) -> None:
 
 
 class Flow:
-    def __init__(self, provider, name, address, tenant, verifier, redirect_uri, now):
+    def __init__(self, provider, name, address, tenant, verifier, redirect_uri, now,
+                 *, flow_id=None, wall_now=None):
         self.provider, self.name, self.address, self.tenant = provider, name, address, tenant
-        self.verifier, self.redirect_uri, self.created = verifier, redirect_uri, now
+        self.verifier, self.redirect_uri = verifier, redirect_uri
+        self.flow_id = flow_id or secrets.token_hex(16)
+        self._created = now
+        self.expires_at = now + FLOW_SECONDS
+        wall = time.time() if wall_now is None else wall_now
+        self.expires_epoch = int(wall) + FLOW_SECONDS
+        self.extensions_used = 0
+
+    @property
+    def created(self):
+        return self._created
+
+    @created.setter
+    def created(self, value):
+        delta = value - self._created
+        self._created = value
+        self.expires_at += delta
+        self.expires_epoch = int(self.expires_epoch + delta)
 
 
 class AccountStore:
-    def __init__(self, config_path: str, *, clock=time.monotonic, reload_service=None,
-                 google_kwargs=None, microsoft_kwargs=None, revoke_kwargs=None, pec_check=None,
-                 root_check=None):
+    def __init__(self, config_path: str, *, clock=time.monotonic, wall_clock=time.time,
+                 reload_service=None, google_kwargs=None, microsoft_kwargs=None,
+                 revoke_kwargs=None, pec_check=None, root_check=None):
         self.config_path = config_path
         self.root_check = root_check or (lambda path: config.require_root_owned(path))
         self.clock = clock
+        self.wall_clock = wall_clock
         self.reload_service = reload_service or (lambda _state_dir: False)
         self.google_kwargs = google_kwargs or {}
         self.microsoft_kwargs = microsoft_kwargs or {}
         self.revoke_kwargs = revoke_kwargs or {}
         self.pec_check = pec_check or self._pec_check
         self.flows: dict[str, Flow] = {}
+        self._expired_flows: deque[str] = deque(maxlen=20)   # solo gli id, per l'avviso dell'app
         self.flash: list[tuple[str, str]] = []
         self._local = threading.local()
         self.port = 0
@@ -163,20 +185,67 @@ class AccountStore:
         else:
             tenant = ""
         now = self.clock()
-        self.flows = {s: f for s, f in self.flows.items() if now - f.created < FLOW_SECONDS}
+        self.prune_flows()
         if len(self.flows) >= MAX_FLOWS:
             return self.say("Troppi accessi in sospeso: riprova tra qualche minuto.", "err")
         verifier, challenge = consent.pkce_pair()
         state = secrets.token_urlsafe(24)
         host = "127.0.0.1" if key == "google" else "localhost"   # Microsoft ammette solo "localhost"
         redirect = f"http://{host}:{self.port}/oauth/callback"
-        self.flows[state] = Flow(key, name, address, tenant, verifier, redirect, now)
+        self.flows[state] = Flow(key, name, address, tenant, verifier, redirect, now,
+                                 wall_now=self.wall_clock())
         if key == "google":
             return consent.google_auth_url(client_id, redirect, state, challenge, address)
         return consent.microsoft_auth_url(client_id, redirect, state, challenge, tenant, address)
 
+    def prune_flows(self) -> int:
+        now = self.clock()
+        before = len(self.flows)
+        self._expired_flows.extend(f.flow_id for f in self.flows.values() if now >= f.expires_at)
+        self.flows = {s: f for s, f in self.flows.items() if now < f.expires_at}
+        return before - len(self.flows)
+
+    def expired_flow_ids(self) -> list[str]:
+        """Accessi scaduti senza ritorno dal browser; quelli in corso di scambio non ci sono."""
+        now = self.clock()
+        return [*self._expired_flows,
+                *(f.flow_id for f in self.flows.values() if now >= f.expires_at)]
+
+    def extend_oauth(self, flow_id: str) -> dict:
+        if not isinstance(flow_id, str) or not flow_id or len(flow_id) > 128:
+            raise GatewayError("INVALID_ARGUMENT", "flow_id non valido")
+        self.prune_flows()
+        flow = next((f for f in self.flows.values() if f.flow_id == flow_id), None)
+        if flow is None:
+            raise GatewayError("UNKNOWN_REQUEST", "accesso OAuth inesistente o scaduto")
+        if flow.extensions_used >= MAX_FLOW_EXTENSIONS:
+            raise GatewayError("LIMIT_EXCEEDED", "limite massimo di estensioni raggiunto")
+        flow.extensions_used += 1
+        flow.expires_at += FLOW_SECONDS
+        flow.expires_epoch += FLOW_SECONDS
+        return {
+            "flow_id": flow.flow_id,
+            "expires_epoch": flow.expires_epoch,
+            "extensions_remaining": MAX_FLOW_EXTENSIONS - flow.extensions_used,
+        }
+
+    def active_flows(self) -> list[dict]:
+        now = self.clock()
+        return [
+            {
+                "flow_id": f.flow_id,
+                "provider": f.provider,
+                "name": f.name,
+                "address": f.address,
+                "expires_epoch": f.expires_epoch,
+                "extensions_remaining": MAX_FLOW_EXTENSIONS - f.extensions_used,
+            }
+            for f in self.flows.values()
+            if now < f.expires_at
+        ]
+
     def prepare_oauth_exchange(self, flow: Flow | None, query: dict):
-        if flow is None or self.clock() - flow.created >= FLOW_SECONDS:
+        if flow is None or self.clock() >= flow.expires_at:
             self.say("Accesso scaduto o non riconosciuto: ricomincia.", "err")
             return None
         if "error" in query or not query.get("code"):

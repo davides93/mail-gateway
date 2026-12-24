@@ -54,6 +54,7 @@ xcrun swiftc -typecheck -warnings-as-errors -module-cache-path "$TMP/modules" \
   "$HERE/Sources/Model.swift" \
   "$HERE/Sources/AdaptiveLayout.swift" \
   "$HERE/Sources/Accessibility.swift" \
+  "$HERE/Sources/Views.swift" \
   "$HERE/tests/apptool.swift"
 
 xcrun swiftc -typecheck -warnings-as-errors -module-cache-path "$TMP/modules" \

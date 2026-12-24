@@ -506,6 +506,13 @@ private struct AccountsTab: View {
     var body: some View {
         AdaptiveScrollContainer {
             if model.state != nil {
+                OAuthFlowBanner(
+                    flows: model.oauthFlows,
+                    now: model.oauthNow,
+                    busy: model.busy,
+                    expiredMessage: model.expiredOAuthMessage,
+                    onExtend: { model.extendOAuth($0) }
+                )
                 if let accountsError = model.accountsError {
                     GroupBox("Elenco caselle non disponibile") {
                         VStack(alignment: .leading, spacing: 6) {

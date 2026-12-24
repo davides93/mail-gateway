@@ -168,6 +168,46 @@ enum AppTool {
             }
             return ["announced": posted]
         }
+        if argv[0] == "oauth-expired-notices" {
+            // Stati del servizio in sequenza, come li riceve l'app: l'avviso dopo ciascuno.
+            let replies = try JSONSerialization.jsonObject(with: Data(argv[1].utf8)) as! [[String: Any]]
+            var previous: ServiceState?
+            var notice = ""
+            var notices: [String] = []
+            for reply in replies {
+                let fresh = try ServiceState(reply)
+                notice = oauthExpiredNotice(previous: previous, fresh: fresh, current: notice)
+                previous = fresh
+                notices.append(notice)
+            }
+            return ["notices": notices]
+        }
+        if argv[0] == "a11y-oauth-warning" {
+            let payload = try JSONSerialization.jsonObject(with: Data(argv[1].utf8)) as! [String: Any]
+            let remaining = payload["remaining"] as? Int ?? 45
+            guard let flow = OAuthFlowStatus(payload) else {
+                throw ServiceError(code: "invalid-oauth-flow")
+            }
+            let text = oauthExpiryWarningAnnouncement(flow: flow, remainingSeconds: remaining)
+            let posted: [String] = await MainActor.run {
+                var captured: [String] = []
+                let announcer = VoiceOverAnnouncer { announcement, _ in
+                    captured.append(announcement)
+                }
+                announcer.announce(text, priority: .high, sanitized: true)
+                announcer.announce(text, priority: .high, sanitized: true)
+                return captured
+            }
+            return [
+                "flow_id": flow.flowID,
+                "provider": flow.provider,
+                "name": flow.name,
+                "address": flow.address,
+                "countdown": oauthCountdownText(remainingSeconds: remaining),
+                "announcement": text,
+                "announced": posted,
+            ]
+        }
         if argv[0] == "a11y-announce-force" {
             let (results, events) = await runAnnouncerForceTest()
             return ["results": results, "events": events]
@@ -198,6 +238,13 @@ enum AppTool {
             return [
                 "version": now.version, "modes": now.modes, "approved": now.approved.map(\.nonce),
                 "expired": now.expired.map { [$0.nonce, $0.approved ? "approvata" : "in attesa"] },
+                "oauth_flows": now.oauthFlows.map { flow -> [String: Any] in
+                    [
+                        "flow_id": flow.flowID, "provider": flow.provider, "name": flow.name,
+                        "address": flow.address, "expires_epoch": flow.expiresEpoch,
+                        "extensions_remaining": flow.extensionsRemaining,
+                    ]
+                },
                 "pending": try now.pending.map { item -> [String: Any] in
                     [
                         "nonce": item.nonce, "expires": item.expires, "extensions_left": item.extensionsLeft,
@@ -222,6 +269,7 @@ enum AppTool {
         case "deny": try await api.channel("app_deny", ["nonce": rest[0]])
         case "extend": return try await api.channel("app_extend", ["nonce": rest[0]])
         case "mode": try await api.admin("app_set_mode", ["tool": rest[0], "mode": rest[1]], reason: "prova")
+        case "oauth-extend": return try await api.channel("app_oauth_extend", ["flow_id": rest[0]])
         case "admin":
             let args = try JSONSerialization.jsonObject(with: Data(rest[1].utf8)) as! [String: Any]
             return try await api.admin(rest[0], args, reason: "prova")

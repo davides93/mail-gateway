@@ -43,6 +43,21 @@ enum ConnectionProblem: Equatable {
     case serviceUnavailable
 }
 
+/// Avviso «accesso scaduto» dopo un nuovo stato del servizio; "" = nessun avviso.
+func oauthExpiredNotice(previous: ServiceState?, fresh: ServiceState, current: String) -> String {
+    let freshFlowIDs = Set(fresh.oauthFlows.map(\.flowID))
+    let disappeared = (previous?.oauthFlows ?? []).filter { !freshFlowIDs.contains($0.flowID) }
+    if !disappeared.isEmpty {
+        // Un flusso sparisce anche al ritorno dal browser: la scadenza la dichiara il servizio.
+        let expired = disappeared.filter { fresh.expiredOAuthFlows.contains($0.flowID) }
+        guard !expired.isEmpty else { return "" }
+        let names = expired.map { $0.name.isEmpty ? $0.address : $0.name }.joined(separator: ", ")
+        return "L'accesso OAuth per \(names) è scaduto prima del completamento nel browser. "
+            + "Riavvia il collegamento dalla scheda Caselle."
+    }
+    return fresh.oauthFlows.isEmpty ? current : ""
+}
+
 @MainActor
 @Observable
 final class Model {
@@ -72,6 +87,9 @@ final class Model {
     var historyLoaded = false
     var fingerprintText = ""
     var registerCommand = ""
+    var oauthNow = Date()
+    var expiredOAuthMessage = ""
+    var oauthFlows: [OAuthFlowStatus] { state?.oauthFlows ?? [] }
     @ObservationIgnored private var historyEnd: Int?
     @ObservationIgnored private let keys: KeyStore
     @ObservationIgnored private let announcer: VoiceOverAnnouncer
@@ -86,6 +104,8 @@ final class Model {
     @ObservationIgnored private var knownPendingNonces: Set<String> = []
     @ObservationIgnored private var knownExpiredNonces: Set<String> = []
     @ObservationIgnored private var lastAnnouncedAccountResult: [String] = []
+    @ObservationIgnored private var oauthTimerTask: Task<Void, Never>?
+    @ObservationIgnored private var warnedOAuthCycles: Set<String> = []
 
     var activeOperation: String? {
         if busy { return busyLabel.isEmpty ? "Operazione in corso…" : busyLabel }
@@ -162,6 +182,8 @@ final class Model {
         historyTask?.cancel()
         historyTask = nil
         isLoadingHistory = false
+        oauthTimerTask?.cancel()
+        oauthTimerTask = nil
     }
 
     /// Attesa lunga: il servizio risponde appena qualcosa cambia.
@@ -202,6 +224,42 @@ final class Model {
         }
     }
 
+    private func syncOAuthTimer() {
+        if oauthFlows.isEmpty {
+            oauthTimerTask?.cancel()
+            oauthTimerTask = nil
+            warnedOAuthCycles.removeAll()
+            return
+        }
+        oauthNow = Date()
+        checkOAuthWarnings()
+        guard oauthTimerTask == nil else { return }
+        oauthTimerTask = Task { [weak self] in
+            while !Task.isCancelled {
+                do {
+                    try await Task.sleep(for: .seconds(1))
+                } catch {
+                    return
+                }
+                guard let self, !self.oauthFlows.isEmpty else { return }
+                self.oauthNow = Date()
+                self.checkOAuthWarnings()
+            }
+        }
+    }
+
+    private func checkOAuthWarnings() {
+        for flow in oauthFlows {
+            let remaining = oauthRemainingSeconds(expiresEpoch: flow.expiresEpoch, now: oauthNow)
+            if (1...oauthWarningThresholdSeconds).contains(remaining) {
+                let cycleKey = "\(flow.flowID):\(flow.expiresEpoch)"
+                if warnedOAuthCycles.insert(cycleKey).inserted {
+                    NSApplication.shared.requestUserAttention(.informationalRequest)
+                }
+            }
+        }
+    }
+
     /// Senza servizio non restano caricamenti in corso né esiti di elenchi ormai vecchi.
     private func resetRemoteViews() {
         accountsTask?.cancel()
@@ -215,6 +273,8 @@ final class Model {
         if hasMoreHistory { hasMoreHistory = false }
         if historyError != nil { historyError = nil }
         if historyLoaded { historyLoaded = false }
+        oauthTimerTask?.cancel()
+        oauthTimerTask = nil
     }
 
     func handleListenError(_ error: Error) {
@@ -258,6 +318,7 @@ final class Model {
 
         if connectionProblem != nil { connectionProblem = nil }
         hadListenError = false
+        let previousState = state
         state = fresh
         knownPendingNonces = Set(fresh.pending.map(\.nonce))
         knownExpiredNonces.formUnion(fresh.expired.map(\.nonce))
@@ -338,6 +399,9 @@ final class Model {
                 announcer.announce(text, priority: .medium, sanitized: true)
             }
         }
+
+        expiredOAuthMessage = oauthExpiredNotice(previous: previousState, fresh: fresh, current: expiredOAuthMessage)
+        syncOAuthTimer()
     }
 
     func dismissBanner() {
@@ -515,6 +579,7 @@ final class Model {
         _ provider: String, name: String, address: String, tenant: String? = nil,
         onSuccess: @escaping @MainActor () -> Void = {}
     ) {
+        expiredOAuthMessage = ""
         var args = ["provider": provider, "name": name, "address": address]
         let cleanTenant = tenant?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         var reason = "collegare la casella «\(shortened(name, 20))» (\(shortened(address, 60)))"
@@ -525,6 +590,30 @@ final class Model {
         accountAction(
             "app_oauth_start", args, reason: reason, label: "Avvio collegamento…",
             onSuccess: onSuccess)
+    }
+
+    func extendOAuth(_ flowID: String) {
+        guard api != nil, !busy else { return }
+        expiredOAuthMessage = ""
+        run(
+            tab: .accounts, label: "Estensione accesso…",
+            { api -> Bool in
+                do {
+                    _ = try await api.channel("app_oauth_extend", ["flow_id": flowID])
+                    return true
+                } catch let error as ServiceError where error.errorCode == "UNKNOWN_REQUEST" {
+                    return false
+                }
+            }
+        ) { extended in
+            if extended {
+                self.showBanner("Accesso OAuth esteso di 5 minuti.", severity: .success, tab: .accounts)
+            } else {
+                self.showBanner(
+                    "Accesso OAuth già completato o scaduto: se necessario, riavvia il collegamento.",
+                    severity: .warning, tab: .accounts)
+            }
+        }
     }
 
     func addPEC(

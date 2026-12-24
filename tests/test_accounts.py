@@ -1236,3 +1236,71 @@ def test_oauth_status_stylesheet_wcag_contrast(env, token_server):
     assert _contrast_ratio(ok_border, card_bg) >= 3.0
     assert _contrast_ratio(err_border, card_bg) >= 3.0
     assert err_border == "#d70015"
+
+
+def test_oauth_extend_adds_time_preserves_pkce_caps_at_ten_and_isolates_concurrent_flows(store):
+    mono = [1000.0]
+    wall = [1_700_000_000.0]
+    store.app.clock = lambda: mono[0]
+    store.app.wall_clock = lambda: wall[0]
+    configure_google(store)
+    flash_text(store)
+
+    # Start two concurrent flows; extend only flow A
+    loc_a = start(store, name="gmaila", address="me@gmail.com")
+    loc_b = start(store, name="gmailb", address="me@gmail.com")
+    q_a = {k: v[0] for k, v in parse_qs(urlsplit(loc_a).query).items()}
+    state_a = q_a["state"]
+    state_b = parse_qs(urlsplit(loc_b).query)["state"][0]
+    orig_verifier_a = store.app.flows[state_a].verifier
+
+    active = {f["name"]: f for f in store.app.active_flows()}
+    assert set(active) == {"gmaila", "gmailb"}
+    flow_a = active["gmaila"]
+    flow_b = active["gmailb"]
+    assert set(flow_a) == {"flow_id", "provider", "name", "address", "expires_epoch", "extensions_remaining"}
+    assert flow_a["extensions_remaining"] == accounts_mod.MAX_FLOW_EXTENSIONS == 10
+    assert flow_a["expires_epoch"] == 1_700_000_000 + accounts_mod.FLOW_SECONDS
+    assert "state" not in flow_a and "verifier" not in flow_a
+    assert flow_a["flow_id"] != state_a and flow_a["flow_id"] != orig_verifier_a
+
+    # Extend flow A once
+    ext = store.app.extend_oauth(flow_a["flow_id"])
+    assert ext == {
+        "flow_id": flow_a["flow_id"],
+        "expires_epoch": 1_700_000_000 + 2 * accounts_mod.FLOW_SECONDS,
+        "extensions_remaining": 9,
+    }
+    assert store.app.flows[state_a].verifier == orig_verifier_a
+
+    # Advance past original 300s window: flow B expires, flow A survives and finishes with same PKCE verifier
+    mono[0] += accounts_mod.FLOW_SECONDS + 10
+    wall[0] += accounts_mod.FLOW_SECONDS + 10
+    with pytest.raises(GatewayError) as exc_b:
+        store.app.extend_oauth(flow_b["flow_id"])
+    assert exc_b.value.code == "UNKNOWN_REQUEST"
+    assert [f["name"] for f in store.app.active_flows()] == ["gmaila"]
+    assert "collegata" in finish(store, loc_a)
+    _, form = store.tokens.forms[-1]
+    assert form["code_verifier"] == orig_verifier_a
+    assert hashed(form["code_verifier"]) == q_a["code_challenge"]
+
+    # Enforce MAX_FLOW_EXTENSIONS cap at 10
+    loc_cap = start(store, name="gmailcap", address="me@gmail.com")
+    flow_cap = store.app.active_flows()[0]
+    for idx in range(1, accounts_mod.MAX_FLOW_EXTENSIONS + 1):
+        res = store.app.extend_oauth(flow_cap["flow_id"])
+        assert res["extensions_remaining"] == accounts_mod.MAX_FLOW_EXTENSIONS - idx
+    with pytest.raises(GatewayError) as exc_cap:
+        store.app.extend_oauth(flow_cap["flow_id"])
+    assert exc_cap.value.code == "LIMIT_EXCEEDED"
+
+    # Expired flow cannot be extended or finished
+    mono[0] += (accounts_mod.MAX_FLOW_EXTENSIONS + 2) * accounts_mod.FLOW_SECONDS
+    wall[0] += (accounts_mod.MAX_FLOW_EXTENSIONS + 2) * accounts_mod.FLOW_SECONDS
+    with pytest.raises(GatewayError) as exc_exp:
+        store.app.extend_oauth(flow_cap["flow_id"])
+    assert exc_exp.value.code == "UNKNOWN_REQUEST"
+    assert store.app.active_flows() == []
+    assert "scaduto" in finish(store, loc_cap).lower()
+
