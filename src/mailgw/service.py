@@ -455,7 +455,9 @@ class MailService:
             "untrusted_content": untrusted_content(
                 subject=msg.subject, **{"from": msg.sender}, to=msg.to, cc=msg.cc,
                 reply_to=msg.reply_to, date_header=msg.date,
-                body_text=msg.body[offset:end], links=msg.links, **envelope),
+                body_text=msg.body[offset:end], links=msg.links,
+                auth_headers=msg.auth_headers, triage_headers=msg.triage_headers,
+                **envelope),
         }
 
     def _read_message(self, account, provider, params):
