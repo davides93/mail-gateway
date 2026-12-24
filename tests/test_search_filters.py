@@ -19,10 +19,13 @@ from mailgw.providers import gmail, outlook
 from mailgw.providers.base import Criteria
 from mailgw.providers.http import HttpTransport
 from mailgw.providers.imap_pec import (
+    _MAX_BS_PARTS,
+    FETCH_BATCH_SIZE,
     SNIPPET_MAX_BYTES,
     GuardedIMAP4,
     ImapPecProvider,
     _bodystructure_has_attachments,
+    _bodystructure_has_attachments_batch,
 )
 from mailgw.service import ALL_TOOLS, MailService
 from mailgw_proxy.mcp import TOOLS, McpProxy
@@ -989,11 +992,11 @@ def test_imap_bodystructure_scan_cap_paginates_safely():
     )
     try:
         service = MailService({"pec": provider})
-        # First call scans at most 2 UIDs (5, 4) -> empty page + cursor
+        # First call scans at most 2 UIDs (5, 4) in a single batched FETCH -> empty page + cursor
         p1 = service.dispatch("search_messages", {"account_id": "pec", "has_attachments": True, "limit": 5})
         assert p1["messages"] == []
         assert p1["next_cursor"] is not None
-        assert sum(1 for c in fake.commands if "BODYSTRUCTURE" in c) == 2
+        assert [c for c in fake.commands if "BODYSTRUCTURE" in c] == ["UID FETCH 5,4 (BODYSTRUCTURE)"]
 
         # Second call scans (3, 2) -> empty page + cursor
         p2 = service.dispatch("search_messages", {
@@ -1028,6 +1031,322 @@ def test_imap_bodystructure_scan_cap_paginates_safely():
 ])
 def test_bodystructure_parser_edge_cases(raw_bs, expected):
     assert _bodystructure_has_attachments(raw_bs) is expected
+
+
+def test_bodystructure_batch_parser_edge_cases():
+    # Out-of-order responses, literal filename, malformed deep structure, UID after BODYSTRUCTURE,
+    # _MAX_BS_PARTS isolation per message, and omitted/expunged UIDs.
+    many_plain_parts = (
+        b"("
+        + b'("TEXT" "PLAIN" ("CHARSET" "UTF-8") NIL NIL "7BIT" 10 1)' * (_MAX_BS_PARTS + 5)
+        + b' "MIXED")'
+    )
+    data = [
+        b'1 (UID 30 BODYSTRUCTURE ("TEXT" "PLAIN" ("CHARSET" "UTF-8") NIL NIL "7BIT" 10 1 NIL NIL NIL))',
+        (b'2 (UID 10 BODYSTRUCTURE ("TEXT" "PLAIN" ("NAME" {5}', b'a.txt'),
+        b') NIL NIL "7BIT" 10 1))',
+        b'3 (UID 20 BODYSTRUCTURE ' + b'(' * 100 + b')' * 100 + b')',
+        b'4 (BODYSTRUCTURE (("TEXT" "PLAIN" ("CHARSET" "UTF-8") NIL NIL "7BIT" 10 1)'
+        b'("APPLICATION" "PDF" ("NAME" "doc.pdf") NIL NIL "BASE64" 100 NIL '
+        b'("ATTACHMENT" ("FILENAME" "doc.pdf"))) "MIXED") UID 40)',
+        b'5 (UID 50 BODYSTRUCTURE ' + many_plain_parts + b')',
+        b'6 (UID 60 BODYSTRUCTURE (("TEXT" "PLAIN" ("CHARSET" "UTF-8") NIL NIL "7BIT" 10 1)'
+        b'("APPLICATION" "PDF" ("NAME" "after.pdf") NIL NIL "BASE64" 50 NIL '
+        b'("ATTACHMENT" ("FILENAME" "after.pdf"))) "MIXED"))',
+    ]
+    parsed = _bodystructure_has_attachments_batch(data)
+    assert parsed == {
+        30: False,
+        10: True,
+        20: None,
+        40: True,
+        50: False,
+        60: True,
+    }
+    assert parsed.get(99) is None  # expunged/omitted UID
+
+
+def test_imap_sparse_200_message_attachment_search_batches_bodystructure():
+    bs_plain = '("TEXT" "PLAIN" ("CHARSET" "UTF-8") NIL NIL "7BIT" 10 1 NIL NIL NIL)'
+    bs_pdf = ('(("TEXT" "PLAIN" ("CHARSET" "UTF-8") NIL NIL "7BIT" 10 1)'
+              '("APPLICATION" "PDF" ("NAME" "doc.pdf") NIL NIL "BASE64" 100 NIL '
+              '("ATTACHMENT" ("FILENAME" "doc.pdf"))) "MIXED")')
+    messages = {
+        uid: (
+            {"raw": _attached_email(f"Attached {uid}"), "flags": (), "bodystructure": bs_pdf}
+            if uid % 20 == 0
+            else {"raw": _plain_email(f"Plain {uid}"), "flags": (), "bodystructure": bs_plain}
+        )
+        for uid in range(1, 201)
+    }
+    fake = fake_imap(messages=messages)
+    try:
+        provider = imap_provider(fake)
+        service = MailService({"pec": provider})
+        res = service.dispatch("search_messages", {
+            "account_id": "pec", "has_attachments": True, "limit": 50})
+        assert [m["untrusted_content"]["subject"] for m in res["messages"]] == [
+            f"Attached {uid}" for uid in range(200, 0, -20)
+        ]
+        assert res["next_cursor"] is None
+        bs_cmds = [c for c in fake.commands if "BODYSTRUCTURE" in c]
+        assert len(bs_cmds) <= 4
+        assert len(bs_cmds) == 200 // FETCH_BATCH_SIZE
+    finally:
+        provider.close()
+        fake.shutdown()
+        fake.server_close()
+
+
+def test_imap_batched_attachment_search_out_of_order_expunged_literal_and_malformed():
+    bs_plain = '("TEXT" "PLAIN" ("CHARSET" "UTF-8") NIL NIL "7BIT" 10 1 NIL NIL NIL)'
+    bs_literal = '("TEXT" "PLAIN" ("NAME" {5}\r\na.txt) NIL NIL "7BIT" 10 1)'
+    bs_deep = "(" * 80 + ")" * 80
+    bs_pdf = ('(("TEXT" "PLAIN" ("CHARSET" "UTF-8") NIL NIL "7BIT" 10 1)'
+              '("APPLICATION" "PDF" ("NAME" "doc.pdf") NIL NIL "BASE64" 100 NIL '
+              '("ATTACHMENT" ("FILENAME" "doc.pdf"))) "MIXED")')
+    messages = {
+        1: {"raw": _attached_email("Literal att"), "flags": (), "bodystructure": bs_literal},
+        2: {"raw": _plain_email("Malformed deep"), "flags": (), "bodystructure": bs_deep},
+        # UID 3 is expunged between SEARCH and FETCH
+        4: {"raw": _plain_email("Plain"), "flags": (), "bodystructure": bs_plain},
+        5: {"raw": _attached_email("PDF att"), "flags": (), "bodystructure": bs_pdf},
+    }
+
+    class _OutOfOrderHandler(socketserver.StreamRequestHandler):
+        def send(self, line: str):
+            self.wfile.write(line.encode("latin-1") + b"\r\n")
+
+        def handle(self):
+            self.send("* OK finto")
+            while line := self.rfile.readline():
+                text = line.decode("latin-1").rstrip("\r\n")
+                tag, command = text.split(" ", 1)
+                self.server.commands.append(command)
+                verb = command.split()[0]
+                if verb == "CAPABILITY":
+                    self.send("* CAPABILITY IMAP4rev1")
+                elif verb == "EXAMINE":
+                    self.send("* 5 EXISTS")
+                    self.send("* OK [UIDVALIDITY 77] ok")
+                elif command.startswith("UID SEARCH"):
+                    self.send("* SEARCH 1 2 3 4 5")
+                elif command.startswith("UID FETCH"):
+                    parts = command.split()
+                    req_uids = [int(u) for u in parts[2].split(",")]
+                    # Return FETCH responses out of order and omit expunged UID 3
+                    for seq, uid in enumerate(reversed(req_uids), 1):
+                        msg = messages.get(uid)
+                        if msg is None:
+                            continue
+                        raw = msg["raw"]
+                        if "RFC822.SIZE" in command:
+                            self.send(
+                                f'* {seq} FETCH (UID {uid} RFC822.SIZE {len(raw)} '
+                                'INTERNALDATE " 7-Dec-2026 10:00:00 +0100" FLAGS ())'
+                            )
+                        elif "BODYSTRUCTURE" in command:
+                            self.send(f"* {seq} FETCH (UID {uid} BODYSTRUCTURE {msg['bodystructure']})")
+                        else:
+                            self.wfile.write(
+                                f"* {seq} FETCH (UID {uid} BODY[] {{{len(raw)}}}\r\n".encode("ascii")
+                                + raw + b")\r\n"
+                            )
+                elif verb == "LOGOUT":
+                    self.send("* BYE")
+                    self.send(f"{tag} OK")
+                    return
+                self.send(f"{tag} OK fatto")
+
+    server = socketserver.ThreadingTCPServer(("127.0.0.1", 0), _OutOfOrderHandler)
+    server.daemon_threads = True
+    server.commands = []
+    _serve(server)
+    endpoint = ("127.0.0.1", server.server_address[1])
+    provider = ImapPecProvider(
+        "io@pec.example.test", *endpoint, "Bozze", lambda: "pw",
+        allowed_endpoints=frozenset({endpoint}),
+        connect=lambda h, p: GuardedIMAP4(h, p, timeout=5),
+    )
+    try:
+        service = MailService({"pec": provider})
+        res = service.dispatch("search_messages", {
+            "account_id": "pec", "has_attachments": True, "limit": 10})
+        assert [m["untrusted_content"]["subject"] for m in res["messages"]] == [
+            "PDF att", "Literal att"
+        ]
+        assert res["next_cursor"] is None
+        bs_cmds = [c for c in server.commands if "BODYSTRUCTURE" in c]
+        assert bs_cmds == ["UID FETCH 5,4,3,2,1 (BODYSTRUCTURE)"]
+    finally:
+        provider.close()
+        server.shutdown()
+        server.server_close()
+
+
+def test_imap_batched_attachment_search_with_date_bounds():
+    bs_plain = '("TEXT" "PLAIN" ("CHARSET" "UTF-8") NIL NIL "7BIT" 10 1 NIL NIL NIL)'
+    bs_pdf = ('(("TEXT" "PLAIN" ("CHARSET" "UTF-8") NIL NIL "7BIT" 10 1)'
+              '("APPLICATION" "PDF" ("NAME" "doc.pdf") NIL NIL "BASE64" 100 NIL '
+              '("ATTACHMENT" ("FILENAME" "doc.pdf"))) "MIXED")')
+    messages = {
+        1: {"raw": _attached_email("In range old"), "flags": (), "bodystructure": bs_pdf,
+            "date": "10-Dec-2026 12:00:00 +0000"},
+        2: {"raw": _attached_email("Out of range"), "flags": (), "bodystructure": bs_pdf,
+            "date": "01-Dec-2026 12:00:00 +0000"},
+        3: {"raw": _plain_email("In range plain"), "flags": (), "bodystructure": bs_plain,
+            "date": "11-Dec-2026 12:00:00 +0000"},
+        4: {"raw": _attached_email("In range new"), "flags": (), "bodystructure": bs_pdf,
+            "date": "12-Dec-2026 12:00:00 +0000"},
+    }
+    fake = fake_imap(messages=messages)
+    endpoint = ("127.0.0.1", fake.server_address[1])
+    provider = ImapPecProvider(
+        "io@pec.example.test", *endpoint, "Bozze", lambda: "pw",
+        allowed_endpoints=frozenset({endpoint}),
+        connect=lambda h, p: GuardedIMAP4(h, p, timeout=5),
+        max_bodystructure_scan=3,
+    )
+    try:
+        service = MailService({"pec": provider})
+        # Scans UIDs 4, 3, 2 (budget=3): UID 2 is out of date range so BODYSTRUCTURE is only fetched for 4,3
+        p1 = service.dispatch("search_messages", {
+            "account_id": "pec", "has_attachments": True,
+            "after": "2026-12-09T00:00:00Z", "before": "2026-12-15T00:00:00Z",
+            "limit": 5,
+        })
+        assert [m["untrusted_content"]["subject"] for m in p1["messages"]] == ["In range new"]
+        assert p1["next_cursor"] is not None
+        assert [c for c in fake.commands if "BODYSTRUCTURE" in c] == ["UID FETCH 4,3 (BODYSTRUCTURE)"]
+
+        # Next page resumes at UID 1 and finds "In range old"
+        fake.commands.clear()
+        p2 = service.dispatch("search_messages", {
+            "account_id": "pec", "has_attachments": True,
+            "after": "2026-12-09T00:00:00Z", "before": "2026-12-15T00:00:00Z",
+            "limit": 5, "cursor": p1["next_cursor"],
+        })
+        assert [m["untrusted_content"]["subject"] for m in p2["messages"]] == ["In range old"]
+        assert p2["next_cursor"] is None
+        assert [c for c in fake.commands if "BODYSTRUCTURE" in c] == ["UID FETCH 1 (BODYSTRUCTURE)"]
+    finally:
+        provider.close()
+        fake.shutdown()
+        fake.server_close()
+
+
+def test_imap_all_folders_batched_attachment_search_shares_scan_budget():
+    bs_plain = '("TEXT" "PLAIN" ("CHARSET" "UTF-8") NIL NIL "7BIT" 10 1 NIL NIL NIL)'
+    bs_pdf = ('(("TEXT" "PLAIN" ("CHARSET" "UTF-8") NIL NIL "7BIT" 10 1)'
+              '("APPLICATION" "PDF" ("NAME" "doc.pdf") NIL NIL "BASE64" 100 NIL '
+              '("ATTACHMENT" ("FILENAME" "doc.pdf"))) "MIXED")')
+    mailboxes = {
+        "INBOX": {
+            1: {"raw": _plain_email("Inbox plain 1"), "flags": (), "bodystructure": bs_plain},
+            2: {"raw": _attached_email("Inbox att 2"), "flags": (), "bodystructure": bs_pdf},
+        },
+        "Inviata": {
+            10: {"raw": _attached_email("Sent att 10"), "flags": (), "bodystructure": bs_pdf},
+            11: {"raw": _plain_email("Sent plain 11"), "flags": (), "bodystructure": bs_plain},
+            12: {"raw": _plain_email("Sent plain 12"), "flags": (), "bodystructure": bs_plain},
+        },
+        "Bozze": {},
+    }
+
+    class _MultiFolderHandler(socketserver.StreamRequestHandler):
+        def send(self, line: str):
+            self.wfile.write(line.encode("ascii") + b"\r\n")
+
+        def handle(self):
+            current = "INBOX"
+            self.send("* OK finto")
+            while line := self.rfile.readline():
+                text = line.decode("ascii").rstrip("\r\n")
+                tag, command = text.split(" ", 1)
+                self.server.commands.append(command)
+                verb = command.split()[0]
+                if verb == "CAPABILITY":
+                    self.send("* CAPABILITY IMAP4rev1")
+                elif verb == "LIST":
+                    self.send('* LIST (\\HasNoChildren) "/" "INBOX"')
+                    self.send('* LIST (\\HasNoChildren \\Sent) "/" "Inviata"')
+                    self.send('* LIST (\\HasNoChildren \\Drafts) "/" "Bozze"')
+                elif verb == "EXAMINE":
+                    current = command.split(" ", 1)[1].strip('"')
+                    msgs = mailboxes[current]
+                    self.send(f"* {len(msgs)} EXISTS")
+                    self.send("* OK [UIDVALIDITY 77] ok")
+                elif command.startswith("UID SEARCH"):
+                    msgs = mailboxes[current]
+                    matched = sorted(msgs)
+                    if bound := re.search(r"\bUID 1:(\d+)\b", command):
+                        hi = int(bound[1])
+                        matched = [u for u in matched if u <= hi]
+                    self.send("* SEARCH " + " ".join(map(str, matched)) if matched else "* SEARCH")
+                elif command.startswith("UID FETCH"):
+                    parts = command.split()
+                    msgs = mailboxes[current]
+                    for seq, uid in enumerate((int(u) for u in parts[2].split(",")), 1):
+                        msg = msgs.get(uid)
+                        if msg is None:
+                            continue
+                        raw = msg["raw"]
+                        if "RFC822.SIZE" in command:
+                            self.send(
+                                f'* {seq} FETCH (UID {uid} RFC822.SIZE {len(raw)} '
+                                'INTERNALDATE " 7-Dec-2026 10:00:00 +0100" FLAGS ())'
+                            )
+                        elif "BODYSTRUCTURE" in command:
+                            self.send(f"* {seq} FETCH (UID {uid} BODYSTRUCTURE {msg['bodystructure']})")
+                        else:
+                            self.wfile.write(
+                                f"* {seq} FETCH (UID {uid} BODY[] {{{len(raw)}}}\r\n".encode("ascii")
+                                + raw + b")\r\n"
+                            )
+                elif verb == "LOGOUT":
+                    self.send("* BYE")
+                    self.send(f"{tag} OK")
+                    return
+                self.send(f"{tag} OK fatto")
+
+    server = socketserver.ThreadingTCPServer(("127.0.0.1", 0), _MultiFolderHandler)
+    server.daemon_threads = True
+    server.commands = []
+    _serve(server)
+    endpoint = ("127.0.0.1", server.server_address[1])
+    provider = ImapPecProvider(
+        "io@pec.example.test", *endpoint, "Bozze", lambda: "pw",
+        sent_folder="Inviata",
+        allowed_endpoints=frozenset({endpoint}),
+        connect=lambda h, p: GuardedIMAP4(h, p, timeout=5),
+        max_bodystructure_scan=4,
+    )
+    try:
+        service = MailService({"pec": provider})
+        # Budget=4: INBOX scans 2 UIDs (2,1) in 1 batch, Inviata scans remaining 2 UIDs (12,11) in 1 batch
+        p1 = service.dispatch("search_messages", {
+            "account_id": "pec", "folder": "all", "has_attachments": True, "limit": 5})
+        assert [m["untrusted_content"]["subject"] for m in p1["messages"]] == ["Inbox att 2"]
+        assert p1["next_cursor"] is not None
+        bs_cmds_p1 = [c for c in server.commands if "BODYSTRUCTURE" in c]
+        assert bs_cmds_p1 == [
+            "UID FETCH 2,1 (BODYSTRUCTURE)",
+            "UID FETCH 12,11 (BODYSTRUCTURE)",
+        ]
+
+        # Next page resumes in Inviata at UID 10 and finishes cleanly
+        server.commands.clear()
+        p2 = service.dispatch("search_messages", {
+            "account_id": "pec", "folder": "all", "has_attachments": True,
+            "limit": 5, "cursor": p1["next_cursor"]})
+        assert [m["untrusted_content"]["subject"] for m in p2["messages"]] == ["Sent att 10"]
+        assert p2["next_cursor"] is None
+        bs_cmds_p2 = [c for c in server.commands if "BODYSTRUCTURE" in c]
+        assert bs_cmds_p2 == ["UID FETCH 10 (BODYSTRUCTURE)"]
+    finally:
+        provider.close()
+        server.shutdown()
+        server.server_close()
 
 
 def test_query_builders_keep_operators_fixed_and_user_text_literal():
