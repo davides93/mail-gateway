@@ -1,12 +1,12 @@
 """Microsoft Graph. Nessuna rotta per send, move, delete o PATCH."""
-import collections
-import secrets
 import threading
 from urllib.parse import parse_qs, quote, urlsplit
 
 from ..errors import GatewayError
 from ..sanitize import one_line
-from .base import MAX_FOLDERS, Criteria, Draft, Fetched, Folder, Summary, in_range, iso_utc
+from .base import (MAX_ASC_SCAN, MAX_FOLDERS, AscCursorCache, Criteria, Draft,
+                   Fetched, Folder, Summary, collect_asc_pages, in_range,
+                   iso_utc)
 from .http import HttpTransport
 
 ALLOWED_HOSTS = frozenset({("graph.microsoft.com", 443)})
@@ -39,8 +39,6 @@ ROUTES = (
     ("POST", r"/v1\.0/me/messages/[A-Za-z0-9_%=-]+/createReplyAll"),
 )
 _SELECT = "id,subject,from,toRecipients,receivedDateTime,hasAttachments,isRead,bodyPreview"
-MAX_ASC_SCAN = 1000
-_MAX_ASC_CURSORS = 64
 
 
 def _term(value: str) -> str:
@@ -134,8 +132,7 @@ class OutlookProvider:
         self.address = address
         self._http = transport
         self._max_asc_scan = max_asc_scan
-        self._asc_cursors: collections.OrderedDict[str, list[Summary]] = collections.OrderedDict()
-        self._asc_lock = threading.Lock()
+        self._asc_cache: AscCursorCache[Summary] = AscCursorCache()
         self._lock = threading.Lock()
         self._excluded_ids: set[str] = set()
         self._excluded_loaded = False
@@ -203,27 +200,6 @@ class OutlookProvider:
     def close(self) -> None:
         self._http.close()
 
-    def _store_asc(self, summaries: list[Summary]) -> str:
-        scan_id = secrets.token_hex(12)
-        with self._asc_lock:
-            self._asc_cursors[scan_id] = summaries
-            self._asc_cursors.move_to_end(scan_id)
-            while len(self._asc_cursors) > _MAX_ASC_CURSORS:
-                self._asc_cursors.popitem(last=False)
-        return scan_id
-
-    def _load_asc(self, cursor: str) -> tuple[str, list[Summary], int]:
-        parts = cursor.split(":")
-        if len(parts) != 3 or parts[0] != "asc" or not parts[2].isdigit():
-            raise GatewayError("CURSOR_EXPIRED")
-        scan_id, offset = parts[1], int(parts[2])
-        with self._asc_lock:
-            summaries = self._asc_cursors.get(scan_id)
-            if summaries is None:
-                raise GatewayError("CURSOR_EXPIRED")
-            self._asc_cursors.move_to_end(scan_id)
-        return scan_id, summaries, offset
-
     def _search_target(self, criteria: Criteria) -> tuple[str, str, frozenset[str]]:
         select = _SELECT
         excluded_ids: frozenset[str] = frozenset()
@@ -239,15 +215,13 @@ class OutlookProvider:
 
     def _search_kql_asc(self, criteria: Criteria, limit: int, cursor: str | None):
         if cursor:
-            scan_id, summaries, offset = self._load_asc(cursor)
+            scan_id, summaries, offset = self._asc_cache.load(cursor)
         else:
-            collected: list[Summary] = []
             search = build_search(criteria)
-            token = None
             path, select, excluded_ids = self._search_target(criteria)
-            for _ in range(self._max_asc_scan + 2):
-                remaining = self._max_asc_scan - len(collected)
-                params: dict = {"$top": min(250, remaining + 1), "$select": select, "$search": search}
+
+            def _fetch_page(page_size: int, token: str | None) -> tuple[list[Summary], str | None]:
+                params: dict = {"$top": page_size, "$select": select, "$search": search}
                 if token:
                     key, _, value = token.partition("=")
                     params[key] = value
@@ -259,32 +233,20 @@ class OutlookProvider:
                         if (item.get("parentFolderId") or "") not in excluded_ids
                         and (item.get("parentFolderId") or "").strip().lower() not in _EXCLUDED_WELL_KNOWN
                     ]
-                collected.extend(_summary(item) for item in items)
-                if len(collected) > self._max_asc_scan:
-                    raise GatewayError(
-                        "LIMIT_EXCEEDED",
-                        "troppi messaggi per l'ordinamento crescente: restringere l'intervallo di date",
-                    )
-                token = _next_page_token(found)
-                if not token:
-                    break
-                if len(collected) >= self._max_asc_scan:
-                    raise GatewayError(
-                        "LIMIT_EXCEEDED",
-                        "troppi messaggi per l'ordinamento crescente: restringere l'intervallo di date",
-                    )
-            else:
-                raise GatewayError(
-                    "LIMIT_EXCEEDED",
-                    "troppi messaggi per l'ordinamento crescente: restringere l'intervallo di date",
-                )
+                return [_summary(item) for item in items], _next_page_token(found)
+
+            collected = collect_asc_pages(
+                _fetch_page,
+                max_scan=self._max_asc_scan,
+                max_page_size=250,
+            )
             summaries = [s for s in collected if in_range(s.received_at, criteria.after, criteria.before)]
             summaries.reverse()
-            scan_id, offset = self._store_asc(summaries), 0
+            scan_id, offset = self._asc_cache.store(summaries), 0
 
         page = summaries[offset:offset + limit]
         next_offset = offset + len(page)
-        more = f"asc:{scan_id}:{next_offset}" if next_offset < len(summaries) else None
+        more = AscCursorCache.format_cursor(scan_id, next_offset) if next_offset < len(summaries) else None
         return page, more
 
     def search(self, criteria: Criteria, limit: int, cursor: str | None):

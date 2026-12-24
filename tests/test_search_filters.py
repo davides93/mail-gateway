@@ -16,7 +16,13 @@ from fakes import fake_http, fake_imap
 from mailgw import validate
 from mailgw.errors import GatewayError
 from mailgw.providers import gmail, outlook
-from mailgw.providers.base import Criteria
+from mailgw.providers.base import (
+    ASC_LIMIT_EXCEEDED_MESSAGE,
+    MAX_ASC_SCAN,
+    AscCursorCache,
+    Criteria,
+    collect_asc_pages,
+)
 from mailgw.providers.http import HttpTransport
 from mailgw.providers.imap_pec import (
     SNIPPET_MAX_BYTES,
@@ -1379,3 +1385,88 @@ def test_query_builders_keep_operators_fixed_and_user_text_literal():
     oq = outlook.build_search(criteria)
     assert '\\"hello  OR has:attachment\\"' in oq
     assert "AND isRead:false AND hasAttachments:true" in oq
+
+
+def test_asc_cursor_cache_store_load_lru_and_errors():
+    cache: AscCursorCache[str] = AscCursorCache(max_entries=2)
+    scan1 = cache.store(["a", "b"])
+    scan2 = cache.store(["c", "d"])
+
+    cursor1 = AscCursorCache.format_cursor(scan1, 1)
+    assert cursor1 == f"asc:{scan1}:1"
+    loaded_id, items, offset = cache.load(cursor1)
+    assert loaded_id == scan1
+    assert items == ["a", "b"]
+    assert offset == 1
+
+    # Touching scan1 makes scan2 the least recently used entry; storing scan3 evicts scan2.
+    scan3 = cache.store(["e"])
+    assert cache.load(AscCursorCache.format_cursor(scan1, 0)) == (scan1, ["a", "b"], 0)
+    assert cache.load(AscCursorCache.format_cursor(scan3, 0)) == (scan3, ["e"], 0)
+
+    with pytest.raises(GatewayError) as evicted:
+        cache.load(AscCursorCache.format_cursor(scan2, 0))
+    assert evicted.value.code == "CURSOR_EXPIRED"
+
+    for bad_cursor in (
+        "",
+        "asc",
+        "asc:onlytwo",
+        "desc:abc:0",
+        f"asc:{scan1}:-1",
+        f"asc:{scan1}:abc",
+        f"asc:{scan1}:²",
+        f"asc:{scan1}:0:extra",
+        "asc:nonexistent:0",
+    ):
+        with pytest.raises(GatewayError) as exc:
+            cache.load(bad_cursor)
+        assert exc.value.code == "CURSOR_EXPIRED", bad_cursor
+
+
+def test_collect_asc_pages_boundaries_and_page_sizing():
+    # Module-level MAX_ASC_SCAN re-exports remain intact for both providers.
+    assert gmail.MAX_ASC_SCAN == MAX_ASC_SCAN
+    assert outlook.MAX_ASC_SCAN == MAX_ASC_SCAN
+
+    # Exact max_scan with no next token succeeds and requests min(max_page_size, remaining + 1).
+    seen_sizes: list[tuple[int, str | None]] = []
+    pages = [
+        (["m1", "m2"], "t1"),
+        (["m3", "m4"], "t2"),
+        (["m5"], None),
+    ]
+
+    def fetch_exact(page_size: int, token: str | None):
+        seen_sizes.append((page_size, token))
+        return pages[len(seen_sizes) - 1]
+
+    collected = collect_asc_pages(fetch_exact, max_scan=5, max_page_size=4)
+    assert collected == ["m1", "m2", "m3", "m4", "m5"]
+    assert seen_sizes == [(4, None), (4, "t1"), (2, "t2")]
+
+    # Exact max_scan WITH a next token raises LIMIT_EXCEEDED.
+    with pytest.raises(GatewayError) as exc_exact_with_token:
+        collect_asc_pages(lambda _sz, _tok: (["m1", "m2", "m3"], "next"), max_scan=3, max_page_size=10)
+    assert exc_exact_with_token.value.code == "LIMIT_EXCEEDED"
+    assert exc_exact_with_token.value.message == ASC_LIMIT_EXCEEDED_MESSAGE
+
+    # Exceeding max_scan even without a next token raises LIMIT_EXCEEDED.
+    with pytest.raises(GatewayError) as exc_over:
+        collect_asc_pages(lambda _sz, _tok: (["m1", "m2", "m3", "m4"], None), max_scan=3, max_page_size=10)
+    assert exc_over.value.code == "LIMIT_EXCEEDED"
+    assert exc_over.value.message == ASC_LIMIT_EXCEEDED_MESSAGE
+
+    # Empty pages with perpetual next token trip the loop-exhaustion LIMIT_EXCEEDED guard.
+    calls = 0
+
+    def fetch_empty_forever(_sz: int, _tok: str | None):
+        nonlocal calls
+        calls += 1
+        return [], f"tok-{calls}"
+
+    with pytest.raises(GatewayError) as exc_loop:
+        collect_asc_pages(fetch_empty_forever, max_scan=3, max_page_size=10)
+    assert exc_loop.value.code == "LIMIT_EXCEEDED"
+    assert exc_loop.value.message == ASC_LIMIT_EXCEEDED_MESSAGE
+    assert calls == 5  # max_scan + 2

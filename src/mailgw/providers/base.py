@@ -1,14 +1,24 @@
+import collections
+from collections.abc import Callable, Iterable
 import datetime
 from dataclasses import dataclass, field
 from email.message import EmailMessage
 from email.policy import SMTP
+import secrets
+import threading
 from typing import Protocol
 
+from ..errors import GatewayError
 from ..sanitize import clean_text, one_line
 
 MAX_MESSAGE_BYTES = 25 * 1024 * 1024
 MAX_FOLDERS = 200
 MAX_QUOTED_DRAFT_CHARS = 50_000
+MAX_ASC_SCAN = 1000
+MAX_ASC_CURSORS = 64
+ASC_LIMIT_EXCEEDED_MESSAGE = (
+    "troppi messaggi per l'ordinamento crescente: restringere l'intervallo di date"
+)
 FOLDERS = ("inbox", "sent", "drafts", "all")
 ORDERS = ("desc", "asc")
 
@@ -132,6 +142,67 @@ def in_range(received_at: str | None,
     if before is not None and moment >= as_utc(before):
         return False
     return True
+
+
+class AscCursorCache[T]:
+    """Thread-safe LRU cache for ascending search scan results."""
+
+    def __init__(self, max_entries: int = MAX_ASC_CURSORS) -> None:
+        self._max_entries = max_entries
+        self._entries: collections.OrderedDict[str, list[T]] = collections.OrderedDict()
+        self._lock = threading.Lock()
+
+    def store(self, items: list[T]) -> str:
+        scan_id = secrets.token_hex(12)
+        with self._lock:
+            self._entries[scan_id] = items
+            self._entries.move_to_end(scan_id)
+            while len(self._entries) > self._max_entries:
+                self._entries.popitem(last=False)
+        return scan_id
+
+    def load(self, cursor: str) -> tuple[str, list[T], int]:
+        parts = cursor.split(":")
+        if (
+            len(parts) != 3
+            or parts[0] != "asc"
+            or not (parts[2].isascii() and parts[2].isdigit())
+        ):
+            raise GatewayError("CURSOR_EXPIRED")
+        scan_id, offset = parts[1], int(parts[2])
+        with self._lock:
+            items = self._entries.get(scan_id)
+            if items is None:
+                raise GatewayError("CURSOR_EXPIRED")
+            self._entries.move_to_end(scan_id)
+        return scan_id, items, offset
+
+    @staticmethod
+    def format_cursor(scan_id: str, offset: int) -> str:
+        return f"asc:{scan_id}:{offset}"
+
+
+def collect_asc_pages[T](
+    fetch_page: Callable[[int, str | None], tuple[Iterable[T], str | None]],
+    *,
+    max_scan: int,
+    max_page_size: int,
+) -> list[T]:
+    items: list[T] = []
+    token: str | None = None
+    for _ in range(max_scan + 2):
+        remaining = max_scan - len(items)
+        page_items, token = fetch_page(min(max_page_size, remaining + 1), token)
+        items.extend(page_items)
+        if len(items) > max_scan:
+            raise GatewayError("LIMIT_EXCEEDED", ASC_LIMIT_EXCEEDED_MESSAGE)
+        if not token:
+            break
+        if len(items) >= max_scan:
+            raise GatewayError("LIMIT_EXCEEDED", ASC_LIMIT_EXCEEDED_MESSAGE)
+    else:
+        raise GatewayError("LIMIT_EXCEEDED", ASC_LIMIT_EXCEEDED_MESSAGE)
+    return items
 
 
 def build_quoted_body(reply_body: str, sender: str, date: str, original_body: str,
