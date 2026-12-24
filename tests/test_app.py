@@ -33,7 +33,7 @@ def apptool(tmp_path_factory):
     binary = folder / "apptool"
     sources = [APP / "Sources" / f"{name}.swift"
                for name in ("Messages", "Request", "Client", "Service", "Keys", "Model", "AdaptiveLayout", "Accessibility")]
-    subprocess.run(["xcrun", "swiftc", "-parse-as-library", "-module-cache-path", str(folder / "modules"),
+    subprocess.run(["xcrun", "swiftc", "-warnings-as-errors", "-parse-as-library", "-module-cache-path", str(folder / "modules"),
                     *map(str, sources), str(APP / "tests" / "apptool.swift"), "-o", str(binary)], check=True)
     return str(binary)
 
@@ -43,7 +43,7 @@ def asynctool(tmp_path_factory):
     folder = tmp_path_factory.mktemp("asynctool")
     binary = folder / "asynctool"
     sources = [APP / "Sources" / f"{name}.swift" for name in ("Messages", "Request", "Client", "Service")]
-    subprocess.run(["xcrun", "swiftc", "-parse-as-library", "-module-cache-path", str(folder / "modules"),
+    subprocess.run(["xcrun", "swiftc", "-warnings-as-errors", "-parse-as-library", "-module-cache-path", str(folder / "modules"),
                     *map(str, sources), str(APP / "tests" / "asynctool.swift"), "-o", str(binary)], check=True)
     return str(binary)
 

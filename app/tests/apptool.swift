@@ -51,8 +51,9 @@ enum AppTool {
     /// apptool SOCKET UID CHIAVE_APPROVAZIONE CHIAVE_CANALE COMANDO [ARGOMENTI]
     static func main() async {
         var output: [String: Any]
-        do { output = try await run(Array(CommandLine.arguments.dropFirst())) }
-        catch { output = ["error": error.localizedDescription] }
+        do { output = try await run(Array(CommandLine.arguments.dropFirst())) } catch {
+            output = ["error": error.localizedDescription]
+        }
         print(String(decoding: try! JSONSerialization.data(withJSONObject: output), as: UTF8.self))
     }
 
@@ -79,9 +80,11 @@ enum AppTool {
             return ["code": err.code ?? "", "description": err.localizedDescription]
         }
         if argv[0] == "poll-unchanged" {
-            let poisoned: [[String: Any]] = [[
-                "nonce": "n", "op": "INVALID", "requester": "BAD!", "details": "not-json", "expires": 1,
-            ]]
+            let poisoned: [[String: Any]] = [
+                [
+                    "nonce": "n", "op": "INVALID", "requester": "BAD!", "details": "not-json", "expires": 1,
+                ]
+            ]
             let r1 = try PollResult(["version": 7, "unchanged": true, "pending": poisoned])
             let r2 = try PollResult(["version": 7, "pending": poisoned], since: 7)
             let r3 = try PollResult(["version": 8, "pending": [], "modes": ["create_draft": "ask"]], since: 7)
@@ -92,16 +95,20 @@ enum AppTool {
         }
         if argv[0] == "rows" {
             let accounts = AccountList([
-                "accounts": [[
-                    "name": "pec\u{200D}1", "type": "pec", "address": "a@b.test",
-                    "status": "ready", "managed": true,
-                ]],
+                "accounts": [
+                    [
+                        "name": "pec\u{200D}1", "type": "pec", "address": "a@b.test",
+                        "status": "ready", "managed": true,
+                    ]
+                ]
             ])
             let history = HistoryPage([
-                "entries": [[
-                    "id": 42, "ts": 1_700_000_000, "requester": "bot\u{200D}a",
-                    "tool": "create_draft", "account": "pec\u{200D}1", "outcome": "ok",
-                ]],
+                "entries": [
+                    [
+                        "id": 42, "ts": 1_700_000_000, "requester": "bot\u{200D}a",
+                        "tool": "create_draft", "account": "pec\u{200D}1", "outcome": "ok",
+                    ]
+                ]
             ])
             guard let acc = accounts.accounts.first, let row = history.rows.first else {
                 throw ServiceError(message: "rows-empty")
@@ -117,9 +124,11 @@ enum AppTool {
         }
         if argv[0] == "a11y-reconnect-label" {
             let payload = try JSONSerialization.jsonObject(with: Data(argv[1].utf8)) as! [String: Any]
-            return ["label": reconnectButtonAccessibilityLabel(
-                accountName: payload["name"] as? String,
-                address: payload["address"] as? String)]
+            return [
+                "label": reconnectButtonAccessibilityLabel(
+                    accountName: payload["name"] as? String,
+                    address: payload["address"] as? String)
+            ]
         }
         if argv[0] == "a11y-scroll-label" {
             let payload = try JSONSerialization.jsonObject(with: Data(argv[1].utf8)) as! [String: Any]
@@ -127,9 +136,11 @@ enum AppTool {
         }
         if argv[0] == "a11y-disconnect-label" {
             let payload = try JSONSerialization.jsonObject(with: Data(argv[1].utf8)) as! [String: Any]
-            return ["label": disconnectButtonAccessibilityLabel(
-                accountName: payload["name"] as? String,
-                address: payload["address"] as? String)]
+            return [
+                "label": disconnectButtonAccessibilityLabel(
+                    accountName: payload["name"] as? String,
+                    address: payload["address"] as? String)
+            ]
         }
         if argv[0] == "a11y-account-result" {
             let payload = try JSONSerialization.jsonObject(with: Data(argv[1].utf8)) as! [String: Any]
@@ -166,9 +177,10 @@ enum AppTool {
             return ["events": events]
         }
         let approval = try key(argv[2]), channel = try key(argv[3])
-        let api = Api(server: Server(socket: argv[0], uid: uid_t(argv[1])!),
-                      channelSign: { try channel.signature(for: $0).derRepresentation },
-                      approvalSign: { message, _ in try approval.signature(for: message).derRepresentation })
+        let api = Api(
+            server: Server(socket: argv[0], uid: uid_t(argv[1])!),
+            channelSign: { try channel.signature(for: $0).derRepresentation },
+            approvalSign: { message, _ in try approval.signature(for: message).derRepresentation })
         let rest = Array(argv.dropFirst(5))
         func state() async throws -> ServiceState {
             let reply = try await api.channel("app_status")
@@ -183,13 +195,17 @@ enum AppTool {
         switch argv[4] {
         case "state":
             let now = try await state()
-            return ["version": now.version, "modes": now.modes, "approved": now.approved.map(\.nonce),
-                    "expired": now.expired.map { [$0.nonce, $0.approved ? "approvata" : "in attesa"] },
-                    "pending": try now.pending.map { item -> [String: Any] in
-                        ["nonce": item.nonce, "expires": item.expires, "extensions_left": item.extensionsLeft,
-                         "problem": item.problem ?? "",
-                         "screen": try item.screen.map(json) ?? NSNull()]
-                    }]
+            return [
+                "version": now.version, "modes": now.modes, "approved": now.approved.map(\.nonce),
+                "expired": now.expired.map { [$0.nonce, $0.approved ? "approvata" : "in attesa"] },
+                "pending": try now.pending.map { item -> [String: Any] in
+                    [
+                        "nonce": item.nonce, "expires": item.expires, "extensions_left": item.extensionsLeft,
+                        "problem": item.problem ?? "",
+                        "screen": try item.screen.map(json) ?? NSNull(),
+                    ]
+                },
+            ]
         case "poll":
             let since = Int(rest[0])!
             let reply = try await api.channel("app_events", ["since": since], seconds: 45)
@@ -259,19 +275,27 @@ enum AppTool {
         switch scenario {
         case "pending_single_readable":
             let model = Model(autoStart: false, keys: MockKeyStore(), announcer: announcer)
-            let state = try makeState(version: 1, pending: [[
-                "nonce": "n1", "op": "list_accounts", "requester": "bot-a",
-                "details": validDetails, "expires": 1_800_000_000,
-            ]])
+            let state = try makeState(
+                version: 1,
+                pending: [
+                    [
+                        "nonce": "n1", "op": "list_accounts", "requester": "bot-a",
+                        "details": validDetails, "expires": 1_800_000_000,
+                    ]
+                ])
             model.apply(state)
             return events
 
         case "pending_single_unreadable":
             let model = Model(autoStart: false, keys: MockKeyStore(), announcer: announcer)
-            let state = try makeState(version: 1, pending: [[
-                "nonce": "n-bad", "op": "create_draft", "requester": "bot\u{202E}bad",
-                "details": "not-json", "expires": 1_800_000_000,
-            ]])
+            let state = try makeState(
+                version: 1,
+                pending: [
+                    [
+                        "nonce": "n-bad", "op": "create_draft", "requester": "bot\u{202E}bad",
+                        "details": "not-json", "expires": 1_800_000_000,
+                    ]
+                ])
             model.apply(state)
             return events
 

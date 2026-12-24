@@ -92,7 +92,8 @@ func keyErrorMessage(_ error: Error) -> String {
         return keychainErrorMessage(OSStatus(nsError.code))
     }
     if let underlying = nsError.userInfo[NSUnderlyingErrorKey] as? NSError,
-       underlying.domain == LAError.errorDomain || underlying.domain == NSOSStatusErrorDomain {
+        underlying.domain == LAError.errorDomain || underlying.domain == NSOSStatusErrorDomain
+    {
         return keyErrorMessage(underlying)
     }
     return "Operazione sulla chiave non riuscita. Verifica Touch ID e portachiavi e riprova."
@@ -101,10 +102,13 @@ func keyErrorMessage(_ error: Error) -> String {
 func accessControl(_ role: KeyRole) throws -> SecAccessControl {
     var error: Unmanaged<CFError>?
     // .biometryCurrentSet: niente password; aggiungere o togliere un'impronta invalida la chiave.
-    let flags: SecAccessControlCreateFlags = role == .approval
+    let flags: SecAccessControlCreateFlags =
+        role == .approval
         ? [.privateKeyUsage, .biometryCurrentSet] : [.privateKeyUsage]
-    guard let control = SecAccessControlCreateWithFlags(
-        nil, kSecAttrAccessibleWhenUnlockedThisDeviceOnly, flags, &error) else {
+    guard
+        let control = SecAccessControlCreateWithFlags(
+            nil, kSecAttrAccessibleWhenUnlockedThisDeviceOnly, flags, &error)
+    else {
         if let err = error?.takeRetainedValue() {
             throw KeyFailure(text: keyErrorMessage(err as Error))
         }
@@ -165,11 +169,13 @@ final class KeychainKeys: KeyStore {
     }
 
     private func query(_ role: KeyRole) throws -> [CFString: Any] {
-        [kSecClass: kSecClassKey,
-         kSecAttrKeyClass: kSecAttrKeyClassPrivate,
-         kSecAttrApplicationTag: Data("\(Bundle.main.bundleIdentifier ?? "mailgw").\(role.rawValue)".utf8),
-         kSecAttrAccessGroup: try group(),
-         kSecUseDataProtectionKeychain: true]
+        [
+            kSecClass: kSecClassKey,
+            kSecAttrKeyClass: kSecAttrKeyClassPrivate,
+            kSecAttrApplicationTag: Data("\(Bundle.main.bundleIdentifier ?? "mailgw").\(role.rawValue)".utf8),
+            kSecAttrAccessGroup: try group(),
+            kSecUseDataProtectionKeychain: true,
+        ]
     }
 
     private func find(_ role: KeyRole, context: LAContext?) throws -> SecKey? {
@@ -212,7 +218,8 @@ final class KeychainKeys: KeyStore {
         let key = try find(role, context: nil) ?? create(role)
         var error: Unmanaged<CFError>?
         guard let publicKey = SecKeyCopyPublicKey(key),
-              let raw = SecKeyCopyExternalRepresentation(publicKey, &error) as Data? else {
+            let raw = SecKeyCopyExternalRepresentation(publicKey, &error) as Data?
+        else {
             throw KeyFailure(text: "chiave pubblica non leggibile")
         }
         return try P256.Signing.PublicKey(x963Representation: raw).derRepresentation
@@ -221,8 +228,10 @@ final class KeychainKeys: KeyStore {
     func sign(_ role: KeyRole, _ message: Data, context: LAContext) throws -> Data {
         guard let key = try find(role, context: context) else { throw KeyFailure(text: "chiave assente") }
         var error: Unmanaged<CFError>?
-        guard let signature = SecKeyCreateSignature(
-            key, .ecdsaSignatureMessageX962SHA256, message as CFData, &error) else {
+        guard
+            let signature = SecKeyCreateSignature(
+                key, .ecdsaSignatureMessageX962SHA256, message as CFData, &error)
+        else {
             if let err = error?.takeRetainedValue() {
                 throw KeyFailure(text: keyErrorMessage(err as Error))
             }

@@ -55,7 +55,7 @@ final class Model {
     var startupFailed = false
     var state: ServiceState?
     var selected: String?
-    var banner: FeedbackBanner? // esito dell'ultima azione, legato alla scheda
+    var banner: FeedbackBanner?  // esito dell'ultima azione, legato alla scheda
     var busy = false
     var busyLabel = ""
     var isLoadingAccounts = false
@@ -118,7 +118,8 @@ final class Model {
             do {
                 let approval = try keys.publicDER(.approval), channel = try keys.publicDER(.channel)
                 fingerprintText = fingerprint(approval: approval, channel: channel)
-                registerCommand = "/usr/bin/sudo " + quoted("/Library/Application Support/mailgw/app/register-key.sh")
+                registerCommand =
+                    "/usr/bin/sudo " + quoted("/Library/Application Support/mailgw/app/register-key.sh")
                     + " \(approval.base64EncodedString()) \(channel.base64EncodedString())"
             } catch {
                 let text = "Chiavi non disponibili: \(error.localizedDescription)"
@@ -263,9 +264,11 @@ final class Model {
         lastAnnouncedAccountResult = fresh.accountResult
 
         // La richiesta mostrata resta ferma finché è in attesa: nessuno scambio sotto il dito.
-        let nextSelected = fresh.pending.contains(where: { $0.nonce == selected }) ? selected : fresh.pending.first?.nonce
+        let nextSelected =
+            fresh.pending.contains(where: { $0.nonce == selected }) ? selected : fresh.pending.first?.nonce
         if selected != nextSelected { selected = nextSelected }
-        let nextStatus = fresh.pending.isEmpty ? "Nessuna richiesta in attesa." : "Richieste in attesa: \(fresh.pending.count)."
+        let nextStatus =
+            fresh.pending.isEmpty ? "Nessuna richiesta in attesa." : "Richieste in attesa: \(fresh.pending.count)."
         if status != nextStatus { status = nextStatus }
         let nextBadge = fresh.pending.isEmpty ? nil : "\(fresh.pending.count)"
         if let app = NSApp {
@@ -310,7 +313,8 @@ final class Model {
         if !newExpiredApproved.isEmpty {
             let announcement: String
             if newExpiredApproved.count == 1, let item = newExpiredApproved.first {
-                announcement = "Richiesta scaduta senza essere eseguita (era approvata): \(toolName(item.op)) da \(visible(item.requester))."
+                announcement =
+                    "Richiesta scaduta senza essere eseguita (era approvata): \(toolName(item.op)) da \(visible(item.requester))."
             } else {
                 announcement = "\(newExpiredApproved.count) richieste approvate scadute senza essere eseguite."
             }
@@ -350,17 +354,21 @@ final class Model {
     }
 
     /// Esegue fuori dal thread principale (Touch ID e rete bloccano) e riporta l'esito.
-    private func run<T: Sendable>(tab: AppTab, label: String,
-                                  _ work: @escaping @Sendable (Api) async throws -> T,
-                                  then: @escaping @MainActor (T) -> Void = { (_: T) in }) {
+    private func run<T: Sendable>(
+        tab: AppTab, label: String,
+        _ work: @escaping @Sendable (Api) async throws -> T,
+        then: @escaping @MainActor (T) -> Void = { (_: T) in }
+    ) {
         guard api != nil, !busy else { return }
         beginRun(label: label)
         Task { await finishRun(tab: tab, work, then: then) }
     }
 
-    func performRun<T: Sendable>(tab: AppTab = .requests, label: String = "",
-                                 _ work: @escaping @Sendable (Api) async throws -> T,
-                                 then: @escaping @MainActor (T) -> Void = { (_: T) in }) async {
+    func performRun<T: Sendable>(
+        tab: AppTab = .requests, label: String = "",
+        _ work: @escaping @Sendable (Api) async throws -> T,
+        then: @escaping @MainActor (T) -> Void = { (_: T) in }
+    ) async {
         guard api != nil, !busy else { return }
         beginRun(label: label)
         await finishRun(tab: tab, work, then: then)
@@ -373,8 +381,10 @@ final class Model {
         announcer.reset()
     }
 
-    private func finishRun<T: Sendable>(tab: AppTab, _ work: @escaping @Sendable (Api) async throws -> T,
-                                        then: @escaping @MainActor (T) -> Void) async {
+    private func finishRun<T: Sendable>(
+        tab: AppTab, _ work: @escaping @Sendable (Api) async throws -> T,
+        then: @escaping @MainActor (T) -> Void
+    ) async {
         defer {
             busy = false
             busyLabel = ""
@@ -392,28 +402,39 @@ final class Model {
 
     func approve(_ item: PendingItem) {
         run(tab: .requests, label: "Approvazione in corso…", { try await $0.approve(item) }) {
-            self.showBanner("Approvata. Si esegue quando il bot ripete la richiesta.", severity: .success, tab: .requests)
+            self.showBanner(
+                "Approvata. Si esegue quando il bot ripete la richiesta.", severity: .success, tab: .requests)
         }
     }
 
     func deny(_ item: PendingItem) {
-        run(tab: .requests, label: "Rifiuto in corso…", { api -> Void in try await api.channel("app_deny", ["nonce": item.nonce]) }) {
+        run(
+            tab: .requests, label: "Rifiuto in corso…",
+            { api -> Void in try await api.channel("app_deny", ["nonce": item.nonce]) }
+        ) {
             self.showBanner("Rifiutata.", severity: .success, tab: .requests)
         }
     }
 
     func extend(_ item: PendingItem) {
-        run(tab: .requests, label: "Estensione scadenza…", { api -> Void in try await api.channel("app_extend", ["nonce": item.nonce]) }) {
+        run(
+            tab: .requests, label: "Estensione scadenza…",
+            { api -> Void in try await api.channel("app_extend", ["nonce": item.nonce]) }
+        ) {
             self.showBanner("Scadenza estesa di 5 minuti.", severity: .success, tab: .requests)
         }
     }
 
     func setMode(_ tool: String, _ mode: String) {
         let label = modeNames.first { $0.0 == mode }?.1 ?? mode
-        run(tab: .tools, label: "Aggiornamento modalità…", { api -> Void in
-            try await api.admin("app_set_mode", ["tool": tool, "mode": mode],
-                                     reason: "impostare «\(toolName(tool))» su \(label)")
-        }) {
+        run(
+            tab: .tools, label: "Aggiornamento modalità…",
+            { api -> Void in
+                try await api.admin(
+                    "app_set_mode", ["tool": tool, "mode": mode],
+                    reason: "impostare «\(toolName(tool))» su \(label)")
+            }
+        ) {
             self.showBanner("«\(toolName(tool))» impostato su \(label).", severity: .success, tab: .tools)
         }
     }
@@ -448,11 +469,18 @@ final class Model {
         }
     }
 
-    private func accountAction(_ op: String, _ args: [String: String], reason: String, label: String,
-                               onSuccess: @escaping @MainActor () -> Void = {}) {
-        run(tab: .accounts, label: label, { api -> AccountOutcome in AccountOutcome(try await api.admin(op, args, reason: reason)) }) { outcome in
+    private func accountAction(
+        _ op: String, _ args: [String: String], reason: String, label: String,
+        onSuccess: @escaping @MainActor () -> Void = {}
+    ) {
+        run(
+            tab: .accounts, label: label,
+            { api -> AccountOutcome in AccountOutcome(try await api.admin(op, args, reason: reason)) }
+        ) { outcome in
             let text = outcome.messages.map { visible($0) }.joined(separator: " ")
-            let severity: FeedbackSeverity = !outcome.ok ? .error
+            let severity: FeedbackSeverity =
+                !outcome.ok
+                ? .error
                 : (text.contains("il servizio non ha risposto") ? .warning : .success)
             if outcome.ok {
                 onSuccess()
@@ -471,17 +499,22 @@ final class Model {
         }
     }
 
-    func saveProvider(_ provider: String, clientID: String, secret: String, replace: Bool,
-                      onSuccess: @escaping @MainActor () -> Void = {}) {
+    func saveProvider(
+        _ provider: String, clientID: String, secret: String, replace: Bool,
+        onSuccess: @escaping @MainActor () -> Void = {}
+    ) {
         var args = ["provider": provider, "client_id": clientID]
         if !secret.isEmpty { args["client_secret"] = secret }
         if replace { args["replace"] = "yes" }
-        accountAction("app_provider_save", args, reason: "salvare la configurazione dell'app \(provider)",
-                      label: "Salvataggio fornitore…", onSuccess: onSuccess)
+        accountAction(
+            "app_provider_save", args, reason: "salvare la configurazione dell'app \(provider)",
+            label: "Salvataggio fornitore…", onSuccess: onSuccess)
     }
 
-    func connect(_ provider: String, name: String, address: String, tenant: String? = nil,
-                 onSuccess: @escaping @MainActor () -> Void = {}) {
+    func connect(
+        _ provider: String, name: String, address: String, tenant: String? = nil,
+        onSuccess: @escaping @MainActor () -> Void = {}
+    ) {
         var args = ["provider": provider, "name": name, "address": address]
         let cleanTenant = tenant?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         var reason = "collegare la casella «\(shortened(name, 20))» (\(shortened(address, 60)))"
@@ -489,30 +522,42 @@ final class Model {
             args["tenant"] = cleanTenant
             reason += " [tenant: \(shortened(cleanTenant, 64))]"
         }
-        accountAction("app_oauth_start", args, reason: reason, label: "Avvio collegamento…",
-                      onSuccess: onSuccess)
+        accountAction(
+            "app_oauth_start", args, reason: reason, label: "Avvio collegamento…",
+            onSuccess: onSuccess)
     }
 
-    func addPEC(name: String, address: String, host: String, folder: String, password: String,
-                onSuccess: @escaping @MainActor () -> Void = {}) {
-        accountAction("app_pec_add", ["name": name, "address": address, "host": host,
-                                      "drafts_folder": folder, "password": password],
-                      reason: "aggiungere la PEC «\(shortened(name, 20))» (\(shortened(address, 60))) "
-                          + "su \(shortened(host, 40))",
-                      label: "Salvataggio PEC…", onSuccess: onSuccess)
+    func addPEC(
+        name: String, address: String, host: String, folder: String, password: String,
+        onSuccess: @escaping @MainActor () -> Void = {}
+    ) {
+        accountAction(
+            "app_pec_add",
+            [
+                "name": name, "address": address, "host": host,
+                "drafts_folder": folder, "password": password,
+            ],
+            reason: "aggiungere la PEC «\(shortened(name, 20))» (\(shortened(address, 60))) "
+                + "su \(shortened(host, 40))",
+            label: "Salvataggio PEC…", onSuccess: onSuccess)
     }
 
     func updatePECPassword(name: String, address: String, host: String, folder: String, password: String) {
-        accountAction("app_pec_add", ["name": name, "address": address, "host": host,
-                                      "drafts_folder": folder, "password": password],
-                      reason: "aggiornare la password PEC di «\(shortened(name, 20))» (\(shortened(address, 60))) "
-                          + "su \(shortened(host, 40))",
-                      label: "Aggiornamento password PEC…")
+        accountAction(
+            "app_pec_add",
+            [
+                "name": name, "address": address, "host": host,
+                "drafts_folder": folder, "password": password,
+            ],
+            reason: "aggiornare la password PEC di «\(shortened(name, 20))» (\(shortened(address, 60))) "
+                + "su \(shortened(host, 40))",
+            label: "Aggiornamento password PEC…")
     }
 
     func remove(_ name: String) {
-        accountAction("app_account_remove", ["name": name], reason: "scollegare la casella «\(shortened(name, 20))»",
-                      label: "Scollegamento casella…")
+        accountAction(
+            "app_account_remove", ["name": name], reason: "scollegare la casella «\(shortened(name, 20))»",
+            label: "Scollegamento casella…")
     }
 
     func loadHistory(more: Bool = false) {
@@ -569,8 +614,9 @@ final class Model {
         guard !registerCommand.isEmpty else { return }
         NSPasteboard.general.clearContents()
         if NSPasteboard.general.setString(registerCommand, forType: .string) {
-            showBanner("Comando copiato negli appunti. Incollalo in Terminale per registrare la chiave.",
-                       severity: .success, tab: activeTab, force: true)
+            showBanner(
+                "Comando copiato negli appunti. Incollalo in Terminale per registrare la chiave.",
+                severity: .success, tab: activeTab, force: true)
         } else {
             showBanner("Impossibile copiare il comando negli appunti.", severity: .error, tab: activeTab)
         }
@@ -582,21 +628,26 @@ final class Model {
 
     func renewSignature() {
         guard canRenewSignature else {
-            showBanner("Rinnovo automatico non disponibile: \(Self.renewScriptPath) non trovato.",
-                       severity: .error, tab: .key)
+            showBanner(
+                "Rinnovo automatico non disponibile: \(Self.renewScriptPath) non trovato.",
+                severity: .error, tab: .key)
             return
         }
         let renew = URL(filePath: Self.renewScriptPath, directoryHint: .notDirectory)
         if NSWorkspace.shared.open(renew) {
             NSApplication.shared.terminate(nil)
         } else {
-            showBanner("Impossibile aprire \(Self.renewScriptPath). Aprilo manualmente in Terminale per rinnovare la firma.",
-                       severity: .error, tab: .key)
+            showBanner(
+                "Impossibile aprire \(Self.renewScriptPath). Aprilo manualmente in Terminale per rinnovare la firma.",
+                severity: .error, tab: .key)
         }
     }
 
     func testKey() {
-        run(tab: .key, label: "Verifica chiave…", { api -> Void in _ = try await api.approvalSign(Data("prova".utf8), "provare la chiave di approvazione") }) {
+        run(
+            tab: .key, label: "Verifica chiave…",
+            { api -> Void in _ = try await api.approvalSign(Data("prova".utf8), "provare la chiave di approvazione") }
+        ) {
             self.showBanner("La chiave firma con il Touch ID.", severity: .success, tab: .key)
         }
     }

@@ -13,8 +13,9 @@ enum AsyncTool {
     /// asynctool SOCKET UID CHIAVE_APPROVAZIONE CHIAVE_CANALE COMANDO
     static func main() async {
         var output: [String: Any]
-        do { output = try await run(Array(CommandLine.arguments.dropFirst())) }
-        catch { output = ["error": error.localizedDescription] }
+        do { output = try await run(Array(CommandLine.arguments.dropFirst())) } catch {
+            output = ["error": error.localizedDescription]
+        }
         print(String(decoding: try! JSONSerialization.data(withJSONObject: output), as: UTF8.self))
     }
 

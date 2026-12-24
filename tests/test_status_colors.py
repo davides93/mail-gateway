@@ -31,7 +31,7 @@ def _contrast_ratio(fg: int, bg: int) -> float:
 def _parse_status_colors() -> dict[str, dict[str, int]]:
     source = VIEWS_SWIFT.read_text(encoding="utf-8")
     pattern = re.compile(
-        r"static let (?P<name>warning|error) = Color\(nsColor: dynamic\("
+        r"static let (?P<name>warning|error) = Color\(\s*nsColor:\s*dynamic\("
         r"\s*light:\s*0x(?P<light>[0-9A-Fa-f]{6}),"
         r"\s*lightHighContrast:\s*0x(?P<light_hc>[0-9A-Fa-f]{6}),"
         r"\s*dark:\s*0x(?P<dark>[0-9A-Fa-f]{6}),"

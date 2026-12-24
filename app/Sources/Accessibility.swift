@@ -143,7 +143,8 @@ struct KeyboardScrollView<Content: View>: View {
 
     private func scroll(_ action: VerticalScrollAction) {
         guard let scrollView = scrollViewRef.scrollView,
-              let documentView = scrollView.documentView else { return }
+            let documentView = scrollView.documentView
+        else { return }
         let clipView = scrollView.contentView
         let visibleHeight = clipView.bounds.height
         let docRect = documentView.frame
@@ -199,7 +200,8 @@ func disconnectButtonAccessibilityLabel(accountName: String?, address: String? =
 /// Testo normalizzato e sanitizzato per l'ultimo esito delle operazioni sulle caselle.
 func accountResultAnnouncement(_ results: [String]?, sanitized: Bool = false) -> String {
     guard let results else { return "" }
-    let parts = results
+    let parts =
+        results
         .map { (sanitized ? $0 : visible($0)).trimmingCharacters(in: .whitespacesAndNewlines) }
         .filter { !$0.isEmpty }
     guard !parts.isEmpty else { return "" }
@@ -525,25 +527,30 @@ struct AccountRow: View {
                 if account.managed {
                     AdaptiveActionRow {
                         if let provider = oauthProvider,
-                           let name = account.name, !name.isEmpty,
-                           let address = account.address, !address.isEmpty {
+                            let name = account.name, !name.isEmpty,
+                            let address = account.address, !address.isEmpty
+                        {
                             Button(reconnectButtonLabel) {
                                 onReconnect(provider, name, address, account.tenant)
                             }
                             .accessibilityLabel(Text(verbatim: account.reconnectAccessibilityLabel))
                             .disabled(busy)
                         } else if account.type == "pec",
-                                  let name = account.name, !name.isEmpty,
-                                  !(account.address ?? "").isEmpty,
-                                  !(account.host ?? "").isEmpty,
-                                  !(account.draftsFolder ?? "").isEmpty,
-                                  let onTogglePECUpdate {
+                            let name = account.name, !name.isEmpty,
+                            !(account.address ?? "").isEmpty,
+                            !(account.host ?? "").isEmpty,
+                            !(account.draftsFolder ?? "").isEmpty,
+                            let onTogglePECUpdate
+                        {
                             Button(isUpdatingPEC ? "Annulla" : "Aggiorna password") {
                                 onTogglePECUpdate(name)
                             }
-                            .accessibilityLabel(Text(verbatim: isUpdatingPEC
-                                ? account.cancelPECAccessibilityLabel
-                                : account.updatePECAccessibilityLabel))
+                            .accessibilityLabel(
+                                Text(
+                                    verbatim: isUpdatingPEC
+                                        ? account.cancelPECAccessibilityLabel
+                                        : account.updatePECAccessibilityLabel)
+                            )
                             .disabled(busy)
                         }
                         Button("Scollega") { onDisconnect(account) }
@@ -553,14 +560,15 @@ struct AccountRow: View {
                 }
             }
             if account.managed,
-               account.type == "pec",
-               isUpdatingPEC,
-               let name = account.name, !name.isEmpty,
-               let address = account.address, !address.isEmpty,
-               let pecHost = account.host, !pecHost.isEmpty,
-               let pecFolder = account.draftsFolder, !pecFolder.isEmpty,
-               let passwordBinding = reconnectPassword,
-               let onSavePECPassword {
+                account.type == "pec",
+                isUpdatingPEC,
+                let name = account.name, !name.isEmpty,
+                let address = account.address, !address.isEmpty,
+                let pecHost = account.host, !pecHost.isEmpty,
+                let pecFolder = account.draftsFolder, !pecFolder.isEmpty,
+                let passwordBinding = reconnectPassword,
+                let onSavePECPassword
+            {
                 AdaptiveActionRow {
                     verbatim("\(account.displayHost) · \(account.displayDraftsFolder)")
                         .font(.caption)
