@@ -9,17 +9,30 @@
 # Prova senza privilegi: MAILGW_TEST_ROOT=/cartella/temporanea (solo se non si è root).
 set -euo pipefail
 export PATH=/usr/bin:/bin:/usr/sbin:/sbin
+OS=$(uname -s)
+if [ "$OS" = "Linux" ]; then
+  stat_uid() { stat -c '%u' "$1"; }
+  stat_owner_mode() { stat -c '%U %a' "$1"; }
+else
+  stat_uid() { stat -f '%u' "$1"; }
+  stat_owner_mode() { stat -f '%Su %Lp' "$1"; }
+fi
 HERE=$(cd "$(dirname "$0")" && pwd)
 if [ -n "${MAILGW_TEST_ROOT:-}" ]; then
   [ "$(id -u)" -ne 0 ] || { echo "MAILGW_TEST_ROOT è solo per prove senza root" >&2; exit 1; }
-  BASE="$MAILGW_TEST_ROOT"; TEST=1; PY="${MAILGW_TEST_PY:-python3}"
+  BASE="$MAILGW_TEST_ROOT"; CFG="$BASE/etc/config.json"; TEST=1; PY="${MAILGW_TEST_PY:-python3}"
 else
   [ "$(id -u)" -eq 0 ] || { echo "serve root" >&2; exit 1; }
-  [ "$(stat -f '%u' "$0")" = 0 ] && [ "$(stat -f '%u' "$(dirname "$0")")" = 0 ] \
+  [ "$(stat_uid "$0")" = 0 ] && [ "$(stat_uid "$(dirname "$0")")" = 0 ] \
     || { echo "esegui la copia di root verificata (deploy/README.md)" >&2; exit 1; }
-  [ -f "$HERE/commit-config.sh" ] && [ ! -L "$HERE/commit-config.sh" ] && [ "$(stat -f '%u' "$HERE/commit-config.sh")" = 0 ] \
+  [ -f "$HERE/commit-config.sh" ] && [ ! -L "$HERE/commit-config.sh" ] && [ "$(stat_uid "$HERE/commit-config.sh")" = 0 ] \
     || { echo "commit-config.sh mancante o non verificato in $HERE (deploy/README.md)" >&2; exit 1; }
-  BASE="/Library/Application Support/mailgw"; TEST=0; PY="$BASE/python/bin/python3"
+  if [ "$OS" = "Linux" ]; then
+    BASE="/opt/mailgw"; CFG="/etc/mailgw/config.json"; PY="/usr/bin/python3"
+  else
+    BASE="/Library/Application Support/mailgw"; CFG="$BASE/etc/config.json"; PY="$BASE/python/bin/python3"
+  fi
+  TEST=0
 fi
 ALL="list_accounts list_folders search_messages read_message read_messages list_attachments read_attachment_text save_attachment create_draft"
 CMD="${1:-}"; LIST=""
@@ -36,10 +49,9 @@ case "$CMD" in
        fi ;;
   *) echo "uso: set-tools.sh show|all|set ELENCO" >&2; exit 2 ;;
 esac
-CFG="$BASE/etc/config.json"
 [ -f "$CFG" ] && [ ! -L "$CFG" ] || { echo "config.json mancante o non regolare" >&2; exit 1; }
 if [ "$TEST" = 0 ]; then
-  [ "$(stat -f '%Su %Lp' "$CFG")" = "root 644" ] || { echo "config.json non è root 0644" >&2; exit 1; }
+  [ "$(stat_owner_mode "$CFG")" = "root 644" ] || { echo "config.json non è root 0644" >&2; exit 1; }
 fi
 if [ "$CMD" = show ]; then
   "$PY" -I -B -c '
@@ -59,7 +71,7 @@ else:
     print("attivi: " + (", ".join(t) if t else "nessuno"))' "$CFG" "$ALL"
   exit 0
 fi
-WORK=$(mktemp "$BASE/etc/.config.XXXXXX"); trap 'rm -f "$WORK"' EXIT
+WORK=$(mktemp "$(dirname "$CFG")/.config.XXXXXX"); trap 'rm -f "$WORK"' EXIT
 "$PY" -I -B - "$CFG" "$WORK" "$CMD" "$LIST" <<'PYEOF'
 import json, sys
 src, dst, cmd, lst = sys.argv[1:5]
@@ -89,5 +101,9 @@ fi
 trap - EXIT
 echo "config.json aggiornato (copia precedente: config.json.prev)."
 [ "$TEST" = 0 ] || { echo "TEST: nessun segnale."; exit 0; }
-launchctl kill HUP system/it.mailgw || { echo "ATTENZIONE: segnale non inviato: riavvia con launchctl kickstart -k system/it.mailgw" >&2; exit 1; }
+if [ "$OS" = "Linux" ]; then
+  systemctl reload mailgw.service || { echo "ATTENZIONE: segnale non inviato: riavvia con systemctl restart mailgw.service" >&2; exit 1; }
+else
+  launchctl kill HUP system/it.mailgw || { echo "ATTENZIONE: segnale non inviato: riavvia con launchctl kickstart -k system/it.mailgw" >&2; exit 1; }
+fi
 echo "OK: SIGHUP inviato; gli strumenti si aggiornano alla richiesta successiva."

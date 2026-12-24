@@ -102,8 +102,8 @@ def script_root(tmp_path, cfg):
 def test_ceiling_rule_is_the_same_in_service_upgrade_and_script(tmp_path, name):
     fields, allowed = CASES[name]
     cfg = {**BASE, **fields}
-    assert (NEW in config.build(cfg).tools_ceiling) is allowed
-    assert (NEW in config.build(migrate.migrate(cfg, "/state")).tools_ceiling) is allowed
+    assert (NEW in config.build(cfg).enabled_tools) is allowed
+    assert (NEW in config.build(migrate.migrate(cfg, "/state")).enabled_tools) is allowed
     result = run_script(script_root(tmp_path, cfg), "show")
     assert result.returncode == 0, result.stderr
     shown = result.stdout.strip().removeprefix("attivi: ")
@@ -128,15 +128,15 @@ def test_malformed_snapshot_is_refused_and_can_be_rewritten(tmp_path, value, fie
 def test_old_script_changing_the_list_keeps_the_new_tool_closed_for_good(names):
     back = migrate.migrate(old_set_tools(granted(LIST), names), "/state")
     assert KEY not in back
-    assert config.build(back).tools_ceiling == set(names)
+    assert config.build(back).enabled_tools == set(names)
     # Tornare per caso alla lista di prima non riapre lo strumento.
-    assert NEW not in config.build(old_set_tools(back, LIST)).tools_ceiling
+    assert NEW not in config.build(old_set_tools(back, LIST)).enabled_tools
 
 
 def test_old_script_all_opens_everything_and_drops_the_snapshot():
     back = migrate.migrate(old_set_tools(granted(LIST), None), "/state")
     assert KEY not in back
-    assert config.build(back).tools_ceiling == set(ALL_TOOLS)
+    assert config.build(back).enabled_tools == set(ALL_TOOLS)
 
 
 @pytest.mark.parametrize("names", [LIST, []])
@@ -145,7 +145,7 @@ def test_migrate_alone_cannot_detect_an_identical_rewrite(names):
     # liste non lo vede: lo chiude `deploy/revoke-stale-permit.sh`, che `upgrade.sh` esegue prima
     # della migrazione quando il codice da sostituire non conosce il campo (vedi test_deploy.py).
     back = migrate.migrate(old_set_tools(granted(names), names), "/state")
-    assert NEW in config.build(back).tools_ceiling
+    assert NEW in config.build(back).enabled_tools
 
 
 def test_upgrade_takes_a_new_snapshot_when_the_list_names_the_tool():

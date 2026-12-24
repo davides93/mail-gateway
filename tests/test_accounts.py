@@ -258,7 +258,7 @@ def test_tools_ceiling_comes_solely_from_root_config(env, monkeypatch):
     root, cfg_path, raw = env
     ceiling = frozenset({"list_accounts", "search_messages", "read_message"})
     cfg = build({**raw, "enabled_tools": sorted(ceiling)})
-    assert cfg.enabled_tools == ceiling and cfg.tools_ceiling == ceiling
+    assert cfg.enabled_tools == ceiling
     assert build(raw).enabled_tools == frozenset(ALL_TOOLS)
     # Anche se esiste un vecchio settings.json, config.load non lo legge più.
     stale = root / "state" / "settings.json"
@@ -266,7 +266,7 @@ def test_tools_ceiling_comes_solely_from_root_config(env, monkeypatch):
     os.chmod(stale, 0o600)
     monkeypatch.setattr(config, "require_root_owned", lambda p: None)
     loaded = config.load(str(cfg_path))
-    assert loaded.enabled_tools == frozenset(ALL_TOOLS) and loaded.tools_ceiling == frozenset(ALL_TOOLS)
+    assert loaded.enabled_tools == frozenset(ALL_TOOLS)
 
 
 def test_sighup_reload_all_swaps_accounts_and_keeps_old_on_failure(env):
@@ -576,11 +576,11 @@ def test_microsoft_entra_tenants_mixed_accounts_and_identity_verification(store)
     assert urlsplit(loc_common).path == "/common/oauth2/v2.0/authorize"
     assert "collegata" in finish(store, loc_common)
 
-    # 4. Custom Entra ID tenant UUID (via custom_tenant overriding preset)
+    # 4. Custom Entra ID tenant UUID
     tenant_uuid = "9188040d-6c67-4c5b-b112-36a304b66dad"
     store.tokens.reply = (200, {**org_reply, "refresh_token": "MS-UUID-REFRESH"})
     loc_uuid = start(store, provider="microsoft", name="uuid1", address="work@company.com",
-                     tenant="consumers", custom_tenant=tenant_uuid)
+                     tenant=tenant_uuid)
     assert urlsplit(loc_uuid).path == f"/{tenant_uuid}/oauth2/v2.0/authorize"
     assert "collegata" in finish(store, loc_uuid)
 
@@ -632,7 +632,7 @@ def test_microsoft_entra_tenants_mixed_accounts_and_identity_verification(store)
     assert saved_accounts(store)["work1"]["tenant"] == "organizations"
 
     # 10. Removal note covers both personal and organizational Entra ID revocation URLs
-    store.app.remove_account({"name": "work1", "confirm": "yes"})
+    store.app.remove_account({"name": "work1"})
     remove_text = flash_text(store)
     assert "account.microsoft.com/privacy/app-access" in remove_text
     assert "myapplications.microsoft.com" in remove_text
@@ -707,10 +707,7 @@ def test_pec_input_validated(store, bad):
 def test_disconnect_revokes_google_and_deletes_token(store):
     configure_google(store)
     finish(store, start(store))
-    store.app.remove_account({"name": "gmail1"})                     # senza conferma
-    assert "gmail1" in saved_accounts(store)
-    flash_text(store)
-    store.app.remove_account({"name": "gmail1", "confirm": "yes"})
+    store.app.remove_account({"name": "gmail1"})
     assert saved_accounts(store) == {} and "gmail1-refresh" not in listing(store.root)
     path, form = store.tokens.forms[-1]
     assert path == "/revoke" and form == {"token": REFRESH}
@@ -722,8 +719,8 @@ def test_disconnect_never_touches_root_managed_or_unknown_accounts(store):
                                      "client_secret_name": "s", "refresh_token_name": "r"}}
     store.cfg.write_text(json.dumps(store.raw))
     put(store.root, "r", "x")
-    store.app.remove_account({"name": "old", "confirm": "yes"})
-    store.app.remove_account({"name": "../r", "confirm": "yes"})
+    store.app.remove_account({"name": "old"})
+    store.app.remove_account({"name": "../r"})
     assert listing(store.root) == ["r"]
 
 

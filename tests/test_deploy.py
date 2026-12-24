@@ -841,7 +841,7 @@ def _assert_permit_revoked(path: Path, tools: list):
 
 
 def _assert_effective_ceiling(path: Path, tools: list, *, attachment: bool):
-    ceiling = config.build(json.loads(path.read_text())).tools_ceiling
+    ceiling = config.build(json.loads(path.read_text())).enabled_tools
     assert ceiling == frozenset(tools) | ({PERMIT_TOOL} if attachment else set())
 
 
