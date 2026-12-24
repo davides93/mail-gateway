@@ -206,6 +206,14 @@ class _RichImapHandler(socketserver.StreamRequestHandler):
                 if "RFC822.SIZE" in command:
                     self.send(f'* 1 FETCH (UID {uid} RFC822.SIZE {len(raw)} '
                               'INTERNALDATE " 7-Dec-2026 10:00:00 +0100")')
+                elif "BODYSTRUCTURE" in command:
+                    if b"Content-Disposition: attachment" in raw:
+                        bs = ('(("TEXT" "PLAIN" ("CHARSET" "UTF-8") NIL NIL "7BIT" 10 1)'
+                              '("APPLICATION" "PDF" ("NAME" "doc.pdf") NIL NIL "BASE64" 100 NIL '
+                              '("ATTACHMENT" ("FILENAME" "doc.pdf"))) "MIXED")')
+                    else:
+                        bs = '("TEXT" "PLAIN" ("CHARSET" "UTF-8") NIL NIL "7BIT" 10 1 NIL NIL NIL)'
+                    self.send(f"* 1 FETCH (UID {uid} BODYSTRUCTURE {bs})")
                 else:
                     data = raw if "BODY.PEEK[]" in command else raw.split(b"\r\n\r\n")[0] + b"\r\n\r\n"
                     self.wfile.write(b"* 1 FETCH (UID %d BODY[] {%d}\r\n" % (uid, len(data)) + data + b")\r\n")
@@ -225,12 +233,13 @@ def _rich_imap(list_lines: list[str], mailboxes: dict):
     return _serve(server)
 
 
-def _imap_provider(fake):
+def _imap_provider(fake, **kwargs):
     ep = ("127.0.0.1", fake.server_address[1])
     return ImapPecProvider(
         "io@pec.example.test", *ep, "Bozze", lambda: "pw",
         allowed_endpoints=frozenset({ep}),
         connect=lambda h, p: GuardedIMAP4(h, p, timeout=5),
+        **kwargs,
     )
 
 
@@ -498,6 +507,90 @@ def test_imap_list_folders_all_mail_pagination_and_uidvalidity():
             "subject": "Re: Acme PEC", "body_text": "Ricevuto", "reply_to_message_id": mid,
         })
         assert draft["draft_id"].startswith("d_")
+    finally:
+        provider.close()
+        fake.shutdown()
+        fake.server_close()
+
+
+def test_imap_all_mail_has_attachments_scan_budget_and_cursor_pagination():
+    from mailgw.providers.base import Criteria
+
+    list_lines = [
+        '(\\HasNoChildren) "/" "INBOX"',
+        '(\\HasNoChildren \\Sent) "/" "Sent"',
+        '(\\HasNoChildren \\Drafts) "/" "Bozze"',
+        '(\\HasNoChildren \\Archive) "/" "Archive"',
+    ]
+    mailboxes = {
+        "INBOX": {"validity": 10, "messages": {
+            1: _make_email("Inbox Plain 1"),
+            2: _make_email("Inbox Att 2", attachment=("a.pdf", b"%PDF-a")),
+            3: _make_email("Inbox Plain 3"),
+        }},
+        "Sent": {"validity": 20, "messages": {
+            4: _make_email("Sent Att 4", attachment=("b.pdf", b"%PDF-b")),
+            5: _make_email("Sent Plain 5"),
+        }},
+        "Bozze": {"validity": 30, "messages": {}},
+        "Archive": {"validity": 40, "messages": {
+            8: _make_email("Archive Att 8", attachment=("c.pdf", b"%PDF-c")),
+        }},
+    }
+    fake = _rich_imap(list_lines, mailboxes)
+    provider = _imap_provider(fake, max_bodystructure_scan=2)
+    try:
+        service = MailService({"pec": provider})
+
+        # Page 1: scans INBOX UIDs 3, 2 (budget=2) -> finds Inbox Att 2, stops mid-INBOX
+        fake.commands.clear()
+        p1 = service.dispatch("search_messages", {
+            "account_id": "pec", "folder": "all", "has_attachments": True, "limit": 5,
+        })
+        assert [m["untrusted_content"]["subject"] for m in p1["messages"]] == ["Inbox Att 2"]
+        assert p1["next_cursor"] is not None
+        assert sum(1 for c in fake.commands if "BODYSTRUCTURE" in c) == 2
+
+        # Page 2: finishes INBOX UID 1 (budget used=1), then scans Sent UID 5 (budget used=2)
+        fake.commands.clear()
+        p2 = service.dispatch("search_messages", {
+            "account_id": "pec", "folder": "all", "has_attachments": True, "limit": 5,
+            "cursor": p1["next_cursor"],
+        })
+        assert p2["messages"] == []
+        assert p2["next_cursor"] is not None
+        assert sum(1 for c in fake.commands if "BODYSTRUCTURE" in c) == 2
+
+        # Page 3: finishes Sent UID 4 (budget used=1), skips empty Bozze, scans Archive UID 8
+        fake.commands.clear()
+        p3 = service.dispatch("search_messages", {
+            "account_id": "pec", "folder": "all", "has_attachments": True, "limit": 5,
+            "cursor": p2["next_cursor"],
+        })
+        assert [m["untrusted_content"]["subject"] for m in p3["messages"]] == ["Sent Att 4", "Archive Att 8"]
+        assert p3["next_cursor"] is None
+        assert sum(1 for c in fake.commands if "BODYSTRUCTURE" in c) == 2
+
+        # Mailbox-boundary exhaustion emits a JSON cursor with u=None for the next mailbox
+        mailboxes["INBOX"]["messages"].pop(3)  # INBOX now has exactly 2 UIDs (2, 1)
+        criteria = Criteria(folder="all", has_attachments=True)
+        fake.commands.clear()
+        res1, raw_cursor1 = provider.search(criteria, limit=5, cursor=None)
+        assert [s.subject for s in res1] == ["Inbox Att 2"]
+        assert raw_cursor1 is not None
+        assert json.loads(raw_cursor1) == {"m": "Sent", "v": "20", "u": None}
+        assert sum(1 for c in fake.commands if "BODYSTRUCTURE" in c) == 2
+
+        fake.commands.clear()
+        res2, raw_cursor2 = provider.search(criteria, limit=5, cursor=raw_cursor1)
+        assert [s.subject for s in res2] == ["Sent Att 4"]
+        assert raw_cursor2 is not None
+        assert json.loads(raw_cursor2) == {"m": "Archive", "v": "40", "u": None}
+        assert sum(1 for c in fake.commands if "BODYSTRUCTURE" in c) == 2
+
+        res3, raw_cursor3 = provider.search(criteria, limit=5, cursor=raw_cursor2)
+        assert [s.subject for s in res3] == ["Archive Att 8"]
+        assert raw_cursor3 is None
     finally:
         provider.close()
         fake.shutdown()
