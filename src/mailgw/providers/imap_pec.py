@@ -60,6 +60,7 @@ FETCH_META = "(RFC822.SIZE INTERNALDATE FLAGS)"
 FETCH_BODYSTRUCTURE = "(BODYSTRUCTURE)"
 FETCH_HEADERS = "(BODY.PEEK[HEADER])"
 FETCH_FULL = "(BODY.PEEK[])"
+META_BATCH_SIZE = 50
 SNIPPET_MAX_BYTES = 256 * 1024
 MAX_BODYSTRUCTURE_SCAN = 200
 FETCH_BATCH_SIZE = 50
@@ -68,6 +69,10 @@ _MAX_BS_PARTS = 200
 _UID_TOKEN = re.compile(r"[1-9]\d*", re.ASCII)
 _UID_RE = re.compile(rb"\bUID\s+([1-9]\d*)\b", re.IGNORECASE)
 _LITERAL_LEN = re.compile(rb"\{\d+\}\s*$")
+_RFC822_SIZE = re.compile(rb"RFC822\.SIZE\s+(\d+)", re.IGNORECASE)
+_INTERNALDATE = re.compile(rb'INTERNALDATE\s+"([^"]{1,40})"', re.IGNORECASE)
+_FLAGS = re.compile(rb"FLAGS\s*\(([^)]*)\)", re.IGNORECASE)
+_FETCH_RECORD_START = re.compile(rb"^\d+\s*\(")
 _MONTHS = "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split()
 _DATE = r"\d{2}-[A-Z][a-z]{2}-\d{4}"
 _UID_RANGE = r"UID (?:1:[1-9]\d*|[1-9]\d*:\*)"
@@ -97,6 +102,42 @@ def _is_valid_uid_set(uid_set: str, *, allow_batch: bool) -> bool:
     return 1 <= len(parts) <= FETCH_BATCH_SIZE and all(_UID_TOKEN.fullmatch(p) for p in parts)
 
 
+def _fetch_records(data) -> list[bytes]:
+    records: list[bytes] = []
+    after_tuple = False
+    for part in data:
+        if part is None:
+            continue
+        if isinstance(part, tuple):
+            records.append(part[0])
+            after_tuple = True
+        elif isinstance(part, bytes):
+            if after_tuple and records and not _FETCH_RECORD_START.match(part):
+                records[-1] = records[-1] + b" " + part
+            else:
+                records.append(part)
+            after_tuple = False
+    return records
+
+
+def _parse_meta(line: bytes) -> tuple[int | None, str | None, bool | None, bool | None]:
+    size = _RFC822_SIZE.search(line)
+    date = _INTERNALDATE.search(line)
+    flags = _FLAGS.search(line)
+    received = None
+    if date:
+        with contextlib.suppress(ValueError):
+            received = iso(datetime.datetime.strptime(
+                date[1].decode("ascii").strip(), "%d-%b-%Y %H:%M:%S %z"))
+    is_unread = None
+    is_flagged = None
+    if flags:
+        tokens = {t.lower() for t in flags[1].split()}
+        is_unread = b"\\seen" not in tokens
+        is_flagged = b"\\flagged" in tokens
+    return (int(size[1]) if size else None), received, is_unread, is_flagged
+
+
 class _CommandGuard:
     drafts_folder = ""
     folders: frozenset = frozenset()
@@ -116,7 +157,7 @@ class _CommandGuard:
             elif plain[0] == "FETCH":
                 allowed = (len(plain) == 3
                            and plain[2] in (FETCH_META, FETCH_BODYSTRUCTURE, FETCH_HEADERS, FETCH_FULL)
-                           and _is_valid_uid_set(plain[1], allow_batch=(plain[2] == FETCH_BODYSTRUCTURE)))
+                           and _is_valid_uid_set(plain[1], allow_batch=(plain[2] in (FETCH_META, FETCH_BODYSTRUCTURE))))
         if not allowed:
             raise GatewayError("INTERNAL", "comando IMAP non consentito")
         return super()._command(name, *args)
@@ -785,21 +826,52 @@ class ImapPecProvider:
 
     def _meta(self, conn, uid: str) -> tuple[int | None, str | None, bool | None, bool | None]:
         line = b" ".join(p[0] if isinstance(p, tuple) else p for p in self._fetch(conn, uid, FETCH_META))
-        size = re.search(rb"RFC822\.SIZE (\d+)", line)
-        date = re.search(rb'INTERNALDATE "([^"]{1,40})"', line)
-        flags = re.search(rb"FLAGS\s*\(([^)]*)\)", line, re.IGNORECASE)
-        received = None
-        if date:
-            with contextlib.suppress(ValueError):
-                received = iso(datetime.datetime.strptime(
-                    date[1].decode("ascii").strip(), "%d-%b-%Y %H:%M:%S %z"))
-        is_unread = None
-        is_flagged = None
-        if flags:
-            tokens = {t.lower() for t in flags[1].split()}
-            is_unread = b"\\seen" not in tokens
-            is_flagged = b"\\flagged" in tokens
-        return (int(size[1]) if size else None), received, is_unread, is_flagged
+        return _parse_meta(line)
+
+    def _meta_batch(
+        self, conn, uids: list[int],
+    ) -> dict[int, tuple[int | None, str | None, bool | None, bool | None]]:
+        """Recupera i metadati per un elenco di UID in lotti di al più META_BATCH_SIZE."""
+        if not uids:
+            return {}
+        out: dict[int, tuple[int | None, str | None, bool | None, bool | None]] = {}
+        for i in range(0, len(uids), META_BATCH_SIZE):
+            chunk = uids[i:i + META_BATCH_SIZE]
+            uid_set = ",".join(str(u) for u in chunk)
+            status, data = conn.uid("FETCH", uid_set, FETCH_META)
+            if status != "OK":
+                raise GatewayError("PROVIDER_UNAVAILABLE")
+            if not data:
+                continue
+            for record in _fetch_records(data):
+                uid_match = _UID_RE.search(record)
+                if uid_match:
+                    # Il server può aggiungere quando vuole righe di soli FLAGS (RFC 3501 §7.4.2):
+                    # ogni riga aggiorna soltanto i campi che porta.
+                    uid = int(uid_match[1])
+                    out[uid] = tuple(
+                        new if new is not None else old
+                        for old, new in zip(out.get(uid, (None, None, None, None)), _parse_meta(record))
+                    )
+        return out
+
+    def _filter_uids_by_date(
+        self, conn, uids: list[int], criteria: Criteria, target: int,
+    ) -> tuple[list[tuple[int, tuple[int | None, str | None, bool | None, bool | None]]], bool]:
+        """Filtra gli UID per intervallo UTC in lotti di metadati, fermandosi a target + 1."""
+        matched: list[tuple[int, tuple[int | None, str | None, bool | None, bool | None]]] = []
+        for i in range(0, len(uids), META_BATCH_SIZE):
+            chunk = uids[i:i + META_BATCH_SIZE]
+            batch = self._meta_batch(conn, chunk)
+            for uid in chunk:
+                meta = batch.get(uid)
+                if meta is None or not in_range(meta[1], criteria.after, criteria.before):
+                    continue
+                if len(matched) < target:
+                    matched.append((uid, meta))
+                else:
+                    return matched, True
+        return matched, False
 
     def _has_attachments(self, conn, uid: str) -> bool | None:
         return _bodystructure_has_attachments(self._fetch(conn, uid, FETCH_BODYSTRUCTURE))
@@ -932,9 +1004,10 @@ class ImapPecProvider:
             metas: dict[int, tuple] = {}
             targets = chunk
             if has_date_bounds:
+                batch = self._meta_batch(conn, chunk)
                 for uid in chunk:
-                    meta = self._meta(conn, str(uid))
-                    if in_range(meta[1], criteria.after, criteria.before):
+                    meta = batch.get(uid)
+                    if meta is not None and in_range(meta[1], criteria.after, criteria.before):
                         metas[uid] = meta
                 targets = list(metas)
 
@@ -1000,9 +1073,10 @@ class ImapPecProvider:
                         if self._uids(conn, criteria, limit=1, max_uid=max_uid, min_uid=min_uid):
                             return results, json.dumps({"m": mailbox, "v": validity, "u": None})
                         continue
-                    for uid in self._uids(conn, criteria, limit=None, max_uid=max_uid, min_uid=min_uid):
-                        if in_range(self._meta(conn, str(uid))[1], criteria.after, criteria.before):
-                            return results, json.dumps({"m": mailbox, "v": validity, "u": None})
+                    uids = self._uids(conn, criteria, limit=None, max_uid=max_uid, min_uid=min_uid)
+                    _, has_more = self._filter_uids_by_date(conn, uids, criteria, 0)
+                    if has_more:
+                        return results, json.dumps({"m": mailbox, "v": validity, "u": None})
                     continue
                 if not has_date_bounds:
                     uids = self._uids(conn, criteria, limit=remaining, max_uid=max_uid, min_uid=min_uid)
@@ -1017,17 +1091,7 @@ class ImapPecProvider:
                 uids = self._uids(conn, criteria, limit=None, max_uid=max_uid, min_uid=min_uid)
                 if not uids:
                     continue
-                metas = []
-                has_more = False
-                for uid in uids:
-                    meta = self._meta(conn, str(uid))
-                    if not in_range(meta[1], criteria.after, criteria.before):
-                        continue
-                    if len(metas) < remaining:
-                        metas.append((uid, meta))
-                    else:
-                        has_more = True
-                        break
+                metas, has_more = self._filter_uids_by_date(conn, uids, criteria, remaining)
                 for uid, meta in metas:
                     results.append(self._build_summary(conn, mailbox, validity, str(uid), meta=meta))
                 if has_more and metas:
@@ -1078,17 +1142,7 @@ class ImapPecProvider:
                     more = f"{validity}:{page[-1]}" if len(uids) > limit else None
                     return results, more
                 uids = self._uids(conn, criteria, limit=None, max_uid=max_uid, min_uid=min_uid)
-                metas = []
-                has_more = False
-                for uid in uids:
-                    meta = self._meta(conn, str(uid))
-                    if not in_range(meta[1], criteria.after, criteria.before):
-                        continue
-                    if len(metas) < limit:
-                        metas.append((uid, meta))
-                    else:
-                        has_more = True
-                        break
+                metas, has_more = self._filter_uids_by_date(conn, uids, criteria, limit)
                 results = [
                     self._build_summary(conn, mailbox, validity, str(uid), meta=meta)
                     for uid, meta in metas

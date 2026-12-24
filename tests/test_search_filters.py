@@ -568,14 +568,19 @@ def _fake_multi_imap(messages: dict[int, tuple[str, bytes]]):
                     self.send(f"* SEARCH {uids_str}")
                 elif command.startswith("UID FETCH"):
                     parts = command.split()
-                    uid = int(parts[2])
-                    internaldate, raw = messages[uid]
                     if "RFC822.SIZE" in command:
-                        self.send(
-                            f'* 1 FETCH (UID {uid} RFC822.SIZE {len(raw)} '
-                            f'INTERNALDATE "{internaldate}")'
-                        )
+                        for seq, uid_str in enumerate(parts[2].split(","), 1):
+                            uid = int(uid_str)
+                            if uid not in messages:
+                                continue
+                            internaldate, raw = messages[uid]
+                            self.send(
+                                f'* {seq} FETCH (UID {uid} RFC822.SIZE {len(raw)} '
+                                f'INTERNALDATE "{internaldate}")'
+                            )
                     else:
+                        uid = int(parts[2])
+                        internaldate, raw = messages[uid]
                         data = raw if "BODY.PEEK[]" in command else raw.split(b"\r\n\r\n")[0] + b"\r\n\r\n"
                         self.wfile.write(
                             b"* 1 FETCH (UID %d BODY[] {%d}\r\n" % (uid, len(data))

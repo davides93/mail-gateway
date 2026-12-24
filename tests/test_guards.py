@@ -106,7 +106,6 @@ def test_imap_guard_bodystructure_batch_uid_set_rules():
             (",1", FETCH_BODYSTRUCTURE),
             ("1,,2", FETCH_BODYSTRUCTURE),
             ("", FETCH_BODYSTRUCTURE),
-            ("1,2", FETCH_META),
             ("1,2", FETCH_HEADERS),
             ("1,2", FETCH_FULL),
             ("01", FETCH_FULL),
