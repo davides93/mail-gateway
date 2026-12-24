@@ -15,6 +15,7 @@ from .client import GatewayClient
 from .http_transport import (
     DEFAULT_HOST,
     DEFAULT_PORT,
+    MCP_PATH,
     StreamableHttpServer,
     load_auth_token,
     validate_loopback_host,
@@ -42,6 +43,11 @@ def service_uid() -> int | None:
         return None
 
 
+def _format_http_url(host: str, port: int) -> str:
+    display_host = f"[{host}]" if ":" in host else host
+    return f"http://{display_host}:{port}{MCP_PATH}"
+
+
 def render_client_config(
     client: str,
     *,
@@ -53,7 +59,7 @@ def render_client_config(
     if requester is not None:
         requester = validate_requester(requester)
     proxy_args: list[str] = ["--read-only"] if read_only else []
-    if attachments_root:
+    if attachments_root and not read_only:
         proxy_args.extend(["--attachments-root", attachments_root])
     if requester is not None:
         proxy_args.extend(["--requester", requester])
@@ -94,8 +100,8 @@ def main(argv=None, server_uid=service_uid) -> int:
         ),
     )
     parser.add_argument("--transport", choices=("stdio", "streamable-http"), default="stdio")
-    parser.add_argument("--host", default=DEFAULT_HOST)
-    parser.add_argument("--port", type=int, default=DEFAULT_PORT)
+    parser.add_argument("--host", default=None)
+    parser.add_argument("--port", type=int, default=None)
     parser.add_argument("--auth-token-file", default=None)
     parser.add_argument(
         "--print-config",
@@ -110,6 +116,28 @@ def main(argv=None, server_uid=service_uid) -> int:
             print(f"mailgw_proxy: {exc}", file=sys.stderr)
             return 2
     if args.print_config:
+        http_flags = []
+        if args.transport == "streamable-http":
+            http_flags.append("--transport streamable-http")
+        if args.host is not None:
+            http_flags.append("--host")
+        if args.port is not None:
+            http_flags.append("--port")
+        if args.auth_token_file is not None:
+            http_flags.append("--auth-token-file")
+        if http_flags:
+            print(
+                "mailgw_proxy: --print-config genera solo configurazioni stdio; "
+                f"non compatibile con {', '.join(http_flags)}",
+                file=sys.stderr,
+            )
+            return 2
+        if args.read_only and args.attachments_root:
+            print(
+                "mailgw_proxy: avviso: --attachments-root ignorato con --read-only "
+                "(save_attachment disabilitato in sola lettura)",
+                file=sys.stderr,
+            )
         sys.stdout.write(
             render_client_config(
                 args.print_config,
@@ -126,16 +154,24 @@ def main(argv=None, server_uid=service_uid) -> int:
     if args.transport == "stdio":
         proxy.run(io.TextIOWrapper(sys.stdin.buffer, encoding="utf-8", errors="replace"), sys.stdout)
         return 0
-    if not 0 <= args.port <= 65535:
+    raw_host = DEFAULT_HOST if args.host is None else args.host
+    port = DEFAULT_PORT if args.port is None else args.port
+    if not 0 <= port <= 65535:
         print("mailgw_proxy: --port deve essere compreso tra 0 e 65535", file=sys.stderr)
         return 2
     try:
-        host = validate_loopback_host(args.host)
+        host = validate_loopback_host(raw_host)
         token = load_auth_token(args.auth_token_file, os.environ.get("MAILGW_HTTP_TOKEN"))
     except ValueError as exc:
         print(f"mailgw_proxy: {exc}", file=sys.stderr)
         return 2
-    server = StreamableHttpServer((host, args.port), proxy, token)
+    server = StreamableHttpServer((host, port), proxy, token)
+    mode = "read-only" if args.read_only else "read-write"
+    print(
+        f"mailgw_proxy: in ascolto su {_format_http_url(server.bound_host, server.bound_port)} ({mode})",
+        file=sys.stderr,
+        flush=True,
+    )
     try:
         server.serve_forever()
     except KeyboardInterrupt:
