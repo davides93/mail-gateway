@@ -18,7 +18,7 @@ APP=$1
 [ ! -e "$APP" ] || fail "$APP esiste già"
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
-mkdir -p "$APP/Contents/MacOS"
+mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources/it.lproj"
 sed "s/__BUNDLE_ID__/$BUNDLE_ID/" Info.plist > "$APP/Contents/Info.plist"
 ARCH=$(uname -m)
 case "$ARCH" in
