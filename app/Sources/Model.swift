@@ -48,10 +48,15 @@ final class Model {
     var status = "Avvio…"
     var activeTab: AppTab = .requests
     var connectionProblem: ConnectionProblem?
+    var startupFailed = false
     var state: ServiceState?
     var selected: String?
     var banner: FeedbackBanner? // esito dell'ultima azione, legato alla scheda
     var busy = false
+    var busyLabel = ""
+    var isLoadingAccounts = false
+    var isLoadingHistory = false
+    var hasMoreHistory = false
     var accounts: [AccountItem] = []
     var providers: [(name: String, configured: Bool, needsSecret: Bool)] = []
     var pecHosts: [String] = []
@@ -68,8 +73,23 @@ final class Model {
     @ObservationIgnored private var historyTask: Task<Void, Never>?
     @ObservationIgnored private var historyGeneration = 0
 
-    func start() async {
-        guard listenTask == nil else { return }
+    var activeOperation: String? {
+        if busy { return busyLabel.isEmpty ? "Operazione in corso…" : busyLabel }
+        if isLoadingAccounts { return "Caricamento caselle…" }
+        if isLoadingHistory { return "Caricamento cronologia…" }
+        return nil
+    }
+
+    init(autoStart: Bool = true) {
+        if autoStart { start() }
+    }
+
+    func start() {
+        listenTask?.cancel()
+        listenTask = nil
+        startupFailed = false
+        connectionProblem = nil
+        status = "Avvio…"
         if api == nil {
             do {
                 let approval = try keys.publicDER(.approval), channel = try keys.publicDER(.channel)
@@ -78,9 +98,14 @@ final class Model {
                     + " \(approval.base64EncodedString()) \(channel.base64EncodedString())"
             } catch {
                 status = "Chiavi non disponibili: \(error.localizedDescription)"
+                startupFailed = true
                 return
             }
-            guard let server = installedServer() else { status = "Servizio non installato su questo Mac."; return }
+            guard let server = installedServer() else {
+                status = "Servizio non installato su questo Mac."
+                startupFailed = true
+                return
+            }
             let keys = keys
             api = Api(
                 server: server,
@@ -95,8 +120,19 @@ final class Model {
         guard let api else { return }
         listenTask = Task { [weak self] in
             await self?.listen(api)
-            self?.listenTask = nil
+            if !Task.isCancelled { self?.listenTask = nil }
         }
+    }
+
+    func stop() {
+        listenTask?.cancel()
+        listenTask = nil
+        accountsTask?.cancel()
+        accountsTask = nil
+        isLoadingAccounts = false
+        historyTask?.cancel()
+        historyTask = nil
+        isLoadingHistory = false
     }
 
     /// Attesa lunga: il servizio risponde appena qualcosa cambia.
@@ -182,14 +218,18 @@ final class Model {
     }
 
     /// Esegue fuori dal thread principale (Touch ID e rete bloccano) e riporta l'esito.
-    private func run<T: Sendable>(tab: AppTab,
+    private func run<T: Sendable>(tab: AppTab, label: String,
                                   _ work: @escaping @Sendable (Api) async throws -> T,
                                   then: @escaping @MainActor (T) -> Void = { (_: T) in }) {
         guard let api, !busy else { return }
         busy = true
+        busyLabel = label
         banner = nil
         Task {
-            defer { busy = false }
+            defer {
+                busy = false
+                busyLabel = ""
+            }
             do {
                 let value = try await work(api)
                 then(value)
@@ -202,26 +242,26 @@ final class Model {
     }
 
     func approve(_ item: PendingItem) {
-        run(tab: .requests, { try await $0.approve(item) }) {
+        run(tab: .requests, label: "Approvazione in corso…", { try await $0.approve(item) }) {
             self.showBanner("Approvata. Si esegue quando il bot ripete la richiesta.", severity: .success, tab: .requests)
         }
     }
 
     func deny(_ item: PendingItem) {
-        run(tab: .requests, { api -> Void in try await api.channel("app_deny", ["nonce": item.nonce]) }) {
+        run(tab: .requests, label: "Rifiuto in corso…", { api -> Void in try await api.channel("app_deny", ["nonce": item.nonce]) }) {
             self.showBanner("Rifiutata.", severity: .success, tab: .requests)
         }
     }
 
     func extend(_ item: PendingItem) {
-        run(tab: .requests, { api -> Void in try await api.channel("app_extend", ["nonce": item.nonce]) }) {
+        run(tab: .requests, label: "Estensione scadenza…", { api -> Void in try await api.channel("app_extend", ["nonce": item.nonce]) }) {
             self.showBanner("Scadenza estesa di 5 minuti.", severity: .success, tab: .requests)
         }
     }
 
     func setMode(_ tool: String, _ mode: String) {
         let label = modeNames.first { $0.0 == mode }?.1 ?? mode
-        run(tab: .tools, { api -> Void in
+        run(tab: .tools, label: "Aggiornamento modalità…", { api -> Void in
             try await api.admin("app_set_mode", ["tool": tool, "mode": mode],
                                      reason: "impostare «\(toolName(tool))» su \(label)")
         }) {
@@ -234,10 +274,14 @@ final class Model {
         accountsTask?.cancel()
         accountsGeneration += 1
         let generation = accountsGeneration
+        isLoadingAccounts = true
         accountsTask = Task {
+            defer {
+                if generation == accountsGeneration { isLoadingAccounts = false }
+            }
             do {
                 let list = AccountList(try await api.channel("app_accounts"))
-                guard !Task.isCancelled, generation == accountsGeneration else { return }
+                guard !Task.isCancelled, generation == accountsGeneration, self.api != nil else { return }
                 accounts = list.accounts
                 providers = list.providers.map { ($0.name, $0.configured, $0.needsSecret) }
                 pecHosts = list.hosts
@@ -245,15 +289,15 @@ final class Model {
             } catch is CancellationError {
                 return
             } catch {
-                guard !Task.isCancelled, generation == accountsGeneration else { return }
+                guard !Task.isCancelled, generation == accountsGeneration, self.api != nil else { return }
                 showBanner("Caselle non leggibili: \(error.localizedDescription)", severity: .error, tab: .accounts)
             }
         }
     }
 
-    private func accountAction(_ op: String, _ args: [String: String], reason: String,
+    private func accountAction(_ op: String, _ args: [String: String], reason: String, label: String,
                                onSuccess: @escaping @MainActor () -> Void = {}) {
-        run(tab: .accounts, { api -> AccountOutcome in AccountOutcome(try await api.admin(op, args, reason: reason)) }) { outcome in
+        run(tab: .accounts, label: label, { api -> AccountOutcome in AccountOutcome(try await api.admin(op, args, reason: reason)) }) { outcome in
             let text = outcome.messages.map { visible($0) }.joined(separator: " ")
             let severity: FeedbackSeverity = !outcome.ok ? .error
                 : (text.contains("il servizio non ha risposto") ? .warning : .success)
@@ -280,7 +324,7 @@ final class Model {
         if !secret.isEmpty { args["client_secret"] = secret }
         if replace { args["replace"] = "yes" }
         accountAction("app_provider_save", args, reason: "salvare la configurazione dell'app \(provider)",
-                      onSuccess: onSuccess)
+                      label: "Salvataggio fornitore…", onSuccess: onSuccess)
     }
 
     func connect(_ provider: String, name: String, address: String, tenant: String? = nil,
@@ -292,7 +336,8 @@ final class Model {
             args["tenant"] = cleanTenant
             reason += " [tenant: \(shortened(cleanTenant, 64))]"
         }
-        accountAction("app_oauth_start", args, reason: reason, onSuccess: onSuccess)
+        accountAction("app_oauth_start", args, reason: reason, label: "Avvio collegamento…",
+                      onSuccess: onSuccess)
     }
 
     func addPEC(name: String, address: String, host: String, folder: String, password: String,
@@ -301,30 +346,42 @@ final class Model {
                                       "drafts_folder": folder, "password": password],
                       reason: "aggiungere la PEC «\(shortened(name, 20))» (\(shortened(address, 60))) "
                           + "su \(shortened(host, 40))",
-                      onSuccess: onSuccess)
+                      label: "Salvataggio PEC…", onSuccess: onSuccess)
     }
 
     func remove(_ name: String) {
-        accountAction("app_account_remove", ["name": name], reason: "scollegare la casella «\(shortened(name, 20))»")
+        accountAction("app_account_remove", ["name": name], reason: "scollegare la casella «\(shortened(name, 20))»",
+                      label: "Scollegamento casella…")
     }
 
     func loadHistory(more: Bool = false) {
-        guard let api else { return }
+        guard let api, !isLoadingHistory else { return }
+        if more && (!hasMoreHistory || historyEnd == nil) { return }
         historyTask?.cancel()
         historyGeneration += 1
         let generation = historyGeneration
         let before = more ? historyEnd : nil
+        isLoadingHistory = true
         historyTask = Task {
+            defer {
+                if generation == historyGeneration { isLoadingHistory = false }
+            }
             do {
                 let args: [String: Any] = before.map { ["before_id": $0, "limit": 100] } ?? ["limit": 100]
                 let page = HistoryPage(try await api.channel("app_history", args))
-                guard !Task.isCancelled, generation == historyGeneration else { return }
-                history = more ? history + page.rows : page.rows
+                guard !Task.isCancelled, generation == historyGeneration, self.api != nil else { return }
+                var seen = more ? Set(history.map(\.id).filter { $0 >= 0 }) : Set<Int>()
+                let unique = page.rows.filter { row in
+                    guard row.id >= 0 else { return true }
+                    return seen.insert(row.id).inserted
+                }
+                history = more ? history + unique : unique
                 historyEnd = page.last ?? (more ? historyEnd : nil)
+                hasMoreHistory = page.rows.count >= 100
             } catch is CancellationError {
                 return
             } catch {
-                guard !Task.isCancelled, generation == historyGeneration else { return }
+                guard !Task.isCancelled, generation == historyGeneration, self.api != nil else { return }
                 showBanner("Cronologia non leggibile: \(error.localizedDescription)", severity: .error, tab: .history)
             }
         }
@@ -333,13 +390,26 @@ final class Model {
     func copyRegisterCommand() {
         guard !registerCommand.isEmpty else { return }
         NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(registerCommand, forType: .string)
-        showBanner("Comando copiato negli appunti. Incollalo in Terminale per registrare la chiave.",
-                   severity: .success, tab: activeTab)
+        if NSPasteboard.general.setString(registerCommand, forType: .string) {
+            showBanner("Comando copiato negli appunti. Incollalo in Terminale per registrare la chiave.",
+                       severity: .success, tab: activeTab)
+        } else {
+            showBanner("Impossibile copiare il comando negli appunti.", severity: .error, tab: activeTab)
+        }
+    }
+
+    func renewSignature() {
+        let renew = URL(filePath: "/Library/Application Support/mailgw-app/Rinnova.command", directoryHint: .notDirectory)
+        if NSWorkspace.shared.open(renew) {
+            NSApplication.shared.terminate(nil)
+        } else {
+            showBanner("Impossibile aprire Rinnova.command: verifica che il file esista in "
+                       + "/Library/Application Support/mailgw-app/.", severity: .error, tab: .key)
+        }
     }
 
     func testKey() {
-        run(tab: .key, { api -> Void in _ = try await api.approvalSign(Data("prova".utf8), "provare la chiave di approvazione") }) {
+        run(tab: .key, label: "Verifica chiave…", { api -> Void in _ = try await api.approvalSign(Data("prova".utf8), "provare la chiave di approvazione") }) {
             self.showBanner("La chiave firma con il Touch ID.", severity: .success, tab: .key)
         }
     }
@@ -347,8 +417,18 @@ final class Model {
     func deleteKeys() {
         do {
             try keys.deleteAll()
+            stop()
+            api = nil
+            state = nil
+            selected = nil
+            connectionProblem = nil
+            startupFailed = false
+            hasMoreHistory = false
+            historyEnd = nil
+            NSApplication.shared.dockTile.badgeLabel = nil
             fingerprintText = ""
             registerCommand = ""
+            status = "Chiavi eliminate."
             showBanner("Chiavi eliminate. Chiudi l'app.", severity: .warning, tab: .key)
         } catch {
             showBanner(error.localizedDescription, severity: .error, tab: .key)

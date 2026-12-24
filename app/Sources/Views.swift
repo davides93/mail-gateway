@@ -70,15 +70,33 @@ struct ContentView: View {
     @Bindable var model: Model
 
     var body: some View {
+        let pendingCount = model.state?.pending.count ?? 0
         VStack(alignment: .leading, spacing: 8) {
-            SectionHeading(model.status, level: .h1, font: .headline)
-            verbatim("Versione \(appVersion)").font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
-                .fixedSize(horizontal: false, vertical: true)
+            HStack(alignment: .top) {
+                VStack(alignment: .leading, spacing: 2) {
+                    SectionHeading(model.status, level: .h1, font: .headline)
+                    verbatim("Versione \(appVersion)").font(.caption).foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer()
+                if model.startupFailed {
+                    Button("Riprova") { model.start() }
+                } else if let activity = model.activeOperation {
+                    HStack(spacing: 6) {
+                        ProgressView().controlSize(.small)
+                        verbatim(activity).font(.caption).foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            }
             if let banner = model.banner, banner.tab == model.activeTab {
                 FeedbackBannerView(banner: banner) { model.dismissBanner() }
             }
             TabView(selection: $model.activeTab) {
-                RequestsTab(model: model).tabItem { verbatim("Richieste") }.tag(AppTab.requests)
+                RequestsTab(model: model)
+                    .tabItem { verbatim(pendingCount > 0 ? "Richieste (\(pendingCount))" : "Richieste") }
+                    .tag(AppTab.requests)
                 ToolsTab(model: model).tabItem { verbatim("Strumenti") }.tag(AppTab.tools)
                 AccountsTab(model: model).tabItem { verbatim("Caselle") }.tag(AppTab.accounts)
                 HistoryTab(model: model).tabItem { verbatim("Cronologia") }.tag(AppTab.history)
@@ -88,7 +106,6 @@ struct ContentView: View {
         .padding(16)
         .frame(minWidth: 420, minHeight: 480)
         .onChange(of: model.activeTab) { model.dismissBanner() }
-        .task { await model.start() }
         .announceOnChange(of: model.banner) { $0?.text ?? "" }
     }
 }
@@ -182,7 +199,7 @@ private struct RequestsTab: View {
             let pending = model.state?.pending ?? []
             let approved = model.state?.approved ?? []
             let expired = model.state?.expired ?? []
-            if model.connectionProblem == nil && pending.isEmpty && approved.isEmpty && expired.isEmpty {
+            if model.state != nil && pending.isEmpty && approved.isEmpty && expired.isEmpty {
                 verbatim("Nessuna richiesta in attesa. Quando un bot chiede un'operazione in modalità «Chiedi», "
                     + "la richiesta comparirà qui per l'approvazione con Touch ID. Usa «Caselle» per collegare "
                     + "gli account e «Strumenti» per scegliere le operazioni consentite.")
@@ -210,6 +227,21 @@ private struct RequestsTab: View {
                     Button("Rifiuta") { model.deny(item) }.disabled(model.busy)
                     Button("Estendi (+5 min)") { model.extend(item) }
                         .disabled(model.busy || item.extensionsLeft <= 0)
+                    if model.busy {
+                        HStack(spacing: 6) {
+                            ProgressView().controlSize(.small)
+                            verbatim(model.busyLabel.isEmpty ? "Operazione in corso…" : model.busyLabel)
+                                .font(.caption).foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    } else if item.screen != nil && armed != item.nonce {
+                        HStack(spacing: 6) {
+                            ProgressView().controlSize(.small)
+                            verbatim("Attendi 1 s per abilitare l'approvazione…")
+                                .font(.caption).foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
                 }
                 .task(id: item.nonce) {
                     armed = nil
@@ -633,12 +665,24 @@ private struct HistoryTab: View {
     var body: some View {
         VStack(alignment: .leading) {
             verbatim("Il richiedente è il nome dichiarato dal chiamante, non verificato.").font(.caption)
-            List(model.history) { row in
-                verbatim(row.summary).textSelection(.enabled)
+            if model.history.isEmpty && !model.isLoadingHistory {
+                verbatim("Nessuna operazione registrata nella cronologia.")
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
+            } else {
+                List(model.history) { row in
+                    verbatim(row.summary).textSelection(.enabled)
+                }
             }
             HStack {
                 Button("Aggiorna") { model.loadHistory() }
+                    .disabled(model.isLoadingHistory)
                 Button("Carica più vecchie") { model.loadHistory(more: true) }
+                    .disabled(model.isLoadingHistory || !model.hasMoreHistory)
+                if model.isLoadingHistory {
+                    ProgressView().controlSize(.small)
+                    verbatim("Caricamento cronologia…").font(.caption).foregroundStyle(.secondary)
+                }
             }
         }
         .padding(8)
@@ -673,14 +717,13 @@ private struct KeyTab: View {
             AdaptiveActionRow {
                 Button("Copia comando di registrazione") { model.copyRegisterCommand() }
                     .disabled(model.registerCommand.isEmpty)
-                Button("Prova la chiave") { model.testKey() }.disabled(model.busy)
+                Button("Prova la chiave") { model.testKey() }
+                    .disabled(model.busy || model.registerCommand.isEmpty)
                 Button("Elimina le chiavi") { confirmDelete = true }
+                    .disabled(model.registerCommand.isEmpty && model.fingerprintText.isEmpty)
             }
             // Profilo gratuito: ogni 7 giorni. Lo script è di root e si apre in Terminale.
-            Button("Rinnova la firma (chiude l'app)") {
-                let renew = URL(filePath: "/Library/Application Support/mailgw-app/Rinnova.command", directoryHint: .notDirectory)
-                if NSWorkspace.shared.open(renew) { NSApplication.shared.terminate(nil) }
-            }
+            Button("Rinnova la firma (chiude l'app)") { model.renewSignature() }
         }
         .confirmationDialog("Eliminare le chiavi?", isPresented: $confirmDelete) {
             Button("Elimina", role: .destructive) { model.deleteKeys() }
