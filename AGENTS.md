@@ -35,6 +35,13 @@ Run the exact commands used in `.github/workflows/ci.yml` before opening a pull 
   uv run --locked --python 3.12 actionlint
   ```
 
+- **Main branch ruleset drift check and idempotent sync (`tools/sync_ruleset.py`, Python stdlib only)**:
+
+  ```bash
+  python3 tools/sync_ruleset.py --check
+  python3 tools/sync_ruleset.py --apply
+  ```
+
 ## Test markers
 
 Tests that depend on macOS-only APIs or tools (`LOCAL_PEERCRED` in `src/mailgw/peercred.py`, `/usr/bin/xattr` quarantine attributes, `/usr/bin/osacompile`, or `xcrun`/`swiftc`) are marked with `@pytest.mark.macos` (registered in `pyproject.toml`).
@@ -72,24 +79,24 @@ cd /tmp/mailgw-release && sha256sum -c SHA256SUMS
 - Requires changes to enter via pull request with `required_approving_review_count: 0` so solo maintainers are not blocked.
 - Requires only `ci-gate` (`GitHub Actions`, integration ID `15368`) with `strict_required_status_checks_policy: false`. **Do not** add `test-macos`, `test-linux`, or `changes` as required status checks—requiring `test-macos` directly would permanently block documentation-only pull requests when `test-macos` is skipped.
 
-GitHub repository settings live outside git, so merging `.github/rulesets/main.json` does not activate or update the ruleset automatically. A repository administrator must inspect and apply it via `gh api` (or GitHub Settings → Rules → Rulesets):
+`.github/workflows/ruleset-sync.yml` keeps live GitHub branch protection reconciled with `.github/rulesets/main.json` and guards against drift:
 
-- **Inspect live rulesets:**
+- **PR validation (`--plan`) & scheduled drift guard (`--check`)**: runs `python3 tools/sync_ruleset.py --plan` on pull requests touching `.github/rulesets/main.json`, `tools/sync_ruleset.py`, or `.github/workflows/ruleset-sync.yml` (validating the manifest and previewing drift without failing on expected pre-merge or pre-bootstrap drift), and runs strict `python3 tools/sync_ruleset.py --check` on manual `workflow_dispatch` (default `apply=false`), plus daily (`0 6 * * *` UTC) once the repository variable `RULESET_GUARD=true` is set.
+- **Manual reconciliation (`--apply`)**: runs `python3 tools/sync_ruleset.py --apply` only on manual `workflow_dispatch` with `apply=true`; merging never changes branch protection.
+- **Required repository secret (`RULESET_ADMIN_TOKEN`)**: GitHub's default `GITHUB_TOKEN` cannot modify repository rulesets. Configure a repository secret named `RULESET_ADMIN_TOKEN` (Settings → Secrets and variables → Actions → New repository secret) containing a fine-grained personal access token scoped to `davides93/mail-gateway` with **`Administration: Read and write`** permission. If `RULESET_ADMIN_TOKEN` is not configured, the `apply` job fails with the local remediation command below.
+
+To inspect drift or bootstrap/reconcile protection locally as a repository administrator (uses `RULESET_ADMIN_TOKEN`, `GH_TOKEN`, `GITHUB_TOKEN`, or `gh auth token`):
+
+- **Check live `main` ruleset against `.github/rulesets/main.json`:**
 
   ```bash
-  gh api repos/davides93/mail-gateway/rulesets
+  python3 tools/sync_ruleset.py --check
   ```
 
-- **Create the ruleset from the versioned manifest:**
+- **Idempotently create or update the live `main` ruleset:**
 
   ```bash
-  gh api -X POST repos/davides93/mail-gateway/rulesets --input .github/rulesets/main.json
-  ```
-
-- **Update an existing ruleset (replace `<ruleset-id>` with the ID from the inspect command):**
-
-  ```bash
-  gh api -X PUT repos/davides93/mail-gateway/rulesets/<ruleset-id> --input .github/rulesets/main.json
+  python3 tools/sync_ruleset.py --apply
   ```
 
 # AGENTS.md
@@ -139,6 +146,15 @@ Istruzioni e controlli locali per chi lavora su `mail-gateway`.
    gh attestation verify MailGateway-X.Y.Z-non-firmata.zip --repo davides93/mail-gateway
    gh attestation verify mail-gateway-X.Y.Z-sorgenti.tar.gz --repo davides93/mail-gateway
    ```
+
+6. **Verifica drift e sincronizzazione idempotente del ruleset di `main` (`.github/workflows/ruleset-sync.yml`):**
+
+   ```sh
+   python3 tools/sync_ruleset.py --check
+   python3 tools/sync_ruleset.py --apply
+   ```
+
+   Il workflow `.github/workflows/ruleset-sync.yml` esegue `--plan` sulle PR che toccano `.github/rulesets/main.json`, `tools/sync_ruleset.py` o `.github/workflows/ruleset-sync.yml` (validando il manifest e mostrando il diff senza bloccare modifiche pre-merge o stato pre-bootstrap), esegue `--check` rigoroso via `workflow_dispatch` (e ogni giorno se la variabile `RULESET_GUARD` vale `true`), ed esegue `--apply` solo con `workflow_dispatch` e `apply=true`, usando il secret `RULESET_ADMIN_TOKEN` (`Administration: Read and write`).
 
 ## Guardrail del repository
 
