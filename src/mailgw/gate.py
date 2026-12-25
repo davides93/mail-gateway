@@ -13,7 +13,6 @@ import logging
 import os
 import re
 import secrets
-import stat
 import threading
 import time
 from collections import OrderedDict, deque
@@ -305,7 +304,6 @@ class Gate:
             raise GatewayError("TOOL_LOCKED")
         if not self._state_dir:
             raise GatewayError("INTERNAL", "nessuna cartella di stato: i modi non si possono salvare")
-        path = os.path.join(self._state_dir, MODES_NAME)
         with self._modes_write_lock:
             try:
                 try:
