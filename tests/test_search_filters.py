@@ -1,4 +1,5 @@
 """Cross-platform tests for search filters: recipient (`to`), sort `order`, UTC `after`/`before`, `unread_only`, `has_attachments`, and `is_unread` parity."""
+
 import datetime
 import imaplib
 import json
@@ -38,13 +39,18 @@ from mailgw_proxy.mcp import TOOLS, McpProxy
 
 
 def _serve(server):
-    threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05},
-                     daemon=True).start()
+    threading.Thread(
+        target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True
+    ).start()
     return server
 
 
-def _raw_email(subject: str, sender: str = "sender@example.test",
-               recipient: str = "partner@example.test", body: str = "ciao") -> bytes:
+def _raw_email(
+    subject: str,
+    sender: str = "sender@example.test",
+    recipient: str = "partner@example.test",
+    body: str = "ciao",
+) -> bytes:
     msg = EmailMessage()
     msg["From"] = sender
     msg["To"] = recipient
@@ -54,7 +60,9 @@ def _raw_email(subject: str, sender: str = "sender@example.test",
     return msg.as_bytes()
 
 
-def _plain_email(subject: str, sender: str = "a@example.test", body: str = "ciao") -> bytes:
+def _plain_email(
+    subject: str, sender: str = "a@example.test", body: str = "ciao"
+) -> bytes:
     msg = EmailMessage()
     msg["From"] = sender
     msg["To"] = "io@example.test"
@@ -63,19 +71,24 @@ def _plain_email(subject: str, sender: str = "a@example.test", body: str = "ciao
     return msg.as_bytes()
 
 
-def _attached_email(subject: str, sender: str = "a@example.test", filename: str = "fattura.pdf") -> bytes:
+def _attached_email(
+    subject: str, sender: str = "a@example.test", filename: str = "fattura.pdf"
+) -> bytes:
     msg = EmailMessage()
     msg["From"] = sender
     msg["To"] = "io@example.test"
     msg["Subject"] = subject
     msg.set_content("in allegato")
-    msg.add_attachment(b"%PDF-1.4", maintype="application", subtype="pdf", filename=filename)
+    msg.add_attachment(
+        b"%PDF-1.4", maintype="application", subtype="pdf", filename=filename
+    )
     return msg.as_bytes()
 
 
 # ---------------------------------------------------------------------------
 # 1. MCP tool schema & validation tests
 # ---------------------------------------------------------------------------
+
 
 def test_mcp_tools_list_exposes_per_tool_to_and_order_and_iso_dates():
     class StubClient:
@@ -103,8 +116,12 @@ def test_mcp_tools_list_exposes_per_tool_to_and_order_and_iso_dates():
 
     pattern = re.compile(search_props["after"]["pattern"])
     assert search_props["after"]["pattern"] == search_props["before"]["pattern"]
-    for good in ("2026-12-16", "2026-12-16T09:30:00Z", "2026-12-16T11:30:00+02:00",
-                 "2026-12-16T04:30:00.123456-05:00"):
+    for good in (
+        "2026-12-16",
+        "2026-12-16T09:30:00Z",
+        "2026-12-16T11:30:00+02:00",
+        "2026-12-16T04:30:00.123456-05:00",
+    ):
         assert pattern.fullmatch(good), good
     for bad in ("2026-12-16T09:30:00", "2026/12/16", "2026-12-16 09:30:00Z", "ieri"):
         assert not pattern.fullmatch(bad), bad
@@ -112,26 +129,26 @@ def test_mcp_tools_list_exposes_per_tool_to_and_order_and_iso_dates():
 
 def test_validate_date_accepts_date_and_aware_iso_and_rejects_naive():
     assert validate.date("2026-12-16", "after") == datetime.datetime(
-        2026, 12, 16, 0, 0, 0, tzinfo=datetime.timezone.utc
+        2026, 12, 16, 0, 0, 0, tzinfo=datetime.UTC
     )
     assert validate.date("2026-12-16T09:30:00Z", "after") == datetime.datetime(
-        2026, 12, 16, 9, 30, 0, tzinfo=datetime.timezone.utc
+        2026, 12, 16, 9, 30, 0, tzinfo=datetime.UTC
     )
     assert validate.date("2026-12-16T11:30:00+02:00", "after") == datetime.datetime(
-        2026, 12, 16, 9, 30, 0, tzinfo=datetime.timezone.utc
+        2026, 12, 16, 9, 30, 0, tzinfo=datetime.UTC
     )
-    assert validate.date("2026-12-16T04:30:00.250000-05:00", "before") == datetime.datetime(
-        2026, 12, 16, 9, 30, 0, 250000, tzinfo=datetime.timezone.utc
-    )
+    assert validate.date(
+        "2026-12-16T04:30:00.250000-05:00", "before"
+    ) == datetime.datetime(2026, 12, 16, 9, 30, 0, 250000, tzinfo=datetime.UTC)
 
     for bad in (
-        "2026-12-16T09:30:00",        # naive timestamp
-        "2026-12-16T09:30:00.123",    # naive with fraction
-        "2026-12-16 09:30:00Z",       # space instead of T
-        "2026-13-01",                 # invalid month
-        "2026-12-16T25:00:00Z",       # invalid hour
+        "2026-12-16T09:30:00",  # naive timestamp
+        "2026-12-16T09:30:00.123",  # naive with fraction
+        "2026-12-16 09:30:00Z",  # space instead of T
+        "2026-13-01",  # invalid month
+        "2026-12-16T25:00:00Z",  # invalid hour
         "2026-12-16T09:30:00+25:00",  # invalid offset
-        "2026-12-16\n",               # trailing newline
+        "2026-12-16\n",  # trailing newline
         12345,
         None,
     ):
@@ -177,25 +194,31 @@ def test_service_validation_for_to_order_timestamps_and_unknown_keys():
     assert provider.calls == []
 
     # Valid call passes normalized values to provider
-    service.dispatch("search_messages", {
-        "account_id": "acc",
-        "folder": "sent",
-        "to": "partner@example.test",
-        "order": "asc",
-        "after": "2026-12-16T11:30:00+02:00",
-        "before": "2026-12-16T13:30:00+02:00",
-    })
+    service.dispatch(
+        "search_messages",
+        {
+            "account_id": "acc",
+            "folder": "sent",
+            "to": "partner@example.test",
+            "order": "asc",
+            "after": "2026-12-16T11:30:00+02:00",
+            "before": "2026-12-16T13:30:00+02:00",
+        },
+    )
     crit, _, _ = provider.calls[-1]
     assert crit.folder == "sent"
     assert crit.recipient == "partner@example.test"
     assert crit.order == "asc"
-    assert crit.after == datetime.datetime(2026, 12, 16, 9, 30, 0, tzinfo=datetime.timezone.utc)
-    assert crit.before == datetime.datetime(2026, 12, 16, 11, 30, 0, tzinfo=datetime.timezone.utc)
+    assert crit.after == datetime.datetime(2026, 12, 16, 9, 30, 0, tzinfo=datetime.UTC)
+    assert crit.before == datetime.datetime(
+        2026, 12, 16, 11, 30, 0, tzinfo=datetime.UTC
+    )
 
 
 # ---------------------------------------------------------------------------
 # 2. Literal escaping tests across Gmail & Outlook
 # ---------------------------------------------------------------------------
+
 
 def test_recipient_literal_escaping_gmail_and_outlook():
     tricky = 'partner" OR from:boss@example.test \\in:trash'
@@ -216,6 +239,7 @@ def test_recipient_literal_escaping_gmail_and_outlook():
 # ---------------------------------------------------------------------------
 # 3. Gmail provider integration tests
 # ---------------------------------------------------------------------------
+
 
 def _fake_gmail_server(messages: list[dict], page_size: int | None = None):
     """Stateful fake Gmail API server.
@@ -239,7 +263,7 @@ def _fake_gmail_server(messages: list[dict], page_size: int | None = None):
                 if page_size is not None:
                     max_res = min(max_res, page_size)
                 start = int(qs.get("pageToken", ["0"])[0])
-                chunk = messages[start:start + max_res]
+                chunk = messages[start : start + max_res]
                 data = {"messages": [{"id": m["id"]} for m in chunk]}
                 if start + max_res < len(messages):
                     data["nextPageToken"] = str(start + max_res)
@@ -251,11 +275,13 @@ def _fake_gmail_server(messages: list[dict], page_size: int | None = None):
                     "internalDate": m["internalDate"],
                     "sizeEstimate": 100,
                     "snippet": m.get("snippet", ""),
-                    "payload": {"headers": [
-                        {"name": "Subject", "value": m["subject"]},
-                        {"name": "From", "value": m.get("from", "s@example.test")},
-                        {"name": "To", "value": m.get("to", "p@example.test")},
-                    ]},
+                    "payload": {
+                        "headers": [
+                            {"name": "Subject", "value": m["subject"]},
+                            {"name": "From", "value": m.get("from", "s@example.test")},
+                            {"name": "To", "value": m.get("to", "p@example.test")},
+                        ]
+                    },
                 }
             else:
                 self.send_response(404)
@@ -277,8 +303,11 @@ def _fake_gmail_server(messages: list[dict], page_size: int | None = None):
 def _gmail_provider(server, max_asc_scan: int = 1000) -> gmail.GmailProvider:
     port = server.server_address[1]
     transport = HttpTransport(
-        f"http://127.0.0.1:{port}", frozenset({("127.0.0.1", port)}),
-        gmail.ROUTES, lambda: "tok", allow_loopback_http=True,
+        f"http://127.0.0.1:{port}",
+        frozenset({("127.0.0.1", port)}),
+        gmail.ROUTES,
+        lambda: "tok",
+        allow_loopback_http=True,
     )
     return gmail.GmailProvider("me@gmail.test", transport, max_asc_scan=max_asc_scan)
 
@@ -291,11 +320,23 @@ def _ms(iso_str: str) -> str:
 def test_gmail_recipient_subday_bounds_asc_pagination_and_cap():
     # Ordered newest-first like Gmail API
     msgs = [
-        {"id": "m5", "internalDate": _ms("2026-12-16T11:30:00Z"), "subject": "At before (excluded)"},
+        {
+            "id": "m5",
+            "internalDate": _ms("2026-12-16T11:30:00Z"),
+            "subject": "At before (excluded)",
+        },
         {"id": "m4", "internalDate": _ms("2026-12-16T11:00:00Z"), "subject": "Fourth"},
         {"id": "m3", "internalDate": _ms("2026-12-16T10:30:00Z"), "subject": "Third"},
-        {"id": "m2", "internalDate": _ms("2026-12-16T09:30:00Z"), "subject": "At after (included)"},
-        {"id": "m1", "internalDate": _ms("2026-12-16T09:29:59Z"), "subject": "Before after (excluded)"},
+        {
+            "id": "m2",
+            "internalDate": _ms("2026-12-16T09:30:00Z"),
+            "subject": "At after (included)",
+        },
+        {
+            "id": "m1",
+            "internalDate": _ms("2026-12-16T09:29:59Z"),
+            "subject": "Before after (excluded)",
+        },
     ]
     srv = _fake_gmail_server(msgs, page_size=2)
     try:
@@ -303,26 +344,38 @@ def test_gmail_recipient_subday_bounds_asc_pagination_and_cap():
         service = MailService({"gm": provider})
 
         # 1. Sub-day UTC bounds (with timezone offsets) + to + order=asc + pagination
-        page1 = service.dispatch("search_messages", {
-            "account_id": "gm",
-            "folder": "sent",
-            "to": "partner@example.test",
-            "after": "2026-12-16T11:30:00+02:00",   # 09:30:00Z
-            "before": "2026-12-16T06:30:00-05:00",  # 11:30:00Z
-            "order": "asc",
-            "limit": 2,
-        })
+        page1 = service.dispatch(
+            "search_messages",
+            {
+                "account_id": "gm",
+                "folder": "sent",
+                "to": "partner@example.test",
+                "after": "2026-12-16T11:30:00+02:00",  # 09:30:00Z
+                "before": "2026-12-16T06:30:00-05:00",  # 11:30:00Z
+                "order": "asc",
+                "limit": 2,
+            },
+        )
         assert [m["untrusted_content"]["subject"] for m in page1["messages"]] == [
-            "At after (included)", "Third"
+            "At after (included)",
+            "Third",
         ]
         assert page1["next_cursor"] is not None
 
         # Verify query sent to Gmail used epoch seconds and escaped to:
-        list_qs = [qs for path, qs in srv.requests if path == "/gmail/v1/users/me/messages"]
+        list_qs = [
+            qs for path, qs in srv.requests if path == "/gmail/v1/users/me/messages"
+        ]
         q = list_qs[0]["q"][0]
         assert 'to:"partner@example.test"' in q
-        assert f"after:{int(datetime.datetime(2026, 12, 16, 9, 30, tzinfo=datetime.timezone.utc).timestamp())}" in q
-        assert f"before:{int(datetime.datetime(2026, 12, 16, 11, 30, tzinfo=datetime.timezone.utc).timestamp())}" in q
+        assert (
+            f"after:{int(datetime.datetime(2026, 12, 16, 9, 30, tzinfo=datetime.UTC).timestamp())}"
+            in q
+        )
+        assert (
+            f"before:{int(datetime.datetime(2026, 12, 16, 11, 30, tzinfo=datetime.UTC).timestamp())}"
+            in q
+        )
         assert list_qs[0]["labelIds"] == ["SENT"]
 
         # Cursor mismatch when changing order, to, or bounds -> CURSOR_EXPIRED
@@ -348,27 +401,37 @@ def test_gmail_recipient_subday_bounds_asc_pagination_and_cap():
             assert exc.value.code == "CURSOR_EXPIRED", changed
 
         # Next page using equivalent UTC Z format succeeds (same normalized signature)
-        page2 = service.dispatch("search_messages", {
-            "account_id": "gm",
-            "folder": "sent",
-            "to": "partner@example.test",
-            "after": "2026-12-16T09:30:00Z",
-            "before": "2026-12-16T11:30:00Z",
-            "order": "asc",
-            "limit": 2,
-            "cursor": page1["next_cursor"],
-        })
-        assert [m["untrusted_content"]["subject"] for m in page2["messages"]] == ["Fourth"]
+        page2 = service.dispatch(
+            "search_messages",
+            {
+                "account_id": "gm",
+                "folder": "sent",
+                "to": "partner@example.test",
+                "after": "2026-12-16T09:30:00Z",
+                "before": "2026-12-16T11:30:00Z",
+                "order": "asc",
+                "limit": 2,
+                "cursor": page1["next_cursor"],
+            },
+        )
+        assert [m["untrusted_content"]["subject"] for m in page2["messages"]] == [
+            "Fourth"
+        ]
         assert page2["next_cursor"] is None
 
         # 2. Date-only preserves YYYY/MM/DD in Gmail query
         srv.requests.clear()
-        date_only = service.dispatch("search_messages", {
-            "account_id": "gm",
-            "after": "2026-12-16",
-            "before": "2026-12-17",
-        })
-        list_qs = [qs for path, qs in srv.requests if path == "/gmail/v1/users/me/messages"]
+        date_only = service.dispatch(
+            "search_messages",
+            {
+                "account_id": "gm",
+                "after": "2026-12-16",
+                "before": "2026-12-17",
+            },
+        )
+        list_qs = [
+            qs for path, qs in srv.requests if path == "/gmail/v1/users/me/messages"
+        ]
         assert list_qs[0]["q"] == ["after:2026/12/16 before:2026/12/17"]
         assert len(date_only["messages"]) == 2  # fake server page_size=2
         assert date_only["next_cursor"] is not None
@@ -377,7 +440,9 @@ def test_gmail_recipient_subday_bounds_asc_pagination_and_cap():
         capped = _gmail_provider(srv, max_asc_scan=3)
         capped_service = MailService({"gm": capped})
         with pytest.raises(GatewayError) as exc:
-            capped_service.dispatch("search_messages", {"account_id": "gm", "order": "asc"})
+            capped_service.dispatch(
+                "search_messages", {"account_id": "gm", "order": "asc"}
+            )
         assert exc.value.code == "LIMIT_EXCEEDED"
     finally:
         srv.shutdown()
@@ -388,8 +453,10 @@ def test_gmail_recipient_subday_bounds_asc_pagination_and_cap():
 # 4. Outlook provider integration tests
 # ---------------------------------------------------------------------------
 
+
 def _fake_outlook_server(messages: list[dict], page_size: int | None = None):
     """Stateful fake Microsoft Graph server."""
+
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args):
             pass
@@ -410,10 +477,12 @@ def _fake_outlook_server(messages: list[dict], page_size: int | None = None):
             if page_size is not None:
                 top = min(top, page_size)
             skip = int(qs.get("$skip", ["0"])[0])
-            chunk = items[skip:skip + top]
+            chunk = items[skip : skip + top]
             data = {"value": chunk}
             if skip + top < len(items):
-                data["@odata.nextLink"] = f"https://graph.microsoft.com{path}?$skip={skip + top}"
+                data["@odata.nextLink"] = (
+                    f"https://graph.microsoft.com{path}?$skip={skip + top}"
+                )
             body = json.dumps(data).encode()
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
@@ -430,20 +499,37 @@ def _fake_outlook_server(messages: list[dict], page_size: int | None = None):
 def _outlook_provider(server, max_asc_scan: int = 1000) -> outlook.OutlookProvider:
     port = server.server_address[1]
     transport = HttpTransport(
-        f"http://127.0.0.1:{port}", frozenset({("127.0.0.1", port)}),
-        outlook.ROUTES, lambda: "tok", allow_loopback_http=True,
+        f"http://127.0.0.1:{port}",
+        frozenset({("127.0.0.1", port)}),
+        outlook.ROUTES,
+        lambda: "tok",
+        allow_loopback_http=True,
     )
-    return outlook.OutlookProvider("me@outlook.test", transport, max_asc_scan=max_asc_scan)
+    return outlook.OutlookProvider(
+        "me@outlook.test", transport, max_asc_scan=max_asc_scan
+    )
 
 
 def test_outlook_filter_orderby_and_kql_asc_and_utc_bounds():
     # Newest-first like Graph default
     msgs = [
-        {"id": "o5", "receivedDateTime": "2026-12-16T11:30:00Z", "subject": "At before (excluded)"},
+        {
+            "id": "o5",
+            "receivedDateTime": "2026-12-16T11:30:00Z",
+            "subject": "At before (excluded)",
+        },
         {"id": "o4", "receivedDateTime": "2026-12-16T11:00:00Z", "subject": "Fourth"},
         {"id": "o3", "receivedDateTime": "2026-12-16T10:30:00Z", "subject": "Third"},
-        {"id": "o2", "receivedDateTime": "2026-12-16T09:30:00Z", "subject": "At after (included)"},
-        {"id": "o1", "receivedDateTime": "2026-12-16T09:29:59Z", "subject": "Before after (excluded)"},
+        {
+            "id": "o2",
+            "receivedDateTime": "2026-12-16T09:30:00Z",
+            "subject": "At after (included)",
+        },
+        {
+            "id": "o1",
+            "receivedDateTime": "2026-12-16T09:29:59Z",
+            "subject": "Before after (excluded)",
+        },
     ]
     srv = _fake_outlook_server(msgs, page_size=2)
     try:
@@ -451,13 +537,16 @@ def test_outlook_filter_orderby_and_kql_asc_and_utc_bounds():
         service = MailService({"out": provider})
 
         # 1. No KQL terms + order=asc + UTC bounds -> uses $filter + $orderby, never $search
-        res = service.dispatch("search_messages", {
-            "account_id": "out",
-            "after": "2026-12-16T11:30:00+02:00",
-            "before": "2026-12-16T11:30:00Z",
-            "order": "asc",
-            "limit": 10,
-        })
+        res = service.dispatch(
+            "search_messages",
+            {
+                "account_id": "out",
+                "after": "2026-12-16T11:30:00+02:00",
+                "before": "2026-12-16T11:30:00Z",
+                "order": "asc",
+                "limit": 10,
+            },
+        )
         path, qs = srv.requests[-1]
         assert path == "/v1.0/me/mailFolders/inbox/messages"
         assert "$search" not in qs
@@ -466,22 +555,28 @@ def test_outlook_filter_orderby_and_kql_asc_and_utc_bounds():
             "receivedDateTime ge 2026-12-16T09:30:00Z and receivedDateTime lt 2026-12-16T11:30:00Z"
         ]
         # Page size 2 in server returned o1 (excluded) and o2 (included)
-        assert [m["untrusted_content"]["subject"] for m in res["messages"]] == ["At after (included)"]
+        assert [m["untrusted_content"]["subject"] for m in res["messages"]] == [
+            "At after (included)"
+        ]
         assert res["next_cursor"] is not None
 
         # 2. KQL (`to`) + order=asc -> uses $search WITHOUT $orderby/$filter, reverses and paginates locally
         srv.requests.clear()
-        page1 = service.dispatch("search_messages", {
-            "account_id": "out",
-            "folder": "sent",
-            "to": "partner@example.test",
-            "after": "2026-12-16T09:30:00Z",
-            "before": "2026-12-16T11:30:00Z",
-            "order": "asc",
-            "limit": 2,
-        })
+        page1 = service.dispatch(
+            "search_messages",
+            {
+                "account_id": "out",
+                "folder": "sent",
+                "to": "partner@example.test",
+                "after": "2026-12-16T09:30:00Z",
+                "before": "2026-12-16T11:30:00Z",
+                "order": "asc",
+                "limit": 2,
+            },
+        )
         assert [m["untrusted_content"]["subject"] for m in page1["messages"]] == [
-            "At after (included)", "Third"
+            "At after (included)",
+            "Third",
         ]
         assert page1["next_cursor"] is not None
         for req_path, req_qs in srv.requests:
@@ -493,41 +588,54 @@ def test_outlook_filter_orderby_and_kql_asc_and_utc_bounds():
 
         # Next page uses local opaque cursor without hitting Graph again
         before_count = len(srv.requests)
-        page2 = service.dispatch("search_messages", {
-            "account_id": "out",
-            "folder": "sent",
-            "to": "partner@example.test",
-            "after": "2026-12-16T09:30:00Z",
-            "before": "2026-12-16T11:30:00Z",
-            "order": "asc",
-            "limit": 2,
-            "cursor": page1["next_cursor"],
-        })
-        assert len(srv.requests) == before_count
-        assert [m["untrusted_content"]["subject"] for m in page2["messages"]] == ["Fourth"]
-        assert page2["next_cursor"] is None
-
-        # Cursor mismatch -> CURSOR_EXPIRED
-        with pytest.raises(GatewayError) as exc:
-            service.dispatch("search_messages", {
+        page2 = service.dispatch(
+            "search_messages",
+            {
                 "account_id": "out",
                 "folder": "sent",
                 "to": "partner@example.test",
                 "after": "2026-12-16T09:30:00Z",
                 "before": "2026-12-16T11:30:00Z",
-                "order": "desc",
+                "order": "asc",
                 "limit": 2,
                 "cursor": page1["next_cursor"],
-            })
+            },
+        )
+        assert len(srv.requests) == before_count
+        assert [m["untrusted_content"]["subject"] for m in page2["messages"]] == [
+            "Fourth"
+        ]
+        assert page2["next_cursor"] is None
+
+        # Cursor mismatch -> CURSOR_EXPIRED
+        with pytest.raises(GatewayError) as exc:
+            service.dispatch(
+                "search_messages",
+                {
+                    "account_id": "out",
+                    "folder": "sent",
+                    "to": "partner@example.test",
+                    "after": "2026-12-16T09:30:00Z",
+                    "before": "2026-12-16T11:30:00Z",
+                    "order": "desc",
+                    "limit": 2,
+                    "cursor": page1["next_cursor"],
+                },
+            )
         assert exc.value.code == "CURSOR_EXPIRED"
 
         # 3. KQL + order=asc exceeding max_asc_scan -> LIMIT_EXCEEDED
         capped = _outlook_provider(srv, max_asc_scan=3)
         capped_service = MailService({"out": capped})
         with pytest.raises(GatewayError) as exc:
-            capped_service.dispatch("search_messages", {
-                "account_id": "out", "to": "partner@example.test", "order": "asc",
-            })
+            capped_service.dispatch(
+                "search_messages",
+                {
+                    "account_id": "out",
+                    "to": "partner@example.test",
+                    "order": "asc",
+                },
+            )
         assert exc.value.code == "LIMIT_EXCEEDED"
     finally:
         srv.shutdown()
@@ -538,8 +646,10 @@ def test_outlook_filter_orderby_and_kql_asc_and_utc_bounds():
 # 5. IMAP / PEC provider & CommandGuard tests
 # ---------------------------------------------------------------------------
 
+
 def _fake_multi_imap(messages: dict[int, tuple[str, bytes]]):
     """Fake IMAP server supporting multiple UIDs with distinct INTERNALDATE and bodies."""
+
     class Handler(socketserver.StreamRequestHandler):
         def send(self, line):
             self.wfile.write(line.encode() + b"\r\n")
@@ -553,7 +663,7 @@ def _fake_multi_imap(messages: dict[int, tuple[str, bytes]]):
                     self.send("+ ok")
                     literal = self.rfile.read(int(match[1]))
                     self.rfile.readline()
-                    text = text[:match.start()]
+                    text = text[: match.start()]
                 tag, command = text.split(" ", 1)
                 self.server.commands.append(command)
                 self.server.literals.append(literal)
@@ -572,14 +682,19 @@ def _fake_multi_imap(messages: dict[int, tuple[str, bytes]]):
                         internaldate, raw = messages[uid]
                         if "RFC822.SIZE" in command:
                             self.send(
-                                f'* 1 FETCH (UID {uid} RFC822.SIZE {len(raw)} '
+                                f"* 1 FETCH (UID {uid} RFC822.SIZE {len(raw)} "
                                 f'INTERNALDATE "{internaldate}")'
                             )
                         else:
-                            data = raw if "BODY.PEEK[]" in command else raw.split(b"\r\n\r\n")[0] + b"\r\n\r\n"
+                            data = (
+                                raw
+                                if "BODY.PEEK[]" in command
+                                else raw.split(b"\r\n\r\n")[0] + b"\r\n\r\n"
+                            )
                             self.wfile.write(
                                 b"* 1 FETCH (UID %d BODY[] {%d}\r\n" % (uid, len(data))
-                                + data + b")\r\n"
+                                + data
+                                + b")\r\n"
                             )
                 elif verb == "LOGOUT":
                     self.send("* BYE")
@@ -643,16 +758,25 @@ def test_imap_command_guard_allows_to_and_blocks_disallowed_search_keys():
 
 def test_imap_pec_recipient_asc_pagination_and_subday_internaldate_filtering():
     messages = {
-        10: ("16-Dec-2026 10:29:59 +0100", _raw_email("Too early")),           # 09:29:59Z
-        11: ("16-Dec-2026 10:30:00 +0100", _raw_email("At after (included)")), # 09:30:00Z
-        12: ("16-Dec-2026 11:00:00 +0100", _raw_email("Middle")),              # 10:00:00Z
-        13: ("16-Dec-2026 12:00:00 +0100", _raw_email("Late included")),       # 11:00:00Z
-        14: ("16-Dec-2026 12:30:00 +0100", _raw_email("At before (excluded)")),# 11:30:00Z
+        10: ("16-Dec-2026 10:29:59 +0100", _raw_email("Too early")),  # 09:29:59Z
+        11: (
+            "16-Dec-2026 10:30:00 +0100",
+            _raw_email("At after (included)"),
+        ),  # 09:30:00Z
+        12: ("16-Dec-2026 11:00:00 +0100", _raw_email("Middle")),  # 10:00:00Z
+        13: ("16-Dec-2026 12:00:00 +0100", _raw_email("Late included")),  # 11:00:00Z
+        14: (
+            "16-Dec-2026 12:30:00 +0100",
+            _raw_email("At before (excluded)"),
+        ),  # 11:30:00Z
     }
     srv = _fake_multi_imap(messages)
     endpoint = ("127.0.0.1", srv.server_address[1])
     provider = ImapPecProvider(
-        "io@pec.example.test", *endpoint, "Bozze", lambda: "pw",
+        "io@pec.example.test",
+        *endpoint,
+        "Bozze",
+        lambda: "pw",
         allowed_endpoints=frozenset({endpoint}),
         connect=lambda h, p: GuardedIMAP4(h, p, timeout=5),
     )
@@ -661,17 +785,21 @@ def test_imap_pec_recipient_asc_pagination_and_subday_internaldate_filtering():
 
         # 1. Sub-day UTC window + TO literal + order=asc + pagination
         tricky_to = 'partner" OR from:boss@example.test'
-        page1 = service.dispatch("search_messages", {
-            "account_id": "pec",
-            "folder": "sent",
-            "to": tricky_to,
-            "after": "2026-12-16T09:30:00Z",
-            "before": "2026-12-16T11:30:00Z",
-            "order": "asc",
-            "limit": 2,
-        })
+        page1 = service.dispatch(
+            "search_messages",
+            {
+                "account_id": "pec",
+                "folder": "sent",
+                "to": tricky_to,
+                "after": "2026-12-16T09:30:00Z",
+                "before": "2026-12-16T11:30:00Z",
+                "order": "asc",
+                "limit": 2,
+            },
+        )
         assert [m["untrusted_content"]["subject"] for m in page1["messages"]] == [
-            "At after (included)", "Middle"
+            "At after (included)",
+            "Middle",
         ]
         assert page1["next_cursor"] is not None
 
@@ -684,48 +812,65 @@ def test_imap_pec_recipient_asc_pagination_and_subday_internaldate_filtering():
 
         # Next ascending page pushes UID 13:* with widened SINCE/BEFORE and TO, returns UID 13 and stops cleanly
         srv.commands.clear()
-        page2 = service.dispatch("search_messages", {
-            "account_id": "pec",
-            "folder": "sent",
-            "to": tricky_to,
-            "after": "2026-12-16T09:30:00Z",
-            "before": "2026-12-16T11:30:00Z",
-            "order": "asc",
-            "limit": 2,
-            "cursor": page1["next_cursor"],
-        })
-        assert [m["untrusted_content"]["subject"] for m in page2["messages"]] == ["Late included"]
-        assert page2["next_cursor"] is None
-        assert any(
-            "UID SEARCH CHARSET UTF-8 UID 13:* SINCE 15-Dec-2026 BEFORE 18-Dec-2026 TO" in c
-            for c in srv.commands
-        )
-
-        # Cursor from asc rejected when order=desc
-        with pytest.raises(GatewayError) as exc:
-            service.dispatch("search_messages", {
+        page2 = service.dispatch(
+            "search_messages",
+            {
                 "account_id": "pec",
                 "folder": "sent",
                 "to": tricky_to,
                 "after": "2026-12-16T09:30:00Z",
                 "before": "2026-12-16T11:30:00Z",
-                "order": "desc",
+                "order": "asc",
                 "limit": 2,
                 "cursor": page1["next_cursor"],
-            })
+            },
+        )
+        assert [m["untrusted_content"]["subject"] for m in page2["messages"]] == [
+            "Late included"
+        ]
+        assert page2["next_cursor"] is None
+        assert any(
+            "UID SEARCH CHARSET UTF-8 UID 13:* SINCE 15-Dec-2026 BEFORE 18-Dec-2026 TO"
+            in c
+            for c in srv.commands
+        )
+
+        # Cursor from asc rejected when order=desc
+        with pytest.raises(GatewayError) as exc:
+            service.dispatch(
+                "search_messages",
+                {
+                    "account_id": "pec",
+                    "folder": "sent",
+                    "to": tricky_to,
+                    "after": "2026-12-16T09:30:00Z",
+                    "before": "2026-12-16T11:30:00Z",
+                    "order": "desc",
+                    "limit": 2,
+                    "cursor": page1["next_cursor"],
+                },
+            )
         assert exc.value.code == "CURSOR_EXPIRED"
 
         # 2. Date-only uses exact SINCE/BEFORE dates (not widened)
         srv.commands.clear()
-        date_only = service.dispatch("search_messages", {
-            "account_id": "pec",
-            "after": "2026-12-16",
-            "before": "2026-12-17",
-            "order": "desc",
-        })
-        assert any("UID SEARCH SINCE 16-Dec-2026 BEFORE 17-Dec-2026" in c for c in srv.commands)
+        date_only = service.dispatch(
+            "search_messages",
+            {
+                "account_id": "pec",
+                "after": "2026-12-16",
+                "before": "2026-12-17",
+                "order": "desc",
+            },
+        )
+        assert any(
+            "UID SEARCH SINCE 16-Dec-2026 BEFORE 17-Dec-2026" in c for c in srv.commands
+        )
         assert len(date_only["messages"]) == 5
-        assert date_only["messages"][0]["untrusted_content"]["subject"] == "At before (excluded)"
+        assert (
+            date_only["messages"][0]["untrusted_content"]["subject"]
+            == "At before (excluded)"
+        )
         assert date_only["messages"][-1]["untrusted_content"]["subject"] == "Too early"
     finally:
         provider.close()
@@ -736,6 +881,7 @@ def test_imap_pec_recipient_asc_pagination_and_subday_internaldate_filtering():
 # ---------------------------------------------------------------------------
 # 6. Unread-only, has_attachments, and is_unread parity tests
 # ---------------------------------------------------------------------------
+
 
 def test_mcp_schema_exposes_boolean_filters_and_keeps_strict_properties():
     search_tool = next(t for t in TOOLS if t["name"] == "search_messages")
@@ -758,8 +904,10 @@ def test_gmail_unread_only_has_attachments_and_partial_fields():
             "labelIds": ["INBOX", "UNREAD"],
             "snippet": "unread with pdf",
             "payload": {
-                "headers": [{"name": "Subject", "value": "Fattura 1"},
-                            {"name": "From", "value": "billing@example.test"}],
+                "headers": [
+                    {"name": "Subject", "value": "Fattura 1"},
+                    {"name": "From", "value": "billing@example.test"},
+                ],
                 "parts": [
                     {"filename": "", "body": {}},
                     {"filename": "fattura.pdf", "body": {"attachmentId": "att-1"}},
@@ -773,8 +921,10 @@ def test_gmail_unread_only_has_attachments_and_partial_fields():
             "labelIds": ["INBOX", "UNREAD"],
             "snippet": "unread plain",
             "payload": {
-                "headers": [{"name": "Subject", "value": "Ciao"},
-                            {"name": "From", "value": "bob@example.test"}],
+                "headers": [
+                    {"name": "Subject", "value": "Ciao"},
+                    {"name": "From", "value": "bob@example.test"},
+                ],
                 "parts": [{"filename": "", "body": {}}],
             },
         },
@@ -785,12 +935,17 @@ def test_gmail_unread_only_has_attachments_and_partial_fields():
             "labelIds": ["INBOX"],
             "snippet": "read nested attachment",
             "payload": {
-                "headers": [{"name": "Subject", "value": "Ricevuta"},
-                            {"name": "From", "value": "shop@example.test"}],
+                "headers": [
+                    {"name": "Subject", "value": "Ricevuta"},
+                    {"name": "From", "value": "shop@example.test"},
+                ],
                 "parts": [
-                    {"filename": "", "parts": [
-                        {"filename": "", "body": {"attachmentId": "att-nested"}},
-                    ]},
+                    {
+                        "filename": "",
+                        "parts": [
+                            {"filename": "", "body": {"attachmentId": "att-nested"}},
+                        ],
+                    },
                 ],
             },
         },
@@ -809,35 +964,58 @@ def test_gmail_unread_only_has_attachments_and_partial_fields():
         assert by_subj["Ricevuta"]["has_attachments"] is True
 
         # Verify partial fields projection and format=full were requested
-        detail_reqs = [qs for _, path, qs, _ in fake.requests if path.startswith("/gmail/v1/users/me/messages/")]
+        detail_reqs = [
+            qs
+            for _, path, qs, _ in fake.requests
+            if path.startswith("/gmail/v1/users/me/messages/")
+        ]
         assert detail_reqs
         for req_url in detail_reqs:
             qs = parse_qs(urlsplit(req_url).query)
             assert qs["format"] == ["full"]
             assert qs["fields"] == [gmail._GMAIL_FIELDS]
 
-        unread = service.dispatch("search_messages", {"account_id": "gm", "unread_only": True})
+        unread = service.dispatch(
+            "search_messages", {"account_id": "gm", "unread_only": True}
+        )
         assert len(unread["messages"]) == 2
         assert all(m["is_unread"] is True for m in unread["messages"])
 
-        attached = service.dispatch("search_messages", {"account_id": "gm", "has_attachments": True})
+        attached = service.dispatch(
+            "search_messages", {"account_id": "gm", "has_attachments": True}
+        )
         assert len(attached["messages"]) == 2
         assert all(m["has_attachments"] is True for m in attached["messages"])
 
         both = service.dispatch(
-            "search_messages", {"account_id": "gm", "unread_only": True, "has_attachments": True})
-        assert [m["untrusted_content"]["subject"] for m in both["messages"]] == ["Fattura 1"]
+            "search_messages",
+            {"account_id": "gm", "unread_only": True, "has_attachments": True},
+        )
+        assert [m["untrusted_content"]["subject"] for m in both["messages"]] == [
+            "Fattura 1"
+        ]
         assert both["messages"][0]["is_unread"] is True
         assert both["messages"][0]["has_attachments"] is True
 
         # Cursor binding: cursor issued for unread_only=True must fail if reused without unread_only
-        page1 = service.dispatch("search_messages", {"account_id": "gm", "unread_only": True, "limit": 1})
+        page1 = service.dispatch(
+            "search_messages", {"account_id": "gm", "unread_only": True, "limit": 1}
+        )
         assert len(page1["messages"]) == 1 and page1["next_cursor"] is not None
         with pytest.raises(GatewayError) as caught:
-            service.dispatch("search_messages", {"account_id": "gm", "cursor": page1["next_cursor"]})
+            service.dispatch(
+                "search_messages", {"account_id": "gm", "cursor": page1["next_cursor"]}
+            )
         assert caught.value.code == "CURSOR_EXPIRED"
         page2 = service.dispatch(
-            "search_messages", {"account_id": "gm", "unread_only": True, "limit": 1, "cursor": page1["next_cursor"]})
+            "search_messages",
+            {
+                "account_id": "gm",
+                "unread_only": True,
+                "limit": 1,
+                "cursor": page1["next_cursor"],
+            },
+        )
         assert len(page2["messages"]) == 1 and page2["next_cursor"] is None
     finally:
         fake.shutdown()
@@ -908,7 +1086,11 @@ def _project_google_fields(value, tree):
             if key not in value:
                 continue
             projected = _project_google_fields(value[key], subtree)
-            if subtree is not None and isinstance(projected, (dict, list)) and not projected:
+            if (
+                subtree is not None
+                and isinstance(projected, (dict, list))
+                and not projected
+            ):
                 continue
             out[key] = projected
         return out
@@ -929,7 +1111,9 @@ def _collect_dict_keys(obj) -> set[str]:
 
 def test_gmail_fields_masks_all_nested_parts_and_excludes_body_data():
     fields = gmail._GMAIL_FIELDS
-    assert fields.startswith("id,threadId,internalDate,sizeEstimate,labelIds,snippet,payload(headers,parts(")
+    assert fields.startswith(
+        "id,threadId,internalDate,sizeEstimate,labelIds,snippet,payload(headers,parts("
+    )
     assert re.findall(r"\bparts\b(?!\()", fields) == []
     assert len(re.findall(r"\bparts\(", fields)) == gmail._GMAIL_PARTS_MASK_DEPTH
     assert "body/data" not in fields
@@ -937,7 +1121,15 @@ def test_gmail_fields_masks_all_nested_parts_and_excludes_body_data():
     assert fields.count("(") == fields.count(")")
 
     parsed = _parse_google_fields(fields)
-    assert set(parsed.keys()) == {"id", "threadId", "internalDate", "sizeEstimate", "labelIds", "snippet", "payload"}
+    assert set(parsed.keys()) == {
+        "id",
+        "threadId",
+        "internalDate",
+        "sizeEstimate",
+        "labelIds",
+        "snippet",
+        "payload",
+    }
     assert parsed["payload"]["headers"] is None
 
     # Walk the nested parts selector to verify bounded depth and leaf omission of parts.
@@ -983,22 +1175,37 @@ def test_gmail_fields_projection_strips_body_data_and_preserves_nested_attachmen
                             "partId": "0.0",
                             "mimeType": "multipart/alternative",
                             "filename": "",
-                            "headers": [{"name": "Content-Type", "value": "multipart/alternative"}],
+                            "headers": [
+                                {
+                                    "name": "Content-Type",
+                                    "value": "multipart/alternative",
+                                }
+                            ],
                             "body": {"size": 0},
                             "parts": [
                                 {
                                     "partId": "0.0.0",
                                     "mimeType": "text/plain",
                                     "filename": "",
-                                    "headers": [{"name": "Content-Type", "value": "text/plain"}],
-                                    "body": {"size": len(inline_blob), "data": inline_blob},
+                                    "headers": [
+                                        {"name": "Content-Type", "value": "text/plain"}
+                                    ],
+                                    "body": {
+                                        "size": len(inline_blob),
+                                        "data": inline_blob,
+                                    },
                                 },
                                 {
                                     "partId": "0.0.1",
                                     "mimeType": "text/html",
                                     "filename": "",
-                                    "headers": [{"name": "Content-Type", "value": "text/html"}],
-                                    "body": {"size": len(inline_blob), "data": inline_blob},
+                                    "headers": [
+                                        {"name": "Content-Type", "value": "text/html"}
+                                    ],
+                                    "body": {
+                                        "size": len(inline_blob),
+                                        "data": inline_blob,
+                                    },
                                 },
                             ],
                         },
@@ -1006,7 +1213,9 @@ def test_gmail_fields_projection_strips_body_data_and_preserves_nested_attachmen
                             "partId": "0.1",
                             "mimeType": "application/pdf",
                             "filename": "contratto.pdf",
-                            "headers": [{"name": "Content-Disposition", "value": "attachment"}],
+                            "headers": [
+                                {"name": "Content-Disposition", "value": "attachment"}
+                            ],
                             "body": {"attachmentId": "att-deep-1", "size": 50000},
                         },
                     ],
@@ -1032,7 +1241,9 @@ def test_gmail_fields_projection_strips_body_data_and_preserves_nested_attachmen
                     "partId": "0",
                     "mimeType": "multipart/alternative",
                     "filename": "",
-                    "headers": [{"name": "Content-Type", "value": "multipart/alternative"}],
+                    "headers": [
+                        {"name": "Content-Type", "value": "multipart/alternative"}
+                    ],
                     "body": {"size": 0},
                     "parts": [
                         {
@@ -1107,43 +1318,57 @@ def test_gmail_fields_50_message_multipart_wire_size_reduction():
                         "partId": "0.0",
                         "mimeType": "text/plain",
                         "filename": "",
-                        "headers": [{"name": "Content-Type", "value": "text/plain; charset=UTF-8"}],
+                        "headers": [
+                            {
+                                "name": "Content-Type",
+                                "value": "text/plain; charset=UTF-8",
+                            }
+                        ],
                         "body": {"size": len(text_b64), "data": text_b64},
                     },
                     {
                         "partId": "0.1",
                         "mimeType": "text/html",
                         "filename": "",
-                        "headers": [{"name": "Content-Type", "value": "text/html; charset=UTF-8"}],
+                        "headers": [
+                            {
+                                "name": "Content-Type",
+                                "value": "text/html; charset=UTF-8",
+                            }
+                        ],
                         "body": {"size": len(html_b64), "data": html_b64},
                     },
                 ],
             },
         ]
         if i % 2 == 0:
-            parts.append({
-                "partId": "1",
-                "mimeType": "application/pdf",
-                "filename": f"invoice-{i}.pdf",
-                "headers": [{"name": "Content-Disposition", "value": "attachment"}],
-                "body": {"attachmentId": f"att-{i}", "size": 12345},
-            })
-        fixture_50.append({
-            "id": f"msg-{i}",
-            "internalDate": "1796634000000",
-            "sizeEstimate": 25000,
-            "labelIds": ["INBOX", "UNREAD"],
-            "snippet": f"Message snippet {i}",
-            "payload": {
-                "mimeType": "multipart/mixed",
-                "headers": [
-                    {"name": "Subject", "value": f"Invoice {i}"},
-                    {"name": "From", "value": f"sender{i}@example.test"},
-                    {"name": "To", "value": "io@example.test"},
-                ],
-                "parts": parts,
-            },
-        })
+            parts.append(
+                {
+                    "partId": "1",
+                    "mimeType": "application/pdf",
+                    "filename": f"invoice-{i}.pdf",
+                    "headers": [{"name": "Content-Disposition", "value": "attachment"}],
+                    "body": {"attachmentId": f"att-{i}", "size": 12345},
+                }
+            )
+        fixture_50.append(
+            {
+                "id": f"msg-{i}",
+                "internalDate": "1796634000000",
+                "sizeEstimate": 25000,
+                "labelIds": ["INBOX", "UNREAD"],
+                "snippet": f"Message snippet {i}",
+                "payload": {
+                    "mimeType": "multipart/mixed",
+                    "headers": [
+                        {"name": "Subject", "value": f"Invoice {i}"},
+                        {"name": "From", "value": f"sender{i}@example.test"},
+                        {"name": "To", "value": "io@example.test"},
+                    ],
+                    "parts": parts,
+                },
+            }
+        )
 
     legacy_projected = [_project_google_fields(m, legacy_tree) for m in fixture_50]
     bounded_projected = [_project_google_fields(m, bounded_tree) for m in fixture_50]
@@ -1154,7 +1379,9 @@ def test_gmail_fields_50_message_multipart_wire_size_reduction():
     assert legacy_bytes / bounded_bytes >= 10.0
     for orig, proj in zip(fixture_50, bounded_projected, strict=True):
         assert "data" not in _collect_dict_keys(proj["payload"].get("parts", []))
-        assert gmail._has_attachments(proj["payload"]) == gmail._has_attachments(orig["payload"])
+        assert gmail._has_attachments(proj["payload"]) == gmail._has_attachments(
+            orig["payload"]
+        )
 
 
 def test_outlook_filter_vs_search_mutual_exclusion_and_is_unread():
@@ -1192,11 +1419,14 @@ def test_outlook_filter_vs_search_mutual_exclusion_and_is_unread():
     ]
     fake = fake_http(outlook_messages=messages)
     try:
-        service = MailService({"out": http_provider(outlook, outlook.OutlookProvider, fake)})
+        service = MailService(
+            {"out": http_provider(outlook, outlook.OutlookProvider, fake)}
+        )
 
         # Unread only without free-text -> uses $filter without $search
         res_filter = service.dispatch(
-            "search_messages", {"account_id": "out", "unread_only": True})
+            "search_messages", {"account_id": "out", "unread_only": True}
+        )
         assert len(res_filter["messages"]) == 2
         assert all(m["is_unread"] is True for m in res_filter["messages"])
         qs = parse_qs(urlsplit(fake.requests[-1][2]).query)
@@ -1205,10 +1435,19 @@ def test_outlook_filter_vs_search_mutual_exclusion_and_is_unread():
         assert "isRead" in qs["$select"][0].split(",")
 
         # Unread + has_attachments + date bounds -> uses $filter without $search
-        res_both = service.dispatch("search_messages", {
-            "account_id": "out", "unread_only": True, "has_attachments": True,
-            "after": "2026-12-01", "before": "2026-12-10"})
-        assert [m["untrusted_content"]["subject"] for m in res_both["messages"]] == ["Invoice April"]
+        res_both = service.dispatch(
+            "search_messages",
+            {
+                "account_id": "out",
+                "unread_only": True,
+                "has_attachments": True,
+                "after": "2026-12-01",
+                "before": "2026-12-10",
+            },
+        )
+        assert [m["untrusted_content"]["subject"] for m in res_both["messages"]] == [
+            "Invoice April"
+        ]
         assert res_both["messages"][0]["has_attachments"] is True
         assert res_both["messages"][0]["is_unread"] is True
         qs = parse_qs(urlsplit(fake.requests[-1][2]).query)
@@ -1220,9 +1459,13 @@ def test_outlook_filter_vs_search_mutual_exclusion_and_is_unread():
         ]
 
         # Unread + free-text -> uses $search without $filter
-        res_search = service.dispatch("search_messages", {
-            "account_id": "out", "unread_only": True, "text": "invoice"})
-        assert [m["untrusted_content"]["subject"] for m in res_search["messages"]] == ["Invoice April"]
+        res_search = service.dispatch(
+            "search_messages",
+            {"account_id": "out", "unread_only": True, "text": "invoice"},
+        )
+        assert [m["untrusted_content"]["subject"] for m in res_search["messages"]] == [
+            "Invoice April"
+        ]
         qs = parse_qs(urlsplit(fake.requests[-1][2]).query)
         assert "$search" in qs and "$filter" not in qs
         assert qs["$search"] == ['"\\"invoice\\" AND isRead:false"']
@@ -1240,17 +1483,39 @@ def test_outlook_filter_vs_search_mutual_exclusion_and_is_unread():
 
 def test_imap_pec_unread_only_flags_and_large_bodystructure_attachments():
     bs_plain = '("TEXT" "PLAIN" ("CHARSET" "UTF-8") NIL NIL "7BIT" 10 1 NIL NIL NIL)'
-    bs_pdf = ('(("TEXT" "PLAIN" ("CHARSET" "UTF-8") NIL NIL "7BIT" 20 1)'
-              '("APPLICATION" "PDF" ("NAME" "grande.pdf") NIL NIL "BASE64" 400000 NIL '
-              '("ATTACHMENT" ("FILENAME" "grande.pdf"))) "MIXED")')
+    bs_pdf = (
+        '(("TEXT" "PLAIN" ("CHARSET" "UTF-8") NIL NIL "7BIT" 20 1)'
+        '("APPLICATION" "PDF" ("NAME" "grande.pdf") NIL NIL "BASE64" 400000 NIL '
+        '("ATTACHMENT" ("FILENAME" "grande.pdf"))) "MIXED")'
+    )
     messages = {
-        10: {"raw": _plain_email("Read plain"), "flags": ("\\Seen",), "bodystructure": bs_plain},
-        20: {"raw": _plain_email("Unread plain"), "flags": (), "bodystructure": bs_plain},
-        30: {"raw": _attached_email("Unread small pdf"), "flags": ("\\Recent",), "bodystructure": bs_pdf},
-        40: {"raw": _plain_email("Read large pdf"), "size": SNIPPET_MAX_BYTES + 1024,
-             "flags": ("\\Seen",), "bodystructure": bs_pdf},
-        50: {"raw": _plain_email("Unread large pdf"), "size": SNIPPET_MAX_BYTES + 2048,
-             "flags": (), "bodystructure": bs_pdf},
+        10: {
+            "raw": _plain_email("Read plain"),
+            "flags": ("\\Seen",),
+            "bodystructure": bs_plain,
+        },
+        20: {
+            "raw": _plain_email("Unread plain"),
+            "flags": (),
+            "bodystructure": bs_plain,
+        },
+        30: {
+            "raw": _attached_email("Unread small pdf"),
+            "flags": ("\\Recent",),
+            "bodystructure": bs_pdf,
+        },
+        40: {
+            "raw": _plain_email("Read large pdf"),
+            "size": SNIPPET_MAX_BYTES + 1024,
+            "flags": ("\\Seen",),
+            "bodystructure": bs_pdf,
+        },
+        50: {
+            "raw": _plain_email("Unread large pdf"),
+            "size": SNIPPET_MAX_BYTES + 2048,
+            "flags": (),
+            "bodystructure": bs_pdf,
+        },
     }
     fake = fake_imap(messages=messages)
     try:
@@ -1272,39 +1537,78 @@ def test_imap_pec_unread_only_flags_and_large_bodystructure_attachments():
 
         # Unread only uses UID SEARCH UNSEEN
         fake.commands.clear()
-        res_unread = service.dispatch("search_messages", {"account_id": "pec", "unread_only": True})
+        res_unread = service.dispatch(
+            "search_messages", {"account_id": "pec", "unread_only": True}
+        )
         assert [m["untrusted_content"]["subject"] for m in res_unread["messages"]] == [
-            "Unread large pdf", "Unread small pdf", "Unread plain"
+            "Unread large pdf",
+            "Unread small pdf",
+            "Unread plain",
         ]
         assert all(m["is_unread"] is True for m in res_unread["messages"])
         assert any(c == "UID SEARCH UNSEEN" for c in fake.commands)
 
         # has_attachments=True filters via BODYSTRUCTURE including messages >256 KiB
-        res_att = service.dispatch("search_messages", {"account_id": "pec", "has_attachments": True})
+        res_att = service.dispatch(
+            "search_messages", {"account_id": "pec", "has_attachments": True}
+        )
         assert [m["untrusted_content"]["subject"] for m in res_att["messages"]] == [
-            "Unread large pdf", "Read large pdf", "Unread small pdf"
+            "Unread large pdf",
+            "Read large pdf",
+            "Unread small pdf",
         ]
         assert all(m["has_attachments"] is True for m in res_att["messages"])
 
         # Combined unread_only + has_attachments with pagination
-        p1 = service.dispatch("search_messages", {
-            "account_id": "pec", "unread_only": True, "has_attachments": True, "limit": 1})
-        assert [m["untrusted_content"]["subject"] for m in p1["messages"]] == ["Unread large pdf"]
+        p1 = service.dispatch(
+            "search_messages",
+            {
+                "account_id": "pec",
+                "unread_only": True,
+                "has_attachments": True,
+                "limit": 1,
+            },
+        )
+        assert [m["untrusted_content"]["subject"] for m in p1["messages"]] == [
+            "Unread large pdf"
+        ]
         assert p1["next_cursor"] is not None
-        p2 = service.dispatch("search_messages", {
-            "account_id": "pec", "unread_only": True, "has_attachments": True,
-            "limit": 1, "cursor": p1["next_cursor"]})
-        assert [m["untrusted_content"]["subject"] for m in p2["messages"]] == ["Unread small pdf"]
+        p2 = service.dispatch(
+            "search_messages",
+            {
+                "account_id": "pec",
+                "unread_only": True,
+                "has_attachments": True,
+                "limit": 1,
+                "cursor": p1["next_cursor"],
+            },
+        )
+        assert [m["untrusted_content"]["subject"] for m in p2["messages"]] == [
+            "Unread small pdf"
+        ]
         # UID 20 (unread plain) has not been scanned yet, so next page drains it and ends cleanly.
         assert p2["next_cursor"] is not None
         with pytest.raises(GatewayError) as caught:
-            service.dispatch("search_messages", {
-                "account_id": "pec", "unread_only": True, "has_attachments": False,
-                "cursor": p2["next_cursor"]})
+            service.dispatch(
+                "search_messages",
+                {
+                    "account_id": "pec",
+                    "unread_only": True,
+                    "has_attachments": False,
+                    "cursor": p2["next_cursor"],
+                },
+            )
         assert caught.value.code == "CURSOR_EXPIRED"
-        p3 = service.dispatch("search_messages", {
-            "account_id": "pec", "unread_only": True, "has_attachments": True,
-            "limit": 1, "cursor": p2["next_cursor"]})
+        p3 = service.dispatch(
+            "search_messages",
+            {
+                "account_id": "pec",
+                "unread_only": True,
+                "has_attachments": True,
+                "limit": 1,
+                "cursor": p2["next_cursor"],
+            },
+        )
         assert p3["messages"] == []
         assert p3["next_cursor"] is None
     finally:
@@ -1314,11 +1618,17 @@ def test_imap_pec_unread_only_flags_and_large_bodystructure_attachments():
 
 def test_imap_bodystructure_scan_cap_paginates_safely():
     bs_plain = '("TEXT" "PLAIN" ("CHARSET" "UTF-8") NIL NIL "7BIT" 10 1 NIL NIL NIL)'
-    bs_pdf = ('(("TEXT" "PLAIN" ("CHARSET" "UTF-8") NIL NIL "7BIT" 10 1)'
-              '("APPLICATION" "PDF" ("NAME" "doc.pdf") NIL NIL "BASE64" 100 NIL '
-              '("ATTACHMENT" ("FILENAME" "doc.pdf"))) "MIXED")')
+    bs_pdf = (
+        '(("TEXT" "PLAIN" ("CHARSET" "UTF-8") NIL NIL "7BIT" 10 1)'
+        '("APPLICATION" "PDF" ("NAME" "doc.pdf") NIL NIL "BASE64" 100 NIL '
+        '("ATTACHMENT" ("FILENAME" "doc.pdf"))) "MIXED")'
+    )
     messages = {
-        1: {"raw": _attached_email("Oldest attached"), "flags": (), "bodystructure": bs_pdf},
+        1: {
+            "raw": _attached_email("Oldest attached"),
+            "flags": (),
+            "bodystructure": bs_pdf,
+        },
         2: {"raw": _plain_email("Plain 2"), "flags": (), "bodystructure": bs_plain},
         3: {"raw": _plain_email("Plain 3"), "flags": (), "bodystructure": bs_plain},
         4: {"raw": _plain_email("Plain 4"), "flags": (), "bodystructure": bs_plain},
@@ -1327,7 +1637,10 @@ def test_imap_bodystructure_scan_cap_paginates_safely():
     fake = fake_imap(messages=messages)
     endpoint = ("127.0.0.1", fake.server_address[1])
     provider = ImapPecProvider(
-        "io@pec.example.test", *endpoint, "Bozze", lambda: "pw",
+        "io@pec.example.test",
+        *endpoint,
+        "Bozze",
+        lambda: "pw",
         allowed_endpoints=frozenset({endpoint}),
         connect=lambda h, p: GuardedIMAP4(h, p, timeout=5),
         max_bodystructure_scan=2,
@@ -1335,21 +1648,42 @@ def test_imap_bodystructure_scan_cap_paginates_safely():
     try:
         service = MailService({"pec": provider})
         # First call scans at most 2 UIDs (5, 4) in a single batched FETCH -> empty page + cursor
-        p1 = service.dispatch("search_messages", {"account_id": "pec", "has_attachments": True, "limit": 5})
+        p1 = service.dispatch(
+            "search_messages",
+            {"account_id": "pec", "has_attachments": True, "limit": 5},
+        )
         assert p1["messages"] == []
         assert p1["next_cursor"] is not None
-        assert [c for c in fake.commands if "BODYSTRUCTURE" in c] == ["UID FETCH 5,4 (BODYSTRUCTURE)"]
+        assert [c for c in fake.commands if "BODYSTRUCTURE" in c] == [
+            "UID FETCH 5,4 (BODYSTRUCTURE)"
+        ]
 
         # Second call scans (3, 2) -> empty page + cursor
-        p2 = service.dispatch("search_messages", {
-            "account_id": "pec", "has_attachments": True, "limit": 5, "cursor": p1["next_cursor"]})
+        p2 = service.dispatch(
+            "search_messages",
+            {
+                "account_id": "pec",
+                "has_attachments": True,
+                "limit": 5,
+                "cursor": p1["next_cursor"],
+            },
+        )
         assert p2["messages"] == []
         assert p2["next_cursor"] is not None
 
         # Third call scans (1) -> finds Oldest attached, no more cursor
-        p3 = service.dispatch("search_messages", {
-            "account_id": "pec", "has_attachments": True, "limit": 5, "cursor": p2["next_cursor"]})
-        assert [m["untrusted_content"]["subject"] for m in p3["messages"]] == ["Oldest attached"]
+        p3 = service.dispatch(
+            "search_messages",
+            {
+                "account_id": "pec",
+                "has_attachments": True,
+                "limit": 5,
+                "cursor": p2["next_cursor"],
+            },
+        )
+        assert [m["untrusted_content"]["subject"] for m in p3["messages"]] == [
+            "Oldest attached"
+        ]
         assert p3["next_cursor"] is None
     finally:
         provider.close()
@@ -1357,20 +1691,54 @@ def test_imap_bodystructure_scan_cap_paginates_safely():
         fake.server_close()
 
 
-@pytest.mark.parametrize("raw_bs,expected", [
-    ([b'1 (UID 1 BODYSTRUCTURE ("TEXT" "PLAIN" ("CHARSET" "UTF-8") NIL NIL "7BIT" 10 1 NIL NIL NIL))'], False),
-    ([b'1 (UID 1 BODYSTRUCTURE (("TEXT" "PLAIN" ("CHARSET" "UTF-8") NIL NIL "7BIT" 10 1)'
-      b'("TEXT" "HTML" ("CHARSET" "UTF-8") NIL NIL "7BIT" 20 1) "ALTERNATIVE"))'], False),
-    ([b'1 (UID 1 BODYSTRUCTURE (("TEXT" "PLAIN" ("CHARSET" "UTF-8") NIL NIL "7BIT" 10 1)'
-      b'("TEXT" "PLAIN" ("CHARSET" "UTF-8") NIL NIL "7BIT" 50 2 NIL '
-      b'("ATTACHMENT" ("FILENAME" "note.txt"))) "MIXED"))'], True),
-    ([b'1 (UID 1 BODYSTRUCTURE (("TEXT" "PLAIN" ("CHARSET" "UTF-8" "NAME" "a.txt") NIL NIL "7BIT" 10 1) "MIXED"))'], True),
-    ([b'1 (UID 1 BODYSTRUCTURE (("TEXT" "PLAIN" ("CHARSET" "UTF-8") NIL NIL "7BIT" 10 1)'
-      b'("MESSAGE" "RFC822" ("NAME" "postacert.eml") NIL NIL "7BIT" 500 NIL NIL NIL) "MIXED"))'], True),
-    ([(b'1 (UID 1 BODYSTRUCTURE ("TEXT" "PLAIN" ("NAME" {5}', b'a.txt'), b') NIL NIL "7BIT" 10 1))'], True),
-    ([b'1 (UID 1 BODYSTRUCTURE ' + b'(' * 100 + b')' * 100 + b')'], None),
-    ([b'1 (UID 1 RFC822.SIZE 100)'], None),
-])
+@pytest.mark.parametrize(
+    "raw_bs,expected",
+    [
+        (
+            [
+                b'1 (UID 1 BODYSTRUCTURE ("TEXT" "PLAIN" ("CHARSET" "UTF-8") NIL NIL "7BIT" 10 1 NIL NIL NIL))'
+            ],
+            False,
+        ),
+        (
+            [
+                b'1 (UID 1 BODYSTRUCTURE (("TEXT" "PLAIN" ("CHARSET" "UTF-8") NIL NIL "7BIT" 10 1)'
+                b'("TEXT" "HTML" ("CHARSET" "UTF-8") NIL NIL "7BIT" 20 1) "ALTERNATIVE"))'
+            ],
+            False,
+        ),
+        (
+            [
+                b'1 (UID 1 BODYSTRUCTURE (("TEXT" "PLAIN" ("CHARSET" "UTF-8") NIL NIL "7BIT" 10 1)'
+                b'("TEXT" "PLAIN" ("CHARSET" "UTF-8") NIL NIL "7BIT" 50 2 NIL '
+                b'("ATTACHMENT" ("FILENAME" "note.txt"))) "MIXED"))'
+            ],
+            True,
+        ),
+        (
+            [
+                b'1 (UID 1 BODYSTRUCTURE (("TEXT" "PLAIN" ("CHARSET" "UTF-8" "NAME" "a.txt") NIL NIL "7BIT" 10 1) "MIXED"))'
+            ],
+            True,
+        ),
+        (
+            [
+                b'1 (UID 1 BODYSTRUCTURE (("TEXT" "PLAIN" ("CHARSET" "UTF-8") NIL NIL "7BIT" 10 1)'
+                b'("MESSAGE" "RFC822" ("NAME" "postacert.eml") NIL NIL "7BIT" 500 NIL NIL NIL) "MIXED"))'
+            ],
+            True,
+        ),
+        (
+            [
+                (b'1 (UID 1 BODYSTRUCTURE ("TEXT" "PLAIN" ("NAME" {5}', b"a.txt"),
+                b') NIL NIL "7BIT" 10 1))',
+            ],
+            True,
+        ),
+        ([b"1 (UID 1 BODYSTRUCTURE " + b"(" * 100 + b")" * 100 + b")"], None),
+        ([b"1 (UID 1 RFC822.SIZE 100)"], None),
+    ],
+)
 def test_bodystructure_parser_edge_cases(raw_bs, expected):
     assert _bodystructure_has_attachments(raw_bs) is expected
 
@@ -1380,18 +1748,19 @@ def test_bodystructure_batch_parser_edge_cases():
     # _MAX_BS_PARTS isolation per message, and omitted/expunged UIDs.
     many_plain_parts = (
         b"("
-        + b'("TEXT" "PLAIN" ("CHARSET" "UTF-8") NIL NIL "7BIT" 10 1)' * (_MAX_BS_PARTS + 5)
+        + b'("TEXT" "PLAIN" ("CHARSET" "UTF-8") NIL NIL "7BIT" 10 1)'
+        * (_MAX_BS_PARTS + 5)
         + b' "MIXED")'
     )
     data = [
         b'1 (UID 30 BODYSTRUCTURE ("TEXT" "PLAIN" ("CHARSET" "UTF-8") NIL NIL "7BIT" 10 1 NIL NIL NIL))',
-        (b'2 (UID 10 BODYSTRUCTURE ("TEXT" "PLAIN" ("NAME" {5}', b'a.txt'),
+        (b'2 (UID 10 BODYSTRUCTURE ("TEXT" "PLAIN" ("NAME" {5}', b"a.txt"),
         b') NIL NIL "7BIT" 10 1))',
-        b'3 (UID 20 BODYSTRUCTURE ' + b'(' * 100 + b')' * 100 + b')',
+        b"3 (UID 20 BODYSTRUCTURE " + b"(" * 100 + b")" * 100 + b")",
         b'4 (BODYSTRUCTURE (("TEXT" "PLAIN" ("CHARSET" "UTF-8") NIL NIL "7BIT" 10 1)'
         b'("APPLICATION" "PDF" ("NAME" "doc.pdf") NIL NIL "BASE64" 100 NIL '
         b'("ATTACHMENT" ("FILENAME" "doc.pdf"))) "MIXED") UID 40)',
-        b'5 (UID 50 BODYSTRUCTURE ' + many_plain_parts + b')',
+        b"5 (UID 50 BODYSTRUCTURE " + many_plain_parts + b")",
         b'6 (UID 60 BODYSTRUCTURE (("TEXT" "PLAIN" ("CHARSET" "UTF-8") NIL NIL "7BIT" 10 1)'
         b'("APPLICATION" "PDF" ("NAME" "after.pdf") NIL NIL "BASE64" 50 NIL '
         b'("ATTACHMENT" ("FILENAME" "after.pdf"))) "MIXED"))',
@@ -1410,14 +1779,24 @@ def test_bodystructure_batch_parser_edge_cases():
 
 def test_imap_sparse_200_message_attachment_search_batches_bodystructure():
     bs_plain = '("TEXT" "PLAIN" ("CHARSET" "UTF-8") NIL NIL "7BIT" 10 1 NIL NIL NIL)'
-    bs_pdf = ('(("TEXT" "PLAIN" ("CHARSET" "UTF-8") NIL NIL "7BIT" 10 1)'
-              '("APPLICATION" "PDF" ("NAME" "doc.pdf") NIL NIL "BASE64" 100 NIL '
-              '("ATTACHMENT" ("FILENAME" "doc.pdf"))) "MIXED")')
+    bs_pdf = (
+        '(("TEXT" "PLAIN" ("CHARSET" "UTF-8") NIL NIL "7BIT" 10 1)'
+        '("APPLICATION" "PDF" ("NAME" "doc.pdf") NIL NIL "BASE64" 100 NIL '
+        '("ATTACHMENT" ("FILENAME" "doc.pdf"))) "MIXED")'
+    )
     messages = {
         uid: (
-            {"raw": _attached_email(f"Attached {uid}"), "flags": (), "bodystructure": bs_pdf}
+            {
+                "raw": _attached_email(f"Attached {uid}"),
+                "flags": (),
+                "bodystructure": bs_pdf,
+            }
             if uid % 20 == 0
-            else {"raw": _plain_email(f"Plain {uid}"), "flags": (), "bodystructure": bs_plain}
+            else {
+                "raw": _plain_email(f"Plain {uid}"),
+                "flags": (),
+                "bodystructure": bs_plain,
+            }
         )
         for uid in range(1, 201)
     }
@@ -1425,8 +1804,10 @@ def test_imap_sparse_200_message_attachment_search_batches_bodystructure():
     try:
         provider = imap_provider(fake)
         service = MailService({"pec": provider})
-        res = service.dispatch("search_messages", {
-            "account_id": "pec", "has_attachments": True, "limit": 50})
+        res = service.dispatch(
+            "search_messages",
+            {"account_id": "pec", "has_attachments": True, "limit": 50},
+        )
         assert [m["untrusted_content"]["subject"] for m in res["messages"]] == [
             f"Attached {uid}" for uid in range(200, 0, -20)
         ]
@@ -1444,12 +1825,22 @@ def test_imap_batched_attachment_search_out_of_order_expunged_literal_and_malfor
     bs_plain = '("TEXT" "PLAIN" ("CHARSET" "UTF-8") NIL NIL "7BIT" 10 1 NIL NIL NIL)'
     bs_literal = '("TEXT" "PLAIN" ("NAME" {5}\r\na.txt) NIL NIL "7BIT" 10 1)'
     bs_deep = "(" * 80 + ")" * 80
-    bs_pdf = ('(("TEXT" "PLAIN" ("CHARSET" "UTF-8") NIL NIL "7BIT" 10 1)'
-              '("APPLICATION" "PDF" ("NAME" "doc.pdf") NIL NIL "BASE64" 100 NIL '
-              '("ATTACHMENT" ("FILENAME" "doc.pdf"))) "MIXED")')
+    bs_pdf = (
+        '(("TEXT" "PLAIN" ("CHARSET" "UTF-8") NIL NIL "7BIT" 10 1)'
+        '("APPLICATION" "PDF" ("NAME" "doc.pdf") NIL NIL "BASE64" 100 NIL '
+        '("ATTACHMENT" ("FILENAME" "doc.pdf"))) "MIXED")'
+    )
     messages = {
-        1: {"raw": _attached_email("Literal att"), "flags": (), "bodystructure": bs_literal},
-        2: {"raw": _plain_email("Malformed deep"), "flags": (), "bodystructure": bs_deep},
+        1: {
+            "raw": _attached_email("Literal att"),
+            "flags": (),
+            "bodystructure": bs_literal,
+        },
+        2: {
+            "raw": _plain_email("Malformed deep"),
+            "flags": (),
+            "bodystructure": bs_deep,
+        },
         # UID 3 is expunged between SEARCH and FETCH
         4: {"raw": _plain_email("Plain"), "flags": (), "bodystructure": bs_plain},
         5: {"raw": _attached_email("PDF att"), "flags": (), "bodystructure": bs_pdf},
@@ -1484,15 +1875,20 @@ def test_imap_batched_attachment_search_out_of_order_expunged_literal_and_malfor
                         raw = msg["raw"]
                         if "RFC822.SIZE" in command:
                             self.send(
-                                f'* {seq} FETCH (UID {uid} RFC822.SIZE {len(raw)} '
+                                f"* {seq} FETCH (UID {uid} RFC822.SIZE {len(raw)} "
                                 'INTERNALDATE " 7-Dec-2026 10:00:00 +0100" FLAGS ())'
                             )
                         elif "BODYSTRUCTURE" in command:
-                            self.send(f"* {seq} FETCH (UID {uid} BODYSTRUCTURE {msg['bodystructure']})")
+                            self.send(
+                                f"* {seq} FETCH (UID {uid} BODYSTRUCTURE {msg['bodystructure']})"
+                            )
                         else:
                             self.wfile.write(
-                                f"* {seq} FETCH (UID {uid} BODY[] {{{len(raw)}}}\r\n".encode("ascii")
-                                + raw + b")\r\n"
+                                f"* {seq} FETCH (UID {uid} BODY[] {{{len(raw)}}}\r\n".encode(
+                                    "ascii"
+                                )
+                                + raw
+                                + b")\r\n"
                             )
                 elif verb == "LOGOUT":
                     self.send("* BYE")
@@ -1506,16 +1902,22 @@ def test_imap_batched_attachment_search_out_of_order_expunged_literal_and_malfor
     _serve(server)
     endpoint = ("127.0.0.1", server.server_address[1])
     provider = ImapPecProvider(
-        "io@pec.example.test", *endpoint, "Bozze", lambda: "pw",
+        "io@pec.example.test",
+        *endpoint,
+        "Bozze",
+        lambda: "pw",
         allowed_endpoints=frozenset({endpoint}),
         connect=lambda h, p: GuardedIMAP4(h, p, timeout=5),
     )
     try:
         service = MailService({"pec": provider})
-        res = service.dispatch("search_messages", {
-            "account_id": "pec", "has_attachments": True, "limit": 10})
+        res = service.dispatch(
+            "search_messages",
+            {"account_id": "pec", "has_attachments": True, "limit": 10},
+        )
         assert [m["untrusted_content"]["subject"] for m in res["messages"]] == [
-            "PDF att", "Literal att"
+            "PDF att",
+            "Literal att",
         ]
         assert res["next_cursor"] is None
         bs_cmds = [c for c in server.commands if "BODYSTRUCTURE" in c]
@@ -1528,23 +1930,44 @@ def test_imap_batched_attachment_search_out_of_order_expunged_literal_and_malfor
 
 def test_imap_batched_attachment_search_with_date_bounds():
     bs_plain = '("TEXT" "PLAIN" ("CHARSET" "UTF-8") NIL NIL "7BIT" 10 1 NIL NIL NIL)'
-    bs_pdf = ('(("TEXT" "PLAIN" ("CHARSET" "UTF-8") NIL NIL "7BIT" 10 1)'
-              '("APPLICATION" "PDF" ("NAME" "doc.pdf") NIL NIL "BASE64" 100 NIL '
-              '("ATTACHMENT" ("FILENAME" "doc.pdf"))) "MIXED")')
+    bs_pdf = (
+        '(("TEXT" "PLAIN" ("CHARSET" "UTF-8") NIL NIL "7BIT" 10 1)'
+        '("APPLICATION" "PDF" ("NAME" "doc.pdf") NIL NIL "BASE64" 100 NIL '
+        '("ATTACHMENT" ("FILENAME" "doc.pdf"))) "MIXED")'
+    )
     messages = {
-        1: {"raw": _attached_email("In range old"), "flags": (), "bodystructure": bs_pdf,
-            "date": "10-Dec-2026 12:00:00 +0000"},
-        2: {"raw": _attached_email("Out of range"), "flags": (), "bodystructure": bs_pdf,
-            "date": "01-Dec-2026 12:00:00 +0000"},
-        3: {"raw": _plain_email("In range plain"), "flags": (), "bodystructure": bs_plain,
-            "date": "11-Dec-2026 12:00:00 +0000"},
-        4: {"raw": _attached_email("In range new"), "flags": (), "bodystructure": bs_pdf,
-            "date": "12-Dec-2026 12:00:00 +0000"},
+        1: {
+            "raw": _attached_email("In range old"),
+            "flags": (),
+            "bodystructure": bs_pdf,
+            "date": "10-Dec-2026 12:00:00 +0000",
+        },
+        2: {
+            "raw": _attached_email("Out of range"),
+            "flags": (),
+            "bodystructure": bs_pdf,
+            "date": "01-Dec-2026 12:00:00 +0000",
+        },
+        3: {
+            "raw": _plain_email("In range plain"),
+            "flags": (),
+            "bodystructure": bs_plain,
+            "date": "11-Dec-2026 12:00:00 +0000",
+        },
+        4: {
+            "raw": _attached_email("In range new"),
+            "flags": (),
+            "bodystructure": bs_pdf,
+            "date": "12-Dec-2026 12:00:00 +0000",
+        },
     }
     fake = fake_imap(messages=messages)
     endpoint = ("127.0.0.1", fake.server_address[1])
     provider = ImapPecProvider(
-        "io@pec.example.test", *endpoint, "Bozze", lambda: "pw",
+        "io@pec.example.test",
+        *endpoint,
+        "Bozze",
+        lambda: "pw",
         allowed_endpoints=frozenset({endpoint}),
         connect=lambda h, p: GuardedIMAP4(h, p, timeout=5),
         max_bodystructure_scan=3,
@@ -1552,25 +1975,44 @@ def test_imap_batched_attachment_search_with_date_bounds():
     try:
         service = MailService({"pec": provider})
         # Scans UIDs 4, 3, 2 (budget=3): UID 2 is out of date range so BODYSTRUCTURE is only fetched for 4,3
-        p1 = service.dispatch("search_messages", {
-            "account_id": "pec", "has_attachments": True,
-            "after": "2026-12-09T00:00:00Z", "before": "2026-12-15T00:00:00Z",
-            "limit": 5,
-        })
-        assert [m["untrusted_content"]["subject"] for m in p1["messages"]] == ["In range new"]
+        p1 = service.dispatch(
+            "search_messages",
+            {
+                "account_id": "pec",
+                "has_attachments": True,
+                "after": "2026-12-09T00:00:00Z",
+                "before": "2026-12-15T00:00:00Z",
+                "limit": 5,
+            },
+        )
+        assert [m["untrusted_content"]["subject"] for m in p1["messages"]] == [
+            "In range new"
+        ]
         assert p1["next_cursor"] is not None
-        assert [c for c in fake.commands if "BODYSTRUCTURE" in c] == ["UID FETCH 4,3 (BODYSTRUCTURE)"]
+        assert [c for c in fake.commands if "BODYSTRUCTURE" in c] == [
+            "UID FETCH 4,3 (BODYSTRUCTURE)"
+        ]
 
         # Next page resumes at UID 1 and finds "In range old"
         fake.commands.clear()
-        p2 = service.dispatch("search_messages", {
-            "account_id": "pec", "has_attachments": True,
-            "after": "2026-12-09T00:00:00Z", "before": "2026-12-15T00:00:00Z",
-            "limit": 5, "cursor": p1["next_cursor"],
-        })
-        assert [m["untrusted_content"]["subject"] for m in p2["messages"]] == ["In range old"]
+        p2 = service.dispatch(
+            "search_messages",
+            {
+                "account_id": "pec",
+                "has_attachments": True,
+                "after": "2026-12-09T00:00:00Z",
+                "before": "2026-12-15T00:00:00Z",
+                "limit": 5,
+                "cursor": p1["next_cursor"],
+            },
+        )
+        assert [m["untrusted_content"]["subject"] for m in p2["messages"]] == [
+            "In range old"
+        ]
         assert p2["next_cursor"] is None
-        assert [c for c in fake.commands if "BODYSTRUCTURE" in c] == ["UID FETCH 1 (BODYSTRUCTURE)"]
+        assert [c for c in fake.commands if "BODYSTRUCTURE" in c] == [
+            "UID FETCH 1 (BODYSTRUCTURE)"
+        ]
     finally:
         provider.close()
         fake.shutdown()
@@ -1579,18 +2021,40 @@ def test_imap_batched_attachment_search_with_date_bounds():
 
 def test_imap_all_folders_batched_attachment_search_shares_scan_budget():
     bs_plain = '("TEXT" "PLAIN" ("CHARSET" "UTF-8") NIL NIL "7BIT" 10 1 NIL NIL NIL)'
-    bs_pdf = ('(("TEXT" "PLAIN" ("CHARSET" "UTF-8") NIL NIL "7BIT" 10 1)'
-              '("APPLICATION" "PDF" ("NAME" "doc.pdf") NIL NIL "BASE64" 100 NIL '
-              '("ATTACHMENT" ("FILENAME" "doc.pdf"))) "MIXED")')
+    bs_pdf = (
+        '(("TEXT" "PLAIN" ("CHARSET" "UTF-8") NIL NIL "7BIT" 10 1)'
+        '("APPLICATION" "PDF" ("NAME" "doc.pdf") NIL NIL "BASE64" 100 NIL '
+        '("ATTACHMENT" ("FILENAME" "doc.pdf"))) "MIXED")'
+    )
     mailboxes = {
         "INBOX": {
-            1: {"raw": _plain_email("Inbox plain 1"), "flags": (), "bodystructure": bs_plain},
-            2: {"raw": _attached_email("Inbox att 2"), "flags": (), "bodystructure": bs_pdf},
+            1: {
+                "raw": _plain_email("Inbox plain 1"),
+                "flags": (),
+                "bodystructure": bs_plain,
+            },
+            2: {
+                "raw": _attached_email("Inbox att 2"),
+                "flags": (),
+                "bodystructure": bs_pdf,
+            },
         },
         "Inviata": {
-            10: {"raw": _attached_email("Sent att 10"), "flags": (), "bodystructure": bs_pdf},
-            11: {"raw": _plain_email("Sent plain 11"), "flags": (), "bodystructure": bs_plain},
-            12: {"raw": _plain_email("Sent plain 12"), "flags": (), "bodystructure": bs_plain},
+            10: {
+                "raw": _attached_email("Sent att 10"),
+                "flags": (),
+                "bodystructure": bs_pdf,
+            },
+            11: {
+                "raw": _plain_email("Sent plain 11"),
+                "flags": (),
+                "bodystructure": bs_plain,
+            },
+            12: {
+                "raw": _plain_email("Sent plain 12"),
+                "flags": (),
+                "bodystructure": bs_plain,
+            },
         },
         "Bozze": {},
     }
@@ -1624,7 +2088,11 @@ def test_imap_all_folders_batched_attachment_search_shares_scan_budget():
                     if bound := re.search(r"\bUID 1:(\d+)\b", command):
                         hi = int(bound[1])
                         matched = [u for u in matched if u <= hi]
-                    self.send("* SEARCH " + " ".join(map(str, matched)) if matched else "* SEARCH")
+                    self.send(
+                        "* SEARCH " + " ".join(map(str, matched))
+                        if matched
+                        else "* SEARCH"
+                    )
                 elif command.startswith("UID FETCH"):
                     parts = command.split()
                     msgs = mailboxes[current]
@@ -1635,15 +2103,20 @@ def test_imap_all_folders_batched_attachment_search_shares_scan_budget():
                         raw = msg["raw"]
                         if "RFC822.SIZE" in command:
                             self.send(
-                                f'* {seq} FETCH (UID {uid} RFC822.SIZE {len(raw)} '
+                                f"* {seq} FETCH (UID {uid} RFC822.SIZE {len(raw)} "
                                 'INTERNALDATE " 7-Dec-2026 10:00:00 +0100" FLAGS ())'
                             )
                         elif "BODYSTRUCTURE" in command:
-                            self.send(f"* {seq} FETCH (UID {uid} BODYSTRUCTURE {msg['bodystructure']})")
+                            self.send(
+                                f"* {seq} FETCH (UID {uid} BODYSTRUCTURE {msg['bodystructure']})"
+                            )
                         else:
                             self.wfile.write(
-                                f"* {seq} FETCH (UID {uid} BODY[] {{{len(raw)}}}\r\n".encode("ascii")
-                                + raw + b")\r\n"
+                                f"* {seq} FETCH (UID {uid} BODY[] {{{len(raw)}}}\r\n".encode(
+                                    "ascii"
+                                )
+                                + raw
+                                + b")\r\n"
                             )
                 elif verb == "LOGOUT":
                     self.send("* BYE")
@@ -1657,7 +2130,10 @@ def test_imap_all_folders_batched_attachment_search_shares_scan_budget():
     _serve(server)
     endpoint = ("127.0.0.1", server.server_address[1])
     provider = ImapPecProvider(
-        "io@pec.example.test", *endpoint, "Bozze", lambda: "pw",
+        "io@pec.example.test",
+        *endpoint,
+        "Bozze",
+        lambda: "pw",
         sent_folder="Inviata",
         allowed_endpoints=frozenset({endpoint}),
         connect=lambda h, p: GuardedIMAP4(h, p, timeout=5),
@@ -1666,9 +2142,13 @@ def test_imap_all_folders_batched_attachment_search_shares_scan_budget():
     try:
         service = MailService({"pec": provider})
         # Budget=4: INBOX scans 2 UIDs (2,1) in 1 batch, Inviata scans remaining 2 UIDs (12,11) in 1 batch
-        p1 = service.dispatch("search_messages", {
-            "account_id": "pec", "folder": "all", "has_attachments": True, "limit": 5})
-        assert [m["untrusted_content"]["subject"] for m in p1["messages"]] == ["Inbox att 2"]
+        p1 = service.dispatch(
+            "search_messages",
+            {"account_id": "pec", "folder": "all", "has_attachments": True, "limit": 5},
+        )
+        assert [m["untrusted_content"]["subject"] for m in p1["messages"]] == [
+            "Inbox att 2"
+        ]
         assert p1["next_cursor"] is not None
         bs_cmds_p1 = [c for c in server.commands if "BODYSTRUCTURE" in c]
         assert bs_cmds_p1 == [
@@ -1678,10 +2158,19 @@ def test_imap_all_folders_batched_attachment_search_shares_scan_budget():
 
         # Next page resumes in Inviata at UID 10 and finishes cleanly
         server.commands.clear()
-        p2 = service.dispatch("search_messages", {
-            "account_id": "pec", "folder": "all", "has_attachments": True,
-            "limit": 5, "cursor": p1["next_cursor"]})
-        assert [m["untrusted_content"]["subject"] for m in p2["messages"]] == ["Sent att 10"]
+        p2 = service.dispatch(
+            "search_messages",
+            {
+                "account_id": "pec",
+                "folder": "all",
+                "has_attachments": True,
+                "limit": 5,
+                "cursor": p1["next_cursor"],
+            },
+        )
+        assert [m["untrusted_content"]["subject"] for m in p2["messages"]] == [
+            "Sent att 10"
+        ]
         assert p2["next_cursor"] is None
         bs_cmds_p2 = [c for c in server.commands if "BODYSTRUCTURE" in c]
         assert bs_cmds_p2 == ["UID FETCH 10 (BODYSTRUCTURE)"]
@@ -1694,7 +2183,7 @@ def test_imap_all_folders_batched_attachment_search_shares_scan_budget():
 def test_query_builders_keep_operators_fixed_and_user_text_literal():
     criteria = Criteria(
         text='hello" OR has:attachment',
-        sender='boss@example.test',
+        sender="boss@example.test",
         after=datetime.date(2026, 12, 1),
         unread_only=True,
         has_attachments=True,
@@ -1768,13 +2257,19 @@ def test_collect_asc_pages_boundaries_and_page_sizing():
 
     # Exact max_scan WITH a next token raises LIMIT_EXCEEDED.
     with pytest.raises(GatewayError) as exc_exact_with_token:
-        collect_asc_pages(lambda _sz, _tok: (["m1", "m2", "m3"], "next"), max_scan=3, max_page_size=10)
+        collect_asc_pages(
+            lambda _sz, _tok: (["m1", "m2", "m3"], "next"), max_scan=3, max_page_size=10
+        )
     assert exc_exact_with_token.value.code == "LIMIT_EXCEEDED"
     assert exc_exact_with_token.value.message == ASC_LIMIT_EXCEEDED_MESSAGE
 
     # Exceeding max_scan even without a next token raises LIMIT_EXCEEDED.
     with pytest.raises(GatewayError) as exc_over:
-        collect_asc_pages(lambda _sz, _tok: (["m1", "m2", "m3", "m4"], None), max_scan=3, max_page_size=10)
+        collect_asc_pages(
+            lambda _sz, _tok: (["m1", "m2", "m3", "m4"], None),
+            max_scan=3,
+            max_page_size=10,
+        )
     assert exc_over.value.code == "LIMIT_EXCEEDED"
     assert exc_over.value.message == ASC_LIMIT_EXCEEDED_MESSAGE
 
@@ -1797,6 +2292,7 @@ def test_collect_asc_pages_boundaries_and_page_sizing():
 # 7. Flagged-only filter and is_flagged summary parity tests
 # ---------------------------------------------------------------------------
 
+
 def test_flagged_only_validation_and_cursor_binding():
     class RecordingProvider:
         kind = "gmail"
@@ -1814,15 +2310,21 @@ def test_flagged_only_validation_and_cursor_binding():
 
     for bad_value in ("true", "false", 1, 0, None, []):
         with pytest.raises(GatewayError) as exc:
-            service.dispatch("search_messages", {"account_id": "gm", "flagged_only": bad_value})
+            service.dispatch(
+                "search_messages", {"account_id": "gm", "flagged_only": bad_value}
+            )
         assert exc.value.code == "INVALID_ARGUMENT", bad_value
         with pytest.raises(GatewayError) as pre_exc:
-            service.precheck("search_messages", {"account_id": "gm", "flagged_only": bad_value})
+            service.precheck(
+                "search_messages", {"account_id": "gm", "flagged_only": bad_value}
+            )
         assert pre_exc.value.code == "INVALID_ARGUMENT", bad_value
     assert provider.calls == []
 
     # Valid call passes flagged_only=True and binds cursor signature
-    page1 = service.dispatch("search_messages", {"account_id": "gm", "flagged_only": True})
+    page1 = service.dispatch(
+        "search_messages", {"account_id": "gm", "flagged_only": True}
+    )
     assert provider.calls[-1][0].flagged_only is True
     assert page1["next_cursor"] is not None
 
@@ -1836,9 +2338,14 @@ def test_flagged_only_validation_and_cursor_binding():
         assert exc.value.code == "CURSOR_EXPIRED", toggled
 
     # Reusing cursor with identical flagged_only=True succeeds
-    service.dispatch("search_messages", {
-        "account_id": "gm", "flagged_only": True, "cursor": page1["next_cursor"],
-    })
+    service.dispatch(
+        "search_messages",
+        {
+            "account_id": "gm",
+            "flagged_only": True,
+            "cursor": page1["next_cursor"],
+        },
+    )
     assert provider.calls[-1][2] == "tok-1"
 
 
@@ -1851,8 +2358,10 @@ def test_gmail_flagged_only_and_is_flagged():
             "labelIds": ["INBOX", "UNREAD", "STARRED"],
             "snippet": "starred unread",
             "payload": {
-                "headers": [{"name": "Subject", "value": "Urgent Star"},
-                            {"name": "From", "value": "vip@example.test"}],
+                "headers": [
+                    {"name": "Subject", "value": "Urgent Star"},
+                    {"name": "From", "value": "vip@example.test"},
+                ],
             },
         },
         {
@@ -1862,8 +2371,10 @@ def test_gmail_flagged_only_and_is_flagged():
             "labelIds": ["INBOX", "STARRED"],
             "snippet": "starred read",
             "payload": {
-                "headers": [{"name": "Subject", "value": "Read Star"},
-                            {"name": "From", "value": "boss@example.test"}],
+                "headers": [
+                    {"name": "Subject", "value": "Read Star"},
+                    {"name": "From", "value": "boss@example.test"},
+                ],
             },
         },
         {
@@ -1873,8 +2384,10 @@ def test_gmail_flagged_only_and_is_flagged():
             "labelIds": ["INBOX", "UNREAD"],
             "snippet": "plain unread",
             "payload": {
-                "headers": [{"name": "Subject", "value": "Unstarred Unread"},
-                            {"name": "From", "value": "bob@example.test"}],
+                "headers": [
+                    {"name": "Subject", "value": "Unstarred Unread"},
+                    {"name": "From", "value": "bob@example.test"},
+                ],
             },
         },
         {
@@ -1883,8 +2396,10 @@ def test_gmail_flagged_only_and_is_flagged():
             "sizeEstimate": 400,
             "snippet": "no labels",
             "payload": {
-                "headers": [{"name": "Subject", "value": "No Labels"},
-                            {"name": "From", "value": "bot@example.test"}],
+                "headers": [
+                    {"name": "Subject", "value": "No Labels"},
+                    {"name": "From", "value": "bot@example.test"},
+                ],
             },
         },
     ]
@@ -1902,22 +2417,38 @@ def test_gmail_flagged_only_and_is_flagged():
         assert by_subj["No Labels"]["is_flagged"] is False
 
         fake.requests.clear()
-        starred = service.dispatch("search_messages", {"account_id": "gm", "flagged_only": True})
+        starred = service.dispatch(
+            "search_messages", {"account_id": "gm", "flagged_only": True}
+        )
         assert [m["untrusted_content"]["subject"] for m in starred["messages"]] == [
-            "Urgent Star", "Read Star"
+            "Urgent Star",
+            "Read Star",
         ]
         assert all(m["is_flagged"] is True for m in starred["messages"])
-        list_qs = [parse_qs(urlsplit(url).query)
-                   for _, path, url, _ in fake.requests if path == "/gmail/v1/users/me/messages"]
+        list_qs = [
+            parse_qs(urlsplit(url).query)
+            for _, path, url, _ in fake.requests
+            if path == "/gmail/v1/users/me/messages"
+        ]
         assert list_qs[0]["q"] == ["is:starred"]
 
         fake.requests.clear()
-        both = service.dispatch("search_messages", {
-            "account_id": "gm", "unread_only": True, "flagged_only": True,
-        })
-        assert [m["untrusted_content"]["subject"] for m in both["messages"]] == ["Urgent Star"]
-        list_qs = [parse_qs(urlsplit(url).query)
-                   for _, path, url, _ in fake.requests if path == "/gmail/v1/users/me/messages"]
+        both = service.dispatch(
+            "search_messages",
+            {
+                "account_id": "gm",
+                "unread_only": True,
+                "flagged_only": True,
+            },
+        )
+        assert [m["untrusted_content"]["subject"] for m in both["messages"]] == [
+            "Urgent Star"
+        ]
+        list_qs = [
+            parse_qs(urlsplit(url).query)
+            for _, path, url, _ in fake.requests
+            if path == "/gmail/v1/users/me/messages"
+        ]
         assert list_qs[0]["q"] == ["is:unread is:starred"]
 
         # Literal escaping preserved alongside is:starred
@@ -1999,7 +2530,9 @@ def test_outlook_flagged_only_filter_kql_fallback_and_flag_mapping():
     ]
     fake = fake_http(outlook_messages=messages)
     try:
-        service = MailService({"out": http_provider(outlook, outlook.OutlookProvider, fake)})
+        service = MailService(
+            {"out": http_provider(outlook, outlook.OutlookProvider, fake)}
+        )
 
         # Unfiltered listing: verify flag mapping (True, False, None) and $select includes flag
         res_all = service.dispatch("search_messages", {"account_id": "out"})
@@ -2013,26 +2546,42 @@ def test_outlook_flagged_only_filter_kql_fallback_and_flag_mapping():
         assert "flag" in qs["$select"][0].split(",")
 
         # flagged_only without KQL -> uses $filter without $search
-        res_flag = service.dispatch("search_messages", {"account_id": "out", "flagged_only": True})
+        res_flag = service.dispatch(
+            "search_messages", {"account_id": "out", "flagged_only": True}
+        )
         assert [m["untrusted_content"]["subject"] for m in res_flag["messages"]] == [
-            "Invoice Flagged New", "Invoice Flagged Old"
+            "Invoice Flagged New",
+            "Invoice Flagged Old",
         ]
         qs = parse_qs(urlsplit(fake.requests[-1][2]).query)
         assert "$filter" in qs and "$search" not in qs
         assert qs["$filter"] == ["flag/flagStatus eq 'flagged'"]
 
         # flagged_only + unread_only without KQL -> combines clauses in $filter
-        res_both = service.dispatch("search_messages", {
-            "account_id": "out", "unread_only": True, "flagged_only": True,
-        })
-        assert [m["untrusted_content"]["subject"] for m in res_both["messages"]] == ["Invoice Flagged New"]
+        res_both = service.dispatch(
+            "search_messages",
+            {
+                "account_id": "out",
+                "unread_only": True,
+                "flagged_only": True,
+            },
+        )
+        assert [m["untrusted_content"]["subject"] for m in res_both["messages"]] == [
+            "Invoice Flagged New"
+        ]
         qs = parse_qs(urlsplit(fake.requests[-1][2]).query)
         assert qs["$filter"] == ["isRead eq false and flag/flagStatus eq 'flagged'"]
 
         # KQL + flagged_only (desc) -> uses $search without $filter, filters client-side
-        res_kql_p1 = service.dispatch("search_messages", {
-            "account_id": "out", "text": "invoice", "flagged_only": True, "limit": 3,
-        })
+        res_kql_p1 = service.dispatch(
+            "search_messages",
+            {
+                "account_id": "out",
+                "text": "invoice",
+                "flagged_only": True,
+                "limit": 3,
+            },
+        )
         assert [m["untrusted_content"]["subject"] for m in res_kql_p1["messages"]] == [
             "Invoice Flagged New"
         ]
@@ -2041,10 +2590,16 @@ def test_outlook_flagged_only_filter_kql_fallback_and_flag_mapping():
         assert "$search" in qs and "$filter" not in qs
         assert "flagStatus" not in qs["$search"][0]
 
-        res_kql_p2 = service.dispatch("search_messages", {
-            "account_id": "out", "text": "invoice", "flagged_only": True, "limit": 3,
-            "cursor": res_kql_p1["next_cursor"],
-        })
+        res_kql_p2 = service.dispatch(
+            "search_messages",
+            {
+                "account_id": "out",
+                "text": "invoice",
+                "flagged_only": True,
+                "limit": 3,
+                "cursor": res_kql_p1["next_cursor"],
+            },
+        )
         assert [m["untrusted_content"]["subject"] for m in res_kql_p2["messages"]] == [
             "Invoice Flagged Old"
         ]
@@ -2052,21 +2607,39 @@ def test_outlook_flagged_only_filter_kql_fallback_and_flag_mapping():
 
         # KQL + flagged_only (asc) -> _search_kql_asc filters client-side and reverses
         fake.requests.clear()
-        res_asc_p1 = service.dispatch("search_messages", {
-            "account_id": "out", "text": "invoice", "flagged_only": True, "order": "asc", "limit": 1,
-        })
+        res_asc_p1 = service.dispatch(
+            "search_messages",
+            {
+                "account_id": "out",
+                "text": "invoice",
+                "flagged_only": True,
+                "order": "asc",
+                "limit": 1,
+            },
+        )
         assert [m["untrusted_content"]["subject"] for m in res_asc_p1["messages"]] == [
             "Invoice Flagged Old"
         ]
         assert res_asc_p1["next_cursor"] is not None
         for _, _, req_url, _ in fake.requests:
             req_qs = parse_qs(urlsplit(req_url).query)
-            assert "$search" in req_qs and "$filter" not in req_qs and "$orderby" not in req_qs
+            assert (
+                "$search" in req_qs
+                and "$filter" not in req_qs
+                and "$orderby" not in req_qs
+            )
 
-        res_asc_p2 = service.dispatch("search_messages", {
-            "account_id": "out", "text": "invoice", "flagged_only": True, "order": "asc", "limit": 1,
-            "cursor": res_asc_p1["next_cursor"],
-        })
+        res_asc_p2 = service.dispatch(
+            "search_messages",
+            {
+                "account_id": "out",
+                "text": "invoice",
+                "flagged_only": True,
+                "order": "asc",
+                "limit": 1,
+                "cursor": res_asc_p1["next_cursor"],
+            },
+        )
         assert [m["untrusted_content"]["subject"] for m in res_asc_p2["messages"]] == [
             "Invoice Flagged New"
         ]
@@ -2099,7 +2672,16 @@ def test_imap_pec_flagged_only_command_guard_and_missing_flags():
         for literal_args in (
             ("CHARSET", "UTF-8", "FLAGGED", "TEXT"),
             ("CHARSET", "UTF-8", "UNSEEN", "FLAGGED", "FROM"),
-            ("CHARSET", "UTF-8", "UID", "1:50", "SINCE", "01-Dec-2026", "FLAGGED", "SUBJECT"),
+            (
+                "CHARSET",
+                "UTF-8",
+                "UID",
+                "1:50",
+                "SINCE",
+                "01-Dec-2026",
+                "FLAGGED",
+                "SUBJECT",
+            ),
         ):
             conn.literal = b"invoice"
             status, _ = conn.uid("SEARCH", *literal_args)
@@ -2140,30 +2722,45 @@ def test_imap_pec_flagged_only_command_guard_and_missing_flags():
         assert by_subj["Unread plain"]["is_flagged"] is False
 
         fake.commands.clear()
-        res_flagged = service.dispatch("search_messages", {"account_id": "pec", "flagged_only": True})
+        res_flagged = service.dispatch(
+            "search_messages", {"account_id": "pec", "flagged_only": True}
+        )
         assert [m["untrusted_content"]["subject"] for m in res_flagged["messages"]] == [
-            "Unread flagged", "Read flagged"
+            "Unread flagged",
+            "Read flagged",
         ]
         assert all(m["is_flagged"] is True for m in res_flagged["messages"])
         assert any(c == "UID SEARCH FLAGGED" for c in fake.commands)
 
         fake.commands.clear()
-        res_both = service.dispatch("search_messages", {
-            "account_id": "pec", "unread_only": True, "flagged_only": True,
-        })
-        assert [m["untrusted_content"]["subject"] for m in res_both["messages"]] == ["Unread flagged"]
+        res_both = service.dispatch(
+            "search_messages",
+            {
+                "account_id": "pec",
+                "unread_only": True,
+                "flagged_only": True,
+            },
+        )
+        assert [m["untrusted_content"]["subject"] for m in res_both["messages"]] == [
+            "Unread flagged"
+        ]
         assert any(c == "UID SEARCH UNSEEN FLAGGED" for c in fake.commands)
     finally:
         fake.shutdown()
         fake.server_close()
 
     # 3. Server omitting FLAGS returns is_flagged=None (unknown metadata contract)
-    no_flags_srv = _fake_multi_imap({
-        10: ("16-Dec-2026 10:30:00 +0100", _raw_email("No flags metadata")),
-    })
+    no_flags_srv = _fake_multi_imap(
+        {
+            10: ("16-Dec-2026 10:30:00 +0100", _raw_email("No flags metadata")),
+        }
+    )
     endpoint = ("127.0.0.1", no_flags_srv.server_address[1])
     provider = ImapPecProvider(
-        "io@pec.example.test", *endpoint, "Bozze", lambda: "pw",
+        "io@pec.example.test",
+        *endpoint,
+        "Bozze",
+        lambda: "pw",
         allowed_endpoints=frozenset({endpoint}),
         connect=lambda h, p: GuardedIMAP4(h, p, timeout=5),
     )

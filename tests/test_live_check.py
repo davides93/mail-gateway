@@ -1,10 +1,11 @@
 """Tests for tools/live_check.py error handling, flags, and flexible tool validation."""
+
 import importlib.util
 import io
 import json
-from pathlib import Path
 import subprocess
 import sys
+from pathlib import Path
 
 import pytest
 
@@ -84,11 +85,19 @@ class _QueueReader:
 
 
 def _ok_init(msg):
-    return {"jsonrpc": "2.0", "id": msg["id"], "result": {"capabilities": {"tools": {}}}}
+    return {
+        "jsonrpc": "2.0",
+        "id": msg["id"],
+        "result": {"capabilities": {"tools": {}}},
+    }
 
 
 def _ok_accounts(msg, accounts=None):
-    payload = {"accounts": accounts if accounts is not None else [{"account_id": "pec1", "provider": "pec", "status": "ready"}]}
+    payload = {
+        "accounts": accounts
+        if accounts is not None
+        else [{"account_id": "pec1", "provider": "pec", "status": "ready"}]
+    }
     return {
         "jsonrpc": "2.0",
         "id": msg["id"],
@@ -121,7 +130,11 @@ def test_live_check_handles_jsonrpc_error_32000_without_keyerror(monkeypatch, ca
         if method == "notifications/initialized":
             return None
         if method == "tools/list":
-            return {"jsonrpc": "2.0", "id": msg["id"], "error": {"code": -32000, "message": "socket del servizio assente"}}
+            return {
+                "jsonrpc": "2.0",
+                "id": msg["id"],
+                "error": {"code": -32000, "message": "socket del servizio assente"},
+            }
         raise AssertionError(f"unexpected method: {method}")
 
     _patch_popen(monkeypatch, live_check, responder)
@@ -137,7 +150,11 @@ def test_live_check_handles_jsonrpc_error_on_initialize_and_call(monkeypatch, ca
     live_check = _load_live_check()
 
     def init_err_responder(msg):
-        return {"jsonrpc": "2.0", "id": msg["id"], "error": {"code": -32600, "message": "richiesta non valida"}}
+        return {
+            "jsonrpc": "2.0",
+            "id": msg["id"],
+            "error": {"code": -32600, "message": "richiesta non valida"},
+        }
 
     _patch_popen(monkeypatch, live_check, init_err_responder)
     assert live_check.main([]) == 1
@@ -152,9 +169,17 @@ def test_live_check_handles_jsonrpc_error_on_initialize_and_call(monkeypatch, ca
         if method == "notifications/initialized":
             return None
         if method == "tools/list":
-            return {"jsonrpc": "2.0", "id": msg["id"], "result": {"tools": [{"name": "list_accounts"}]}}
+            return {
+                "jsonrpc": "2.0",
+                "id": msg["id"],
+                "result": {"tools": [{"name": "list_accounts"}]},
+            }
         if method == "tools/call":
-            return {"jsonrpc": "2.0", "id": msg["id"], "error": {"code": -32000, "message": "servizio non raggiungibile"}}
+            return {
+                "jsonrpc": "2.0",
+                "id": msg["id"],
+                "error": {"code": -32000, "message": "servizio non raggiungibile"},
+            }
         raise AssertionError(f"unexpected method: {method}")
 
     _patch_popen(monkeypatch, live_check, call_err_responder)
@@ -175,7 +200,11 @@ def test_live_check_passes_for_read_only_and_forwards_flags(monkeypatch, capsys)
         if method == "notifications/initialized":
             return None
         if method == "tools/list":
-            return {"jsonrpc": "2.0", "id": msg["id"], "result": {"tools": [{"name": t} for t in ro_tools]}}
+            return {
+                "jsonrpc": "2.0",
+                "id": msg["id"],
+                "result": {"tools": [{"name": t} for t in ro_tools]},
+            }
         if method == "tools/call":
             return _ok_accounts(msg)
         raise AssertionError(f"unexpected method: {method}")
@@ -186,14 +215,16 @@ def test_live_check_passes_for_read_only_and_forwards_flags(monkeypatch, capsys)
     assert rc == 0
     assert "--read-only" in recorded["cmd"]
     assert ["--socket", "/tmp/custom.sock"] == recorded["cmd"][
-        recorded["cmd"].index("--socket"):recorded["cmd"].index("--socket") + 2
+        recorded["cmd"].index("--socket") : recorded["cmd"].index("--socket") + 2
     ]
     assert "OK   tools/list = 8/10 tool validi" in out
     assert "--read-only" in out
     assert "OK   list_accounts" in out
 
 
-def test_live_check_passes_without_registered_app_keys_and_explains_missing(monkeypatch, capsys):
+def test_live_check_passes_without_registered_app_keys_and_explains_missing(
+    monkeypatch, capsys
+):
     live_check = _load_live_check()
     free_tools = sorted(live_check.READ_ONLY_TOOLS)
 
@@ -204,7 +235,11 @@ def test_live_check_passes_without_registered_app_keys_and_explains_missing(monk
         if method == "notifications/initialized":
             return None
         if method == "tools/list":
-            return {"jsonrpc": "2.0", "id": msg["id"], "result": {"tools": [{"name": t} for t in free_tools]}}
+            return {
+                "jsonrpc": "2.0",
+                "id": msg["id"],
+                "result": {"tools": [{"name": t} for t in free_tools]},
+            }
         if method == "tools/call":
             return _ok_accounts(msg)
         raise AssertionError(f"unexpected method: {method}")
@@ -223,10 +258,16 @@ def test_live_check_passes_without_registered_app_keys_and_explains_missing(monk
     [
         ([], [], "nessuno strumento"),
         (["list_accounts", "delete_all_mail"], [], "tool sconosciuti"),
-        (["list_accounts", "create_draft"], ["--read-only"], "non consentiti in --read-only"),
+        (
+            ["list_accounts", "create_draft"],
+            ["--read-only"],
+            "non consentiti in --read-only",
+        ),
     ],
 )
-def test_live_check_rejects_invalid_tool_sets(monkeypatch, capsys, tools, extra_args, expected_fragment):
+def test_live_check_rejects_invalid_tool_sets(
+    monkeypatch, capsys, tools, extra_args, expected_fragment
+):
     live_check = _load_live_check()
 
     def responder(msg):
@@ -236,7 +277,11 @@ def test_live_check_rejects_invalid_tool_sets(monkeypatch, capsys, tools, extra_
         if method == "notifications/initialized":
             return None
         if method == "tools/list":
-            return {"jsonrpc": "2.0", "id": msg["id"], "result": {"tools": [{"name": t} for t in tools]}}
+            return {
+                "jsonrpc": "2.0",
+                "id": msg["id"],
+                "result": {"tools": [{"name": t} for t in tools]},
+            }
         if method == "tools/call":
             return _ok_accounts(msg)
         raise AssertionError(f"unexpected method: {method}")
@@ -263,7 +308,12 @@ def test_live_check_handles_eof_from_proxy(monkeypatch, capsys):
 
 def test_live_check_subprocess_exits_cleanly_when_gateway_unavailable():
     proc = subprocess.run(
-        [sys.executable, str(LIVE_CHECK_PATH), "--socket", "/tmp/nonexistent-mailgw-live-check.sock"],
+        [
+            sys.executable,
+            str(LIVE_CHECK_PATH),
+            "--socket",
+            "/tmp/nonexistent-mailgw-live-check.sock",
+        ],
         cwd=ROOT,
         capture_output=True,
         text=True,

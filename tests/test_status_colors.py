@@ -1,6 +1,7 @@
 """WCAG 2.2 contrast verification for adaptive StatusColor tokens in app/Sources/Views.swift."""
-from pathlib import Path
+
 import re
+from pathlib import Path
 
 import pytest
 
@@ -53,33 +54,45 @@ def _parse_status_colors() -> dict[str, dict[str, int]]:
 @pytest.mark.parametrize("token_name", ["warning", "error"])
 def test_status_colors_meet_wcag_contrast(token_name):
     tokens = _parse_status_colors()
-    assert token_name in tokens, f"StatusColor.{token_name} definition not found in {VIEWS_SWIFT}"
+    assert token_name in tokens, (
+        f"StatusColor.{token_name} definition not found in {VIEWS_SWIFT}"
+    )
     variants = tokens[token_name]
 
     # WCAG 2.2 SC 1.4.3 / G18 (>= 4.5:1) for standard Light & Dark Mode (also >= 3.0:1 for SC 1.4.11)
     for surface_name, bg in LIGHT_SURFACES.items():
         ratio = _contrast_ratio(variants["light"], bg)
-        assert ratio >= 4.5, f"StatusColor.{token_name} light on {surface_name}: {ratio:.2f}:1 < 4.5:1"
+        assert ratio >= 4.5, (
+            f"StatusColor.{token_name} light on {surface_name}: {ratio:.2f}:1 < 4.5:1"
+        )
 
     for surface_name, bg in DARK_SURFACES.items():
         ratio = _contrast_ratio(variants["dark"], bg)
-        assert ratio >= 4.5, f"StatusColor.{token_name} dark on {surface_name}: {ratio:.2f}:1 < 4.5:1"
+        assert ratio >= 4.5, (
+            f"StatusColor.{token_name} dark on {surface_name}: {ratio:.2f}:1 < 4.5:1"
+        )
 
     # WCAG 2.2 G17 (>= 7.0:1) for macOS Increase Contrast modes
     for surface_name, bg in LIGHT_SURFACES.items():
         ratio = _contrast_ratio(variants["lightHighContrast"], bg)
-        assert ratio >= 7.0, f"StatusColor.{token_name} lightHighContrast on {surface_name}: {ratio:.2f}:1 < 7.0:1"
+        assert ratio >= 7.0, (
+            f"StatusColor.{token_name} lightHighContrast on {surface_name}: {ratio:.2f}:1 < 7.0:1"
+        )
 
     for surface_name, bg in DARK_SURFACES.items():
         ratio = _contrast_ratio(variants["darkHighContrast"], bg)
-        assert ratio >= 7.0, f"StatusColor.{token_name} darkHighContrast on {surface_name}: {ratio:.2f}:1 < 7.0:1"
+        assert ratio >= 7.0, (
+            f"StatusColor.{token_name} darkHighContrast on {surface_name}: {ratio:.2f}:1 < 7.0:1"
+        )
 
 
 def test_views_use_status_color_for_status_text_and_borders():
     source = VIEWS_SWIFT.read_text(encoding="utf-8")
     assert ".foregroundStyle(StatusColor.warning)" in source
     assert ".foregroundStyle(StatusColor.error)" in source
-    assert ".foregroundStyle(item.approved ? StatusColor.warning : .secondary)" in source
+    assert (
+        ".foregroundStyle(item.approved ? StatusColor.warning : .secondary)" in source
+    )
     assert ".border(StatusColor.warning)" in source
     assert ".foregroundStyle(.orange)" not in source
     assert ".foregroundStyle(.red)" not in source

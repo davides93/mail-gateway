@@ -1,24 +1,25 @@
 """Test del trasporto Streamable HTTP su loopback per mailgw_proxy."""
+
 import base64
 import hashlib
 import http.client
 import json
 import os
-from pathlib import Path
 import socket
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+from pathlib import Path
 
 import pytest
 
 from mailgw import frames
 from mailgw.service import DEFAULT_MAX_ATTACHMENT_BYTES
+from mailgw_proxy import http_transport
 from mailgw_proxy.__main__ import main as proxy_main
 from mailgw_proxy.attachments import AttachmentStore
-from mailgw_proxy import http_transport
 from mailgw_proxy.client import GatewayClient
 from mailgw_proxy.http_transport import (
     MAX_HEADER_LINE,
@@ -263,7 +264,9 @@ def _http_request(
 def test_cli_refuses_non_loopback_host(monkeypatch, capsys):
     monkeypatch.setenv("MAILGW_HTTP_TOKEN", TEST_TOKEN)
     for bad_host in ("0.0.0.0", "192.168.1.10", "example.com", "::"):
-        rc = proxy_main(["--transport", "streamable-http", "--host", bad_host, "--port", "0"])
+        rc = proxy_main(
+            ["--transport", "streamable-http", "--host", bad_host, "--port", "0"]
+        )
         assert rc != 0
         captured = capsys.readouterr()
         assert TEST_TOKEN not in captured.err
@@ -272,12 +275,16 @@ def test_cli_refuses_non_loopback_host(monkeypatch, capsys):
 
 def test_cli_refuses_missing_or_empty_token(monkeypatch, capsys):
     monkeypatch.delenv("MAILGW_HTTP_TOKEN", raising=False)
-    rc = proxy_main(["--transport", "streamable-http", "--host", "127.0.0.1", "--port", "0"])
+    rc = proxy_main(
+        ["--transport", "streamable-http", "--host", "127.0.0.1", "--port", "0"]
+    )
     assert rc != 0
     assert "MAILGW_HTTP_TOKEN" in capsys.readouterr().err
 
     monkeypatch.setenv("MAILGW_HTTP_TOKEN", "   \n")
-    rc = proxy_main(["--transport", "streamable-http", "--host", "127.0.0.1", "--port", "0"])
+    rc = proxy_main(
+        ["--transport", "streamable-http", "--host", "127.0.0.1", "--port", "0"]
+    )
     assert rc != 0
 
 
@@ -292,12 +299,20 @@ def test_cli_subprocess_exits_nonzero_for_bad_host_and_missing_token():
     base_env = {"PYTHONPATH": str(root / "src"), "PYTHONDONTWRITEBYTECODE": "1"}
 
     res_missing = subprocess.run(
-        [sys.executable, "tests/testproxy.py", "--transport", "streamable-http", "--port", "0"],
+        [
+            sys.executable,
+            "tests/testproxy.py",
+            "--transport",
+            "streamable-http",
+            "--port",
+            "0",
+        ],
         cwd=root,
         env=base_env,
         capture_output=True,
         text=True,
         timeout=5,
+        check=False,
     )
     assert res_missing.returncode != 0
 
@@ -317,6 +332,7 @@ def test_cli_subprocess_exits_nonzero_for_bad_host_and_missing_token():
         capture_output=True,
         text=True,
         timeout=5,
+        check=False,
     )
     assert res_bad_host.returncode != 0
     assert TEST_TOKEN not in res_bad_host.stderr
@@ -416,7 +432,11 @@ def test_end_to_end_streamable_http_all_six_tools_over_unix_socket(monkeypatch, 
                 ("list_attachments", {"account_id": "pec1", "message_id": "msg_1"}),
                 (
                     "save_attachment",
-                    {"account_id": "pec1", "message_id": "msg_1", "attachment_id": "att_1"},
+                    {
+                        "account_id": "pec1",
+                        "message_id": "msg_1",
+                        "attachment_id": "att_1",
+                    },
                 ),
                 (
                     "create_draft",
@@ -461,7 +481,10 @@ def test_end_to_end_streamable_http_all_six_tools_over_unix_socket(monkeypatch, 
                 session_id=session_id,
             )
             assert status == 200
-            assert json.loads(body)["result"]["resourceTemplates"][0]["uriTemplate"] == "mailgw://accounts/{account_id}"
+            assert (
+                json.loads(body)["result"]["resourceTemplates"][0]["uriTemplate"]
+                == "mailgw://accounts/{account_id}"
+            )
 
             status, _, body = _http_request(
                 port,
@@ -493,7 +516,12 @@ def test_end_to_end_streamable_http_all_six_tools_over_unix_socket(monkeypatch, 
 
             # Nessun token o contenuto email su stderr/stdout
             captured = capsys.readouterr()
-            for secret in (TEST_TOKEN, "Oggetto riservato test", "Corpo riservato", "Oggetto bozza riservato"):
+            for secret in (
+                TEST_TOKEN,
+                "Oggetto riservato test",
+                "Corpo riservato",
+                "Oggetto bozza riservato",
+            ):
                 assert secret not in captured.err
                 assert secret not in captured.out
         finally:
@@ -513,8 +541,14 @@ def test_security_rejections_never_contact_gateway():
         req_body = {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
 
         # Invalid Host -> 421
-        for bad_host in ("evil.example:8765", f"127.0.0.1:{port + 1}", "127.0.0.1.evil.test:8765"):
-            status, _, _ = _http_request(port, "POST", body=req_body, host_header=bad_host)
+        for bad_host in (
+            "evil.example:8765",
+            f"127.0.0.1:{port + 1}",
+            "127.0.0.1.evil.test:8765",
+        ):
+            status, _, _ = _http_request(
+                port, "POST", body=req_body, host_header=bad_host
+            )
             assert status == 421, bad_host
 
         # Invalid Origin -> 403
@@ -535,7 +569,9 @@ def test_security_rejections_never_contact_gateway():
         status, _, _ = _http_request(port, "POST", body=req_body, token="wrong-token")
         assert status == 401
 
-        status, _, _ = _http_request(port, "POST", body=req_body, auth_header=f"Basic {TEST_TOKEN}")
+        status, _, _ = _http_request(
+            port, "POST", body=req_body, auth_header=f"Basic {TEST_TOKEN}"
+        )
         assert status == 401
 
         # Oversized body (> MAX_REQUEST_BYTES) -> 413
@@ -575,11 +611,18 @@ def test_http_methods_and_session_lifecycle():
         assert status == 405
 
         # Percorso sconosciuto -> 404
-        status, _, _ = _http_request(port, "POST", path="/other", body={"jsonrpc": "2.0", "id": 1, "method": "ping"})
+        status, _, _ = _http_request(
+            port,
+            "POST",
+            path="/other",
+            body={"jsonrpc": "2.0", "id": 1, "method": "ping"},
+        )
         assert status == 404
 
         # Content-Type non JSON -> 415
-        status, _, _ = _http_request(port, "POST", body=b"{}", content_type="text/plain")
+        status, _, _ = _http_request(
+            port, "POST", body=b"{}", content_type="text/plain"
+        )
         assert status == 415
 
         # JSON non valido -> 400 con errore JSON-RPC -32700
@@ -591,24 +634,37 @@ def test_http_methods_and_session_lifecycle():
         status, headers, _ = _http_request(
             port,
             "POST",
-            body={"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}},
+            body={
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {"protocolVersion": "2025-06-18"},
+            },
         )
         assert status == 200
         sid = headers["mcp-session-id"]
 
         # Richiesta senza Mcp-Session-Id con sessione attiva -> 400
-        status, _, _ = _http_request(port, "POST", body={"jsonrpc": "2.0", "id": 2, "method": "ping"})
+        status, _, _ = _http_request(
+            port, "POST", body={"jsonrpc": "2.0", "id": 2, "method": "ping"}
+        )
         assert status == 400
 
         # Richiesta con Mcp-Session-Id sconosciuto -> 404
         status, _, _ = _http_request(
-            port, "POST", body={"jsonrpc": "2.0", "id": 3, "method": "ping"}, session_id="unknown-session"
+            port,
+            "POST",
+            body={"jsonrpc": "2.0", "id": 3, "method": "ping"},
+            session_id="unknown-session",
         )
         assert status == 404
 
         # Richiesta con Mcp-Session-Id valido -> 200
         status, _, body = _http_request(
-            port, "POST", body={"jsonrpc": "2.0", "id": 4, "method": "ping"}, session_id=sid
+            port,
+            "POST",
+            body={"jsonrpc": "2.0", "id": 4, "method": "ping"},
+            session_id=sid,
         )
         assert status == 200
         assert json.loads(body)["result"] == {}
@@ -628,7 +684,10 @@ def test_http_methods_and_session_lifecycle():
 
         # Richieste successive con la sessione terminata -> 404 e nessuna chiamata al gateway
         status, _, _ = _http_request(
-            port, "POST", body={"jsonrpc": "2.0", "id": 5, "method": "tools/list"}, session_id=sid
+            port,
+            "POST",
+            body={"jsonrpc": "2.0", "id": 5, "method": "tools/list"},
+            session_id=sid,
         )
         assert status == 404
         assert client.calls == []
@@ -662,7 +721,9 @@ def test_http_bounds_inflight_gateway_calls_and_keeps_ping_responsive():
             with lock:
                 active -= 1
 
-    proxy = McpProxy(StubClient(handler), AttachmentStore(None, 1024), max_workers=2, max_inflight=2)
+    proxy = McpProxy(
+        StubClient(handler), AttachmentStore(None, 1024), max_workers=2, max_inflight=2
+    )
     server, thread = _start_http_server(proxy)
     try:
         port = server.bound_port
@@ -678,11 +739,14 @@ def test_http_bounds_inflight_gateway_calls_and_keeps_ping_responsive():
                         "jsonrpc": "2.0",
                         "id": idx,
                         "method": "tools/call",
-                        "params": {"name": "search_messages", "arguments": {"account_id": "pec", "text": str(idx)}},
+                        "params": {
+                            "name": "search_messages",
+                            "arguments": {"account_id": "pec", "text": str(idx)},
+                        },
                     },
                 )
                 results.append((status, json.loads(body)))
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001
                 errors.append(exc)
 
         workers = [threading.Thread(target=run_call, args=(i,)) for i in range(4)]
@@ -694,7 +758,9 @@ def test_http_bounds_inflight_gateway_calls_and_keeps_ping_responsive():
 
         # ping locale non deve bloccarsi dietro gli slot inflight occupati.
         t0 = time.monotonic()
-        status, _, body = _http_request(port, "POST", body={"jsonrpc": "2.0", "id": "ping", "method": "ping"})
+        status, _, body = _http_request(
+            port, "POST", body={"jsonrpc": "2.0", "id": "ping", "method": "ping"}
+        )
         elapsed = time.monotonic() - t0
         assert status == 200
         assert json.loads(body)["result"] == {}
@@ -842,7 +908,9 @@ def test_health_endpoint_loopback_security_and_mcp_isolation(capsys):
 # ---- Hardening: worker cap, header bounds, Slowloris deadlines, keep-alive ----
 
 
-def _wait_active_workers(server: StreamableHttpServer, target: int, timeout: float = 3.0) -> None:
+def _wait_active_workers(
+    server: StreamableHttpServer, target: int, timeout: float = 3.0
+) -> None:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         with server._workers_lock:
@@ -877,7 +945,9 @@ def test_worker_cap_rejects_excess_unauthenticated_connections_without_unbounded
         port = server.bound_port
         baseline_threads = threading.active_count()
         peak_threads = baseline_threads
-        partial_req = f"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n".encode("ascii")
+        partial_req = f"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n".encode(
+            "ascii"
+        )
 
         total_conns = 48
         for _ in range(total_conns):
@@ -945,7 +1015,9 @@ def test_oversized_request_line_and_header_limits_fail_cleanly():
         # 1. Oversized request line -> 414
         with socket.create_connection(("127.0.0.1", port), timeout=2.0) as s:
             long_path = "/mcp?" + ("a" * (MAX_REQUEST_LINE + 64))
-            req = f"POST {long_path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n".encode("ascii")
+            req = f"POST {long_path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n".encode(
+                "ascii"
+            )
             try:
                 s.sendall(req)
             except OSError:
@@ -971,7 +1043,9 @@ def test_oversized_request_line_and_header_limits_fail_cleanly():
         # 3. Too many headers -> 431
         with socket.create_connection(("127.0.0.1", port), timeout=2.0) as s:
             extra = "".join(f"X-H-{i}: v\r\n" for i in range(MAX_HEADERS + 2))
-            req = f"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{extra}\r\n".encode("ascii")
+            req = f"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{extra}\r\n".encode(
+                "ascii"
+            )
             try:
                 s.sendall(req)
             except OSError:
@@ -993,7 +1067,9 @@ def test_slowloris_partial_headers_times_out_at_cumulative_deadline():
         port = server.bound_port
         t0 = time.monotonic()
         with socket.create_connection(("127.0.0.1", port), timeout=2.0) as s:
-            s.sendall(f"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n".encode("ascii"))
+            s.sendall(
+                f"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n".encode("ascii")
+            )
             closed = False
             for i in range(20):
                 time.sleep(0.08)
@@ -1086,7 +1162,9 @@ def test_http_keepalive_reuse_max_requests_idle_timeout_and_worker_pressure():
     stalled: list[socket.socket] = []
     try:
         port = server.bound_port
-        payload = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "ping"}).encode("utf-8")
+        payload = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "ping"}).encode(
+            "utf-8"
+        )
         req_headers = {
             "Host": f"127.0.0.1:{port}",
             "Authorization": f"Bearer {TEST_TOKEN}",
@@ -1134,7 +1212,9 @@ def test_http_keepalive_reuse_max_requests_idle_timeout_and_worker_pressure():
             conn2.close()
 
         # 3. Under worker pressure (>= max_workers // 2), responses send Connection: close.
-        partial_req = f"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n".encode("ascii")
+        partial_req = f"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n".encode(
+            "ascii"
+        )
         for _ in range(2):
             s = socket.create_connection(("127.0.0.1", port), timeout=2.0)
             s.sendall(partial_req)
@@ -1159,10 +1239,14 @@ def test_mute_unauthenticated_connections_do_not_block_a_valid_request():
     mute: list[socket.socket] = []
     try:
         for _ in range(32):
-            mute.append(socket.create_connection(("127.0.0.1", server.bound_port), timeout=2.0))
+            mute.append(
+                socket.create_connection(("127.0.0.1", server.bound_port), timeout=2.0)
+            )
         time.sleep(0.2)
         status, _, _ = _http_request(
-            server.bound_port, "POST", body={"jsonrpc": "2.0", "id": 1, "method": "ping"}
+            server.bound_port,
+            "POST",
+            body={"jsonrpc": "2.0", "id": 1, "method": "ping"},
         )
         assert status == 200
     finally:
@@ -1178,7 +1262,9 @@ def test_burst_of_valid_calls_is_served_like_without_a_cap():
     statuses: list[int | str] = []
     try:
         for _ in range(40):
-            conn = http.client.HTTPConnection("127.0.0.1", server.bound_port, timeout=5.0)
+            conn = http.client.HTTPConnection(
+                "127.0.0.1", server.bound_port, timeout=5.0
+            )
             conn.connect()
             conns.append(conn)
         payload = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "ping"})
@@ -1211,7 +1297,9 @@ def test_connection_over_the_cap_gets_503_with_retry_after():
         _wait_active_workers(server, 1)
         for _ in range(3):
             status, headers, body = _http_request(
-                server.bound_port, "POST", body={"jsonrpc": "2.0", "id": 1, "method": "ping"}
+                server.bound_port,
+                "POST",
+                body={"jsonrpc": "2.0", "id": 1, "method": "ping"},
             )
             assert status == 503
             assert {k.lower(): v for k, v in headers.items()}["retry-after"] == "1"
@@ -1229,7 +1317,10 @@ def test_headers_have_a_short_deadline_before_authentication(monkeypatch):
     server, thread = _start_http_server(proxy)
     try:
         port = server.bound_port
-        for partial in (b"", f"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n".encode()):
+        for partial in (
+            b"",
+            f"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n".encode(),
+        ):
             with socket.create_connection(("127.0.0.1", port), timeout=3.0) as s:
                 s.sendall(partial)
                 assert s.recv(16) == b""

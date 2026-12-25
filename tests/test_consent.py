@@ -1,4 +1,5 @@
 """Consenso Google contro endpoint finti su 127.0.0.1. Nessuna credenziale reale."""
+
 import base64
 import hashlib
 import json
@@ -14,6 +15,7 @@ from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
+from mailgw.errors import ConfigError
 from mailgw.http_hardening import (
     MAX_HEADER_LINE,
     MAX_HEADERS,
@@ -22,8 +24,9 @@ from mailgw.http_hardening import (
 )
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
-import google_consent as gc  # noqa: E402
-from fakes import _serve  # noqa: E402
+import google_consent as gc
+
+from fakes import _serve
 
 CLIENT = ("FINTO-id", "FINTO-secret")
 OK_SCOPE = " ".join(gc.SCOPES)
@@ -63,22 +66,38 @@ def drive(token_server, tamper_state=False, extra_query=""):
         shown.append(text)
         if text.startswith(gc.AUTH_URL):
             query = parse_qs(urlsplit(text).query)
-            assert query["scope"] == [OK_SCOPE] and query["code_challenge_method"] == ["S256"]
+            assert query["scope"] == [OK_SCOPE] and query["code_challenge_method"] == [
+                "S256"
+            ]
             assert query["access_type"] == ["offline"]
             state = "sbagliato" if tamper_state else query["state"][0]
-            target = (query["redirect_uri"][0] + f"?state={state}&code=FINTO-code" + extra_query)
-            threading.Thread(target=lambda: urllib.request.urlopen(target).read()).start()
+            target = (
+                query["redirect_uri"][0]
+                + f"?state={state}&code=FINTO-code"
+                + extra_query
+            )
+            threading.Thread(
+                target=lambda: urllib.request.urlopen(target).read()
+            ).start()
             drive.challenge = query["code_challenge"][0]
 
     def run():
         try:
-            gc.run(read_secret=lambda prompt: CLIENT[0 if "ID" in prompt else 1], show=show,
-                   wait_enter=lambda prompt: None, copy=clip.append, timeout=5,
-                   exchange_kwargs={"url": f"http://127.0.0.1:{token_server.server_address[1]}/token",
-                                    "hosts": frozenset({("127.0.0.1", token_server.server_address[1])}),
-                                    "loopback": True})
+            gc.run(
+                read_secret=lambda prompt: CLIENT[0 if "ID" in prompt else 1],
+                show=show,
+                wait_enter=lambda prompt: None,
+                copy=clip.append,
+                timeout=5,
+                exchange_kwargs={
+                    "url": f"http://127.0.0.1:{token_server.server_address[1]}/token",
+                    "hosts": frozenset({("127.0.0.1", token_server.server_address[1])}),
+                    "loopback": True,
+                },
+            )
         except gc.ConsentError as exc:
             errors.append(str(exc))
+
     run()
     return errors, "\n".join(shown), clip
 
@@ -87,7 +106,9 @@ def test_full_flow_puts_token_only_in_clipboard_then_clears_it(token_server):
     errors, out, clip = drive(token_server)
     assert errors == []
     assert clip == ["FINTO-refresh", ""]
-    assert "FINTO-refresh" not in out and CLIENT[1] not in out  # né token né secret nell'output
+    assert (
+        "FINTO-refresh" not in out and CLIENT[1] not in out
+    )  # né token né secret nell'output
     assert "FINTO-code" not in out
     form = token_server.forms[0]
     assert form["grant_type"] == "authorization_code" and form["code"] == "FINTO-code"
@@ -108,29 +129,42 @@ def test_wrong_state_is_rejected_before_any_exchange(token_server):
 
             def browser():
                 try:
-                    urllib.request.urlopen(base + "?state=sbagliato&code=FINTO-evil").read()
+                    urllib.request.urlopen(
+                        base + "?state=sbagliato&code=FINTO-evil"
+                    ).read()
                 except urllib.error.HTTPError as exc:
                     statuses.append(exc.code)
                 else:
                     statuses.append(200)
                 assert token_server.forms == [] and clip == []
-                with urllib.request.urlopen(base + f"?state={real_state}&code=FINTO-code") as resp:
+                with urllib.request.urlopen(
+                    base + f"?state={real_state}&code=FINTO-code"
+                ) as resp:
                     statuses.append(resp.status)
 
             threading.Thread(target=browser, daemon=True).start()
 
     try:
-        gc.run(read_secret=lambda prompt: CLIENT[0 if "ID" in prompt else 1], show=show,
-               wait_enter=lambda prompt: None, copy=clip.append, timeout=5,
-               exchange_kwargs={"url": f"http://127.0.0.1:{token_server.server_address[1]}/token",
-                                "hosts": frozenset({("127.0.0.1", token_server.server_address[1])}),
-                                "loopback": True})
+        gc.run(
+            read_secret=lambda prompt: CLIENT[0 if "ID" in prompt else 1],
+            show=show,
+            wait_enter=lambda prompt: None,
+            copy=clip.append,
+            timeout=5,
+            exchange_kwargs={
+                "url": f"http://127.0.0.1:{token_server.server_address[1]}/token",
+                "hosts": frozenset({("127.0.0.1", token_server.server_address[1])}),
+                "loopback": True,
+            },
+        )
     except gc.ConsentError as exc:
         errors.append(str(exc))
 
     assert errors == []
     assert statuses == [400, 200]
-    assert len(token_server.forms) == 1 and token_server.forms[0]["code"] == "FINTO-code"
+    assert (
+        len(token_server.forms) == 1 and token_server.forms[0]["code"] == "FINTO-code"
+    )
     assert clip == ["FINTO-refresh", ""]
 
 
@@ -150,7 +184,9 @@ def test_invalid_host_is_rejected_and_listener_stays_open():
 
     def run_wait():
         try:
-            result.append(gc.wait_for_redirect(server, state="stato-valido", timeout=2.0))
+            result.append(
+                gc.wait_for_redirect(server, state="stato-valido", timeout=2.0)
+            )
         except gc.ConsentError as exc:
             errors.append(str(exc))
 
@@ -204,7 +240,9 @@ def test_stalled_connection_does_not_block_concurrent_valid_callback():
 
         def run_wait():
             try:
-                result.append(gc.wait_for_redirect(server, state="stato-valido", timeout=2.0))
+                result.append(
+                    gc.wait_for_redirect(server, state="stato-valido", timeout=2.0)
+                )
             except gc.ConsentError as exc:
                 errors.append(str(exc))
 
@@ -234,18 +272,44 @@ def test_user_denied_consent(token_server):
     assert errors == ["consenso negato o incompleto"] and clip == []
 
 
-@pytest.mark.parametrize("reply,message", [
-    ((400, {"error": "invalid_client", "error_description": "FINTO-secret"}), "rifiutato lo scambio"),
-    ((200, {"scope": OK_SCOPE}), "token di rinnovo"),
-    ((200, {"refresh_token": "FINTO-r", "scope": gc.SCOPES[0]}), "permessi mancanti"),
-    ((200, {"refresh_token": "FINTO-r", "scope": OK_SCOPE + " https://mail.google.com/"}), "più ampi"),
-    ((200, {"refresh_token": "FINTO-r", "scope": OK_SCOPE + " https://www.googleapis.com/auth/gmail.send"}),
-     "più ampi"),
-    ((200, {"refresh_token": "a\nb", "scope": OK_SCOPE}), "token di rinnovo"),
-    ((200, {"refresh_token": "", "scope": OK_SCOPE}), "token di rinnovo"),
-    ((200, {"refresh_token": "a" * 8001, "scope": OK_SCOPE}), "token di rinnovo"),
-    ((200, b"[" * 2000 + b"]" * 2000), "rifiutato lo scambio"),
-])
+@pytest.mark.parametrize(
+    "reply,message",
+    [
+        (
+            (400, {"error": "invalid_client", "error_description": "FINTO-secret"}),
+            "rifiutato lo scambio",
+        ),
+        ((200, {"scope": OK_SCOPE}), "token di rinnovo"),
+        (
+            (200, {"refresh_token": "FINTO-r", "scope": gc.SCOPES[0]}),
+            "permessi mancanti",
+        ),
+        (
+            (
+                200,
+                {
+                    "refresh_token": "FINTO-r",
+                    "scope": OK_SCOPE + " https://mail.google.com/",
+                },
+            ),
+            "più ampi",
+        ),
+        (
+            (
+                200,
+                {
+                    "refresh_token": "FINTO-r",
+                    "scope": OK_SCOPE + " https://www.googleapis.com/auth/gmail.send",
+                },
+            ),
+            "più ampi",
+        ),
+        ((200, {"refresh_token": "a\nb", "scope": OK_SCOPE}), "token di rinnovo"),
+        ((200, {"refresh_token": "", "scope": OK_SCOPE}), "token di rinnovo"),
+        ((200, {"refresh_token": "a" * 8001, "scope": OK_SCOPE}), "token di rinnovo"),
+        ((200, b"[" * 2000 + b"]" * 2000), "rifiutato lo scambio"),
+    ],
+)
 def test_bad_token_replies_never_reach_the_clipboard(token_server, reply, message):
     token_server.reply = reply
     errors, out, clip = drive(token_server)
@@ -254,8 +318,14 @@ def test_bad_token_replies_never_reach_the_clipboard(token_server, reply, messag
 
 
 def test_harmless_identity_scopes_are_accepted(token_server):
-    token_server.reply = (200, {"refresh_token": "FINTO-r",
-                                "scope": OK_SCOPE + " openid https://www.googleapis.com/auth/userinfo.email"})
+    token_server.reply = (
+        200,
+        {
+            "refresh_token": "FINTO-r",
+            "scope": OK_SCOPE
+            + " openid https://www.googleapis.com/auth/userinfo.email",
+        },
+    )
     assert drive(token_server)[0] == []
 
 
@@ -271,7 +341,7 @@ def test_empty_client_values():
 
 def test_production_endpoint_is_fixed_to_google():
     for url in ("https://evil.example/token", "http://oauth2.googleapis.com/token"):
-        with pytest.raises(Exception):
+        with pytest.raises(ConfigError):
             gc.exchange("c", "v", "r", "i", "s", url=url)
 
 
@@ -282,7 +352,9 @@ def test_stalled_connections_cap_worker_threads():
 
     def run_wait():
         try:
-            result.append(gc.wait_for_redirect(server, state="stato-flood", timeout=5.0))
+            result.append(
+                gc.wait_for_redirect(server, state="stato-flood", timeout=5.0)
+            )
         except gc.ConsentError as exc:
             errors.append(str(exc))
 
@@ -292,7 +364,10 @@ def test_stalled_connections_cap_worker_threads():
     sockets = []
     try:
         baseline = threading.active_count()
-        sockets = [socket.create_connection(("127.0.0.1", port), timeout=2.0) for _ in range(32)]
+        sockets = [
+            socket.create_connection(("127.0.0.1", port), timeout=2.0)
+            for _ in range(32)
+        ]
         for s in sockets:
             try:
                 s.sendall(b"GET /callback HTTP/1.0\r\nX-Pad: ")
@@ -342,8 +417,9 @@ def test_slow_header_trickle_hits_cumulative_deadline_without_do_get(monkeypatch
 
     server = gc.listen()
     port = server.server_address[1]
-    thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05},
-                              daemon=True)
+    thread = threading.Thread(
+        target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True
+    )
     thread.start()
     slow = socket.create_connection(("127.0.0.1", port), timeout=2.0)
     try:
@@ -384,7 +460,9 @@ def test_oversized_request_line_and_headers_rejected_before_do_get(monkeypatch):
 
     def run_wait():
         try:
-            result.append(gc.wait_for_redirect(server, state="stato-limits", timeout=3.0))
+            result.append(
+                gc.wait_for_redirect(server, state="stato-limits", timeout=3.0)
+            )
         except gc.ConsentError as exc:
             errors.append(str(exc))
 
@@ -404,18 +482,23 @@ def test_oversized_request_line_and_headers_rejected_before_do_get(monkeypatch):
             port,
             b"GET /callback HTTP/1.0\r\n"
             + f"Host: 127.0.0.1:{port}\r\n".encode("ascii")
-            + b"X-Big: " + b"b" * (MAX_HEADER_LINE + 16) + b"\r\n\r\n",
+            + b"X-Big: "
+            + b"b" * (MAX_HEADER_LINE + 16)
+            + b"\r\n\r\n",
         )
         assert b"431" in resp
         assert do_get_calls == 0
 
         # Header count > MAX_HEADERS -> 431
-        headers = "".join(f"X-H-{i}: v\r\n" for i in range(MAX_HEADERS + 2)).encode("ascii")
+        headers = "".join(f"X-H-{i}: v\r\n" for i in range(MAX_HEADERS + 2)).encode(
+            "ascii"
+        )
         resp = _raw_http(
             port,
             b"GET /callback HTTP/1.0\r\n"
             + f"Host: 127.0.0.1:{port}\r\n".encode("ascii")
-            + headers + b"\r\n",
+            + headers
+            + b"\r\n",
         )
         assert b"431" in resp
         assert do_get_calls == 0
@@ -436,4 +519,3 @@ def test_oversized_request_line_and_headers_rejected_before_do_get(monkeypatch):
     finally:
         server.done.set()
         worker.join(timeout=2.0)
-

@@ -1,20 +1,22 @@
 import collections
-from collections.abc import Callable, Iterable
-from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 import datetime
-from dataclasses import dataclass, field
-from email.message import EmailMessage
-from email.policy import SMTP
 import secrets
 import threading
 import time
-from typing import Protocol, TypeVar
+from collections.abc import Callable, Iterable
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from dataclasses import dataclass, field
+from email.message import EmailMessage
+from email.policy import SMTP
+from typing import Protocol
 
 from ..errors import GatewayError
 from ..sanitize import clean_text, one_line
 
 MAX_MESSAGE_BYTES = 25 * 1024 * 1024
-MAX_THREAD_SCAN = 500  # messaggi esaminati al massimo per conversazione: oltre, si dichiara
+MAX_THREAD_SCAN = (
+    500  # messaggi esaminati al massimo per conversazione: oltre, si dichiara
+)
 MAX_FOLDERS = 200
 MAX_QUOTED_DRAFT_CHARS = 50_000
 MAX_ASC_SCAN = 1000
@@ -25,10 +27,9 @@ ASC_LIMIT_EXCEEDED_MESSAGE = (
 DEFAULT_FETCH_WORKERS = 4
 FOLDERS = ("inbox", "sent", "drafts", "all")
 ORDERS = ("desc", "asc")
-_PER_ITEM_FETCH_ERRORS = frozenset({"NOT_FOUND", "LIMIT_EXCEEDED", "PROVIDER_UNAVAILABLE"})
-
-_K = TypeVar("_K")
-_V = TypeVar("_V")
+_PER_ITEM_FETCH_ERRORS = frozenset(
+    {"NOT_FOUND", "LIMIT_EXCEEDED", "PROVIDER_UNAVAILABLE"}
+)
 
 
 def opt_int(value) -> int | None:
@@ -103,17 +104,18 @@ class Thread:
     """Una pagina di conversazione, in ordine cronologico."""
 
     messages: list[Fetched]
-    total: int                       # messaggi leggibili, con le opzioni della richiesta
-    next_id: str | None = None       # native_id del primo messaggio dopo la pagina
-    duplicates: int = 0              # copie identiche unite in una
-    limits: tuple[str, ...] = ()     # codici fissi dei limiti che restano
+    total: int  # messaggi leggibili, con le opzioni della richiesta
+    next_id: str | None = None  # native_id del primo messaggio dopo la pagina
+    duplicates: int = 0  # copie identiche unite in una
+    limits: tuple[str, ...] = ()  # codici fissi dei limiti che restano
 
     def __len__(self) -> int:
         return len(self.messages)
 
 
-def thread_window(items: list, ids: list[str], start_id: str | None, limit: int
-                  ) -> tuple[list, str | None]:
+def thread_window(
+    items: list, ids: list[str], start_id: str | None, limit: int
+) -> tuple[list, str | None]:
     """Gli elementi da `start_id` (o dall'inizio), al massimo `limit`, e l'id da cui riprendere."""
     start = 0
     if start_id is not None:
@@ -145,18 +147,24 @@ class Provider(Protocol):
     address: str
 
     def list_folders(self) -> tuple[list[Folder], bool]: ...
-    def search(self, criteria: Criteria, limit: int, cursor: str | None
-               ) -> SearchResult: ...
+    def search(
+        self, criteria: Criteria, limit: int, cursor: str | None
+    ) -> SearchResult: ...
     def fetch(self, native_id: str) -> Fetched: ...
-    def fetch_thread(self, native_thread_id: str, limit: int, start_id: str | None = None,
-                     include_trash_and_spam: bool = False) -> Thread: ...
+    def fetch_thread(
+        self,
+        native_thread_id: str,
+        limit: int,
+        start_id: str | None = None,
+        include_trash_and_spam: bool = False,
+    ) -> Thread: ...
     def create_draft(self, draft: Draft) -> None: ...
 
 
 def as_utc(moment: datetime.datetime | datetime.date) -> datetime.datetime:
     if isinstance(moment, datetime.datetime):
-        return moment.astimezone(datetime.timezone.utc)
-    return datetime.datetime(moment.year, moment.month, moment.day, tzinfo=datetime.timezone.utc)
+        return moment.astimezone(datetime.UTC)
+    return datetime.datetime(moment.year, moment.month, moment.day, tzinfo=datetime.UTC)
 
 
 def iso(moment: datetime.datetime | datetime.date) -> str:
@@ -173,7 +181,7 @@ def iso_utc(moment: datetime.datetime | datetime.date) -> str:
 def is_subday(moment: datetime.datetime | datetime.date | None) -> bool:
     if not isinstance(moment, datetime.datetime):
         return False
-    utc = moment.astimezone(datetime.timezone.utc)
+    utc = moment.astimezone(datetime.UTC)
     return (utc.hour, utc.minute, utc.second, utc.microsecond) != (0, 0, 0, 0)
 
 
@@ -186,12 +194,14 @@ def parse_utc(value: str | None) -> datetime.datetime | None:
         return None
     if parsed.tzinfo is None:
         return None
-    return parsed.astimezone(datetime.timezone.utc)
+    return parsed.astimezone(datetime.UTC)
 
 
-def in_range(received_at: str | None,
-             after: datetime.datetime | datetime.date | None,
-             before: datetime.datetime | datetime.date | None) -> bool:
+def in_range(
+    received_at: str | None,
+    after: datetime.datetime | datetime.date | None,
+    before: datetime.datetime | datetime.date | None,
+) -> bool:
     if after is None and before is None:
         return True
     moment = parse_utc(received_at)
@@ -265,8 +275,13 @@ def collect_asc_pages[T](
     return items
 
 
-def build_quoted_body(reply_body: str, sender: str, date: str, original_body: str,
-                      limit: int = MAX_QUOTED_DRAFT_CHARS) -> str:
+def build_quoted_body(
+    reply_body: str,
+    sender: str,
+    date: str,
+    original_body: str,
+    limit: int = MAX_QUOTED_DRAFT_CHARS,
+) -> str:
     """Costruisce un blocco citato in testo semplice sanificato con prefisso '> ' e lunghezza limitata."""
     clean_sender = one_line(sender, 320)
     clean_date = one_line(date, 120)
@@ -278,7 +293,9 @@ def build_quoted_body(reply_body: str, sender: str, date: str, original_body: st
         header = f"On {clean_date}:"
     else:
         header = "Original message:"
-    sanitized = clean_text(original_body.replace("\u2028", "\n").replace("\u2029", "\n"))
+    sanitized = clean_text(
+        original_body.replace("\u2028", "\n").replace("\u2029", "\n")
+    )
     quoted = "\n".join(f"> {line}" for line in sanitized.split("\n"))
     prefix = f"{reply_body}\n\n{header}\n"
     combined = prefix + quoted
@@ -307,14 +324,14 @@ def build_rfc822(sender: str, draft: Draft) -> bytes:
     return msg.as_bytes(policy=SMTP)
 
 
-def run_concurrent_batch(
-    tasks: list[tuple[_K, Callable[[], _V]]],
+def run_concurrent_batch[K, V](
+    tasks: list[tuple[K, Callable[[], V]]],
     *,
     max_workers: int = DEFAULT_FETCH_WORKERS,
     deadline: float | None = None,
     clock: Callable[[], float] | None = None,
     thread_name_prefix: str = "mailgw-fetch",
-) -> dict[_K, _V | GatewayError]:
+) -> dict[K, V | GatewayError]:
     """Esegue un batch di task in parallelo con concorrenza limitata e rispetto della deadline."""
     if not tasks:
         return {}
@@ -324,7 +341,7 @@ def run_concurrent_batch(
 
     workers = max(1, min(max_workers, len(tasks)))
     if workers == 1:
-        results: dict[_K, _V | GatewayError] = {}
+        results: dict[K, V | GatewayError] = {}
         for key, fn in tasks:
             if deadline is not None and now() >= deadline:
                 results[key] = GatewayError("PROVIDER_UNAVAILABLE")
@@ -341,7 +358,7 @@ def run_concurrent_batch(
     results = {}
     abort_event = threading.Event()
 
-    def _run(fn: Callable[[], _V]) -> _V | GatewayError | None:
+    def _run(fn: Callable[[], V]) -> V | GatewayError | None:
         if abort_event.is_set():
             return None
         if deadline is not None and now() >= deadline:
@@ -368,7 +385,9 @@ def run_concurrent_batch(
                 if remaining <= 0:
                     timed_out = True
                     break
-                done, pending = wait(pending, timeout=remaining, return_when=FIRST_COMPLETED)
+                done, pending = wait(
+                    pending, timeout=remaining, return_when=FIRST_COMPLETED
+                )
                 if not done:
                     timed_out = True
                     break

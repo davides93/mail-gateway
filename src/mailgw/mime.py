@@ -1,4 +1,5 @@
 """Parsing MIME comune a tutti i provider (tutti restituiscono RFC 5322 grezzo)."""
+
 import email
 import email.parser
 import re
@@ -93,7 +94,7 @@ def cap_references(ids: list[str], limit: int = MAX_REFERENCES) -> list[str]:
     deduped = list(dict.fromkeys(ids))
     if len(deduped) <= limit:
         return deduped
-    return [deduped[0], *deduped[-(limit - 1):]]
+    return [deduped[0], *deduped[-(limit - 1) :]]
 
 
 @dataclass
@@ -168,7 +169,9 @@ class ParsedMessage:
     triage_headers: dict[str, str] = field(default_factory=dict)
     calendar_events: list[CalendarEvent] = field(default_factory=list)
     attached_messages: list[AttachedMessage] = field(default_factory=list)
-    calendar_truncated: bool = False  # parti non esaminate o eventi saltati per i limiti
+    calendar_truncated: bool = (
+        False  # parti non esaminate o eventi saltati per i limiti
+    )
 
 
 @dataclass
@@ -182,10 +185,14 @@ class _CalendarBudget:
     def extract(self, part, data: bytes) -> list[CalendarEvent]:
         if not data:
             return []
-        if self.events_left <= 0 or len(data) > min(MAX_CALENDAR_PART_BYTES, self.bytes_left):
+        if self.events_left <= 0 or len(data) > min(
+            MAX_CALENDAR_PART_BYTES, self.bytes_left
+        ):
             self.truncated = True
             return []
-        self.bytes_left -= len(data)  # prima dell'analisi: conta anche se non escono eventi
+        self.bytes_left -= len(
+            data
+        )  # prima dell'analisi: conta anche se non escono eventi
         events = parse_ics(
             data,
             charset=part.get_content_charset(),
@@ -194,7 +201,7 @@ class _CalendarBudget:
         )
         if len(events) > self.events_left:
             self.truncated = True
-            del events[self.events_left:]
+            del events[self.events_left :]
         self.events_left -= len(events)
         return events
 
@@ -210,7 +217,7 @@ def decode_words(raw: str) -> str:
     try:
         words = [_safe_word(chunk, charset) for chunk, charset in decode_header(raw)]
         return one_line(str(make_header(words)))
-    except Exception:
+    except Exception:  # noqa: BLE001
         return one_line(raw)
 
 
@@ -264,10 +271,10 @@ def _apply_header_budget(
     for _, field_name in _TRIAGE_HEADER_MAP:
         if remaining <= 0:
             break
-        value = triage_headers.get(field_name)
-        if not value:
+        header = triage_headers.get(field_name)
+        if not header:
             continue
-        chunk = value[:remaining]
+        chunk = header[:remaining]
         if chunk:
             kept_triage[field_name] = chunk
             remaining -= len(chunk)
@@ -277,8 +284,12 @@ def _apply_header_budget(
 def addresses(raw: str) -> list[str]:
     try:
         pairs = getaddresses([raw])
-        found = [one_line(f"{decode_words(n)} <{a}>" if n else a, 320) for n, a in pairs if n or a]
-    except Exception:
+        found = [
+            one_line(f"{decode_words(n)} <{a}>" if n else a, 320)
+            for n, a in pairs
+            if n or a
+        ]
+    except Exception:  # noqa: BLE001
         found = []
     return (found or ([one_line(decode_words(raw), 320)] if raw.strip() else []))[:50]
 
@@ -349,7 +360,7 @@ def _select_body(plain_text: str, html_text: str) -> str:
 def _content_type_method(part) -> str:
     try:
         param = part.get_param("method")
-    except Exception:
+    except Exception:  # noqa: BLE001
         return ""
     if isinstance(param, tuple):
         param = param[-1]
@@ -374,7 +385,9 @@ def _extract_attached_message(
                         child_msg = item
                         break
         elif data.strip():
-            child_msg = email.message_from_bytes(data, _class=SafeMessage, policy=policy.compat32)
+            child_msg = email.message_from_bytes(
+                data, _class=SafeMessage, policy=policy.compat32
+            )
         if child_msg is None:
             return None
         attached_budget[0] -= 1
@@ -405,7 +418,7 @@ def _extract_attached_message(
             calendar_events=parsed.calendar_events,
             attached_messages=parsed.attached_messages,
         )
-    except Exception:
+    except Exception:  # noqa: BLE001
         calendar_budget.truncated = True
         return None
 
@@ -423,7 +436,9 @@ def _walk(
         _attached_budget = [MAX_ATTACHED_MESSAGES]
     if _calendar_budget is None:
         _calendar_budget = _CalendarBudget()
-    plain, html, attachments = [], [], []
+    plain: list[str] = []
+    html: list[str] = []
+    attachments: list[Attachment] = []
     calendar_events: list[CalendarEvent] = []
     attached_messages: list[AttachedMessage] = []
     for index, part in enumerate(_leaves(msg, _calendar_budget)):
@@ -433,30 +448,47 @@ def _walk(
         kind = part.get_content_type().lower()
         name = part.get_filename()
         disposition = part.get_content_disposition()
-        if name is None and disposition != "attachment" and kind in ("text/plain", "text/html"):
+        if (
+            name is None
+            and disposition != "attachment"
+            and kind in ("text/plain", "text/html")
+        ):
             (plain if kind == "text/plain" else html).append(_decode(part))
             continue
         raw_charset = part.get_content_charset()
-        charset = raw_charset.strip() if isinstance(raw_charset, str) and raw_charset.strip() else None
+        charset = (
+            raw_charset.strip()
+            if isinstance(raw_charset, str) and raw_charset.strip()
+            else None
+        )
         decoded_name = decode_words(str(name)) if name else "allegato"
         unreadable = False
         try:
             data = _payload(part)
-        except Exception:  # per esempio un'allegata annidata oltre il limite di ricorsione
+        except (
+            Exception  # noqa: BLE001
+        ):  # per esempio un'allegata annidata oltre il limite di ricorsione
             data, unreadable = b"", True
-        attachments.append(Attachment(
-            name=decoded_name,
-            content_type=kind if _CONTENT_TYPE.fullmatch(kind) else "application/octet-stream",
-            data=data,
-            charset=charset,
-            unreadable=unreadable,
-        ))
+        attachments.append(
+            Attachment(
+                name=decoded_name,
+                content_type=kind
+                if _CONTENT_TYPE.fullmatch(kind)
+                else "application/octet-stream",
+                data=data,
+                charset=charset,
+                unreadable=unreadable,
+            )
+        )
         if is_calendar_part(kind, decoded_name if name else None):
             # La prima lettura di una busta PEC butta via i suoi eventi: non li analizza.
             if not _skip_attached:
                 calendar_events.extend(_calendar_budget.extract(part, data))
         elif kind == "message/rfc822" and not _skip_attached:
-            if _attached_depth >= MAX_ATTACHED_MESSAGE_DEPTH or _attached_budget[0] <= 0:
+            if (
+                _attached_depth >= MAX_ATTACHED_MESSAGE_DEPTH
+                or _attached_budget[0] <= 0
+            ):
                 _calendar_budget.truncated = True
                 continue
             attached = _extract_attached_message(
@@ -475,7 +507,9 @@ def _walk(
     html_text, links = html_to_text_and_links("\n".join(html)) if html else ("", [])
     auth_headers, triage_headers = _extract_curated_headers(msg)
     if apply_budget:
-        auth_headers, triage_headers = _apply_header_budget(auth_headers, triage_headers)
+        auth_headers, triage_headers = _apply_header_budget(
+            auth_headers, triage_headers
+        )
     return ParsedMessage(
         subject=decode_words(_raw_header(msg, "subject")),
         sender=one_line(decode_words(_raw_header(msg, "from")), 320),
@@ -513,7 +547,7 @@ def message_id_header(raw: bytes) -> str:
     head = raw[:65536].replace(b"\r\n", b"\n").split(b"\n\n", 1)[0]
     try:
         msg = email.parser.BytesHeaderParser(policy=policy.compat32).parsebytes(head)
-    except Exception:
+    except Exception:  # noqa: BLE001
         return ""
     message_id = _raw_header(msg, "message-id").strip()
     return message_id if _MESSAGE_ID.fullmatch(message_id) else ""
@@ -524,7 +558,7 @@ def thread_root_headers(raw: bytes) -> str | None:
     head = raw[:65536].replace(b"\r\n", b"\n").split(b"\n\n", 1)[0]
     try:
         msg = email.parser.BytesHeaderParser(policy=policy.compat32).parsebytes(head)
-    except Exception:
+    except Exception:  # noqa: BLE001
         return None
     references = _MESSAGE_ID.findall(_raw_header(msg, "references"))[:50]
     if references:
@@ -542,17 +576,23 @@ UNREADABLE = "[Messaggio non leggibile: struttura non valida]"
 def _unreadable(raw: bytes) -> ParsedMessage:
     """Solo le intestazioni, se almeno quelle si leggono."""
     head = raw[:65536].replace(b"\r\n", b"\n").split(b"\n\n", 1)[0]
-    parsed = ParsedMessage(body=UNREADABLE, calendar_truncated=True)  # nessuna parte esaminata
+    parsed = ParsedMessage(
+        body=UNREADABLE, calendar_truncated=True
+    )  # nessuna parte esaminata
     try:
-        msg = email.parser.BytesHeaderParser(SafeMessage, policy=policy.compat32).parsebytes(head)
+        msg = email.parser.BytesHeaderParser(
+            SafeMessage, policy=policy.compat32
+        ).parsebytes(head)
         parsed.subject = decode_words(_raw_header(msg, "subject"))
         parsed.sender = one_line(decode_words(_raw_header(msg, "from")), 320)
         parsed.to = addresses(_raw_header(msg, "to"))
         parsed.reply_to = addresses(_raw_header(msg, "reply-to"))
         parsed.date = decode_words(_raw_header(msg, "date"))
         auth_headers, triage_headers = _extract_curated_headers(msg)
-        parsed.auth_headers, parsed.triage_headers = _apply_header_budget(auth_headers, triage_headers)
-    except Exception:
+        parsed.auth_headers, parsed.triage_headers = _apply_header_budget(
+            auth_headers, triage_headers
+        )
+    except Exception:  # noqa: BLE001
         pass
     return parsed
 
@@ -564,17 +604,27 @@ def parse(raw: bytes, pec: bool = False) -> ParsedMessage:
     La firma NON è verificata: quell'intestazione non prova l'autenticità.
     """
     try:
-        message = email.message_from_bytes(raw, _class=SafeMessage, policy=policy.compat32)
-        is_pec_envelope = pec and _raw_header(message, "x-trasporto").strip().lower() == "posta-certificata"
+        message = email.message_from_bytes(
+            raw, _class=SafeMessage, policy=policy.compat32
+        )
+        is_pec_envelope = (
+            pec
+            and _raw_header(message, "x-trasporto").strip().lower()
+            == "posta-certificata"
+        )
         outer = _walk(message, apply_budget=False, _skip_attached=is_pec_envelope)
         if is_pec_envelope:
             for attachment in outer.attachments:
                 if attachment.name.lower() == "postacert.eml":
                     inner = _walk(
-                        email.message_from_bytes(attachment.data, _class=SafeMessage, policy=policy.compat32),
+                        email.message_from_bytes(
+                            attachment.data, _class=SafeMessage, policy=policy.compat32
+                        ),
                         apply_budget=False,
                     )
-                    inner.calendar_truncated = inner.calendar_truncated or attachment.unreadable
+                    inner.calendar_truncated = (
+                        inner.calendar_truncated or attachment.unreadable
+                    )
                     inner.body_source = "pec_inner"
                     inner.envelope_from = outer.sender
                     inner.message_id = outer.message_id
@@ -590,5 +640,5 @@ def parse(raw: bytes, pec: bool = False) -> ParsedMessage:
             outer.auth_headers, outer.triage_headers
         )
         return outer
-    except Exception:  # RecursionError compreso
+    except Exception:  # RecursionError compreso  # noqa: BLE001
         return _unreadable(raw)

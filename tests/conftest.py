@@ -27,16 +27,26 @@ socketserver.TCPServer.request_queue_size = 128
 
 def http_provider(module, cls, server):
     port = server.server_address[1]
-    transport = HttpTransport(f"http://127.0.0.1:{port}", frozenset({("127.0.0.1", port)}),
-                              module.ROUTES, lambda: FAKE_SECRET, allow_loopback_http=True)
+    transport = HttpTransport(
+        f"http://127.0.0.1:{port}",
+        frozenset({("127.0.0.1", port)}),
+        module.ROUTES,
+        lambda: FAKE_SECRET,
+        allow_loopback_http=True,
+    )
     return cls("io@example.test", transport)
 
 
 def imap_provider(server):
     endpoint = ("127.0.0.1", server.server_address[1])
-    return ImapPecProvider("io@pec.example.test", *endpoint, "Bozze", lambda: FAKE_SECRET,
-                           allowed_endpoints=frozenset({endpoint}),
-                           connect=lambda h, p: GuardedIMAP4(h, p, timeout=5))
+    return ImapPecProvider(
+        "io@pec.example.test",
+        *endpoint,
+        "Bozze",
+        lambda: FAKE_SECRET,
+        allowed_endpoints=frozenset({endpoint}),
+        connect=lambda h, p: GuardedIMAP4(h, p, timeout=5),
+    )
 
 
 class Proxy:
@@ -47,20 +57,36 @@ class Proxy:
         if task_dir:
             argv += ["--attachments-root", str(task_dir)]
         self.process = subprocess.Popen(
-            argv, cwd=SRC.parent,
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-            env={"PYTHONPATH": str(SRC), "PYTHONDONTWRITEBYTECODE": "1"})
+            argv,
+            cwd=SRC.parent,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env={"PYTHONPATH": str(SRC), "PYTHONDONTWRITEBYTECODE": "1"},
+        )
         self.next_id = 0
 
     def rpc(self, method, params=None):
         self.next_id += 1
-        self.process.stdin.write(json.dumps(
-            {"jsonrpc": "2.0", "id": self.next_id, "method": method, "params": params or {}}) + "\n")
+        self.process.stdin.write(
+            json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "id": self.next_id,
+                    "method": method,
+                    "params": params or {},
+                }
+            )
+            + "\n"
+        )
         self.process.stdin.flush()
         return json.loads(self.process.stdout.readline())
 
     def tool(self, name, **arguments):
-        result = self.rpc("tools/call", {"name": name, "arguments": arguments})["result"]
+        result = self.rpc("tools/call", {"name": name, "arguments": arguments})[
+            "result"
+        ]
         return result["isError"], json.loads(result["content"][0]["text"])
 
     def close(self):
@@ -83,11 +109,13 @@ def world(short_dir):
     canary = fake_http()
     raw = hostile_email(f"http://127.0.0.1:{canary.server_address[1]}")
     imap, gm, out = fake_imap(raw), fake_http(raw), fake_http(raw)
-    service = MailService({
-        "pec": imap_provider(imap),
-        "gmail": http_provider(gmail, gmail.GmailProvider, gm),
-        "outlook": http_provider(outlook, outlook.OutlookProvider, out),
-    })
+    service = MailService(
+        {
+            "pec": imap_provider(imap),
+            "gmail": http_provider(gmail, gmail.GmailProvider, gm),
+            "outlook": http_provider(outlook, outlook.OutlookProvider, out),
+        }
+    )
     server = UnixServer(str(short_dir / "s"), service, [os.getuid()])
     server.bind()
     thread = threading.Thread(target=server.serve_forever)

@@ -1,4 +1,5 @@
 """Hardened loopback HTTP server primitives (worker cap, cumulative deadline, header limits)."""
+
 import http.client
 import io
 import threading
@@ -47,7 +48,9 @@ class _HeaderLimitFile:
         if line not in (b"\r\n", b"\n", b""):
             self._count += 1
             if self._count > self._max_headers:
-                raise http.client.HTTPException(f"got more than {self._max_headers} headers")
+                raise http.client.HTTPException(
+                    f"got more than {self._max_headers} headers"
+                )
         return line
 
 
@@ -109,7 +112,9 @@ class BoundedThreadingHTTPServer(ThreadingHTTPServer):
 
     def __init__(self, server_address, RequestHandlerClass, bind_and_activate=True):
         self._workers = threading.BoundedSemaphore(self.max_workers)
-        super().__init__(server_address, RequestHandlerClass, bind_and_activate=bind_and_activate)
+        super().__init__(
+            server_address, RequestHandlerClass, bind_and_activate=bind_and_activate
+        )
 
     def process_request(self, request, client_address):
         if not self._workers.acquire(blocking=False):

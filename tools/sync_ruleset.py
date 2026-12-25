@@ -19,9 +19,10 @@ import sys
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_MANIFEST = REPO_ROOT / ".github" / "rulesets" / "main.json"
@@ -74,7 +75,9 @@ def load_manifest(path: Path) -> dict[str, Any]:
         raise ValueError(f"Ruleset manifest must be a JSON object: {path}")
     for required in ("name", "target", "enforcement", "rules"):
         if required not in raw:
-            raise ValueError(f"Ruleset manifest missing required key {required!r}: {path}")
+            raise ValueError(
+                f"Ruleset manifest missing required key {required!r}: {path}"
+            )
     return raw
 
 
@@ -131,7 +134,9 @@ def _normalize_parameter_value(key: str, value: Any) -> Any:
         checks.sort(
             key=lambda item: (
                 str(item.get("context") or ""),
-                -1 if item.get("integration_id") is None else int(item["integration_id"]),
+                -1
+                if item.get("integration_id") is None
+                else int(item["integration_id"]),
             )
         )
         return checks
@@ -155,7 +160,9 @@ def _normalize_rule(
             filtered = {k: raw_params[k] for k in desired_param_keys if k in raw_params}
         else:
             filtered = raw_params
-        params = {k: _normalize_parameter_value(k, filtered[k]) for k in sorted(filtered)}
+        params = {
+            k: _normalize_parameter_value(k, filtered[k]) for k in sorted(filtered)
+        }
     else:
         params = {}
     normalized: dict[str, Any] = {"type": rule_type}
@@ -164,7 +171,9 @@ def _normalize_rule(
     return normalized
 
 
-def _desired_param_keys_by_type(desired_rules: list[dict[str, Any]]) -> dict[str, set[str]]:
+def _desired_param_keys_by_type(
+    desired_rules: list[dict[str, Any]],
+) -> dict[str, set[str]]:
     counts: dict[str, int] = {}
     keys_by_type: dict[str, set[str]] = {}
     for rule in desired_rules:
@@ -173,8 +182,12 @@ def _desired_param_keys_by_type(desired_rules: list[dict[str, Any]]) -> dict[str
             continue
         counts[rtype] = counts.get(rtype, 0) + 1
         raw_params = rule.get("parameters")
-        keys_by_type[rtype] = set(raw_params.keys()) if isinstance(raw_params, dict) else set()
-    return {rtype: keys for rtype, keys in keys_by_type.items() if counts.get(rtype) == 1}
+        keys_by_type[rtype] = (
+            set(raw_params.keys()) if isinstance(raw_params, dict) else set()
+        )
+    return {
+        rtype: keys for rtype, keys in keys_by_type.items() if counts.get(rtype) == 1
+    }
 
 
 def normalize_rules(
@@ -191,7 +204,9 @@ def normalize_rules(
     all preserved and detected.
     """
     param_keys_map = (
-        _desired_param_keys_by_type(reference_rules) if reference_rules is not None else {}
+        _desired_param_keys_by_type(reference_rules)
+        if reference_rules is not None
+        else {}
     )
     normalized: list[dict[str, Any]] = []
     for rule in rules or []:
@@ -200,7 +215,9 @@ def normalize_rules(
         rtype = rule.get("type")
         desired_keys = param_keys_map.get(rtype) if isinstance(rtype, str) else None
         normalized.append(_normalize_rule(rule, desired_param_keys=desired_keys))
-    normalized.sort(key=lambda item: (str(item.get("type") or ""), _canonical_json(item)))
+    normalized.sort(
+        key=lambda item: (str(item.get("type") or ""), _canonical_json(item))
+    )
     return normalized
 
 
@@ -243,9 +260,13 @@ def diff_rules(
         d_list = desired_by_type.get(rtype)
         l_list = live_by_type.get(rtype)
         if d_list is None:
-            diffs.append(f"rules[{rtype}]: unexpected live rule {_canonical_json(l_list)}")
+            diffs.append(
+                f"rules[{rtype}]: unexpected live rule {_canonical_json(l_list)}"
+            )
         elif l_list is None:
-            diffs.append(f"rules[{rtype}]: missing required rule {_canonical_json(d_list)}")
+            diffs.append(
+                f"rules[{rtype}]: missing required rule {_canonical_json(d_list)}"
+            )
         elif d_list != l_list:
             diffs.append(
                 f"rules[{rtype}]: expected {_canonical_json(d_list)}, got {_canonical_json(l_list)}"
@@ -260,7 +281,9 @@ def diff_rulesets(desired: dict[str, Any], live: dict[str, Any]) -> list[str]:
     diffs: list[str] = []
     for key in DECLARATIVE_TOP_LEVEL_KEYS:
         if key == "rules":
-            diffs.extend(diff_rules(desired.get("rules") or [], live.get("rules") or []))
+            diffs.extend(
+                diff_rules(desired.get("rules") or [], live.get("rules") or [])
+            )
             continue
         if norm_desired[key] != norm_live[key]:
             diffs.append(
@@ -360,25 +383,33 @@ class GitHubClient:
             raise GitHubAPIError(exc.code, message, url) from exc
 
     def list_rulesets(self) -> list[dict[str, Any]]:
-        result = self._request("GET", f"/repos/{self.repo}/rulesets?includes_parents=false")
+        result = self._request(
+            "GET", f"/repos/{self.repo}/rulesets?includes_parents=false"
+        )
         return result if isinstance(result, list) else []
 
     def get_ruleset(self, ruleset_id: int) -> dict[str, Any]:
         result = self._request("GET", f"/repos/{self.repo}/rulesets/{ruleset_id}")
         if not isinstance(result, dict):
-            raise GitHubAPIError(500, "Unexpected ruleset payload", f"/rulesets/{ruleset_id}")
+            raise GitHubAPIError(
+                500, "Unexpected ruleset payload", f"/rulesets/{ruleset_id}"
+            )
         return result
 
     def get_branch_rules(self, branch: str) -> list[dict[str, Any]]:
         encoded_branch = urllib.parse.quote(branch, safe="")
-        result = self._request("GET", f"/repos/{self.repo}/rules/branches/{encoded_branch}")
+        result = self._request(
+            "GET", f"/repos/{self.repo}/rules/branches/{encoded_branch}"
+        )
         return result if isinstance(result, list) else []
 
     def create_ruleset(self, payload: dict[str, Any]) -> dict[str, Any]:
         result = self._request("POST", f"/repos/{self.repo}/rulesets", payload=payload)
         return result if isinstance(result, dict) else {}
 
-    def update_ruleset(self, ruleset_id: int, payload: dict[str, Any]) -> dict[str, Any]:
+    def update_ruleset(
+        self, ruleset_id: int, payload: dict[str, Any]
+    ) -> dict[str, Any]:
         result = self._request(
             "PUT",
             f"/repos/{self.repo}/rulesets/{ruleset_id}",
@@ -426,7 +457,9 @@ def check_ruleset(
             return SyncResult(
                 ok=False,
                 action="drift",
-                diffs=(f"ruleset {name!r}: found multiple repository rulesets (ids: {ids})",),
+                diffs=(
+                    f"ruleset {name!r}: found multiple repository rulesets (ids: {ids})",
+                ),
                 message=f"Found multiple repository rulesets named {name!r}.",
             )
         ruleset_id = int(matches[0]["id"])
@@ -490,7 +523,9 @@ def apply_ruleset(
         return SyncResult(
             ok=False,
             action="error",
-            diffs=(f"ruleset {name!r}: found multiple repository rulesets (ids: {ids})",),
+            diffs=(
+                f"ruleset {name!r}: found multiple repository rulesets (ids: {ids})",
+            ),
             message=f"Refusing to apply: multiple repository rulesets named {name!r} exist (ids: {ids}).",
         )
 
@@ -631,7 +666,10 @@ def main(
             )
         return 1
     except urllib.error.URLError as exc:
-        print(f"ERROR: failed to reach GitHub API ({api_url}): {exc.reason}", file=sys.stderr)
+        print(
+            f"ERROR: failed to reach GitHub API ({api_url}): {exc.reason}",
+            file=sys.stderr,
+        )
         return 1
 
     if result.ok:
@@ -653,7 +691,10 @@ def main(
     print(f"DRIFT: {result.message}", file=sys.stderr)
     for line in result.diffs:
         print(f"  - {line}", file=sys.stderr)
-    print(f"Remediation: run `{LOCAL_APPLY_CMD}` as a repository administrator.", file=sys.stderr)
+    print(
+        f"Remediation: run `{LOCAL_APPLY_CMD}` as a repository administrator.",
+        file=sys.stderr,
+    )
     return 1
 
 

@@ -1,4 +1,5 @@
 """Test per riuso SSLContext e connection pool HTTP/1.1 di HttpTransport."""
+
 import http.client
 import json
 import ssl
@@ -12,7 +13,8 @@ import pytest
 from fakes import _serve
 from mailgw import config
 from mailgw.errors import GatewayError
-from mailgw.providers import gmail, http as http_mod
+from mailgw.providers import gmail
+from mailgw.providers import http as http_mod
 from mailgw.providers.base import Criteria
 from mailgw.providers.http import HttpTransport, open_connection
 
@@ -266,7 +268,7 @@ def test_concurrent_gets_thread_safety_and_bounded_pool(keepalive_server):
         try:
             reply = transport.json("GET", f"/items/{idx}")
             results.append((idx, reply["path"]))
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001
             errors.append(exc)
 
     try:
@@ -282,7 +284,9 @@ def test_concurrent_gets_thread_safety_and_bounded_pool(keepalive_server):
 
         conns_before = keepalive_server.accepted_connections
         for i in range(4):
-            assert transport.json("GET", f"/items/reuse{i}")["path"] == f"/items/reuse{i}"
+            assert (
+                transport.json("GET", f"/items/reuse{i}")["path"] == f"/items/reuse{i}"
+            )
         assert keepalive_server.accepted_connections == conns_before
     finally:
         transport.close()
@@ -372,7 +376,9 @@ def test_401_refresh_preserves_single_retry_with_keep_alive(keepalive_server):
         tokens[0] = "fresh-token"
         return tokens[0]
 
-    transport = _make_transport(keepalive_server, token=lambda: tokens[0], refresh=refresh)
+    transport = _make_transport(
+        keepalive_server, token=lambda: tokens[0], refresh=refresh
+    )
     try:
         reply = transport.json("GET", "/items/auth")
         assert reply["path"] == "/items/auth"
@@ -404,19 +410,21 @@ class _GmailKeepAliveHandler(BaseHTTPRequestHandler):
         if self.server.delay:
             time.sleep(self.server.delay)
         msg_id = path.rsplit("/", 1)[-1]
-        self._reply({
-            "id": msg_id,
-            "internalDate": "1796634000000",
-            "sizeEstimate": 512,
-            "snippet": f"Snippet {msg_id}",
-            "payload": {
-                "headers": [
-                    {"name": "Subject", "value": f"Subject {msg_id}"},
-                    {"name": "From", "value": f"Sender <{msg_id}@example.test>"},
-                    {"name": "To", "value": "me@example.test"},
-                ]
-            },
-        })
+        self._reply(
+            {
+                "id": msg_id,
+                "internalDate": "1796634000000",
+                "sizeEstimate": 512,
+                "snippet": f"Snippet {msg_id}",
+                "payload": {
+                    "headers": [
+                        {"name": "Subject", "value": f"Subject {msg_id}"},
+                        {"name": "From", "value": f"Sender <{msg_id}@example.test>"},
+                        {"name": "To", "value": "me@example.test"},
+                    ]
+                },
+            }
+        )
 
 
 @pytest.mark.parametrize("limit", [20, 50])
@@ -477,7 +485,8 @@ def test_oauth_account_wires_gmail_pool_cap_to_metadata_workers(tmp_path, monkey
     # Verify oauth_account explicitly tracks gmail.MAX_METADATA_WORKERS for Gmail only.
     monkeypatch.setattr(gmail, "MAX_METADATA_WORKERS", 12)
     gmail_provider_custom = config.oauth_account("gmail", gmail_item, secrets_dir)
-    outlook_provider_default = config.oauth_account("outlook", outlook_item, secrets_dir)
+    outlook_provider_default = config.oauth_account(
+        "outlook", outlook_item, secrets_dir
+    )
     assert gmail_provider_custom._http._max_connections == 12
     assert outlook_provider_default._http._max_connections == 8
-

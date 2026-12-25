@@ -1,4 +1,5 @@
 """Tests for cross-provider folder counts, search totals/estimates, deadlines, and guards."""
+
 import imaplib
 import json
 import re
@@ -10,8 +11,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, unquote, urlsplit
 
 import pytest
-from conftest import http_provider
 
+from conftest import http_provider
 from mailgw.errors import GatewayError
 from mailgw.providers import gmail, outlook
 from mailgw.providers.imap_pec import GuardedIMAP4, ImapPecProvider
@@ -27,18 +28,23 @@ def _make_email(subject: str, attachment: tuple[str, bytes] | None = None) -> by
     msg["Date"] = "Mon, 07 Dec 2026 10:00:00 +0100"
     msg.set_content("body")
     if attachment is not None:
-        msg.add_attachment(attachment[1], maintype="application", subtype="pdf", filename=attachment[0])
+        msg.add_attachment(
+            attachment[1], maintype="application", subtype="pdf", filename=attachment[0]
+        )
     return msg.as_bytes()
 
 
 def _serve(server):
-    threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
+    threading.Thread(
+        target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True
+    ).start()
     return server
 
 
 # ---------------------------------------------------------------------------
 # Fake HTTP server for Outlook & Gmail folder counts and search totals
 # ---------------------------------------------------------------------------
+
 
 class _CountsHttpHandler(BaseHTTPRequestHandler):
     def log_message(self, *args):
@@ -59,9 +65,11 @@ class _CountsHttpHandler(BaseHTTPRequestHandler):
 
         # --- Gmail ---
         if path == "/gmail/v1/users/me/labels":
-            return self._reply(200, json.dumps({"labels": self.server.gmail_labels}).encode())
+            return self._reply(
+                200, json.dumps({"labels": self.server.gmail_labels}).encode()
+            )
         if path.startswith("/gmail/v1/users/me/labels/"):
-            lid = path[len("/gmail/v1/users/me/labels/"):]
+            lid = path[len("/gmail/v1/users/me/labels/") :]
             delay = self.server.gmail_label_delays.get(lid, 0.0)
             if delay > 0:
                 time.sleep(delay)
@@ -75,7 +83,7 @@ class _CountsHttpHandler(BaseHTTPRequestHandler):
             msgs = list(self.server.gmail_messages)
             limit = int(qs.get("maxResults", [20])[0])
             offset = int(qs.get("pageToken", ["0"])[0])
-            page = msgs[offset:offset + limit]
+            page = msgs[offset : offset + limit]
             payload = {"messages": [{"id": m["id"]} for m in page]}
             if self.server.gmail_estimate is not None:
                 payload["resultSizeEstimate"] = self.server.gmail_estimate
@@ -83,35 +91,55 @@ class _CountsHttpHandler(BaseHTTPRequestHandler):
                 payload["nextPageToken"] = str(offset + limit)
             return self._reply(200, json.dumps(payload).encode())
         if path.startswith("/gmail/v1/users/me/messages/"):
-            mid = path[len("/gmail/v1/users/me/messages/"):]
-            match = next((m for m in self.server.gmail_messages if m["id"] == mid), None)
+            mid = path[len("/gmail/v1/users/me/messages/") :]
+            match = next(
+                (m for m in self.server.gmail_messages if m["id"] == mid), None
+            )
             if match is None:
                 return self._reply(404, b"{}")
             return self._reply(200, json.dumps(match).encode())
 
         # --- Outlook ---
-        if path in ("/v1.0/me/mailFolders/deleteditems", "/v1.0/me/mailFolders/junkemail"):
+        if path in (
+            "/v1.0/me/mailFolders/deleteditems",
+            "/v1.0/me/mailFolders/junkemail",
+        ):
             # Graph risponde per nome riservato; una casella vera ha sempre entrambe le cartelle.
             name = path.rsplit("/", 1)[1]
-            known = {f.get("wellKnownName"): f["id"] for f in self.server.outlook_folders}
-            return self._reply(200, json.dumps({"id": known.get(name, "F_" + name)}).encode())
+            known = {
+                f.get("wellKnownName"): f["id"] for f in self.server.outlook_folders
+            }
+            return self._reply(
+                200, json.dumps({"id": known.get(name, "F_" + name)}).encode()
+            )
         if path == "/v1.0/me/mailFolders":
-            return self._reply(200, json.dumps({"value": self.server.outlook_folders}).encode())
+            return self._reply(
+                200, json.dumps({"value": self.server.outlook_folders}).encode()
+            )
         if path.startswith("/v1.0/me/mailFolders/") and path.endswith("/childFolders"):
-            pid = path[len("/v1.0/me/mailFolders/"):-len("/childFolders")]
-            return self._reply(200, json.dumps({"value": self.server.outlook_children.get(pid, [])}).encode())
-        if (path.startswith("/v1.0/me/mailFolders/") and path.endswith("/messages")) or path == "/v1.0/me/messages":
+            pid = path[len("/v1.0/me/mailFolders/") : -len("/childFolders")]
+            return self._reply(
+                200,
+                json.dumps(
+                    {"value": self.server.outlook_children.get(pid, [])}
+                ).encode(),
+            )
+        if (
+            path.startswith("/v1.0/me/mailFolders/") and path.endswith("/messages")
+        ) or path == "/v1.0/me/messages":
             if "$search" in qs and "$count" in qs:
                 return self._reply(400, b'{"error":{"code":"SearchWithCount"}}')
             msgs = list(self.server.outlook_messages)
             top = int(qs.get("$top", [20])[0])
             skip = int(qs.get("$skip", ["0"])[0])
-            page = msgs[skip:skip + top]
+            page = msgs[skip : skip + top]
             payload = {"value": page}
             if qs.get("$count") == ["true"]:
                 payload["@odata.count"] = len(msgs)
             if skip + top < len(msgs):
-                payload["@odata.nextLink"] = f"https://graph.microsoft.com{path}?$skip={skip + top}"
+                payload["@odata.nextLink"] = (
+                    f"https://graph.microsoft.com{path}?$skip={skip + top}"
+                )
             return self._reply(200, json.dumps(payload).encode())
 
         return self._reply(404, b"{}")
@@ -139,6 +167,7 @@ def _counts_http():
 # Fake IMAP server supporting LIST-STATUS, STATUS, failures, and timeouts
 # ---------------------------------------------------------------------------
 
+
 class _CountsImapHandler(socketserver.StreamRequestHandler):
     def send(self, line: str):
         self.wfile.write(line.encode("utf-8") + b"\r\n")
@@ -152,7 +181,7 @@ class _CountsImapHandler(socketserver.StreamRequestHandler):
                 self.send("+ ok")
                 self.rfile.read(int(match[1]))
                 self.rfile.readline()
-                text = text[:match.start()]
+                text = text[: match.start()]
             tag, command = text.split(" ", 1)
             self.server.commands.append(command)
             verb = command.split()[0].upper()
@@ -166,11 +195,15 @@ class _CountsImapHandler(socketserver.StreamRequestHandler):
                     if want_status and name in self.server.status_counts:
                         unread, total = self.server.status_counts[name]
                         if self.server.reverse_status_keys:
-                            self.send(f'* STATUS "{name}" (UNSEEN {unread} MESSAGES {total})')
+                            self.send(
+                                f'* STATUS "{name}" (UNSEEN {unread} MESSAGES {total})'
+                            )
                         else:
-                            self.send(f'* STATUS "{name}" (MESSAGES {total} UNSEEN {unread})')
+                            self.send(
+                                f'* STATUS "{name}" (MESSAGES {total} UNSEEN {unread})'
+                            )
             elif verb == "STATUS":
-                rest = command[len("STATUS "):]
+                rest = command[len("STATUS ") :]
                 mb_part = rest.rsplit(" (", 1)[0].strip()
                 if len(mb_part) >= 2 and mb_part[0] == mb_part[-1] == '"':
                     mb_part = mb_part[1:-1]
@@ -182,9 +215,11 @@ class _CountsImapHandler(socketserver.StreamRequestHandler):
                     continue
                 if mb_part in self.server.status_counts:
                     unread, total = self.server.status_counts[mb_part]
-                    self.send(f'* STATUS "{mb_part}" (MESSAGES {total} UNSEEN {unread})')
+                    self.send(
+                        f'* STATUS "{mb_part}" (MESSAGES {total} UNSEEN {unread})'
+                    )
             elif verb == "EXAMINE":
-                mb = command[len("EXAMINE "):].strip()
+                mb = command[len("EXAMINE ") :].strip()
                 if len(mb) >= 2 and mb[0] == mb[-1] == '"':
                     mb = mb[1:-1]
                 selected = mb
@@ -197,24 +232,34 @@ class _CountsImapHandler(socketserver.StreamRequestHandler):
                 if bound := re.search(r"\bUID 1:(\d+)\b", command):
                     hi = int(bound[1])
                     uids = [u for u in uids if u <= hi]
-                self.send("* SEARCH " + " ".join(str(u) for u in uids) if uids else "* SEARCH")
+                self.send(
+                    "* SEARCH " + " ".join(str(u) for u in uids) if uids else "* SEARCH"
+                )
             elif command.startswith("UID FETCH"):
                 for uid in map(int, command.split()[2].split(",")):
                     entry = self.server.mailboxes[selected]["messages"][uid]
                     raw = entry["raw"]
                     if "RFC822.SIZE" in command:
-                        self.send(f'* 1 FETCH (UID {uid} RFC822.SIZE {len(raw)} '
-                                  'INTERNALDATE " 7-Dec-2026 10:00:00 +0100" FLAGS ())')
+                        self.send(
+                            f"* 1 FETCH (UID {uid} RFC822.SIZE {len(raw)} "
+                            'INTERNALDATE " 7-Dec-2026 10:00:00 +0100" FLAGS ())'
+                        )
                     elif "BODYSTRUCTURE" in command:
                         if entry.get("has_att"):
-                            bs = ('(("TEXT" "PLAIN" ("CHARSET" "UTF-8") NIL NIL "7BIT" 10 1)'
-                                  '("APPLICATION" "PDF" ("NAME" "a.pdf") NIL NIL "BASE64" 20 NIL '
-                                  '("ATTACHMENT" ("FILENAME" "a.pdf"))) "MIXED")')
+                            bs = (
+                                '(("TEXT" "PLAIN" ("CHARSET" "UTF-8") NIL NIL "7BIT" 10 1)'
+                                '("APPLICATION" "PDF" ("NAME" "a.pdf") NIL NIL "BASE64" 20 NIL '
+                                '("ATTACHMENT" ("FILENAME" "a.pdf"))) "MIXED")'
+                            )
                         else:
                             bs = '("TEXT" "PLAIN" ("CHARSET" "UTF-8") NIL NIL "7BIT" 10 1 NIL NIL NIL)'
                         self.send(f"* 1 FETCH (UID {uid} BODYSTRUCTURE {bs})")
                     else:
-                        self.wfile.write(b"* 1 FETCH (UID %d BODY[] {%d}\r\n" % (uid, len(raw)) + raw + b")\r\n")
+                        self.wfile.write(
+                            b"* 1 FETCH (UID %d BODY[] {%d}\r\n" % (uid, len(raw))
+                            + raw
+                            + b")\r\n"
+                        )
             elif verb == "LOGOUT":
                 self.send("* BYE")
                 self.send(f"{tag} OK bye")
@@ -222,8 +267,16 @@ class _CountsImapHandler(socketserver.StreamRequestHandler):
             self.send(f"{tag} OK done")
 
 
-def _counts_imap(list_lines, mailboxes, *, capabilities=("IMAP4rev1",), status_counts=None,
-                 status_errors=(), status_delays=None, reverse_status_keys=False):
+def _counts_imap(
+    list_lines,
+    mailboxes,
+    *,
+    capabilities=("IMAP4rev1",),
+    status_counts=None,
+    status_errors=(),
+    status_delays=None,
+    reverse_status_keys=False,
+):
     srv = socketserver.ThreadingTCPServer(("127.0.0.1", 0), _CountsImapHandler)
     srv.daemon_threads = True
     srv.list_lines = list_lines
@@ -240,7 +293,10 @@ def _counts_imap(list_lines, mailboxes, *, capabilities=("IMAP4rev1",), status_c
 def _imap_provider(fake, *, timeout=5, **kwargs):
     ep = ("127.0.0.1", fake.server_address[1])
     return ImapPecProvider(
-        "io@pec.example.test", *ep, "Bozze", lambda: "pw",
+        "io@pec.example.test",
+        *ep,
+        "Bozze",
+        lambda: "pw",
         allowed_endpoints=frozenset({ep}),
         connect=lambda h, p: GuardedIMAP4(h, p, timeout=timeout),
         **kwargs,
@@ -251,21 +307,35 @@ def _imap_provider(fake, *, timeout=5, **kwargs):
 # 1. Folder counts: Outlook, Gmail (parallel, failures, deadline), IMAP/PEC
 # ---------------------------------------------------------------------------
 
+
 def test_outlook_list_folders_returns_counts_and_null_when_missing():
     srv = _counts_http()
     try:
         srv.outlook_folders = [
-            {"id": "F_INBOX", "displayName": "Inbox", "wellKnownName": "inbox",
-             "childFolderCount": 1, "unreadItemCount": 0, "totalItemCount": 42},
+            {
+                "id": "F_INBOX",
+                "displayName": "Inbox",
+                "wellKnownName": "inbox",
+                "childFolderCount": 1,
+                "unreadItemCount": 0,
+                "totalItemCount": 42,
+            },
             {"id": "F_CUSTOM", "displayName": "NoCounts", "childFolderCount": 0},
         ]
         srv.outlook_children = {
             "F_INBOX": [
-                {"id": "F_SUB", "displayName": "Sub", "childFolderCount": 0,
-                 "unreadItemCount": 3, "totalItemCount": 7},
+                {
+                    "id": "F_SUB",
+                    "displayName": "Sub",
+                    "childFolderCount": 0,
+                    "unreadItemCount": 3,
+                    "totalItemCount": 7,
+                },
             ]
         }
-        service = MailService({"out": http_provider(outlook, outlook.OutlookProvider, srv)})
+        service = MailService(
+            {"out": http_provider(outlook, outlook.OutlookProvider, srv)}
+        )
         listed = service.dispatch("list_folders", {"account_id": "out"})
         by_name = {f["untrusted_content"]["display_name"]: f for f in listed["folders"]}
 
@@ -327,7 +397,8 @@ def test_imap_list_folders_uses_list_status_when_advertised():
         ("Bozze", '(\\HasNoChildren \\Drafts) "/" "Bozze"'),
     ]
     fake = _counts_imap(
-        list_lines, {},
+        list_lines,
+        {},
         capabilities=("IMAP4rev1", "LIST-STATUS"),
         status_counts={"INBOX": (5, 20), "Sent Messages": (0, 8), "Bozze": (1, 1)},
         reverse_status_keys=True,
@@ -358,7 +429,8 @@ def test_imap_list_folders_status_fallback_error_and_deadline():
         ("Archive", '(\\HasNoChildren \\Archive) "/" "Archive"'),
     ]
     fake = _counts_imap(
-        list_lines, {},
+        list_lines,
+        {},
         capabilities=("IMAP4rev1",),
         status_counts={"INBOX": (2, 10), "Archive": (0, 3)},
         status_errors=("Broken",),
@@ -381,11 +453,15 @@ def test_imap_list_folders_status_fallback_error_and_deadline():
     # Test 2: Deadline stops STATUS loop and leaves remaining folders as null
     ticks = iter([0.0, 0.0, 0.1, 20.0, 20.0, 20.0])
     fake.commands.clear()
-    provider2 = _imap_provider(fake, clock=lambda: next(ticks, 20.0), status_deadline=1.0)
+    provider2 = _imap_provider(
+        fake, clock=lambda: next(ticks, 20.0), status_deadline=1.0
+    )
     try:
         service2 = MailService({"pec": provider2})
         listed2 = service2.dispatch("list_folders", {"account_id": "pec"})
-        by_name2 = {f["untrusted_content"]["display_name"]: f for f in listed2["folders"]}
+        by_name2 = {
+            f["untrusted_content"]["display_name"]: f for f in listed2["folders"]
+        }
         assert by_name2["INBOX"]["unread_count"] == 2
         assert by_name2["INBOX"]["total_count"] == 10
         assert by_name2["Archive"]["unread_count"] is None
@@ -403,7 +479,8 @@ def test_imap_list_folders_status_timeout_returns_null_and_drops_conn():
         ("Archive", '(\\HasNoChildren \\Archive) "/" "Archive"'),
     ]
     fake = _counts_imap(
-        list_lines, {},
+        list_lines,
+        {},
         capabilities=("IMAP4rev1",),
         status_counts={"INBOX": (1, 4), "SlowBox": (2, 5), "Archive": (0, 2)},
         status_delays={"SlowBox": 1.0},
@@ -429,20 +506,39 @@ def test_imap_list_folders_status_timeout_returns_null_and_drops_conn():
 # 2. Search totals & estimates: Outlook, Gmail, IMAP/PEC
 # ---------------------------------------------------------------------------
 
+
 def test_outlook_search_totals_single_folder_kql_and_all_mail():
     srv = _counts_http()
     try:
         srv.outlook_folders = [
-            {"id": "F_INBOX", "displayName": "Inbox", "wellKnownName": "inbox", "childFolderCount": 0},
-            {"id": "F_DEL", "displayName": "Deleted Items", "wellKnownName": "deleteditems", "childFolderCount": 0},
+            {
+                "id": "F_INBOX",
+                "displayName": "Inbox",
+                "wellKnownName": "inbox",
+                "childFolderCount": 0,
+            },
+            {
+                "id": "F_DEL",
+                "displayName": "Deleted Items",
+                "wellKnownName": "deleteditems",
+                "childFolderCount": 0,
+            },
         ]
         srv.outlook_messages = [
-            {"id": f"M{i}", "subject": f"Invoice {i}", "parentFolderId": "F_INBOX",
-             "receivedDateTime": f"2026-12-0{i + 1}T10:00:00Z", "isRead": False, "hasAttachments": False,
-             "from": {"emailAddress": {"address": "a@example.test"}}}
+            {
+                "id": f"M{i}",
+                "subject": f"Invoice {i}",
+                "parentFolderId": "F_INBOX",
+                "receivedDateTime": f"2026-12-0{i + 1}T10:00:00Z",
+                "isRead": False,
+                "hasAttachments": False,
+                "from": {"emailAddress": {"address": "a@example.test"}},
+            }
             for i in range(5)
         ]
-        service = MailService({"out": http_provider(outlook, outlook.OutlookProvider, srv)})
+        service = MailService(
+            {"out": http_provider(outlook, outlook.OutlookProvider, srv)}
+        )
 
         # Single-folder non-KQL paginated -> sends $count=true and returns exact total_count
         srv.requests.clear()
@@ -455,21 +551,27 @@ def test_outlook_search_totals_single_folder_kql_and_all_mail():
 
         # KQL ($search) paginated -> omits $count=true, total_count is None
         srv.requests.clear()
-        kql_paged = service.dispatch("search_messages", {"account_id": "out", "text": "Invoice", "limit": 2})
+        kql_paged = service.dispatch(
+            "search_messages", {"account_id": "out", "text": "Invoice", "limit": 2}
+        )
         assert kql_paged["next_cursor"] is not None
         assert kql_paged["total_count"] is None
         assert kql_paged["total_estimate"] is None
         assert "$count" not in srv.requests[-1][2]
 
         # KQL ($search) single-page exhausted -> exact total_count
-        kql_all = service.dispatch("search_messages", {"account_id": "out", "text": "Invoice", "limit": 10})
+        kql_all = service.dispatch(
+            "search_messages", {"account_id": "out", "text": "Invoice", "limit": 10}
+        )
         assert kql_all["next_cursor"] is None
         assert kql_all["total_count"] == 5
         assert kql_all["total_estimate"] is None
 
         # folder="all" paginated -> omits $count=true, total_count is None
         srv.requests.clear()
-        all_paged = service.dispatch("search_messages", {"account_id": "out", "folder": "all", "limit": 2})
+        all_paged = service.dispatch(
+            "search_messages", {"account_id": "out", "folder": "all", "limit": 2}
+        )
         assert all_paged["next_cursor"] is not None
         assert all_paged["total_count"] is None
         assert all_paged["total_estimate"] is None
@@ -478,11 +580,19 @@ def test_outlook_search_totals_single_folder_kql_and_all_mail():
 
         # folder="all" single-page exhausted (post-filtering Deleted Items) -> exact total_count
         srv.outlook_messages.append(
-            {"id": "M_DEL", "subject": "Deleted", "parentFolderId": "F_DEL",
-             "receivedDateTime": "2026-12-08T10:00:00Z", "isRead": True, "hasAttachments": False,
-             "from": {"emailAddress": {"address": "a@example.test"}}}
+            {
+                "id": "M_DEL",
+                "subject": "Deleted",
+                "parentFolderId": "F_DEL",
+                "receivedDateTime": "2026-12-08T10:00:00Z",
+                "isRead": True,
+                "hasAttachments": False,
+                "from": {"emailAddress": {"address": "a@example.test"}},
+            }
         )
-        all_done = service.dispatch("search_messages", {"account_id": "out", "folder": "all", "limit": 10})
+        all_done = service.dispatch(
+            "search_messages", {"account_id": "out", "folder": "all", "limit": 10}
+        )
         assert all_done["next_cursor"] is None
         assert all_done["total_count"] == 5
         assert all_done["total_estimate"] is None
@@ -495,10 +605,19 @@ def test_gmail_search_estimate_and_single_page_exact_total():
     srv = _counts_http()
     try:
         srv.gmail_messages = [
-            {"id": f"gm_{i}", "internalDate": "1796634000000", "sizeEstimate": 100,
-             "labelIds": ["INBOX", "UNREAD"], "snippet": f"s{i}",
-             "payload": {"headers": [{"name": "Subject", "value": f"Sub {i}"},
-                                     {"name": "From", "value": "a@example.test"}]}}
+            {
+                "id": f"gm_{i}",
+                "internalDate": "1796634000000",
+                "sizeEstimate": 100,
+                "labelIds": ["INBOX", "UNREAD"],
+                "snippet": f"s{i}",
+                "payload": {
+                    "headers": [
+                        {"name": "Subject", "value": f"Sub {i}"},
+                        {"name": "From", "value": "a@example.test"},
+                    ]
+                },
+            }
             for i in range(4)
         ]
         srv.gmail_estimate = 123
@@ -511,13 +630,18 @@ def test_gmail_search_estimate_and_single_page_exact_total():
         assert p1["total_estimate"] == 123
 
         # Page 2 (last page, cursor is not None) -> total_count remains None
-        p2 = service.dispatch("search_messages", {"account_id": "gm", "limit": 2, "cursor": p1["next_cursor"]})
+        p2 = service.dispatch(
+            "search_messages",
+            {"account_id": "gm", "limit": 2, "cursor": p1["next_cursor"]},
+        )
         assert p2["next_cursor"] is None
         assert p2["total_count"] is None
         assert p2["total_estimate"] == 123
 
         # Page 1 exhausted with no nextPageToken -> exact total_count + total_estimate
-        one_page = service.dispatch("search_messages", {"account_id": "gm", "limit": 10})
+        one_page = service.dispatch(
+            "search_messages", {"account_id": "gm", "limit": 10}
+        )
         assert one_page["next_cursor"] is None
         assert one_page["total_count"] == 4
         assert one_page["total_estimate"] == 123
@@ -563,25 +687,37 @@ def test_imap_search_totals_single_folder_attachments_and_all_mail():
         assert p1["total_estimate"] is None
 
         # Page 2 -> total_count is None
-        p2 = service.dispatch("search_messages", {"account_id": "pec", "limit": 2, "cursor": p1["next_cursor"]})
+        p2 = service.dispatch(
+            "search_messages",
+            {"account_id": "pec", "limit": 2, "cursor": p1["next_cursor"]},
+        )
         assert p2["total_count"] is None
 
         # Single-folder with has_attachments hitting MAX_BODYSTRUCTURE_SCAN=2 -> total_count is None
-        att_early = service.dispatch("search_messages", {
-            "account_id": "pec", "has_attachments": True, "limit": 5,
-        })
+        att_early = service.dispatch(
+            "search_messages",
+            {
+                "account_id": "pec",
+                "has_attachments": True,
+                "limit": 5,
+            },
+        )
         assert att_early["next_cursor"] is not None
         assert att_early["total_count"] is None
 
         # folder="all" stopping early -> total_count is None and Archive is not examined
         fake.commands.clear()
-        all_early = service.dispatch("search_messages", {"account_id": "pec", "folder": "all", "limit": 2})
+        all_early = service.dispatch(
+            "search_messages", {"account_id": "pec", "folder": "all", "limit": 2}
+        )
         assert all_early["next_cursor"] is not None
         assert all_early["total_count"] is None
         assert not any("EXAMINE Archive" in cmd for cmd in fake.commands)
 
         # folder="all" exhausting all mailboxes on page 1 -> exact total_count = 7
-        all_full = service.dispatch("search_messages", {"account_id": "pec", "folder": "all", "limit": 20})
+        all_full = service.dispatch(
+            "search_messages", {"account_id": "pec", "folder": "all", "limit": 20}
+        )
         assert all_full["next_cursor"] is None
         assert all_full["total_count"] == 7
         assert all_full["total_estimate"] is None
@@ -594,6 +730,7 @@ def test_imap_search_totals_single_folder_attachments_and_all_mail():
 # ---------------------------------------------------------------------------
 # 3. Security guards: IMAP _CommandGuard & Gmail HttpTransport routes & MCP
 # ---------------------------------------------------------------------------
+
 
 def test_imap_command_guard_status_and_list_status_restrictions():
     fake = _counts_imap(
@@ -611,7 +748,9 @@ def test_imap_command_guard_status_and_list_status_restrictions():
         # Allowed: verified mailbox + exact (MESSAGES UNSEEN), and exact LIST-STATUS
         st, _ = conn.status("INBOX", "(MESSAGES UNSEEN)")
         assert st == "OK"
-        st2, _ = conn._simple_command("LIST", '""', "*", "RETURN", "(STATUS (MESSAGES UNSEEN))")
+        st2, _ = conn._simple_command(
+            "LIST", '""', "*", "RETURN", "(STATUS (MESSAGES UNSEEN))"
+        )
         assert st2 == "OK"
 
         # Blocked: unverified mailbox, extra/different STATUS items, altered LIST-STATUS
@@ -622,8 +761,12 @@ def test_imap_command_guard_status_and_list_status_restrictions():
             lambda c: c.status("INBOX", "(UNSEEN MESSAGES)"),
             lambda c: c.status("INBOX", "(MESSAGES UNSEEN RECENT)"),
             lambda c: c.status("INBOX", "(UIDNEXT)"),
-            lambda c: c._simple_command("LIST", '""', "*", "RETURN", "(STATUS (UIDNEXT))"),
-            lambda c: c._simple_command("LIST", "INBOX", "*", "RETURN", "(STATUS (MESSAGES UNSEEN))"),
+            lambda c: c._simple_command(
+                "LIST", '""', "*", "RETURN", "(STATUS (UIDNEXT))"
+            ),
+            lambda c: c._simple_command(
+                "LIST", "INBOX", "*", "RETURN", "(STATUS (MESSAGES UNSEEN))"
+            ),
         ):
             before = list(fake.commands)
             with pytest.raises((GatewayError, imaplib.IMAP4.error)) as caught:
@@ -637,16 +780,19 @@ def test_imap_command_guard_status_and_list_status_restrictions():
         fake.server_close()
 
 
-@pytest.mark.parametrize("method,path", [
-    ("POST", "/gmail/v1/users/me/labels/Label_1"),
-    ("PUT", "/gmail/v1/users/me/labels/Label_1"),
-    ("PATCH", "/gmail/v1/users/me/labels/Label_1"),
-    ("DELETE", "/gmail/v1/users/me/labels/Label_1"),
-    ("GET", "/gmail/v1/users/me/labels/"),
-    ("GET", "/gmail/v1/users/me/labels/..%2Fmessages"),
-    ("GET", "/gmail/v1/users/me/labels/../messages"),
-    ("GET", "/gmail/v1/users/me/labels/Label_1/messages"),
-])
+@pytest.mark.parametrize(
+    "method,path",
+    [
+        ("POST", "/gmail/v1/users/me/labels/Label_1"),
+        ("PUT", "/gmail/v1/users/me/labels/Label_1"),
+        ("PATCH", "/gmail/v1/users/me/labels/Label_1"),
+        ("DELETE", "/gmail/v1/users/me/labels/Label_1"),
+        ("GET", "/gmail/v1/users/me/labels/"),
+        ("GET", "/gmail/v1/users/me/labels/..%2Fmessages"),
+        ("GET", "/gmail/v1/users/me/labels/../messages"),
+        ("GET", "/gmail/v1/users/me/labels/Label_1/messages"),
+    ],
+)
 def test_gmail_http_guard_blocks_non_get_and_escaping_label_routes(method, path):
     srv = _counts_http()
     try:
@@ -665,6 +811,8 @@ def test_mcp_descriptions_document_counts_and_preserve_strict_schemas():
     lf_desc = by_name["list_folders"]["description"]
     sm_desc = by_name["search_messages"]["description"]
     assert "unread_count" in lf_desc and "total_count" in lf_desc and "null" in lf_desc
-    assert "total_count" in sm_desc and "total_estimate" in sm_desc and "null" in sm_desc
+    assert (
+        "total_count" in sm_desc and "total_estimate" in sm_desc and "null" in sm_desc
+    )
     assert by_name["list_folders"]["inputSchema"]["additionalProperties"] is False
     assert by_name["search_messages"]["inputSchema"]["additionalProperties"] is False

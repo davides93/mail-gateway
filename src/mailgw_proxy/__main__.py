@@ -1,4 +1,5 @@
 """Avvio: tutto da argomenti o ambiente, nulla dai parametri del modello."""
+
 import argparse
 import io
 import json
@@ -107,7 +108,9 @@ def render_client_config(
         proxy_args.extend(["--socket", socket])
 
     command = "uvx" if use_uvx else "mailgw-proxy"
-    args = ["--from", UVX_SOURCE, "mailgw-proxy", *proxy_args] if use_uvx else proxy_args
+    args = (
+        ["--from", UVX_SOURCE, "mailgw-proxy", *proxy_args] if use_uvx else proxy_args
+    )
 
     if client == "codex":
         return f'[mcp_servers.{SERVER_NAME}]\ncommand = "{command}"\nargs = {json.dumps(args)}'
@@ -143,9 +146,15 @@ def render_client_config(
 
 def main(argv=None, server_uid=service_uid) -> int:
     parser = argparse.ArgumentParser(prog="mailgw-proxy")
-    parser.add_argument("--read-only", action="store_true", help="Esclude bozze e salvataggio allegati")
-    parser.add_argument("--socket", default=os.environ.get("MAILGW_SOCKET", DEFAULT_SOCKET))
-    parser.add_argument("--attachments-root", default=os.environ.get("MAILGW_ATTACHMENTS_ROOT"))
+    parser.add_argument(
+        "--read-only", action="store_true", help="Esclude bozze e salvataggio allegati"
+    )
+    parser.add_argument(
+        "--socket", default=os.environ.get("MAILGW_SOCKET", DEFAULT_SOCKET)
+    )
+    parser.add_argument(
+        "--attachments-root", default=os.environ.get("MAILGW_ATTACHMENTS_ROOT")
+    )
     parser.add_argument(
         "--requester",
         default=os.environ.get("MAILGW_REQUESTER"),
@@ -154,7 +163,9 @@ def main(argv=None, server_uid=service_uid) -> int:
             "Predefinito: MAILGW_REQUESTER o sconosciuto."
         ),
     )
-    parser.add_argument("--transport", choices=("stdio", "streamable-http"), default="stdio")
+    parser.add_argument(
+        "--transport", choices=("stdio", "streamable-http"), default="stdio"
+    )
     parser.add_argument("--host", default=None)
     parser.add_argument("--port", type=int, default=None)
     parser.add_argument("--auth-token-file", default=None)
@@ -180,10 +191,16 @@ def main(argv=None, server_uid=service_uid) -> int:
     )
     args = parser.parse_args(argv)
     if args.check and args.print_config:
-        print("mailgw_proxy: --check e --print-config sono reciprocamente esclusivi", file=sys.stderr)
+        print(
+            "mailgw_proxy: --check e --print-config sono reciprocamente esclusivi",
+            file=sys.stderr,
+        )
         return 2
     if args.json and not args.check:
-        print("mailgw_proxy: --json può essere usato solo insieme a --check", file=sys.stderr)
+        print(
+            "mailgw_proxy: --json può essere usato solo insieme a --check",
+            file=sys.stderr,
+        )
         return 2
     if args.requester is not None:
         try:
@@ -208,7 +225,11 @@ def main(argv=None, server_uid=service_uid) -> int:
                 file=sys.stderr,
             )
             return 2
-        if args.read_only and args.attachments_root and args.print_config != "streamable-http":
+        if (
+            args.read_only
+            and args.attachments_root
+            and args.print_config != "streamable-http"
+        ):
             print(
                 "mailgw_proxy: avviso: --attachments-root ignorato con --read-only "
                 "(save_attachment disabilitato in sola lettura)",
@@ -238,22 +259,36 @@ def main(argv=None, server_uid=service_uid) -> int:
             requester=args.requester,
             read_only=args.read_only,
         )
-        output = format_diagnostics_json(report) if args.json else format_diagnostics_text(report)
+        output = (
+            format_diagnostics_json(report)
+            if args.json
+            else format_diagnostics_text(report)
+        )
         sys.stdout.write(output + "\n")
         return 0 if report["ok"] else 1
-    proxy = McpProxy(GatewayClient(args.socket, server_uid(), args.requester),
-                     AttachmentStore(args.attachments_root, DEFAULT_MAX_ATTACHMENT_BYTES), read_only=args.read_only)
+    proxy = McpProxy(
+        GatewayClient(args.socket, server_uid(), args.requester),
+        AttachmentStore(args.attachments_root, DEFAULT_MAX_ATTACHMENT_BYTES),
+        read_only=args.read_only,
+    )
     if args.transport == "stdio":
-        proxy.run(io.TextIOWrapper(sys.stdin.buffer, encoding="utf-8", errors="replace"), sys.stdout)
+        proxy.run(
+            io.TextIOWrapper(sys.stdin.buffer, encoding="utf-8", errors="replace"),
+            sys.stdout,
+        )
         return 0
     raw_host = DEFAULT_HOST if args.host is None else args.host
     port = DEFAULT_PORT if args.port is None else args.port
     if not 0 <= port <= 65535:
-        print("mailgw_proxy: --port deve essere compreso tra 0 e 65535", file=sys.stderr)
+        print(
+            "mailgw_proxy: --port deve essere compreso tra 0 e 65535", file=sys.stderr
+        )
         return 2
     try:
         host = validate_loopback_host(raw_host)
-        token = load_auth_token(args.auth_token_file, os.environ.get("MAILGW_HTTP_TOKEN"))
+        token = load_auth_token(
+            args.auth_token_file, os.environ.get("MAILGW_HTTP_TOKEN")
+        )
     except ValueError as exc:
         print(f"mailgw_proxy: {exc}", file=sys.stderr)
         return 2

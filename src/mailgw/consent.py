@@ -4,6 +4,7 @@ Lo scambio `code -> refresh_token` avviene nel processo del servizio (utente _ma
 rinnovo non passa mai da un processo dell'utente, dagli appunti, da argv o dall'ambiente.
 Messaggi di errore fissi: nessun valore del provider, nessun segreto.
 """
+
 import base64
 import hashlib
 import http.client
@@ -18,13 +19,21 @@ from .validate import ADDRESS
 
 GOOGLE_AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
 GOOGLE_REVOKE_URL = "https://oauth2.googleapis.com/revoke"
-GOOGLE_SCOPES = ("https://www.googleapis.com/auth/gmail.readonly",
-                 "https://www.googleapis.com/auth/gmail.compose")
+GOOGLE_SCOPES = (
+    "https://www.googleapis.com/auth/gmail.readonly",
+    "https://www.googleapis.com/auth/gmail.compose",
+)
 GOOGLE_IDENTITY = ("openid", "email")
 GOOGLE_HARMLESS = frozenset({"openid", "email", "profile"})
 
 MS_REQUIRED = "mail.readwrite"
-MS_REQUEST = ("https://graph.microsoft.com/Mail.ReadWrite", "offline_access", "openid", "email", "profile")
+MS_REQUEST = (
+    "https://graph.microsoft.com/Mail.ReadWrite",
+    "offline_access",
+    "openid",
+    "email",
+    "profile",
+)
 MS_HARMLESS = frozenset({"offline_access", "openid", "email", "profile", "user.read"})
 
 MAX_REPLY = 64 * 1024
@@ -40,23 +49,46 @@ def pkce_pair() -> tuple[str, str]:
     return verifier, base64.urlsafe_b64encode(digest).rstrip(b"=").decode("ascii")
 
 
-def google_auth_url(client_id, redirect_uri, state, challenge, login_hint="",
-                    include_identity: bool = True) -> str:
+def google_auth_url(
+    client_id,
+    redirect_uri,
+    state,
+    challenge,
+    login_hint="",
+    include_identity: bool = True,
+) -> str:
     scopes = GOOGLE_SCOPES + GOOGLE_IDENTITY if include_identity else GOOGLE_SCOPES
-    query = {"client_id": client_id, "redirect_uri": redirect_uri, "response_type": "code",
-             "scope": " ".join(scopes), "state": state,
-             "code_challenge": challenge, "code_challenge_method": "S256",
-             "access_type": "offline", "prompt": "consent"}
+    query = {
+        "client_id": client_id,
+        "redirect_uri": redirect_uri,
+        "response_type": "code",
+        "scope": " ".join(scopes),
+        "state": state,
+        "code_challenge": challenge,
+        "code_challenge_method": "S256",
+        "access_type": "offline",
+        "prompt": "consent",
+    }
     if login_hint:
         query["login_hint"] = login_hint
     return GOOGLE_AUTH_URL + "?" + urlencode(query)
 
 
-def microsoft_auth_url(client_id, redirect_uri, state, challenge, tenant, login_hint="") -> str:
+def microsoft_auth_url(
+    client_id, redirect_uri, state, challenge, tenant, login_hint=""
+) -> str:
     base = oauth.microsoft_token_url(tenant).rsplit("/token", 1)[0] + "/authorize"
-    query = {"client_id": client_id, "redirect_uri": redirect_uri, "response_type": "code",
-             "response_mode": "query", "scope": " ".join(MS_REQUEST), "state": state,
-             "code_challenge": challenge, "code_challenge_method": "S256", "prompt": "select_account"}
+    query = {
+        "client_id": client_id,
+        "redirect_uri": redirect_uri,
+        "response_type": "code",
+        "response_mode": "query",
+        "scope": " ".join(MS_REQUEST),
+        "state": state,
+        "code_challenge": challenge,
+        "code_challenge_method": "S256",
+        "prompt": "select_account",
+    }
     if login_hint:
         query["login_hint"] = login_hint
     return base + "?" + urlencode(query)
@@ -65,8 +97,9 @@ def microsoft_auth_url(client_id, redirect_uri, state, challenge, tenant, login_
 def _post(url, hosts, loopback, form: dict) -> tuple[int, dict | None]:
     parts, port = check_endpoint(url, hosts, loopback)
     try:
-        status, data = post_form(parts.scheme, parts.hostname, port, parts.path,
-                                 form, MAX_REPLY, timeout=20)
+        status, data = post_form(
+            parts.scheme, parts.hostname, port, parts.path, form, MAX_REPLY, timeout=20
+        )
     except (OSError, http.client.HTTPException):
         raise ConsentError("provider non raggiungibile") from None
     try:
@@ -84,7 +117,9 @@ def identity_email(reply: dict) -> str | None:
         return None
     try:
         payload = token.split(".")[1]
-        claims = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
+        claims = json.loads(
+            base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4))
+        )
     except (ValueError, RecursionError):
         return None
     if not isinstance(claims, dict) or claims.get("email_verified") is False:
@@ -98,42 +133,91 @@ def identity_email(reply: dict) -> str | None:
 
 def _refresh_token(reply: dict) -> str:
     token = reply.get("refresh_token")
-    if (not isinstance(token, str) or not token or len(token) > 8000 or not token.isascii()
-            or not token.isprintable() or " " in token):
-        raise ConsentError("il provider non ha restituito il token di rinnovo (revoca l'accesso "
-                           "dell'app dal tuo account e riprova)")
+    if (
+        not isinstance(token, str)
+        or not token
+        or len(token) > 8000
+        or not token.isascii()
+        or not token.isprintable()
+        or " " in token
+    ):
+        raise ConsentError(
+            "il provider non ha restituito il token di rinnovo (revoca l'accesso "
+            "dell'app dal tuo account e riprova)"
+        )
     return token
 
 
-def exchange_google(code, verifier, redirect_uri, client_id, client_secret,
-                    url=oauth.GOOGLE_TOKEN_URL, hosts=oauth.GOOGLE_HOSTS, loopback=False):
+def exchange_google(
+    code,
+    verifier,
+    redirect_uri,
+    client_id,
+    client_secret,
+    url=oauth.GOOGLE_TOKEN_URL,
+    hosts=oauth.GOOGLE_HOSTS,
+    loopback=False,
+):
     """Restituisce (token di rinnovo, indirizzo dal provider o None)."""
-    status, reply = _post(url, hosts, loopback, {
-        "grant_type": "authorization_code", "code": code, "code_verifier": verifier,
-        "redirect_uri": redirect_uri, "client_id": client_id, "client_secret": client_secret})
+    status, reply = _post(
+        url,
+        hosts,
+        loopback,
+        {
+            "grant_type": "authorization_code",
+            "code": code,
+            "code_verifier": verifier,
+            "redirect_uri": redirect_uri,
+            "client_id": client_id,
+            "client_secret": client_secret,
+        },
+    )
     if status != 200 or reply is None:
-        raise ConsentError("Google ha rifiutato lo scambio (controlla client id, secret e che "
-                           "l'app sia di tipo Desktop)")
+        raise ConsentError(
+            "Google ha rifiutato lo scambio (controlla client id, secret e che "
+            "l'app sia di tipo Desktop)"
+        )
     granted = set(str(reply.get("scope", "")).split())
     if not set(GOOGLE_SCOPES) <= granted:
         raise ConsentError("permessi mancanti: servono lettura e bozze")
-    extra = {s for s in granted - set(GOOGLE_SCOPES) if s not in GOOGLE_HARMLESS
-             and not s.endswith(("/userinfo.email", "/userinfo.profile"))}
+    extra = {
+        s
+        for s in granted - set(GOOGLE_SCOPES)
+        if s not in GOOGLE_HARMLESS
+        and not s.endswith(("/userinfo.email", "/userinfo.profile"))
+    }
     if extra:
         raise ConsentError("permessi più ampi del previsto: consenso rifiutato")
     return _refresh_token(reply), identity_email(reply)
 
 
-def exchange_microsoft(code, verifier, redirect_uri, client_id, client_secret, tenant,
-                       hosts=oauth.MICROSOFT_HOSTS, loopback=False, url=None):
+def exchange_microsoft(
+    code,
+    verifier,
+    redirect_uri,
+    client_id,
+    client_secret,
+    tenant,
+    hosts=oauth.MICROSOFT_HOSTS,
+    loopback=False,
+    url=None,
+):
     url = url or oauth.microsoft_token_url(tenant)
-    form = {"grant_type": "authorization_code", "code": code, "code_verifier": verifier,
-            "redirect_uri": redirect_uri, "client_id": client_id, "scope": " ".join(MS_REQUEST)}
+    form = {
+        "grant_type": "authorization_code",
+        "code": code,
+        "code_verifier": verifier,
+        "redirect_uri": redirect_uri,
+        "client_id": client_id,
+        "scope": " ".join(MS_REQUEST),
+    }
     if client_secret:
         form["client_secret"] = client_secret
     status, reply = _post(url, hosts, loopback, form)
     if status != 200 or reply is None:
-        raise ConsentError("Microsoft ha rifiutato lo scambio (controlla l'ID applicazione)")
+        raise ConsentError(
+            "Microsoft ha rifiutato lo scambio (controlla l'ID applicazione)"
+        )
     scopes = [s.lower().rsplit("/", 1)[-1] for s in str(reply.get("scope", "")).split()]
     if any(s.startswith("mail.send") for s in scopes):
         raise ConsentError("il consenso permette di inviare posta: rifiutato")
@@ -144,7 +228,9 @@ def exchange_microsoft(code, verifier, redirect_uri, client_id, client_secret, t
     return _refresh_token(reply), identity_email(reply)
 
 
-def revoke_google(token: str, url=GOOGLE_REVOKE_URL, hosts=oauth.GOOGLE_HOSTS, loopback=False) -> bool:
+def revoke_google(
+    token: str, url=GOOGLE_REVOKE_URL, hosts=oauth.GOOGLE_HOSTS, loopback=False
+) -> bool:
     try:
         status, _ = _post(url, hosts, loopback, {"token": token})
     except ConsentError:
@@ -152,4 +238,6 @@ def revoke_google(token: str, url=GOOGLE_REVOKE_URL, hosts=oauth.GOOGLE_HOSTS, l
     return status == 200
 
 
-NAME = re.compile(r"[a-z0-9_-]{1,20}")   # "<nome>-refresh" deve restare entro 32 caratteri
+NAME = re.compile(
+    r"[a-z0-9_-]{1,20}"
+)  # "<nome>-refresh" deve restare entro 32 caratteri

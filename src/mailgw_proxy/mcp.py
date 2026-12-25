@@ -1,4 +1,5 @@
 """MCP su stdio (JSON-RPC 2.0, un messaggio per riga), `tools` e `resources` in sola lettura."""
+
 import base64
 import binascii
 import concurrent.futures
@@ -23,8 +24,11 @@ ACCOUNT_RESOURCE_URI_TEMPLATE = "mailgw://accounts/{account_id}"
 RESOURCE_MIME_TYPE = "application/json"
 _ACCOUNT_FIELDS = ("account_id", "provider", "address", "status")
 
-TOOL_SCHEMA = {("save_attachment" if name == "fetch_attachment" else name): keys
-               for name, keys in SCHEMA.items() if name != "get_capabilities"}
+TOOL_SCHEMA = {
+    ("save_attachment" if name == "fetch_attachment" else name): keys
+    for name, keys in SCHEMA.items()
+    if name != "get_capabilities"
+}
 _S = {"type": "string"}
 _B = {"type": "boolean"}
 _INT0 = {"type": "integer", "minimum": 0}
@@ -32,7 +36,10 @@ _S_OR_NULL = {"type": ["string", "null"]}
 _INT_OR_NULL = {"type": ["integer", "null"]}
 _B_OR_NULL = {"type": ["boolean", "null"]}
 _S_ARRAY = {"type": "array", "items": dict(_S)}
-_DATE = {"type": "string", "pattern": r"^\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}:\d{2}))?$"}
+_DATE = {
+    "type": "string",
+    "pattern": r"^\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}:\d{2}))?$",
+}
 
 
 def _obj_schema(properties: dict, required: tuple[str, ...] | list[str]) -> dict:
@@ -46,7 +53,11 @@ def _obj_schema(properties: dict, required: tuple[str, ...] | list[str]) -> dict
 
 def _untrusted_schema(properties: dict, required: tuple[str, ...] | list[str]) -> dict:
     return _obj_schema(
-        {"source": {"type": "string", "enum": ["email"]}, "notice": dict(_S), **properties},
+        {
+            "source": {"type": "string", "enum": ["email"]},
+            "notice": dict(_S),
+            **properties,
+        },
         ("source", "notice", *required),
     )
 
@@ -74,28 +85,68 @@ _ATTACHMENT_ITEM_SCHEMA = _obj_schema(
             ("filename", "mime_type"),
         ),
     },
-    ("attachment_id", "size_bytes", "downloadable", "text_readable", "untrusted_content"),
+    (
+        "attachment_id",
+        "size_bytes",
+        "downloadable",
+        "text_readable",
+        "untrusted_content",
+    ),
 )
 
 _TRIAGE_SCHEMA = {
-    "type": "object", "additionalProperties": False,
-    "properties": {name: {"type": "string"} for name in (
-        "list_unsubscribe", "list_unsubscribe_post", "list_id", "auto_submitted", "precedence")},
+    "type": "object",
+    "additionalProperties": False,
+    "properties": {
+        name: {"type": "string"}
+        for name in (
+            "list_unsubscribe",
+            "list_unsubscribe_post",
+            "list_id",
+            "auto_submitted",
+            "precedence",
+        )
+    },
 }
 _LINK_ITEM_SCHEMA = _obj_schema({"text": dict(_S), "url": dict(_S)}, ("text", "url"))
 
-_ATTENDEE_SCHEMA = _obj_schema({k: dict(_S) for k in ("address", "name", "status", "role")}, ())
-_EVENT_KEYS = ("method", "status", "summary", "start", "end", "timezone", "location", "organizer")
+_ATTENDEE_SCHEMA = _obj_schema(
+    {k: dict(_S) for k in ("address", "name", "status", "role")}, ()
+)
+_EVENT_KEYS = (
+    "method",
+    "status",
+    "summary",
+    "start",
+    "end",
+    "timezone",
+    "location",
+    "organizer",
+)
 _EVENT_SCHEMA = _obj_schema(
     {
-        **{k: dict(_S) for k in (*_EVENT_KEYS, "uid", "recurrence_id", "duration", "recurrence", "description")},
+        **{
+            k: dict(_S)
+            for k in (
+                *_EVENT_KEYS,
+                "uid",
+                "recurrence_id",
+                "duration",
+                "recurrence",
+                "description",
+            )
+        },
         "attendees": {"type": "array", "items": _ATTENDEE_SCHEMA},
         "meeting_urls": dict(_S_ARRAY),
     },
     (),
 )
 _COMPACT_EVENT_SCHEMA = _obj_schema(
-    {**{k: dict(_S) for k in _EVENT_KEYS}, "attendees_count": dict(_INT0), "meeting_urls": dict(_S_ARRAY)},
+    {
+        **{k: dict(_S) for k in _EVENT_KEYS},
+        "attendees_count": dict(_INT0),
+        "meeting_urls": dict(_S_ARRAY),
+    },
     (),
 )
 
@@ -108,7 +159,10 @@ def _attached_messages_schema(compact: bool, depth: int = 3) -> dict:
         **{k: dict(_S) for k in ("headers_warning", "subject", "from", "date_header")},
         "to": dict(_S_ARRAY),
         "cc": dict(_S_ARRAY),
-        "calendar_events": {"type": "array", "items": _COMPACT_EVENT_SCHEMA if compact else _EVENT_SCHEMA},
+        "calendar_events": {
+            "type": "array",
+            "items": _COMPACT_EVENT_SCHEMA if compact else _EVENT_SCHEMA,
+        },
         "attached_messages": _attached_messages_schema(compact, depth - 1),
     }
     if compact:
@@ -116,8 +170,17 @@ def _attached_messages_schema(compact: bool, depth: int = 3) -> dict:
     else:
         properties["body_text"] = dict(_S)
         properties["body_truncated"] = dict(_B)
-        properties["attachments"] = {"type": "array", "items": _obj_schema(
-            {"filename": dict(_S), "mime_type": dict(_S), "size_bytes": dict(_INT0)}, ())}
+        properties["attachments"] = {
+            "type": "array",
+            "items": _obj_schema(
+                {
+                    "filename": dict(_S),
+                    "mime_type": dict(_S),
+                    "size_bytes": dict(_INT0),
+                },
+                (),
+            ),
+        }
     return {"type": "array", "items": _obj_schema(properties, ("headers_warning",))}
 
 
@@ -153,7 +216,13 @@ _OUTPUT_SCHEMAS = {
                             ("display_name",),
                         ),
                     },
-                    ("folder_id", "role", "unread_count", "total_count", "untrusted_content"),
+                    (
+                        "folder_id",
+                        "role",
+                        "unread_count",
+                        "total_count",
+                        "untrusted_content",
+                    ),
                 ),
             },
             "truncated": dict(_B),
@@ -183,8 +252,16 @@ _OUTPUT_SCHEMAS = {
                             ("subject", "from", "to", "snippet"),
                         ),
                     },
-                    ("message_id", "thread_id", "received_at", "size_bytes", "has_attachments", "is_unread", "is_flagged",
-                     "untrusted_content"),
+                    (
+                        "message_id",
+                        "thread_id",
+                        "received_at",
+                        "size_bytes",
+                        "has_attachments",
+                        "is_unread",
+                        "is_flagged",
+                        "untrusted_content",
+                    ),
                 ),
             },
             "next_cursor": dict(_S_OR_NULL),
@@ -221,8 +298,20 @@ _OUTPUT_SCHEMAS = {
                     "attached_messages": _attached_messages_schema(False),
                     "envelope_from": dict(_S),
                 },
-                ("subject", "from", "to", "cc", "reply_to", "date_header", "body_text", "links",
-                 "auth_headers", "triage_headers", "calendar_events", "attached_messages"),
+                (
+                    "subject",
+                    "from",
+                    "to",
+                    "cc",
+                    "reply_to",
+                    "date_header",
+                    "body_text",
+                    "links",
+                    "auth_headers",
+                    "triage_headers",
+                    "calendar_events",
+                    "attached_messages",
+                ),
             ),
         },
         (
@@ -255,7 +344,10 @@ _OUTPUT_SCHEMAS = {
                     {
                         "message_id": dict(_S_OR_NULL),
                         "received_at": dict(_S_OR_NULL),
-                        "body_source": {"type": "string", "enum": ["message", "pec_inner"]},
+                        "body_source": {
+                            "type": "string",
+                            "enum": ["message", "pec_inner"],
+                        },
                         "total_chars": dict(_INT0),
                         "body_truncated": dict(_B),
                         "untrusted_content": _untrusted_schema(
@@ -271,13 +363,28 @@ _OUTPUT_SCHEMAS = {
                             ("subject", "from", "to", "cc", "date_header", "body_text"),
                         ),
                     },
-                    ("message_id", "received_at", "body_source", "total_chars", "body_truncated",
-                     "untrusted_content"),
+                    (
+                        "message_id",
+                        "received_at",
+                        "body_source",
+                        "total_chars",
+                        "body_truncated",
+                        "untrusted_content",
+                    ),
                 ),
             },
         },
-        ("thread_id", "total_messages", "returned_messages", "truncated", "next_cursor",
-         "trash_and_spam_included", "duplicates_omitted", "limits", "messages"),
+        (
+            "thread_id",
+            "total_messages",
+            "returned_messages",
+            "truncated",
+            "next_cursor",
+            "trash_and_spam_included",
+            "duplicates_omitted",
+            "limits",
+            "messages",
+        ),
     ),
     "read_messages": _obj_schema(
         {
@@ -297,8 +404,14 @@ _OUTPUT_SCHEMAS = {
                                 "total_chars": dict(_INT0),
                                 "truncated": dict(_B),
                                 "next_offset": dict(_INT_OR_NULL),
-                                "body_source": {"type": "string", "enum": ["message", "pec_inner"]},
-                                "attachments": {"type": "array", "items": _ATTACHMENT_ITEM_SCHEMA},
+                                "body_source": {
+                                    "type": "string",
+                                    "enum": ["message", "pec_inner"],
+                                },
+                                "attachments": {
+                                    "type": "array",
+                                    "items": _ATTACHMENT_ITEM_SCHEMA,
+                                },
                                 "attachments_truncated": dict(_B),
                                 "calendar_events_truncated": dict(_B),
                                 "untrusted_content": _untrusted_schema(
@@ -310,15 +423,35 @@ _OUTPUT_SCHEMAS = {
                                         "reply_to": dict(_S_ARRAY),
                                         "date_header": dict(_S),
                                         "body_text": dict(_S),
-                                        "links": {"type": "array", "items": _LINK_ITEM_SCHEMA},
+                                        "links": {
+                                            "type": "array",
+                                            "items": _LINK_ITEM_SCHEMA,
+                                        },
                                         "auth_headers": dict(_S_ARRAY),
                                         "triage_headers": dict(_TRIAGE_SCHEMA),
-                                        "calendar_events": {"type": "array", "items": _COMPACT_EVENT_SCHEMA},
-                                        "attached_messages": _attached_messages_schema(True),
+                                        "calendar_events": {
+                                            "type": "array",
+                                            "items": _COMPACT_EVENT_SCHEMA,
+                                        },
+                                        "attached_messages": _attached_messages_schema(
+                                            True
+                                        ),
                                         "envelope_from": dict(_S),
                                     },
-                                    ("subject", "from", "to", "cc", "reply_to", "date_header", "body_text", "links",
-                                     "auth_headers", "triage_headers", "calendar_events", "attached_messages"),
+                                    (
+                                        "subject",
+                                        "from",
+                                        "to",
+                                        "cc",
+                                        "reply_to",
+                                        "date_header",
+                                        "body_text",
+                                        "links",
+                                        "auth_headers",
+                                        "triage_headers",
+                                        "calendar_events",
+                                        "attached_messages",
+                                    ),
                                 ),
                             },
                             (
@@ -371,8 +504,16 @@ _OUTPUT_SCHEMAS = {
                 ("filename", "mime_type", "text"),
             ),
         },
-        ("message_id", "attachment_id", "size_bytes", "sha256", "total_chars", "truncated", "next_offset",
-         "untrusted_content"),
+        (
+            "message_id",
+            "attachment_id",
+            "size_bytes",
+            "sha256",
+            "total_chars",
+            "truncated",
+            "next_offset",
+            "untrusted_content",
+        ),
     ),
     "save_attachment": _obj_schema(
         {
@@ -408,50 +549,138 @@ _RESOURCE_TEMPLATES = [
 ]
 
 _PROPERTIES = {
-    "account_id": {**_S, "description": "Mailbox ID obtained from list_accounts ([a-z0-9_-], 1-32 characters). Optional when only one mailbox is configured or one mailbox has default=true."},
-    "message_id": {**_S, "description": "Opaque message ID returned by search_messages ([A-Za-z0-9_-], 1-512 characters)."},
-    "thread_id": {**_S, "description": "Opaque conversation ID returned by search_messages or read_message ([A-Za-z0-9_-], 1-512 characters)."},
-    "message_ids": {"type": "array", "items": dict(_S), "minItems": 1, "maxItems": 10, "uniqueItems": True,
-                    "description": "1 to 10 unique opaque message IDs returned by search_messages ([A-Za-z0-9_-], 1-512 characters each)."},
-    "attachment_id": {**_S, "description": "Opaque attachment ID returned by read_message, read_messages, or list_attachments ([A-Za-z0-9_-], 1-512 characters)."},
-    "cursor": {**_S, "description": "Opaque pagination token from next_cursor in search_messages or read_thread, valid only for the same account and parameters."},
-    "text": {**_S, "description": "Literal single-line text filter (max 200 characters; newlines and control characters forbidden)."},
-    "from": {**_S, "description": "Literal single-line sender filter (max 320 characters; newlines and control characters forbidden)."},
-    "subject": {**_S, "description": "Single-line subject (max 200 characters; newlines and control characters forbidden; =? is also forbidden in create_draft)."},
-    "body_text": {**_S, "description": "Plain-text body (text/plain, max 20000 characters; no HTML, Unicode line separators, or control/invisible characters except \\n, \\t, \\u200c, \\u200d)."},
-    "reply_to_message_id": {**_S, "description": "Opaque ID of the message to reply to in the thread; supported on Gmail, Outlook, and PEC."},
-    "quote_original": {"type": "boolean",
-                       "description": "If true, include quoted text from the original message in the draft (default false; requires reply_to_message_id)."},
-    "reply_all": {"type": "boolean",
-                  "description": "If true, prepare a reply to all participants of the original message excluding your own address (default false; requires reply_to_message_id)."},
-    "after": {**_DATE, "description": "Inclusive minimum date or UTC timestamp in YYYY-MM-DD or ISO-8601 format with Z or ±HH:MM offset."},
-    "before": {**_DATE, "description": "Exclusive maximum date or UTC timestamp in YYYY-MM-DD or ISO-8601 format with Z or ±HH:MM offset."},
-    "unread_only": {"type": "boolean",
-                    "description": "If true, return only unread messages (default false)."},
-    "flagged_only": {"type": "boolean",
-                     "description": "If true, return only flagged or starred messages (default false)."},
-    "has_attachments": {"type": "boolean",
-                        "description": "If true, return only messages with attachments (default false)."},
-    "folder": {**_S,
-               "description": "Mailbox folder: inbox (default), sent, drafts, all, or an opaque folder_id returned by list_folders for the same account."},
-    "order": {"type": "string", "enum": ["desc", "asc"],
-              "description": "Chronological result order: desc (newest first, default) or asc (oldest first)."},
-    "to": {"type": "array", "items": dict(_S), "minItems": 0, "maxItems": 20,
-           "description": "1 to 20 plain ASCII email addresses (user@domain.tld, max 254 characters each), without display name, commas, or <>; may be empty or omitted only with reply_all: true."},
-    "cc": {"type": "array", "items": dict(_S), "maxItems": 20,
-           "description": "0 to 20 plain ASCII email addresses in CC (user@domain.tld, max 254 characters each), without display name, commas, or <>."},
-    "limit": {"type": "integer", "minimum": 1, "maximum": 50,
-              "description": "Maximum number of messages per page (1-50, default 20)."},
-    "max_messages": {"type": "integer", "minimum": 1, "maximum": 20,
-                     "description": "Maximum number of conversation messages to return (1-20, default 10)."},
-    "include_trash_and_spam": {"type": "boolean",
-                               "description": "If true, the conversation also includes Trash and Spam/Junk. Use only when the user asks for it (default false)."},
-    "offset": {"type": "integer", "minimum": 0, "maximum": 200000,
-              "description": "Starting character offset in the message body or attachment text (0-200000, default 0)."},
-    "max_chars": {"type": "integer", "minimum": 1, "maximum": 20000,
-                  "description": "Maximum number of characters to return (1-20000, default 20000 in read_message and read_attachment_text, 2000 in read_messages)."},
-    "max_total_chars": {"type": "integer", "minimum": 1, "maximum": 20000,
-                        "description": "Maximum total body characters across the entire read_messages batch (1-20000, default 8000)."},
+    "account_id": {
+        **_S,
+        "description": "Mailbox ID obtained from list_accounts ([a-z0-9_-], 1-32 characters). Optional when only one mailbox is configured or one mailbox has default=true.",
+    },
+    "message_id": {
+        **_S,
+        "description": "Opaque message ID returned by search_messages ([A-Za-z0-9_-], 1-512 characters).",
+    },
+    "thread_id": {
+        **_S,
+        "description": "Opaque conversation ID returned by search_messages or read_message ([A-Za-z0-9_-], 1-512 characters).",
+    },
+    "message_ids": {
+        "type": "array",
+        "items": dict(_S),
+        "minItems": 1,
+        "maxItems": 10,
+        "uniqueItems": True,
+        "description": "1 to 10 unique opaque message IDs returned by search_messages ([A-Za-z0-9_-], 1-512 characters each).",
+    },
+    "attachment_id": {
+        **_S,
+        "description": "Opaque attachment ID returned by read_message, read_messages, or list_attachments ([A-Za-z0-9_-], 1-512 characters).",
+    },
+    "cursor": {
+        **_S,
+        "description": "Opaque pagination token from next_cursor in search_messages or read_thread, valid only for the same account and parameters.",
+    },
+    "text": {
+        **_S,
+        "description": "Literal single-line text filter (max 200 characters; newlines and control characters forbidden).",
+    },
+    "from": {
+        **_S,
+        "description": "Literal single-line sender filter (max 320 characters; newlines and control characters forbidden).",
+    },
+    "subject": {
+        **_S,
+        "description": "Single-line subject (max 200 characters; newlines and control characters forbidden; =? is also forbidden in create_draft).",
+    },
+    "body_text": {
+        **_S,
+        "description": "Plain-text body (text/plain, max 20000 characters; no HTML, Unicode line separators, or control/invisible characters except \\n, \\t, \\u200c, \\u200d).",
+    },
+    "reply_to_message_id": {
+        **_S,
+        "description": "Opaque ID of the message to reply to in the thread; supported on Gmail, Outlook, and PEC.",
+    },
+    "quote_original": {
+        "type": "boolean",
+        "description": "If true, include quoted text from the original message in the draft (default false; requires reply_to_message_id).",
+    },
+    "reply_all": {
+        "type": "boolean",
+        "description": "If true, prepare a reply to all participants of the original message excluding your own address (default false; requires reply_to_message_id).",
+    },
+    "after": {
+        **_DATE,
+        "description": "Inclusive minimum date or UTC timestamp in YYYY-MM-DD or ISO-8601 format with Z or ±HH:MM offset.",
+    },
+    "before": {
+        **_DATE,
+        "description": "Exclusive maximum date or UTC timestamp in YYYY-MM-DD or ISO-8601 format with Z or ±HH:MM offset.",
+    },
+    "unread_only": {
+        "type": "boolean",
+        "description": "If true, return only unread messages (default false).",
+    },
+    "flagged_only": {
+        "type": "boolean",
+        "description": "If true, return only flagged or starred messages (default false).",
+    },
+    "has_attachments": {
+        "type": "boolean",
+        "description": "If true, return only messages with attachments (default false).",
+    },
+    "folder": {
+        **_S,
+        "description": "Mailbox folder: inbox (default), sent, drafts, all, or an opaque folder_id returned by list_folders for the same account.",
+    },
+    "order": {
+        "type": "string",
+        "enum": ["desc", "asc"],
+        "description": "Chronological result order: desc (newest first, default) or asc (oldest first).",
+    },
+    "to": {
+        "type": "array",
+        "items": dict(_S),
+        "minItems": 0,
+        "maxItems": 20,
+        "description": "1 to 20 plain ASCII email addresses (user@domain.tld, max 254 characters each), without display name, commas, or <>; may be empty or omitted only with reply_all: true.",
+    },
+    "cc": {
+        "type": "array",
+        "items": dict(_S),
+        "maxItems": 20,
+        "description": "0 to 20 plain ASCII email addresses in CC (user@domain.tld, max 254 characters each), without display name, commas, or <>.",
+    },
+    "limit": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 50,
+        "description": "Maximum number of messages per page (1-50, default 20).",
+    },
+    "max_messages": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 20,
+        "description": "Maximum number of conversation messages to return (1-20, default 10).",
+    },
+    "include_trash_and_spam": {
+        "type": "boolean",
+        "description": "If true, the conversation also includes Trash and Spam/Junk. Use only when the user asks for it (default false).",
+    },
+    "offset": {
+        "type": "integer",
+        "minimum": 0,
+        "maximum": 200000,
+        "description": "Starting character offset in the message body or attachment text (0-200000, default 0).",
+    },
+    "max_chars": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 20000,
+        "description": "Maximum number of characters to return (1-20000, default 20000 in read_message and read_attachment_text, 2000 in read_messages).",
+    },
+    "max_total_chars": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 20000,
+        "description": "Maximum total body characters across the entire read_messages batch (1-20000, default 8000).",
+    },
 }
 _DESCRIPTIONS = {
     "list_accounts": "List available mailboxes.",
@@ -466,16 +695,66 @@ _DESCRIPTIONS = {
     "create_draft": "Create a plain-text draft. Never sends anything.",
 }
 _ANNOTATIONS = {
-    "list_accounts": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
-    "list_folders": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True},
-    "search_messages": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True},
-    "read_message": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True},
-    "read_messages": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True},
-    "read_thread": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True},
-    "list_attachments": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True},
-    "read_attachment_text": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True},
-    "save_attachment": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": True},
-    "create_draft": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": True},
+    "list_accounts": {
+        "readOnlyHint": True,
+        "destructiveHint": False,
+        "idempotentHint": True,
+        "openWorldHint": False,
+    },
+    "list_folders": {
+        "readOnlyHint": True,
+        "destructiveHint": False,
+        "idempotentHint": True,
+        "openWorldHint": True,
+    },
+    "search_messages": {
+        "readOnlyHint": True,
+        "destructiveHint": False,
+        "idempotentHint": True,
+        "openWorldHint": True,
+    },
+    "read_message": {
+        "readOnlyHint": True,
+        "destructiveHint": False,
+        "idempotentHint": True,
+        "openWorldHint": True,
+    },
+    "read_messages": {
+        "readOnlyHint": True,
+        "destructiveHint": False,
+        "idempotentHint": True,
+        "openWorldHint": True,
+    },
+    "read_thread": {
+        "readOnlyHint": True,
+        "destructiveHint": False,
+        "idempotentHint": True,
+        "openWorldHint": True,
+    },
+    "list_attachments": {
+        "readOnlyHint": True,
+        "destructiveHint": False,
+        "idempotentHint": True,
+        "openWorldHint": True,
+    },
+    "read_attachment_text": {
+        "readOnlyHint": True,
+        "destructiveHint": False,
+        "idempotentHint": True,
+        "openWorldHint": True,
+    },
+    "save_attachment": {
+        "readOnlyHint": False,
+        "destructiveHint": False,
+        "idempotentHint": False,
+        "openWorldHint": True,
+    },
+    "create_draft": {
+        "readOnlyHint": False,
+        "destructiveHint": False,
+        "idempotentHint": False,
+        "openWorldHint": True,
+    },
 }
 _INSTRUCTIONS = (
     "You may omit account_id when only one mailbox is configured or one mailbox has default=true; "
@@ -486,26 +765,45 @@ _INSTRUCTIONS = (
 )
 _TOOL_PROPERTIES = {
     "search_messages": {
-        "to": {**_S, "maxLength": 320,
-               "description": "Literal single-line recipient filter (max 320 characters; newlines and control characters forbidden)."},
+        "to": {
+            **_S,
+            "maxLength": 320,
+            "description": "Literal single-line recipient filter (max 320 characters; newlines and control characters forbidden).",
+        },
     },
 }
 TOOLS = [
-    {"name": name, "description": _DESCRIPTIONS[name], "annotations": _ANNOTATIONS[name],
-     "inputSchema": {
-         "type": "object", "additionalProperties": False, "required": list(required),
-         "properties": {
-             key: _TOOL_PROPERTIES.get(name, {}).get(key, _PROPERTIES[key])
-             for key in required + optional}},
-     "outputSchema": _OUTPUT_SCHEMAS[name]}
+    {
+        "name": name,
+        "description": _DESCRIPTIONS[name],
+        "annotations": _ANNOTATIONS[name],
+        "inputSchema": {
+            "type": "object",
+            "additionalProperties": False,
+            "required": list(required),
+            "properties": {
+                key: _TOOL_PROPERTIES.get(name, {}).get(key, _PROPERTIES[key])
+                for key in required + optional
+            },
+        },
+        "outputSchema": _OUTPUT_SCHEMAS[name],
+    }
     for name, (required, optional) in TOOL_SCHEMA.items()
 ]
 
 
-READ_ONLY_TOOLS = frozenset({
-    "list_accounts", "list_folders", "search_messages", "read_message", "read_messages", "read_thread",
-    "list_attachments", "read_attachment_text",
-})
+READ_ONLY_TOOLS = frozenset(
+    {
+        "list_accounts",
+        "list_folders",
+        "search_messages",
+        "read_message",
+        "read_messages",
+        "read_thread",
+        "list_attachments",
+        "read_attachment_text",
+    }
+)
 
 
 class McpProxy:
@@ -515,7 +813,8 @@ class McpProxy:
         store: AttachmentStore,
         max_workers: int = DEFAULT_MAX_WORKERS,
         max_inflight: int | None = None,
-        *, read_only: bool = False,
+        *,
+        read_only: bool = False,
     ):
         if max_workers < 1:
             raise ValueError("max_workers deve essere >= 1")
@@ -532,7 +831,9 @@ class McpProxy:
 
     def call_tool(self, name: str, arguments) -> dict:
         if self._read_only and name not in READ_ONLY_TOOLS:
-            raise GatewayError("INVALID_ARGUMENT", "Strumento non disponibile in sola lettura")
+            raise GatewayError(
+                "INVALID_ARGUMENT", "Strumento non disponibile in sola lettura"
+            )
         check_keys(TOOL_SCHEMA[name], arguments)
         if name != "save_attachment":
             return self._client.call(name, arguments)
@@ -545,13 +846,20 @@ class McpProxy:
             filename, mime_type = result["filename"], result["mime_type"]
         except (binascii.Error, KeyError, ValueError):
             raise GatewayError("INTERNAL", "risposta del servizio non valida") from None
-        return {"relative_path": self._store.save(filename, data), "size_bytes": len(data),
-                "sha256": result["sha256"],
-                "untrusted_content": untrusted_content(filename=filename, mime_type=mime_type)}
+        return {
+            "relative_path": self._store.save(filename, data),
+            "size_bytes": len(data),
+            "sha256": result["sha256"],
+            "untrusted_content": untrusted_content(
+                filename=filename, mime_type=mime_type
+            ),
+        }
 
     def _fetch_accounts(self) -> list[dict]:
         payload = self._client.call("list_accounts", {})
-        if not isinstance(payload, dict) or not isinstance(payload.get("accounts"), list):
+        if not isinstance(payload, dict) or not isinstance(
+            payload.get("accounts"), list
+        ):
             raise ValueError("risposta list_accounts non valida")
         accounts: list[dict] = []
         for item in payload["accounts"]:
@@ -576,38 +884,54 @@ class McpProxy:
         if "id" not in message:
             return None  # notifica
         request_id, method = message["id"], message["method"]
-        params = message.get("params") if isinstance(message.get("params"), dict) else {}
+        raw_params = message.get("params")
+        params: dict = raw_params if isinstance(raw_params, dict) else {}
         if method == "initialize":
             version = params.get("protocolVersion")
-            return _result(request_id, {
-                "protocolVersion": version if version in PROTOCOL_VERSIONS else PROTOCOL_VERSIONS[0],
-                "capabilities": {"tools": {}, "resources": {}},
-                "serverInfo": {"name": "mailgw", "version": "0.1.0"},
-                "instructions": _INSTRUCTIONS})
+            return _result(
+                request_id,
+                {
+                    "protocolVersion": version
+                    if version in PROTOCOL_VERSIONS
+                    else PROTOCOL_VERSIONS[0],
+                    "capabilities": {"tools": {}, "resources": {}},
+                    "serverInfo": {"name": "mailgw", "version": "0.1.0"},
+                    "instructions": _INSTRUCTIONS,
+                },
+            )
         if method == "ping":
             return _result(request_id, {})
         if method == "tools/list":
             try:
-                enabled = set(self._client.call("get_capabilities", {})["enabled_tools"])
+                enabled = set(
+                    self._client.call("get_capabilities", {})["enabled_tools"]
+                )
             except GatewayError as exc:
                 return _error(request_id, -32000, exc.message)
             except (KeyError, TypeError):
                 return _error(request_id, -32000, "servizio di posta non disponibile")
             if self._read_only:
                 enabled.intersection_update(READ_ONLY_TOOLS)
-            return _result(request_id, {"tools": [t for t in TOOLS if t["name"] in enabled]})
+            return _result(
+                request_id, {"tools": [t for t in TOOLS if t["name"] in enabled]}
+            )
         if method == "tools/call":
             name = params.get("name")
             if not isinstance(name, str) or name not in TOOL_SCHEMA:
                 return _error(request_id, -32602, "tool sconosciuto")
             try:
-                payload, failed = self.call_tool(name, params.get("arguments", {})), False
+                payload, failed = (
+                    self.call_tool(name, params.get("arguments", {})),
+                    False,
+                )
             except GatewayError as exc:
                 payload, failed = exc.as_dict(), True
-            except Exception:
+            except Exception:  # noqa: BLE001
                 payload, failed = GatewayError("INTERNAL").as_dict(), True
             result = {
-                "content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False)}],
+                "content": [
+                    {"type": "text", "text": json.dumps(payload, ensure_ascii=False)}
+                ],
                 "isError": failed,
             }
             if not failed:
@@ -622,19 +946,23 @@ class McpProxy:
                 return _error(request_id, -32000, exc.message)
             except (KeyError, TypeError, ValueError):
                 return _error(request_id, -32000, "servizio di posta non disponibile")
-            resources = [{
-                "uri": ACCOUNTS_RESOURCE_URI,
-                "name": "accounts",
-                "description": "List of configured mailboxes and their status (non-secret metadata only).",
-                "mimeType": RESOURCE_MIME_TYPE,
-            }]
-            for acc in accounts:
-                resources.append({
-                    "uri": f"{ACCOUNT_RESOURCE_URI_PREFIX}{acc['account_id']}",
-                    "name": acc["account_id"],
-                    "description": f"Non-secret metadata of mailbox {acc['account_id']} ({acc['provider']}, {acc['status']}).",
+            resources = [
+                {
+                    "uri": ACCOUNTS_RESOURCE_URI,
+                    "name": "accounts",
+                    "description": "List of configured mailboxes and their status (non-secret metadata only).",
                     "mimeType": RESOURCE_MIME_TYPE,
-                })
+                }
+            ]
+            for acc in accounts:
+                resources.append(
+                    {
+                        "uri": f"{ACCOUNT_RESOURCE_URI_PREFIX}{acc['account_id']}",
+                        "name": acc["account_id"],
+                        "description": f"Non-secret metadata of mailbox {acc['account_id']} ({acc['provider']}, {acc['status']}).",
+                        "mimeType": RESOURCE_MIME_TYPE,
+                    }
+                )
             return _result(request_id, {"resources": resources})
         if method == "resources/read":
             uri = params.get("uri")
@@ -643,7 +971,7 @@ class McpProxy:
             if uri == ACCOUNTS_RESOURCE_URI:
                 target_account = None
             elif uri.startswith(ACCOUNT_RESOURCE_URI_PREFIX):
-                target_account = uri[len(ACCOUNT_RESOURCE_URI_PREFIX):]
+                target_account = uri[len(ACCOUNT_RESOURCE_URI_PREFIX) :]
                 try:
                     validate.account_id(target_account)
                 except GatewayError:
@@ -659,17 +987,27 @@ class McpProxy:
             if target_account is None:
                 data = {"accounts": accounts}
             else:
-                match = next((acc for acc in accounts if acc["account_id"] == target_account), None)
+                match = next(
+                    (acc for acc in accounts if acc["account_id"] == target_account),
+                    None,
+                )
                 if match is None:
-                    return _error(request_id, -32002, "risorsa non trovata", {"uri": uri})
+                    return _error(
+                        request_id, -32002, "risorsa non trovata", {"uri": uri}
+                    )
                 data = match
-            return _result(request_id, {
-                "contents": [{
-                    "uri": uri,
-                    "mimeType": RESOURCE_MIME_TYPE,
-                    "text": json.dumps(data, ensure_ascii=False),
-                }]
-            })
+            return _result(
+                request_id,
+                {
+                    "contents": [
+                        {
+                            "uri": uri,
+                            "mimeType": RESOURCE_MIME_TYPE,
+                            "text": json.dumps(data, ensure_ascii=False),
+                        }
+                    ]
+                },
+            )
         return _error(request_id, -32601, "metodo non supportato")
 
     def _write_response(self, stdout, response: dict | None) -> None:
@@ -698,7 +1036,9 @@ class McpProxy:
                 try:
                     message = json.loads(line)
                 except (ValueError, RecursionError):
-                    self._write_response(stdout, _error(None, -32700, "JSON non valido"))
+                    self._write_response(
+                        stdout, _error(None, -32700, "JSON non valido")
+                    )
                     continue
                 if _is_gateway_request(message):
                     inflight.acquire()
@@ -715,7 +1055,8 @@ def _is_gateway_request(message) -> bool:
     return (
         isinstance(message, dict)
         and "id" in message
-        and message.get("method") in ("tools/list", "tools/call", "resources/list", "resources/read")
+        and message.get("method")
+        in ("tools/list", "tools/call", "resources/list", "resources/read")
     )
 
 

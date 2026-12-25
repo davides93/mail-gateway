@@ -1,4 +1,5 @@
 """Tests for the bounded `read_messages` batch MCP tool across Gmail, Outlook, and IMAP PEC."""
+
 import base64
 import hashlib
 import json
@@ -19,7 +20,6 @@ from mailgw import config
 from mailgw.errors import GatewayError
 from mailgw.gate import DEFAULT_MODES, Gate
 from mailgw.history import History
-from mailgw.limits import Window
 from mailgw.providers import gmail as gmail_mod
 from mailgw.providers import outlook as outlook_mod
 from mailgw.providers.base import MAX_MESSAGE_BYTES, Fetched, Summary
@@ -38,8 +38,15 @@ from mailgw_proxy.attachments import AttachmentStore
 from mailgw_proxy.mcp import McpProxy
 
 
-def _make_email(sender: str, subject: str, body: str, *, to: str = "me@example.test",
-                cc: str = "", date: str = "Mon, 07 Dec 2026 10:00:00 +0100") -> bytes:
+def _make_email(
+    sender: str,
+    subject: str,
+    body: str,
+    *,
+    to: str = "me@example.test",
+    cc: str = "",
+    date: str = "Mon, 07 Dec 2026 10:00:00 +0100",
+) -> bytes:
     msg = EmailMessage()
     msg["From"] = sender
     msg["To"] = to
@@ -51,7 +58,9 @@ def _make_email(sender: str, subject: str, body: str, *, to: str = "me@example.t
     return msg.as_bytes()
 
 
-def _make_pec_email(envelope_from: str, inner_from: str, inner_subject: str, inner_body: str) -> bytes:
+def _make_pec_email(
+    envelope_from: str, inner_from: str, inner_subject: str, inner_body: str
+) -> bytes:
     inner = _make_email(inner_from, inner_subject, inner_body)
     outer = EmailMessage()
     outer["From"] = envelope_from
@@ -59,12 +68,16 @@ def _make_pec_email(envelope_from: str, inner_from: str, inner_subject: str, inn
     outer["Subject"] = "POSTA CERTIFICATA: " + inner_subject
     outer["X-Trasporto"] = "posta-certificata"
     outer.set_content("Busta PEC")
-    outer.add_attachment(inner, maintype="message", subtype="rfc822", filename="postacert.eml")
+    outer.add_attachment(
+        inner, maintype="message", subtype="rfc822", filename="postacert.eml"
+    )
     return outer.as_bytes()
 
 
 def _serve(server):
-    threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
+    threading.Thread(
+        target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True
+    ).start()
     return server
 
 
@@ -101,20 +114,29 @@ class _MultiHttpHandler(BaseHTTPRequestHandler):
                     "threadId": f"t-{mid}",
                 }
                 return self._reply(200, json.dumps(data).encode())
-            data = {"payload": {"headers": [
-                {"name": "Subject", "value": f"Sub {mid}"},
-                {"name": "From", "value": f"{mid}@example.test"},
-            ]}}
+            data = {
+                "payload": {
+                    "headers": [
+                        {"name": "Subject", "value": f"Sub {mid}"},
+                        {"name": "From", "value": f"{mid}@example.test"},
+                    ]
+                }
+            }
             return self._reply(200, json.dumps(data).encode())
 
         # Outlook routes
         if path == "/v1.0/me/mailFolders/inbox/messages":
-            vals = [{"id": k, "subject": f"Sub {k}",
-                     "from": {"emailAddress": {"address": f"{k}@example.test"}}}
-                    for k in self.server.outlook_messages]
+            vals = [
+                {
+                    "id": k,
+                    "subject": f"Sub {k}",
+                    "from": {"emailAddress": {"address": f"{k}@example.test"}},
+                }
+                for k in self.server.outlook_messages
+            ]
             return self._reply(200, json.dumps({"value": vals}).encode())
         if path.startswith("/v1.0/me/messages/") and path.endswith("/$value"):
-            mid = path[len("/v1.0/me/messages/"):-len("/$value")]
+            mid = path[len("/v1.0/me/messages/") : -len("/$value")]
             entry = self.server.outlook_messages.get(mid)
             if entry is None:
                 return self._reply(404, b"{}")
@@ -122,13 +144,15 @@ class _MultiHttpHandler(BaseHTTPRequestHandler):
                 return self._reply(entry, b"{}")
             return self._reply(200, entry, "message/rfc822")
         if path.startswith("/v1.0/me/messages/"):
-            mid = path[len("/v1.0/me/messages/"):]
+            mid = path[len("/v1.0/me/messages/") :]
             entry = self.server.outlook_messages.get(mid)
             if entry is None:
                 return self._reply(404, b"{}")
             if isinstance(entry, int):
                 return self._reply(entry, b"{}")
-            return self._reply(200, json.dumps({"receivedDateTime": "2026-12-07T09:00:00Z"}).encode())
+            return self._reply(
+                200, json.dumps({"receivedDateTime": "2026-12-07T09:00:00Z"}).encode()
+            )
 
         return self._reply(404, b"{}")
 
@@ -155,7 +179,7 @@ class _MultiImapHandler(socketserver.StreamRequestHandler):
                 self.send("+ ok")
                 self.rfile.read(int(match[1]))
                 self.rfile.readline()
-                text = text[:match.start()]
+                text = text[: match.start()]
             tag, command = text.split(" ", 1)
             self.server.commands.append(command)
             verb = command.split()[0]
@@ -171,22 +195,36 @@ class _MultiImapHandler(socketserver.StreamRequestHandler):
                 self.send("* SEARCH " + " ".join(str(u) for u in uids))
             elif command.startswith("UID FETCH"):
                 folder_msgs = self.server.folders.get(current_folder, {})
-                for seq, uid in enumerate((int(u) for u in command.split()[2].split(",")), 1):
+                for seq, uid in enumerate(
+                    (int(u) for u in command.split()[2].split(",")), 1
+                ):
                     if uid in folder_msgs:
                         raw = folder_msgs[uid]
                         if isinstance(raw, int):
                             # Simulate oversized RFC822.SIZE without allocating huge bytes
                             if "RFC822.SIZE" in command:
-                                self.send(f'* {seq} FETCH (UID {uid} RFC822.SIZE {raw} '
-                                          'INTERNALDATE " 7-Dec-2026 10:00:00 +0100")')
+                                self.send(
+                                    f"* {seq} FETCH (UID {uid} RFC822.SIZE {raw} "
+                                    'INTERNALDATE " 7-Dec-2026 10:00:00 +0100")'
+                                )
                         elif "RFC822.SIZE" in command:
-                            self.send(f'* {seq} FETCH (UID {uid} RFC822.SIZE {len(raw)} '
-                                      'INTERNALDATE " 7-Dec-2026 10:00:00 +0100")')
+                            self.send(
+                                f"* {seq} FETCH (UID {uid} RFC822.SIZE {len(raw)} "
+                                'INTERNALDATE " 7-Dec-2026 10:00:00 +0100")'
+                            )
                         else:
-                            data = raw if "BODY.PEEK[]" in command else raw.split(b"\n\n")[0] + b"\n\n"
+                            data = (
+                                raw
+                                if "BODY.PEEK[]" in command
+                                else raw.split(b"\n\n")[0] + b"\n\n"
+                            )
                             self.wfile.write(
-                                (f"* {seq} FETCH (UID {uid} BODY[] {{{len(data)}}}\r\n").encode()
-                                + data + b")\r\n")
+                                (
+                                    f"* {seq} FETCH (UID {uid} BODY[] {{{len(data)}}}\r\n"
+                                ).encode()
+                                + data
+                                + b")\r\n"
+                            )
             elif verb == "LOGOUT":
                 self.send("* BYE")
                 self.send(f"{tag} OK")
@@ -229,7 +267,10 @@ def test_mcp_tools_list_exposes_read_messages_schema():
     assert props["message_ids"]["maxItems"] == 10
     assert props["message_ids"]["uniqueItems"] is True
     assert props["max_chars"]["minimum"] == 1 and props["max_chars"]["maximum"] == 20000
-    assert props["max_total_chars"]["minimum"] == 1 and props["max_total_chars"]["maximum"] == 20000
+    assert (
+        props["max_total_chars"]["minimum"] == 1
+        and props["max_total_chars"]["maximum"] == 20000
+    )
     desc_lower = tool["description"].lower()
     assert "attachment" in desc_lower
     assert "reply_to" in desc_lower
@@ -240,24 +281,30 @@ def test_mcp_tools_list_exposes_read_messages_schema():
     # Disabled read_messages is hidden from tools/list
     service.set_enabled_tools(["list_accounts", "read_message"])
     resp2 = proxy.handle({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
-    assert [t["name"] for t in resp2["result"]["tools"]] == ["list_accounts", "read_message"]
+    assert [t["name"] for t in resp2["result"]["tools"]] == [
+        "list_accounts",
+        "read_message",
+    ]
 
 
-@pytest.mark.parametrize("bad_params", [
-    {"account_id": "g", "message_ids": []},
-    {"account_id": "g", "message_ids": [f"m_{i}" for i in range(11)]},
-    {"account_id": "g", "message_ids": ["m_1", "m_1"]},
-    {"account_id": "g", "message_ids": "m_1"},
-    {"account_id": "g", "message_ids": ["../bad"]},
-    {"account_id": "g", "message_ids": [123]},
-    {"account_id": "g", "message_ids": ["m_1"], "unknown": 1},
-    {"account_id": "g", "message_ids": ["m_1"], "offset": 0},
-    {"account_id": "g", "message_ids": ["m_1"], "max_chars": 0},
-    {"account_id": "g", "message_ids": ["m_1"], "max_chars": 20001},
-    {"account_id": "g", "message_ids": ["m_1"], "max_chars": True},
-    {"account_id": "g", "message_ids": ["m_1"], "max_total_chars": 0},
-    {"account_id": "g", "message_ids": ["m_1"], "max_total_chars": 20001},
-])
+@pytest.mark.parametrize(
+    "bad_params",
+    [
+        {"account_id": "g", "message_ids": []},
+        {"account_id": "g", "message_ids": [f"m_{i}" for i in range(11)]},
+        {"account_id": "g", "message_ids": ["m_1", "m_1"]},
+        {"account_id": "g", "message_ids": "m_1"},
+        {"account_id": "g", "message_ids": ["../bad"]},
+        {"account_id": "g", "message_ids": [123]},
+        {"account_id": "g", "message_ids": ["m_1"], "unknown": 1},
+        {"account_id": "g", "message_ids": ["m_1"], "offset": 0},
+        {"account_id": "g", "message_ids": ["m_1"], "max_chars": 0},
+        {"account_id": "g", "message_ids": ["m_1"], "max_chars": 20001},
+        {"account_id": "g", "message_ids": ["m_1"], "max_chars": True},
+        {"account_id": "g", "message_ids": ["m_1"], "max_total_chars": 0},
+        {"account_id": "g", "message_ids": ["m_1"], "max_total_chars": 20001},
+    ],
+)
 def test_validation_rejects_bad_inputs_before_provider(bad_params):
     calls = []
 
@@ -287,60 +334,141 @@ def test_read_messages_across_fake_gmail_outlook_and_imap_pec():
         for i in range(1, 4)
     }
     http_srv = _multi_http(gmail_msgs, outlook_msgs)
-    imap_srv = _multi_imap({
-        "INBOX": {
-            10: _make_pec_email("posta-certificata@pec.test", "alice@pec.test", "PEC 10", "Corpo PEC 10"),
-            11: _make_pec_email("posta-certificata@pec.test", "bob@pec.test", "PEC 11", "Corpo PEC 11"),
-        },
-        "Sent": {
-            20: _make_email("me@pec.test", "Sent 20", "Corpo Sent 20"),
-        },
-    })
+    imap_srv = _multi_imap(
+        {
+            "INBOX": {
+                10: _make_pec_email(
+                    "posta-certificata@pec.test",
+                    "alice@pec.test",
+                    "PEC 10",
+                    "Corpo PEC 10",
+                ),
+                11: _make_pec_email(
+                    "posta-certificata@pec.test",
+                    "bob@pec.test",
+                    "PEC 11",
+                    "Corpo PEC 11",
+                ),
+            },
+            "Sent": {
+                20: _make_email("me@pec.test", "Sent 20", "Corpo Sent 20"),
+            },
+        }
+    )
     p_provider = None
     try:
         host, port = http_srv.server_address
         g_provider = GmailProvider(
             "me@gmail.test",
-            HttpTransport(f"http://{host}:{port}", frozenset({(host, port)}),
-                          gmail_mod.ROUTES, lambda: "tok", allow_loopback_http=True))
+            HttpTransport(
+                f"http://{host}:{port}",
+                frozenset({(host, port)}),
+                gmail_mod.ROUTES,
+                lambda: "tok",
+                allow_loopback_http=True,
+            ),
+        )
         o_provider = OutlookProvider(
             "me@outlook.test",
-            HttpTransport(f"http://{host}:{port}", frozenset({(host, port)}),
-                          outlook_mod.ROUTES, lambda: "tok", allow_loopback_http=True))
+            HttpTransport(
+                f"http://{host}:{port}",
+                frozenset({(host, port)}),
+                outlook_mod.ROUTES,
+                lambda: "tok",
+                allow_loopback_http=True,
+            ),
+        )
         ihost, iport = imap_srv.server_address
         p_provider = ImapPecProvider(
-            "me@pec.test", ihost, iport, "Bozze", lambda: "pw",
+            "me@pec.test",
+            ihost,
+            iport,
+            "Bozze",
+            lambda: "pw",
             allowed_endpoints={(ihost, iport)},
-            connect=lambda h, p: GuardedIMAP4(h, p))
-        service = MailService({"gmail": g_provider, "outlook": o_provider, "pec": p_provider})
+            connect=GuardedIMAP4,
+        )
+        service = MailService(
+            {"gmail": g_provider, "outlook": o_provider, "pec": p_provider}
+        )
 
         # Gmail batch
-        g_ids = [m["message_id"] for m in service.dispatch("search_messages", {"account_id": "gmail"})["messages"]]
-        g_res = service.dispatch("read_messages", {"account_id": "gmail", "message_ids": g_ids})
-        assert g_res["requested_count"] == 3 and g_res["retrieved_count"] == 3 and g_res["failed_count"] == 0
+        g_ids = [
+            m["message_id"]
+            for m in service.dispatch("search_messages", {"account_id": "gmail"})[
+                "messages"
+            ]
+        ]
+        g_res = service.dispatch(
+            "read_messages", {"account_id": "gmail", "message_ids": g_ids}
+        )
+        assert (
+            g_res["requested_count"] == 3
+            and g_res["retrieved_count"] == 3
+            and g_res["failed_count"] == 0
+        )
         assert [m["message_id"] for m in g_res["messages"]] == g_ids
-        assert [m["untrusted_content"]["subject"] for m in g_res["messages"]] == ["Gmail 1", "Gmail 2", "Gmail 3"]
-        assert all(m["ok"] is True and m["untrusted_content"]["source"] == "email" for m in g_res["messages"])
+        assert [m["untrusted_content"]["subject"] for m in g_res["messages"]] == [
+            "Gmail 1",
+            "Gmail 2",
+            "Gmail 3",
+        ]
+        assert all(
+            m["ok"] is True and m["untrusted_content"]["source"] == "email"
+            for m in g_res["messages"]
+        )
 
         # Outlook batch
-        o_ids = [m["message_id"] for m in service.dispatch("search_messages", {"account_id": "outlook"})["messages"]]
-        o_res = service.dispatch("read_messages", {"account_id": "outlook", "message_ids": o_ids})
-        assert o_res["requested_count"] == 3 and o_res["retrieved_count"] == 3 and o_res["failed_count"] == 0
-        assert [m["untrusted_content"]["subject"] for m in o_res["messages"]] == ["Outlook 1", "Outlook 2", "Outlook 3"]
+        o_ids = [
+            m["message_id"]
+            for m in service.dispatch("search_messages", {"account_id": "outlook"})[
+                "messages"
+            ]
+        ]
+        o_res = service.dispatch(
+            "read_messages", {"account_id": "outlook", "message_ids": o_ids}
+        )
+        assert (
+            o_res["requested_count"] == 3
+            and o_res["retrieved_count"] == 3
+            and o_res["failed_count"] == 0
+        )
+        assert [m["untrusted_content"]["subject"] for m in o_res["messages"]] == [
+            "Outlook 1",
+            "Outlook 2",
+            "Outlook 3",
+        ]
 
         # IMAP PEC batch across two folders: verify exactly 1 EXAMINE per folder per batch
-        inbox_ids = [m["message_id"] for m in service.dispatch(
-            "search_messages", {"account_id": "pec", "folder": "inbox"})["messages"]]
-        sent_ids = [m["message_id"] for m in service.dispatch(
-            "search_messages", {"account_id": "pec", "folder": "sent"})["messages"]]
+        inbox_ids = [
+            m["message_id"]
+            for m in service.dispatch(
+                "search_messages", {"account_id": "pec", "folder": "inbox"}
+            )["messages"]
+        ]
+        sent_ids = [
+            m["message_id"]
+            for m in service.dispatch(
+                "search_messages", {"account_id": "pec", "folder": "sent"}
+            )["messages"]
+        ]
         imap_srv.commands.clear()
         p_ids = inbox_ids + sent_ids
-        p_res = service.dispatch("read_messages", {"account_id": "pec", "message_ids": p_ids})
-        assert p_res["requested_count"] == 3 and p_res["retrieved_count"] == 3 and p_res["failed_count"] == 0
+        p_res = service.dispatch(
+            "read_messages", {"account_id": "pec", "message_ids": p_ids}
+        )
+        assert (
+            p_res["requested_count"] == 3
+            and p_res["retrieved_count"] == 3
+            and p_res["failed_count"] == 0
+        )
         assert [m["message_id"] for m in p_res["messages"]] == p_ids
         # PEC inner message fields
         assert p_res["messages"][0]["body_source"] == "pec_inner"
-        assert p_res["messages"][0]["untrusted_content"]["envelope_from"] == "posta-certificata@pec.test"
+        assert (
+            p_res["messages"][0]["untrusted_content"]["envelope_from"]
+            == "posta-certificata@pec.test"
+        )
         assert p_res["messages"][2]["body_source"] == "message"
         assert "envelope_from" not in p_res["messages"][2]["untrusted_content"]
         # Exactly one EXAMINE for INBOX and one EXAMINE for Sent during the batch
@@ -355,7 +483,9 @@ def test_read_messages_across_fake_gmail_outlook_and_imap_pec():
 
 def test_partial_failure_isolation_and_auth_or_account_immediate_fail():
     raw_ok = _make_email("ok@example.test", "OK", "Valid body")
-    raw_big = b"From: a@b.test\r\nSubject: big\r\n\r\n" + (b"x" * (MAX_MESSAGE_BYTES + 10))
+    raw_big = b"From: a@b.test\r\nSubject: big\r\n\r\n" + (
+        b"x" * (MAX_MESSAGE_BYTES + 10)
+    )
 
     class PartialProvider:
         kind = "gmail"
@@ -364,11 +494,56 @@ def test_partial_failure_isolation_and_auth_or_account_immediate_fail():
 
         def search(self, criteria, limit, cursor):
             return [
-                Summary("n1", "2026-12-07T10:00:00Z", 10, False, "OK", "ok@example.test", [], ""),
-                Summary("n_missing", "2026-12-07T10:00:00Z", 10, False, "M", "m@example.test", [], ""),
-                Summary("n_big", "2026-12-07T10:00:00Z", 10, False, "B", "b@example.test", [], ""),
-                Summary("n_down", "2026-12-07T10:00:00Z", 10, False, "D", "d@example.test", [], ""),
-                Summary("n_auth", "2026-12-07T10:00:00Z", 10, False, "A", "a@example.test", [], ""),
+                Summary(
+                    "n1",
+                    "2026-12-07T10:00:00Z",
+                    10,
+                    False,
+                    "OK",
+                    "ok@example.test",
+                    [],
+                    "",
+                ),
+                Summary(
+                    "n_missing",
+                    "2026-12-07T10:00:00Z",
+                    10,
+                    False,
+                    "M",
+                    "m@example.test",
+                    [],
+                    "",
+                ),
+                Summary(
+                    "n_big",
+                    "2026-12-07T10:00:00Z",
+                    10,
+                    False,
+                    "B",
+                    "b@example.test",
+                    [],
+                    "",
+                ),
+                Summary(
+                    "n_down",
+                    "2026-12-07T10:00:00Z",
+                    10,
+                    False,
+                    "D",
+                    "d@example.test",
+                    [],
+                    "",
+                ),
+                Summary(
+                    "n_auth",
+                    "2026-12-07T10:00:00Z",
+                    10,
+                    False,
+                    "A",
+                    "a@example.test",
+                    [],
+                    "",
+                ),
             ], None
 
         def fetch(self, native_id):
@@ -379,7 +554,9 @@ def test_partial_failure_isolation_and_auth_or_account_immediate_fail():
             if native_id == "n_big":
                 return Fetched(raw_big, "2026-12-07T10:00:00Z")
             if native_id == "n_down":
-                raise GatewayError("PROVIDER_UNAVAILABLE", "secret provider detail should not leak")
+                raise GatewayError(
+                    "PROVIDER_UNAVAILABLE", "secret provider detail should not leak"
+                )
             if native_id == "n_auth":
                 raise GatewayError("AUTH_REQUIRED")
             raise AssertionError(native_id)
@@ -389,30 +566,52 @@ def test_partial_failure_isolation_and_auth_or_account_immediate_fail():
     id_ok, id_missing, id_big, id_down, id_auth = [m["message_id"] for m in found]
 
     # Unknown handle + missing + oversized + provider unavailable alongside valid item
-    res = service.dispatch("read_messages", {
-        "account_id": "g",
-        "message_ids": [id_ok, id_missing, id_big, id_down, "m_nonexistent_handle"],
-    })
+    res = service.dispatch(
+        "read_messages",
+        {
+            "account_id": "g",
+            "message_ids": [id_ok, id_missing, id_big, id_down, "m_nonexistent_handle"],
+        },
+    )
     assert res["requested_count"] == 5
     assert res["retrieved_count"] == 1
     assert res["failed_count"] == 4
     items = res["messages"]
     assert items[0]["ok"] is True and items[0]["message_id"] == id_ok
-    assert items[1] == {"ok": False, "message_id": id_missing, "error": GatewayError("NOT_FOUND").as_dict()}
-    assert items[2] == {"ok": False, "message_id": id_big, "error": GatewayError("LIMIT_EXCEEDED").as_dict()}
-    assert items[3] == {"ok": False, "message_id": id_down, "error": GatewayError("PROVIDER_UNAVAILABLE").as_dict()}
+    assert items[1] == {
+        "ok": False,
+        "message_id": id_missing,
+        "error": GatewayError("NOT_FOUND").as_dict(),
+    }
+    assert items[2] == {
+        "ok": False,
+        "message_id": id_big,
+        "error": GatewayError("LIMIT_EXCEEDED").as_dict(),
+    }
+    assert items[3] == {
+        "ok": False,
+        "message_id": id_down,
+        "error": GatewayError("PROVIDER_UNAVAILABLE").as_dict(),
+    }
     assert "secret provider detail" not in items[3]["error"]["message"]
-    assert items[4] == {"ok": False, "message_id": "m_nonexistent_handle",
-                        "error": GatewayError("NOT_FOUND").as_dict()}
+    assert items[4] == {
+        "ok": False,
+        "message_id": "m_nonexistent_handle",
+        "error": GatewayError("NOT_FOUND").as_dict(),
+    }
 
     # UNKNOWN_ACCOUNT fails immediately
     with pytest.raises(GatewayError) as exc:
-        service.dispatch("read_messages", {"account_id": "nope", "message_ids": [id_ok]})
+        service.dispatch(
+            "read_messages", {"account_id": "nope", "message_ids": [id_ok]}
+        )
     assert exc.value.code == "UNKNOWN_ACCOUNT"
 
     # AUTH_REQUIRED fails the whole call immediately
     with pytest.raises(GatewayError) as exc:
-        service.dispatch("read_messages", {"account_id": "g", "message_ids": [id_ok, id_auth]})
+        service.dispatch(
+            "read_messages", {"account_id": "g", "message_ids": [id_ok, id_auth]}
+        )
     assert exc.value.code == "AUTH_REQUIRED"
     accounts = service.list_accounts()["accounts"]
     assert accounts[0]["status"] == "needs_reauth"
@@ -431,17 +630,32 @@ def test_max_total_chars_budget_and_read_message_pagination():
         supports_reply = True
 
         def search(self, criteria, limit, cursor):
-            return [Summary(k, "2026-12-07T10:00:00Z", 50, False, k, "a@b.test", [], "") for k in bodies], None
+            return [
+                Summary(k, "2026-12-07T10:00:00Z", 50, False, k, "a@b.test", [], "")
+                for k in bodies
+            ], None
 
         def fetch(self, native_id):
-            return Fetched(_make_email("a@b.test", native_id, bodies[native_id]), "2026-12-07T10:00:00Z")
+            return Fetched(
+                _make_email("a@b.test", native_id, bodies[native_id]),
+                "2026-12-07T10:00:00Z",
+            )
 
     service = MailService({"g": BodyProvider()})
-    ids = [m["message_id"] for m in service.dispatch("search_messages", {"account_id": "g"})["messages"]]
+    ids = [
+        m["message_id"]
+        for m in service.dispatch("search_messages", {"account_id": "g"})["messages"]
+    ]
 
-    res = service.dispatch("read_messages", {
-        "account_id": "g", "message_ids": ids, "max_chars": 40, "max_total_chars": 60,
-    })
+    res = service.dispatch(
+        "read_messages",
+        {
+            "account_id": "g",
+            "message_ids": ids,
+            "max_chars": 40,
+            "max_total_chars": 60,
+        },
+    )
     m1, m2, m3 = res["messages"]
     assert m1["untrusted_content"]["body_text"] == "A" * 40
     assert m1["truncated"] is True and m1["next_offset"] == 40
@@ -449,13 +663,21 @@ def test_max_total_chars_budget_and_read_message_pagination():
     assert m2["truncated"] is True and m2["next_offset"] == 20
     assert m3["untrusted_content"]["body_text"] == ""
     assert m3["truncated"] is True and m3["next_offset"] == 0
-    total_returned = sum(len(m["untrusted_content"]["body_text"]) for m in res["messages"])
+    total_returned = sum(
+        len(m["untrusted_content"]["body_text"]) for m in res["messages"]
+    )
     assert total_returned <= 60
 
     # Caller can paginate m3 from next_offset=0 using single-message read_message
-    page = service.dispatch("read_message", {
-        "account_id": "g", "message_id": ids[2], "offset": m3["next_offset"], "max_chars": 100,
-    })
+    page = service.dispatch(
+        "read_message",
+        {
+            "account_id": "g",
+            "message_id": ids[2],
+            "offset": m3["next_offset"],
+            "max_chars": 100,
+        },
+    )
     assert page["untrusted_content"]["body_text"].strip() == "C" * 50
     assert page["truncated"] is False and page["next_offset"] is None
 
@@ -469,36 +691,58 @@ def test_weighted_fetch_rate_limit_in_service_and_gate(tmp_path):
         supports_reply = True
 
         def search(self, criteria, limit, cursor):
-            return [Summary(f"n{i}", None, 10, False, f"S{i}", "a@b.test", [], "") for i in range(10)], None
+            return [
+                Summary(f"n{i}", None, 10, False, f"S{i}", "a@b.test", [], "")
+                for i in range(10)
+            ], None
 
         def fetch(self, native_id):
             return Fetched(_make_email("a@b.test", native_id, "hi"), None)
 
     service = MailService({"g": StubProvider()}, monotonic=lambda: now[0])
-    ids = [m["message_id"] for m in service.dispatch("search_messages", {"account_id": "g"})["messages"]]
+    ids = [
+        m["message_id"]
+        for m in service.dispatch("search_messages", {"account_id": "g"})["messages"]
+    ]
 
     # Gate per-requester fetch limit: 60 fetches/min -> 6 batches of 10 succeed, 7th raises RATE_LIMITED
     history = History(str(tmp_path / "history.sqlite3"))
-    gate = Gate(service, lambda: (b"", b""), history, state_dir=None, monotonic=lambda: now[0])
+    gate = Gate(
+        service, lambda: (b"", b""), history, state_dir=None, monotonic=lambda: now[0]
+    )
     for _ in range(6):
-        res = gate.dispatch("read_messages", {"account_id": "g", "message_ids": ids}, requester="bot-a")
+        res = gate.dispatch(
+            "read_messages", {"account_id": "g", "message_ids": ids}, requester="bot-a"
+        )
         assert res["retrieved_count"] == 10
     with pytest.raises(GatewayError) as exc:
-        gate.dispatch("read_messages", {"account_id": "g", "message_ids": ids[:1]}, requester="bot-a")
+        gate.dispatch(
+            "read_messages",
+            {"account_id": "g", "message_ids": ids[:1]},
+            requester="bot-a",
+        )
     assert exc.value.code == "RATE_LIMITED"
 
     # Another requester can still use up to the 120/min global cap (60 more fetches)
     for _ in range(6):
-        res = gate.dispatch("read_messages", {"account_id": "g", "message_ids": ids}, requester="bot-b")
+        res = gate.dispatch(
+            "read_messages", {"account_id": "g", "message_ids": ids}, requester="bot-b"
+        )
         assert res["retrieved_count"] == 10
     # 3rd requester hits the 120/min global fetch cap
     with pytest.raises(GatewayError) as exc:
-        gate.dispatch("read_messages", {"account_id": "g", "message_ids": ids[:1]}, requester="bot-c")
+        gate.dispatch(
+            "read_messages",
+            {"account_id": "g", "message_ids": ids[:1]},
+            requester="bot-c",
+        )
     assert exc.value.code == "RATE_LIMITED"
 
     # After 60 seconds, window resets
     now[0] += 61.0
-    res = gate.dispatch("read_messages", {"account_id": "g", "message_ids": ids[:2]}, requester="bot-a")
+    res = gate.dispatch(
+        "read_messages", {"account_id": "g", "message_ids": ids[:2]}, requester="bot-a"
+    )
     assert res["retrieved_count"] == 2
 
 
@@ -511,14 +755,22 @@ def test_45_second_batch_deadline_returns_partial_results():
         supports_reply = True
 
         def search(self, criteria, limit, cursor):
-            return [Summary(f"n{i}", None, 10, False, f"S{i}", "a@b.test", [], "") for i in range(4)], None
+            return [
+                Summary(f"n{i}", None, 10, False, f"S{i}", "a@b.test", [], "")
+                for i in range(4)
+            ], None
 
         def fetch(self, native_id):
             now[0] += 20.0  # 3rd item hits 40s, 4th item sees 60s >= 45s deadline
-            return Fetched(_make_email("a@b.test", native_id, f"body {native_id}"), None)
+            return Fetched(
+                _make_email("a@b.test", native_id, f"body {native_id}"), None
+            )
 
     service = MailService({"g": SlowProvider()}, monotonic=lambda: now[0])
-    ids = [m["message_id"] for m in service.dispatch("search_messages", {"account_id": "g"})["messages"]]
+    ids = [
+        m["message_id"]
+        for m in service.dispatch("search_messages", {"account_id": "g"})["messages"]
+    ]
     now[0] = 100.0
     res = service.dispatch("read_messages", {"account_id": "g", "message_ids": ids})
     assert BATCH_DEADLINE_SECONDS == 45.0
@@ -552,12 +804,20 @@ def test_modes_json_backward_compatibility_and_precheck_ask_mode(tmp_path):
 
         def fetch(self, native_id):
             if native_id == "n1":
-                return Fetched(_make_email("alice@example.test", "First", "Hello 1"), None)
+                return Fetched(
+                    _make_email("alice@example.test", "First", "Hello 1"), None
+                )
             return Fetched(_make_email("bob@example.test", "Second", "Hello 2"), None)
 
     service = MailService({"g": SimpleProvider()})
     history = History(str(tmp_path / "history.sqlite3"))
-    gate = Gate(service, lambda: (b"", b""), history, ceiling=lambda: service.enabled, state_dir=str(state_dir))
+    gate = Gate(
+        service,
+        lambda: (b"", b""),
+        history,
+        ceiling=lambda: service.enabled,
+        state_dir=str(state_dir),
+    )
     assert DEFAULT_MODES["read_messages"] == "free"
     assert gate.modes()["read_messages"] == "free"
 
@@ -567,7 +827,10 @@ def test_modes_json_backward_compatibility_and_precheck_ask_mode(tmp_path):
     service.set_enabled_tools(None)
 
     # Precheck returns account_address and per-message sender & subject list
-    ids = [m["message_id"] for m in service.dispatch("search_messages", {"account_id": "g"})["messages"]]
+    ids = [
+        m["message_id"]
+        for m in service.dispatch("search_messages", {"account_id": "g"})["messages"]
+    ]
     ctx = service.precheck("read_messages", {"account_id": "g", "message_ids": ids})
     assert ctx["account_address"] == "owner@example.test"
     assert ctx["messages"] == [
@@ -579,12 +842,21 @@ def test_modes_json_backward_compatibility_and_precheck_ask_mode(tmp_path):
 def test_set_tools_script_accepts_read_messages(tmp_path):
     script = Path(__file__).resolve().parents[1] / "deploy" / "set-tools.sh"
     (tmp_path / "etc").mkdir()
-    (tmp_path / "etc" / "config.json").write_text(json.dumps(
-        {"socket_path": "/x", "allowed_uids": [501], "accounts": {}}))
-    env = {"PATH": "/usr/bin:/bin", "MAILGW_TEST_ROOT": str(tmp_path), "MAILGW_TEST_PY": sys.executable}
+    (tmp_path / "etc" / "config.json").write_text(
+        json.dumps({"socket_path": "/x", "allowed_uids": [501], "accounts": {}})
+    )
+    env = {
+        "PATH": "/usr/bin:/bin",
+        "MAILGW_TEST_ROOT": str(tmp_path),
+        "MAILGW_TEST_PY": sys.executable,
+    }
     done = subprocess.run(
         ["/bin/bash", str(script), "set", "list_accounts,read_messages"],
-        env=env, capture_output=True, text=True)
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
     assert done.returncode == 0, done.stderr
     cfg = json.loads((tmp_path / "etc" / "config.json").read_text())
     assert cfg["enabled_tools"] == ["list_accounts", "read_messages"]
@@ -592,35 +864,52 @@ def test_set_tools_script_accepts_read_messages(tmp_path):
 
 
 def test_imap_pec_fetch_many_isolates_not_found_and_limit_exceeded_in_one_examine():
-    imap_srv = _multi_imap({
-        "INBOX": {
-            1: _make_email("a@pec.test", "Small 1", "Body 1"),
-            2: MAX_MESSAGE_BYTES + 100,  # oversized RFC822.SIZE
-            3: _make_email("b@pec.test", "Small 3", "Body 3"),
-        },
-    })
+    imap_srv = _multi_imap(
+        {
+            "INBOX": {
+                1: _make_email("a@pec.test", "Small 1", "Body 1"),
+                2: MAX_MESSAGE_BYTES + 100,  # oversized RFC822.SIZE
+                3: _make_email("b@pec.test", "Small 3", "Body 3"),
+            },
+        }
+    )
     p_provider = None
     try:
         ihost, iport = imap_srv.server_address
         p_provider = ImapPecProvider(
-            "me@pec.test", ihost, iport, "Bozze", lambda: "pw",
+            "me@pec.test",
+            ihost,
+            iport,
+            "Bozze",
+            lambda: "pw",
             allowed_endpoints={(ihost, iport)},
-            connect=lambda h, p: GuardedIMAP4(h, p))
+            connect=GuardedIMAP4,
+        )
         service = MailService({"pec": p_provider})
         m1 = service._handles.issue("m", "pec", "INBOX:77:1")
         m_big = service._handles.issue("m", "pec", "INBOX:77:2")
         m_missing = service._handles.issue("m", "pec", "INBOX:77:999")
         m3 = service._handles.issue("m", "pec", "INBOX:77:3")
         imap_srv.commands.clear()
-        res = service.dispatch("read_messages", {
-            "account_id": "pec", "message_ids": [m1, m_big, m_missing, m3],
-        })
+        res = service.dispatch(
+            "read_messages",
+            {
+                "account_id": "pec",
+                "message_ids": [m1, m_big, m_missing, m3],
+            },
+        )
         assert res["requested_count"] == 4
         assert res["retrieved_count"] == 2
         assert res["failed_count"] == 2
         assert res["messages"][0]["ok"] is True
-        assert res["messages"][1]["ok"] is False and res["messages"][1]["error"]["code"] == "LIMIT_EXCEEDED"
-        assert res["messages"][2]["ok"] is False and res["messages"][2]["error"]["code"] == "NOT_FOUND"
+        assert (
+            res["messages"][1]["ok"] is False
+            and res["messages"][1]["error"]["code"] == "LIMIT_EXCEEDED"
+        )
+        assert (
+            res["messages"][2]["ok"] is False
+            and res["messages"][2]["error"]["code"] == "NOT_FOUND"
+        )
         assert res["messages"][3]["ok"] is True
         examines = [cmd for cmd in imap_srv.commands if cmd.startswith("EXAMINE ")]
         assert examines == ["EXAMINE INBOX"]
@@ -727,47 +1016,103 @@ def test_read_messages_parity_with_read_message_across_providers(tmp_path, monke
         ),
     }
     http_srv = _multi_http(gmail_msgs, outlook_msgs)
-    imap_srv = _multi_imap({
-        "INBOX": {
-            10: _make_rich_pec_email(
-                "posta-certificata@pec.test",
-                "mittente@pec.test",
-                "Atto PEC",
-                reply_to="risposta@pec.test",
-                html_body='<p>Consulta <a href="https://example.test/pec">portale PEC</a></p>',
-                attachments=[("atto-pec.pdf", "application", "pdf", pec_pdf)],
-            ),
-        },
-    })
+    imap_srv = _multi_imap(
+        {
+            "INBOX": {
+                10: _make_rich_pec_email(
+                    "posta-certificata@pec.test",
+                    "mittente@pec.test",
+                    "Atto PEC",
+                    reply_to="risposta@pec.test",
+                    html_body='<p>Consulta <a href="https://example.test/pec">portale PEC</a></p>',
+                    attachments=[("atto-pec.pdf", "application", "pdf", pec_pdf)],
+                ),
+            },
+        }
+    )
     p_provider = None
     try:
         host, port = http_srv.server_address
         g_provider = GmailProvider(
             "me@gmail.test",
-            HttpTransport(f"http://{host}:{port}", frozenset({(host, port)}),
-                          gmail_mod.ROUTES, lambda: "tok", allow_loopback_http=True))
+            HttpTransport(
+                f"http://{host}:{port}",
+                frozenset({(host, port)}),
+                gmail_mod.ROUTES,
+                lambda: "tok",
+                allow_loopback_http=True,
+            ),
+        )
         o_provider = OutlookProvider(
             "me@outlook.test",
-            HttpTransport(f"http://{host}:{port}", frozenset({(host, port)}),
-                          outlook_mod.ROUTES, lambda: "tok", allow_loopback_http=True))
+            HttpTransport(
+                f"http://{host}:{port}",
+                frozenset({(host, port)}),
+                outlook_mod.ROUTES,
+                lambda: "tok",
+                allow_loopback_http=True,
+            ),
+        )
         ihost, iport = imap_srv.server_address
         p_provider = ImapPecProvider(
-            "me@pec.test", ihost, iport, "Bozze", lambda: "pw",
+            "me@pec.test",
+            ihost,
+            iport,
+            "Bozze",
+            lambda: "pw",
             allowed_endpoints={(ihost, iport)},
-            connect=lambda h, p: GuardedIMAP4(h, p))
-        service = MailService({"gmail": g_provider, "outlook": o_provider, "pec": p_provider})
+            connect=GuardedIMAP4,
+        )
+        service = MailService(
+            {"gmail": g_provider, "outlook": o_provider, "pec": p_provider}
+        )
 
         store = AttachmentStore(str(tmp_path), 1024 * 1024)
         proxy = McpProxy(_DirectClient(service), store)
 
         cases = [
-            ("gmail", "support@gmail.test", "https://example.test/gmail", "fattura-gmail.pdf", gmail_pdf, "message"),
-            ("outlook", "support@outlook.test", "https://example.test/outlook", "fattura-outlook.pdf", outlook_pdf, "message"),
-            ("pec", "risposta@pec.test", "https://example.test/pec", "atto-pec.pdf", pec_pdf, "pec_inner"),
+            (
+                "gmail",
+                "support@gmail.test",
+                "https://example.test/gmail",
+                "fattura-gmail.pdf",
+                gmail_pdf,
+                "message",
+            ),
+            (
+                "outlook",
+                "support@outlook.test",
+                "https://example.test/outlook",
+                "fattura-outlook.pdf",
+                outlook_pdf,
+                "message",
+            ),
+            (
+                "pec",
+                "risposta@pec.test",
+                "https://example.test/pec",
+                "atto-pec.pdf",
+                pec_pdf,
+                "pec_inner",
+            ),
         ]
-        for account, expected_reply_to, expected_url, expected_filename, expected_bytes, expected_source in cases:
-            ids = [m["message_id"] for m in service.dispatch("search_messages", {"account_id": account})["messages"]]
-            batch_res = service.dispatch("read_messages", {"account_id": account, "message_ids": ids})
+        for (
+            account,
+            expected_reply_to,
+            expected_url,
+            expected_filename,
+            expected_bytes,
+            expected_source,
+        ) in cases:
+            ids = [
+                m["message_id"]
+                for m in service.dispatch("search_messages", {"account_id": account})[
+                    "messages"
+                ]
+            ]
+            batch_res = service.dispatch(
+                "read_messages", {"account_id": account, "message_ids": ids}
+            )
             assert batch_res["retrieved_count"] == 1 and batch_res["failed_count"] == 0
             batch_item = batch_res["messages"][0]
             assert batch_item["ok"] is True
@@ -775,31 +1120,42 @@ def test_read_messages_parity_with_read_message_across_providers(tmp_path, monke
             # Direct fetch_attachment and save_attachment handoff using batch-issued attachment_id
             # BEFORE calling read_message or list_attachments.
             target_att = next(
-                a for a in batch_item["attachments"]
+                a
+                for a in batch_item["attachments"]
                 if a["untrusted_content"]["filename"] == expected_filename
             )
             expected_sha = hashlib.sha256(expected_bytes).hexdigest()
-            fetched = service.dispatch("fetch_attachment", {
-                "account_id": account,
-                "message_id": ids[0],
-                "attachment_id": target_att["attachment_id"],
-            })
+            fetched = service.dispatch(
+                "fetch_attachment",
+                {
+                    "account_id": account,
+                    "message_id": ids[0],
+                    "attachment_id": target_att["attachment_id"],
+                },
+            )
             assert base64.b64decode(fetched["data_base64"]) == expected_bytes
             assert fetched["sha256"] == expected_sha
 
-            saved = proxy.call_tool("save_attachment", {
-                "account_id": account,
-                "message_id": ids[0],
-                "attachment_id": target_att["attachment_id"],
-            })
+            saved = proxy.call_tool(
+                "save_attachment",
+                {
+                    "account_id": account,
+                    "message_id": ids[0],
+                    "attachment_id": target_att["attachment_id"],
+                },
+            )
             assert saved["sha256"] == expected_sha
             assert (tmp_path / saved["relative_path"]).read_bytes() == expected_bytes
 
             # Exact key and value parity with single read_message
-            single_item = service.dispatch("read_message", {"account_id": account, "message_id": ids[0]})
+            single_item = service.dispatch(
+                "read_message", {"account_id": account, "message_id": ids[0]}
+            )
             batch_without_ok = {k: v for k, v in batch_item.items() if k != "ok"}
             assert set(batch_without_ok) == set(single_item)
-            assert set(batch_without_ok["untrusted_content"]) == set(single_item["untrusted_content"])
+            assert set(batch_without_ok["untrusted_content"]) == set(
+                single_item["untrusted_content"]
+            )
             assert batch_without_ok == single_item
 
             # Explicit field checks
@@ -829,14 +1185,18 @@ def test_read_messages_preserves_metadata_under_body_and_attachment_truncation()
         "first@example.test",
         "First",
         reply_to="reply1@example.test",
-        html_body='<p>' + ("A" * 60) + ' <a href="https://example.test/first">uno</a></p>',
+        html_body="<p>"
+        + ("A" * 60)
+        + ' <a href="https://example.test/first">uno</a></p>',
         attachments=[("first.txt", "text", "plain", b"hello")],
     )
     raw_second = _make_rich_email(
         "second@example.test",
         "Second",
         reply_to="reply2@example.test",
-        html_body='<p>' + ("B" * 60) + ' <a href="https://example.test/second">due</a></p>',
+        html_body="<p>"
+        + ("B" * 60)
+        + ' <a href="https://example.test/second">due</a></p>',
         attachments=many_attachments,
     )
 
@@ -847,8 +1207,26 @@ def test_read_messages_preserves_metadata_under_body_and_attachment_truncation()
 
         def search(self, criteria, limit, cursor):
             return [
-                Summary("n1", "2026-12-07T10:00:00Z", len(raw_first), True, "First", "first@example.test", [], ""),
-                Summary("n2", "2026-12-07T10:01:00Z", len(raw_second), True, "Second", "second@example.test", [], ""),
+                Summary(
+                    "n1",
+                    "2026-12-07T10:00:00Z",
+                    len(raw_first),
+                    True,
+                    "First",
+                    "first@example.test",
+                    [],
+                    "",
+                ),
+                Summary(
+                    "n2",
+                    "2026-12-07T10:01:00Z",
+                    len(raw_second),
+                    True,
+                    "Second",
+                    "second@example.test",
+                    [],
+                    "",
+                ),
             ], None
 
         def fetch(self, native_id):
@@ -856,12 +1234,21 @@ def test_read_messages_preserves_metadata_under_body_and_attachment_truncation()
             return Fetched(raw, "2026-12-07T10:00:00Z")
 
     service = MailService({"g": RichProvider()})
-    ids = [m["message_id"] for m in service.dispatch("search_messages", {"account_id": "g"})["messages"]]
+    ids = [
+        m["message_id"]
+        for m in service.dispatch("search_messages", {"account_id": "g"})["messages"]
+    ]
 
     # Exhaust max_total_chars on the first message so the second gets body_text=""
-    res = service.dispatch("read_messages", {
-        "account_id": "g", "message_ids": ids, "max_chars": 40, "max_total_chars": 40,
-    })
+    res = service.dispatch(
+        "read_messages",
+        {
+            "account_id": "g",
+            "message_ids": ids,
+            "max_chars": 40,
+            "max_total_chars": 40,
+        },
+    )
     m1, m2 = res["messages"]
 
     # First message: body truncated, attachments NOT truncated
@@ -869,7 +1256,9 @@ def test_read_messages_preserves_metadata_under_body_and_attachment_truncation()
     assert m1["attachments_truncated"] is False
     assert len(m1["attachments"]) == 1
     assert m1["untrusted_content"]["reply_to"] == ["reply1@example.test"]
-    assert m1["untrusted_content"]["links"] == [{"text": "uno", "url": "https://example.test/first"}]
+    assert m1["untrusted_content"]["links"] == [
+        {"text": "uno", "url": "https://example.test/first"}
+    ]
 
     # Second message: body truncated to empty string, still preserves reply_to, links, and 50 capped attachments
     assert m2["truncated"] is True and m2["next_offset"] == 0
@@ -877,12 +1266,20 @@ def test_read_messages_preserves_metadata_under_body_and_attachment_truncation()
     assert m2["attachments_truncated"] is True
     assert len(m2["attachments"]) == MAX_LISTED_ATTACHMENTS
     assert m2["untrusted_content"]["reply_to"] == ["reply2@example.test"]
-    assert m2["untrusted_content"]["links"] == [{"text": "due", "url": "https://example.test/second"}]
+    assert m2["untrusted_content"]["links"] == [
+        {"text": "due", "url": "https://example.test/second"}
+    ]
 
     # With large budget: body NOT truncated, attachments STILL truncated (independent flags)
-    res_full = service.dispatch("read_messages", {
-        "account_id": "g", "message_ids": [ids[1]], "max_chars": 2000, "max_total_chars": 2000,
-    })
+    res_full = service.dispatch(
+        "read_messages",
+        {
+            "account_id": "g",
+            "message_ids": [ids[1]],
+            "max_chars": 2000,
+            "max_total_chars": 2000,
+        },
+    )
     m2_full = res_full["messages"][0]
     assert m2_full["truncated"] is False and m2_full["next_offset"] is None
     assert m2_full["attachments_truncated"] is True
@@ -902,8 +1299,12 @@ def test_read_messages_metadata_parity_attachments_truncation_and_save_handle():
         '<a href="javascript:alert(1)">Bad</a></body></html>',
         subtype="html",
     )
-    msg1.add_attachment(b"pdf-bytes-1", maintype="application", subtype="pdf", filename="fattura.pdf")
-    msg1.add_attachment(b"X" * 50, maintype="application", subtype="octet-stream", filename="grosso.bin")
+    msg1.add_attachment(
+        b"pdf-bytes-1", maintype="application", subtype="pdf", filename="fattura.pdf"
+    )
+    msg1.add_attachment(
+        b"X" * 50, maintype="application", subtype="octet-stream", filename="grosso.bin"
+    )
 
     msg2 = EmailMessage()
     msg2["From"] = "bulk@example.test"
@@ -911,7 +1312,9 @@ def test_read_messages_metadata_parity_attachments_truncation_and_save_handle():
     msg2["Subject"] = "Molti allegati"
     msg2.set_content("B" * 40)
     for i in range(MAX_LISTED_ATTACHMENTS + 5):
-        msg2.add_attachment(f"f{i}".encode(), maintype="text", subtype="plain", filename=f"a{i}.txt")
+        msg2.add_attachment(
+            f"f{i}".encode(), maintype="text", subtype="plain", filename=f"a{i}.txt"
+        )
 
     msg3 = EmailMessage()
     msg3["From"] = "later@example.test"
@@ -923,7 +1326,9 @@ def test_read_messages_metadata_parity_attachments_truncation_and_save_handle():
         '<html><body><a href="https://portal.example.test/doc/3">Dettagli</a></body></html>',
         subtype="html",
     )
-    msg3.add_attachment(b"note-bytes-3", maintype="text", subtype="plain", filename="nota.txt")
+    msg3.add_attachment(
+        b"note-bytes-3", maintype="text", subtype="plain", filename="nota.txt"
+    )
 
     raw_by_id = {"n1": msg1.as_bytes(), "n2": msg2.as_bytes(), "n3": msg3.as_bytes()}
 
@@ -934,7 +1339,9 @@ def test_read_messages_metadata_parity_attachments_truncation_and_save_handle():
 
         def search(self, criteria, limit, cursor):
             return [
-                Summary(k, "2026-12-07T10:00:00Z", len(v), True, k, "a@example.test", [], "")
+                Summary(
+                    k, "2026-12-07T10:00:00Z", len(v), True, k, "a@example.test", [], ""
+                )
                 for k, v in raw_by_id.items()
             ], None
 
@@ -942,7 +1349,10 @@ def test_read_messages_metadata_parity_attachments_truncation_and_save_handle():
             return Fetched(raw_by_id[native_id], "2026-12-07T10:00:00Z")
 
     service = MailService({"g": RichProvider()}, max_attachment_bytes=20)
-    ids = [m["message_id"] for m in service.dispatch("search_messages", {"account_id": "g"})["messages"]]
+    ids = [
+        m["message_id"]
+        for m in service.dispatch("search_messages", {"account_id": "g"})["messages"]
+    ]
 
     # 1. Full metadata parity with read_message + attachment truncation
     batch = service.dispatch("read_messages", {"account_id": "g", "message_ids": ids})
@@ -955,9 +1365,14 @@ def test_read_messages_metadata_parity_attachments_truncation_and_save_handle():
     assert len(m1_without_ok["attachments"]) == 2
     assert m1_without_ok["attachments"][0]["downloadable"] is True
     assert m1_without_ok["attachments"][0]["size_bytes"] == len(b"pdf-bytes-1")
-    assert m1_without_ok["attachments"][0]["untrusted_content"]["filename"] == "fattura.pdf"
+    assert (
+        m1_without_ok["attachments"][0]["untrusted_content"]["filename"]
+        == "fattura.pdf"
+    )
     assert m1_without_ok["attachments"][1]["downloadable"] is False
-    assert m1_without_ok["untrusted_content"]["reply_to"] == ["Supporto <support@example.test>"]
+    assert m1_without_ok["untrusted_content"]["reply_to"] == [
+        "Supporto <support@example.test>"
+    ]
     assert m1_without_ok["untrusted_content"]["links"] == [
         {"text": "Apri", "url": "https://portal.example.test/doc/1"},
     ]
@@ -978,19 +1393,28 @@ def test_read_messages_metadata_parity_attachments_truncation_and_save_handle():
             return f"mail-attachments/test-{filename}"
 
     proxy = McpProxy(_DirectClient(service), RecordingStore())
-    save_res = proxy.call_tool("save_attachment", {
-        "account_id": "g",
-        "message_id": ids[0],
-        "attachment_id": m1["attachments"][0]["attachment_id"],
-    })
+    save_res = proxy.call_tool(
+        "save_attachment",
+        {
+            "account_id": "g",
+            "message_id": ids[0],
+            "attachment_id": m1["attachments"][0]["attachment_id"],
+        },
+    )
     assert save_res["relative_path"] == "mail-attachments/test-fattura.pdf"
     assert save_res["size_bytes"] == len(b"pdf-bytes-1")
     assert saved == [("fattura.pdf", b"pdf-bytes-1")]
 
     # 3. Exhausting max_total_chars mid-batch preserves attachments, reply_to, and links on later items
-    tight = service.dispatch("read_messages", {
-        "account_id": "g", "message_ids": ids, "max_chars": 30, "max_total_chars": 50,
-    })
+    tight = service.dispatch(
+        "read_messages",
+        {
+            "account_id": "g",
+            "message_ids": ids,
+            "max_chars": 30,
+            "max_total_chars": 50,
+        },
+    )
     tm1, tm2, tm3 = tight["messages"]
     assert tm1["untrusted_content"]["body_text"] == "A" * 30
     assert tm2["untrusted_content"]["body_text"] == "B" * 20
@@ -1003,7 +1427,6 @@ def test_read_messages_metadata_parity_attachments_truncation_and_save_handle():
     assert tm3["untrusted_content"]["links"] == [
         {"text": "Dettagli", "url": "https://portal.example.test/doc/3"},
     ]
-
 
 
 def _make_providers(http_srv, *, max_connections: int = 4):
@@ -1035,7 +1458,8 @@ def _make_providers(http_srv, *, max_connections: int = 4):
 
 @pytest.mark.parametrize("provider_kind", ["gmail", "outlook"])
 def test_gmail_and_outlook_fetch_many_used_by_dispatch_and_precheck_and_deduplicates(
-    monkeypatch, provider_kind,
+    monkeypatch,
+    provider_kind,
 ):
     gmail_msgs = {
         f"gm{i}": _make_email(f"g{i}@example.test", f"Gmail {i}", f"Body {i}")
@@ -1052,7 +1476,9 @@ def test_gmail_and_outlook_fetch_many_used_by_dispatch_and_precheck_and_deduplic
         service = MailService({provider_kind: provider})
         ids = [
             m["message_id"]
-            for m in service.dispatch("search_messages", {"account_id": provider_kind})["messages"]
+            for m in service.dispatch("search_messages", {"account_id": provider_kind})[
+                "messages"
+            ]
         ]
 
         fetch_many_calls = []
@@ -1066,10 +1492,13 @@ def test_gmail_and_outlook_fetch_many_used_by_dispatch_and_precheck_and_deduplic
 
         # Dispatch uses fetch_many and preserves caller order (reversed)
         reversed_ids = list(reversed(ids))
-        res = service.dispatch("read_messages", {
-            "account_id": provider_kind,
-            "message_ids": reversed_ids,
-        })
+        res = service.dispatch(
+            "read_messages",
+            {
+                "account_id": provider_kind,
+                "message_ids": reversed_ids,
+            },
+        )
         assert len(fetch_many_calls) == 1
         assert [m["message_id"] for m in res["messages"]] == reversed_ids
         expected_prefix = "Gmail" if provider_kind == "gmail" else "Outlook"
@@ -1080,10 +1509,13 @@ def test_gmail_and_outlook_fetch_many_used_by_dispatch_and_precheck_and_deduplic
         ]
 
         # Precheck riusa la cache dei messaggi: nessuna seconda lettura
-        ctx = service.precheck("read_messages", {
-            "account_id": provider_kind,
-            "message_ids": reversed_ids,
-        })
+        ctx = service.precheck(
+            "read_messages",
+            {
+                "account_id": provider_kind,
+                "message_ids": reversed_ids,
+            },
+        )
         assert len(fetch_many_calls) == 1
         assert [m["message_id"] for m in ctx["messages"]] == reversed_ids
         assert [m["subject"] for m in ctx["messages"]] == [
@@ -1136,32 +1568,55 @@ def test_gmail_and_outlook_fetch_many_error_semantics(monkeypatch, provider_kind
         handles = {k: service._handles.issue("m", provider_kind, k) for k in entries}
 
         # Per-item errors are isolated while valid item succeeds in caller order
-        res = service.dispatch("read_messages", {
-            "account_id": provider_kind,
-            "message_ids": [handles["m_ok"], handles["m_missing"], handles["m_big"], handles["m_down"]],
-        })
+        res = service.dispatch(
+            "read_messages",
+            {
+                "account_id": provider_kind,
+                "message_ids": [
+                    handles["m_ok"],
+                    handles["m_missing"],
+                    handles["m_big"],
+                    handles["m_down"],
+                ],
+            },
+        )
         assert res["requested_count"] == 4
         assert res["retrieved_count"] == 1
         assert res["failed_count"] == 3
         assert res["messages"][0]["ok"] is True
-        assert res["messages"][1]["ok"] is False and res["messages"][1]["error"]["code"] == "NOT_FOUND"
-        assert res["messages"][2]["ok"] is False and res["messages"][2]["error"]["code"] == "LIMIT_EXCEEDED"
-        assert res["messages"][3]["ok"] is False and res["messages"][3]["error"]["code"] == "PROVIDER_UNAVAILABLE"
+        assert (
+            res["messages"][1]["ok"] is False
+            and res["messages"][1]["error"]["code"] == "NOT_FOUND"
+        )
+        assert (
+            res["messages"][2]["ok"] is False
+            and res["messages"][2]["error"]["code"] == "LIMIT_EXCEEDED"
+        )
+        assert (
+            res["messages"][3]["ok"] is False
+            and res["messages"][3]["error"]["code"] == "PROVIDER_UNAVAILABLE"
+        )
 
         # RATE_LIMITED aborts the batch
         with pytest.raises(GatewayError) as rate_exc:
-            service.dispatch("read_messages", {
-                "account_id": provider_kind,
-                "message_ids": [handles["m_ok"], handles["m_rate"]],
-            })
+            service.dispatch(
+                "read_messages",
+                {
+                    "account_id": provider_kind,
+                    "message_ids": [handles["m_ok"], handles["m_rate"]],
+                },
+            )
         assert rate_exc.value.code == "RATE_LIMITED"
 
         # AUTH_REQUIRED aborts the batch and marks account needs_reauth
         with pytest.raises(GatewayError) as auth_exc:
-            service.dispatch("read_messages", {
-                "account_id": provider_kind,
-                "message_ids": [handles["m_ok"], handles["m_auth"]],
-            })
+            service.dispatch(
+                "read_messages",
+                {
+                    "account_id": provider_kind,
+                    "message_ids": [handles["m_ok"], handles["m_auth"]],
+                },
+            )
         assert auth_exc.value.code == "AUTH_REQUIRED"
         assert service.list_accounts()["accounts"][0]["status"] == "needs_reauth"
     finally:
@@ -1202,10 +1657,15 @@ def test_gmail_and_outlook_fetch_many_deadline_expiry(provider_kind):
                 }
                 return self._reply(200, json.dumps(data).encode())
             if path.startswith("/v1.0/me/messages/") and path.endswith("/$value"):
-                mid = path[len("/v1.0/me/messages/"):-len("/$value")]
-                return self._reply(200, slow_body if mid == "slow" else fast_body, "message/rfc822")
+                mid = path[len("/v1.0/me/messages/") : -len("/$value")]
+                return self._reply(
+                    200, slow_body if mid == "slow" else fast_body, "message/rfc822"
+                )
             if path.startswith("/v1.0/me/messages/"):
-                return self._reply(200, json.dumps({"receivedDateTime": "2026-12-07T09:00:00Z"}).encode())
+                return self._reply(
+                    200,
+                    json.dumps({"receivedDateTime": "2026-12-07T09:00:00Z"}).encode(),
+                )
             return self._reply(404, b"{}")
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), _DeadlineHandler)
@@ -1217,14 +1677,20 @@ def test_gmail_and_outlook_fetch_many_deadline_expiry(provider_kind):
         provider = g_provider if provider_kind == "gmail" else o_provider
 
         # Pre-expired deadline skips all HTTP requests immediately
-        expired = provider.fetch_many(["fast", "slow"], deadline=100.0, clock=lambda: 100.0)
+        expired = provider.fetch_many(
+            ["fast", "slow"], deadline=100.0, clock=lambda: 100.0
+        )
         assert server.requests == []
-        assert all(isinstance(v, GatewayError) and v.code == "PROVIDER_UNAVAILABLE"
-                   for v in expired.values())
+        assert all(
+            isinstance(v, GatewayError) and v.code == "PROVIDER_UNAVAILABLE"
+            for v in expired.values()
+        )
 
         # Mid-batch deadline returns completed fast item and PROVIDER_UNAVAILABLE for slow item promptly
         t0 = time.monotonic()
-        partial = provider.fetch_many(["fast", "slow"], deadline=t0 + 0.15, clock=time.monotonic)
+        partial = provider.fetch_many(
+            ["fast", "slow"], deadline=t0 + 0.15, clock=time.monotonic
+        )
         elapsed = time.monotonic() - t0
         assert elapsed < 1.0
         assert isinstance(partial["fast"], Fetched)
@@ -1285,10 +1751,15 @@ def test_gmail_and_outlook_fetch_many_concurrency_regression(provider_kind):
                     }
                     return self._reply(200, json.dumps(data).encode())
                 if path.startswith("/v1.0/me/messages/") and path.endswith("/$value"):
-                    mid = path[len("/v1.0/me/messages/"):-len("/$value")]
+                    mid = path[len("/v1.0/me/messages/") : -len("/$value")]
                     return self._reply(200, msgs[mid], "message/rfc822")
                 if path.startswith("/v1.0/me/messages/"):
-                    return self._reply(200, json.dumps({"receivedDateTime": "2026-12-07T09:00:00Z"}).encode())
+                    return self._reply(
+                        200,
+                        json.dumps(
+                            {"receivedDateTime": "2026-12-07T09:00:00Z"}
+                        ).encode(),
+                    )
                 return self._reply(404, b"{}")
             finally:
                 with counter_lock:
@@ -1303,7 +1774,9 @@ def test_gmail_and_outlook_fetch_many_concurrency_regression(provider_kind):
         provider = g_provider if provider_kind == "gmail" else o_provider
         service = MailService({provider_kind: provider})
         ids = [service._handles.issue("m", provider_kind, f"m{i}") for i in range(1, 7)]
-        res = service.dispatch("read_messages", {"account_id": provider_kind, "message_ids": ids})
+        res = service.dispatch(
+            "read_messages", {"account_id": provider_kind, "message_ids": ids}
+        )
         assert res["requested_count"] == 6
         assert res["retrieved_count"] == 6
         assert res["failed_count"] == 0
@@ -1311,7 +1784,9 @@ def test_gmail_and_outlook_fetch_many_concurrency_regression(provider_kind):
         assert [m["untrusted_content"]["subject"] for m in res["messages"]] == [
             f"Sub {i}" for i in range(1, 7)
         ]
-        assert barrier_passed.is_set(), f"{provider_kind} did not execute batch requests concurrently"
+        assert barrier_passed.is_set(), (
+            f"{provider_kind} did not execute batch requests concurrently"
+        )
         assert state["max_concurrent"] >= 2
         assert state["max_concurrent"] <= pool_limit
     finally:
@@ -1321,35 +1796,64 @@ def test_gmail_and_outlook_fetch_many_concurrency_regression(provider_kind):
 
 
 def test_imap_pec_fetch_many_partial_cache_hit_skips_cached_messages_and_folders():
-    imap_srv = _multi_imap({
-        "INBOX": {
-            10: _make_pec_email("posta-certificata@pec.test", "alice@pec.test", "PEC 10", "Corpo PEC 10"),
-            11: _make_pec_email("posta-certificata@pec.test", "bob@pec.test", "PEC 11", "Corpo PEC 11"),
-        },
-        "Sent": {
-            20: _make_email("me@pec.test", "Sent 20", "Corpo Sent 20"),
-        },
-    })
+    imap_srv = _multi_imap(
+        {
+            "INBOX": {
+                10: _make_pec_email(
+                    "posta-certificata@pec.test",
+                    "alice@pec.test",
+                    "PEC 10",
+                    "Corpo PEC 10",
+                ),
+                11: _make_pec_email(
+                    "posta-certificata@pec.test",
+                    "bob@pec.test",
+                    "PEC 11",
+                    "Corpo PEC 11",
+                ),
+            },
+            "Sent": {
+                20: _make_email("me@pec.test", "Sent 20", "Corpo Sent 20"),
+            },
+        }
+    )
     p_provider = None
     try:
         ihost, iport = imap_srv.server_address
         p_provider = ImapPecProvider(
-            "me@pec.test", ihost, iport, "Bozze", lambda: "pw",
+            "me@pec.test",
+            ihost,
+            iport,
+            "Bozze",
+            lambda: "pw",
             allowed_endpoints={(ihost, iport)},
-            connect=lambda h, p: GuardedIMAP4(h, p))
+            connect=GuardedIMAP4,
+        )
         service = MailService({"pec": p_provider})
-        inbox_ids = [m["message_id"] for m in service.dispatch(
-            "search_messages", {"account_id": "pec", "folder": "inbox"})["messages"]]
-        sent_ids = [m["message_id"] for m in service.dispatch(
-            "search_messages", {"account_id": "pec", "folder": "sent"})["messages"]]
+        inbox_ids = [
+            m["message_id"]
+            for m in service.dispatch(
+                "search_messages", {"account_id": "pec", "folder": "inbox"}
+            )["messages"]
+        ]
+        sent_ids = [
+            m["message_id"]
+            for m in service.dispatch(
+                "search_messages", {"account_id": "pec", "folder": "sent"}
+            )["messages"]
+        ]
 
         # Pre-riscalda i due messaggi INBOX via read_messages
-        first = service.dispatch("read_messages", {"account_id": "pec", "message_ids": inbox_ids})
+        first = service.dispatch(
+            "read_messages", {"account_id": "pec", "message_ids": inbox_ids}
+        )
         assert first["retrieved_count"] == 2
 
         # Secondo read_messages su INBOX + Sent: INBOX è tutto in cache, quindi solo Sent viene esaminata
         imap_srv.commands.clear()
-        mixed = service.dispatch("read_messages", {"account_id": "pec", "message_ids": inbox_ids + sent_ids})
+        mixed = service.dispatch(
+            "read_messages", {"account_id": "pec", "message_ids": inbox_ids + sent_ids}
+        )
         assert mixed["retrieved_count"] == 3 and mixed["failed_count"] == 0
         assert mixed["messages"][0]["body_source"] == "pec_inner"
         assert mixed["messages"][2]["untrusted_content"]["subject"] == "Sent 20"
@@ -1358,11 +1862,12 @@ def test_imap_pec_fetch_many_partial_cache_hit_skips_cached_messages_and_folders
 
         # Terzo read_messages su tutti e tre: 100% cache hit, zero comandi IMAP
         imap_srv.commands.clear()
-        cached_all = service.dispatch("read_messages", {"account_id": "pec", "message_ids": inbox_ids + sent_ids})
+        cached_all = service.dispatch(
+            "read_messages", {"account_id": "pec", "message_ids": inbox_ids + sent_ids}
+        )
         assert cached_all["retrieved_count"] == 3 and cached_all["failed_count"] == 0
         assert imap_srv.commands == []
     finally:
         if p_provider is not None:
             p_provider.close()
         imap_srv.shutdown()
-

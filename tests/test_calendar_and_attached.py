@@ -1,8 +1,9 @@
 """Test per l'estrazione stdlib di inviti calendario (.ics) e messaggi allegati (message/rfc822)."""
-from email.message import EmailMessage
+
 import json
 import random
 import time
+from email.message import EmailMessage
 
 import pytest
 
@@ -19,8 +20,8 @@ def _make_ics(
     status: str = "CONFIRMED",
     uid: str = "evt-1@example.test",
     summary: str = "Revisione trimestrale",
-    dtstart: str = "DTSTART;TZID=\"Europe/Rome\":20261222T100000",
-    dtend: str = "DTEND;TZID=\"Europe/Rome\":20261222T110000",
+    dtstart: str = 'DTSTART;TZID="Europe/Rome":20261222T100000',
+    dtend: str = 'DTEND;TZID="Europe/Rome":20261222T110000',
     duration: str = "",
     rrule: str = "",
     recurrence_id: str = "",
@@ -67,22 +68,37 @@ def _make_ics(
     return ("\r\n".join(lines) + "\r\n").encode("utf-8")
 
 
-def _make_calendar_only_email(ics_bytes: bytes, *, content_type: str = "text/calendar",
-                              filename: str | None = "invite.ics",
-                              ct_method: str | None = "REQUEST") -> bytes:
+def _make_calendar_only_email(
+    ics_bytes: bytes,
+    *,
+    content_type: str = "text/calendar",
+    filename: str | None = "invite.ics",
+    ct_method: str | None = "REQUEST",
+) -> bytes:
     msg = EmailMessage()
     msg["From"] = "Mario Rossi <mario@example.test>"
     msg["To"] = "me@example.test"
     msg["Subject"] = "Invito: Revisione trimestrale"
     msg["Date"] = "Mon, 21 Dec 2026 09:00:00 +0100"
     maintype, subtype = content_type.split("/", 1)
-    params = {"method": ct_method} if ct_method and content_type == "text/calendar" else {}
-    msg.set_content(ics_bytes, maintype=maintype, subtype=subtype, filename=filename, params=params)
+    params = (
+        {"method": ct_method} if ct_method and content_type == "text/calendar" else {}
+    )
+    msg.set_content(
+        ics_bytes, maintype=maintype, subtype=subtype, filename=filename, params=params
+    )
     return msg.as_bytes()
 
 
-def _make_plain_email(sender: str, subject: str, body: str, *, to: str = "dest@example.test",
-                      cc: str = "", date: str = "Mon, 21 Dec 2026 08:30:00 +0100") -> EmailMessage:
+def _make_plain_email(
+    sender: str,
+    subject: str,
+    body: str,
+    *,
+    to: str = "dest@example.test",
+    cc: str = "",
+    date: str = "Mon, 21 Dec 2026 08:30:00 +0100",
+) -> EmailMessage:
     msg = EmailMessage()
     msg["From"] = sender
     msg["To"] = to
@@ -112,7 +128,7 @@ def test_parse_calendar_only_invite_with_folding_valarm_and_safe_urls():
         ),
         attendees=[
             'ATTENDEE;CN="Bianchi, Anna";PARTSTAT=ACCEPTED;ROLE=REQ-PARTICIPANT:mailto:anna@example.test',
-            'ATTENDEE;PARTSTAT=TENTATIVE:MAILTO:luca@example.test',
+            "ATTENDEE;PARTSTAT=TENTATIVE:MAILTO:luca@example.test",
         ],
         extra_vevent_lines=[
             "BEGIN:VALARM",
@@ -149,7 +165,12 @@ def test_parse_calendar_only_invite_with_folding_valarm_and_safe_urls():
     assert "Dettagli\nLink:" in ev.description
     assert "\x07" not in ev.description and "\u202e" not in ev.description
     assert ev.attendees == [
-        {"address": "anna@example.test", "name": "Bianchi, Anna", "status": "ACCEPTED", "role": "REQ-PARTICIPANT"},
+        {
+            "address": "anna@example.test",
+            "name": "Bianchi, Anna",
+            "status": "ACCEPTED",
+            "role": "REQ-PARTICIPANT",
+        },
         {"address": "luca@example.test", "status": "TENTATIVE"},
     ]
     assert ev.meeting_urls == [
@@ -159,14 +180,19 @@ def test_parse_calendar_only_invite_with_folding_valarm_and_safe_urls():
     ]
 
 
-@pytest.mark.parametrize("content_type,filename", [
-    ("text/calendar", None),
-    ("application/ics", "meeting.ics"),
-    ("text/x-vcalendar", "meeting.vcs"),
-    ("application/octet-stream", "INVITE.ICS"),
-])
+@pytest.mark.parametrize(
+    "content_type,filename",
+    [
+        ("text/calendar", None),
+        ("application/ics", "meeting.ics"),
+        ("text/x-vcalendar", "meeting.vcs"),
+        ("application/octet-stream", "INVITE.ICS"),
+    ],
+)
 def test_calendar_part_detection_variants(content_type, filename):
-    ics = _make_ics(method="", dtstart="DTSTART:20261223T140000Z", dtend="DTEND:20261223T150000Z")
+    ics = _make_ics(
+        method="", dtstart="DTSTART:20261223T140000Z", dtend="DTEND:20261223T150000Z"
+    )
     msg = EmailMessage()
     msg["From"] = "org@example.test"
     msg["To"] = "me@example.test"
@@ -174,7 +200,9 @@ def test_calendar_part_detection_variants(content_type, filename):
     msg.set_content("Corpo testo")
     maintype, subtype = content_type.split("/", 1)
     params = {"method": "REQUEST"} if content_type == "text/calendar" else {}
-    msg.add_attachment(ics, maintype=maintype, subtype=subtype, filename=filename, params=params)
+    msg.add_attachment(
+        ics, maintype=maintype, subtype=subtype, filename=filename, params=params
+    )
 
     parsed = mime.parse(msg.as_bytes())
     assert len(parsed.calendar_events) == 1
@@ -212,7 +240,11 @@ def test_calendar_update_and_cancellation():
 
 def test_calendar_bounds_and_malformed_inputs_never_raise():
     # 1. Oversized .ics part (> 1 MiB) skipped cleanly, still in attachments
-    oversized = b"BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nSUMMARY:" + (b"A" * (calendar_ics.MAX_CALENDAR_PART_BYTES + 100)) + b"\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+    oversized = (
+        b"BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nSUMMARY:"
+        + (b"A" * (calendar_ics.MAX_CALENDAR_PART_BYTES + 100))
+        + b"\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+    )
     parsed_big = mime.parse(_make_calendar_only_email(oversized))
     assert parsed_big.calendar_events == []
     assert len(parsed_big.attachments) == 1
@@ -221,13 +253,19 @@ def test_calendar_bounds_and_malformed_inputs_never_raise():
     # 2. > 20 VEVENT blocks truncated cleanly to 20
     vevents = []
     for i in range(25):
-        vevents.extend([
-            "BEGIN:VEVENT",
-            f"UID:u-{i}",
-            f"SUMMARY:Evento {i}",
-            "END:VEVENT",
-        ])
-    many_ics = ("BEGIN:VCALENDAR\r\nVERSION:2.0\r\n" + "\r\n".join(vevents) + "\r\nEND:VCALENDAR\r\n").encode()
+        vevents.extend(
+            [
+                "BEGIN:VEVENT",
+                f"UID:u-{i}",
+                f"SUMMARY:Evento {i}",
+                "END:VEVENT",
+            ]
+        )
+    many_ics = (
+        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\n"
+        + "\r\n".join(vevents)
+        + "\r\nEND:VCALENDAR\r\n"
+    ).encode()
     parsed_many = mime.parse(_make_calendar_only_email(many_ics))
     assert len(parsed_many.calendar_events) == calendar_ics.MAX_CALENDAR_EVENTS
     assert parsed_many.calendar_events[0].uid == "u-0"
@@ -237,7 +275,9 @@ def test_calendar_bounds_and_malformed_inputs_never_raise():
     attendees = [f"ATTENDEE:mailto:u{i}@example.test" for i in range(60)]
     urls_text = " ".join(f"https://meet.example.test/r/{i}" for i in range(25))
     long_desc = urls_text + " " + ("X" * 3000)
-    capped_ics = _make_ics(attendees=attendees, description=long_desc, location="", url="")
+    capped_ics = _make_ics(
+        attendees=attendees, description=long_desc, location="", url=""
+    )
     parsed_capped = mime.parse(_make_calendar_only_email(capped_ics))
     ev = parsed_capped.calendar_events[0]
     assert len(ev.attendees) == calendar_ics.MAX_CALENDAR_ATTENDEES
@@ -263,10 +303,19 @@ def test_attached_rfc822_message_extraction_and_bounds():
         to="bob@example.test",
         cc="carol@example.test",
     )
-    inner.add_attachment(b"%PDF-1.4", maintype="application", subtype="pdf", filename="contratto.pdf")
-    inner.add_attachment(_make_ics(summary="Riunione allegata"), maintype="text", subtype="calendar", filename="cal.ics")
+    inner.add_attachment(
+        b"%PDF-1.4", maintype="application", subtype="pdf", filename="contratto.pdf"
+    )
+    inner.add_attachment(
+        _make_ics(summary="Riunione allegata"),
+        maintype="text",
+        subtype="calendar",
+        filename="cal.ics",
+    )
 
-    outer = _make_plain_email("Forwarder <fwd@example.test>", "Fwd: Documento inoltrato", "Vedi allegato.")
+    outer = _make_plain_email(
+        "Forwarder <fwd@example.test>", "Fwd: Documento inoltrato", "Vedi allegato."
+    )
     outer.add_attachment(inner, filename="forwarded.eml")
 
     parsed = mime.parse(outer.as_bytes())
@@ -285,7 +334,11 @@ def test_attached_rfc822_message_extraction_and_bounds():
     assert att_msg.body_truncated is True
     assert len(att_msg.body) == mime.MAX_ATTACHED_BODY_CHARS
     assert len(att_msg.attachments) == 2
-    assert att_msg.attachments[0] == {"filename": "contratto.pdf", "mime_type": "application/pdf", "size_bytes": 8}
+    assert att_msg.attachments[0] == {
+        "filename": "contratto.pdf",
+        "mime_type": "application/pdf",
+        "size_bytes": 8,
+    }
     assert len(att_msg.calendar_events) == 1
     assert att_msg.calendar_events[0].summary == "Riunione allegata"
 
@@ -294,7 +347,9 @@ def test_attached_rfc822_depth_and_count_limits_and_hostile_nesting():
     # Depth 5 chain: depth 1, 2, 3 parsed; depth 4 and 5 truncated cleanly
     deep = _make_plain_email("d5@example.test", "Level 5", "Body 5")
     for lvl in range(4, 0, -1):
-        wrapper = _make_plain_email(f"d{lvl}@example.test", f"Level {lvl}", f"Body {lvl}")
+        wrapper = _make_plain_email(
+            f"d{lvl}@example.test", f"Level {lvl}", f"Body {lvl}"
+        )
         wrapper.add_attachment(deep, filename=f"level{lvl + 1}.eml")
         deep = wrapper
     outer = _make_plain_email("root@example.test", "Root", "Body root")
@@ -320,7 +375,9 @@ def test_attached_rfc822_depth_and_count_limits_and_hostile_nesting():
         many_outer.add_attachment(child, filename=f"m{i}.eml")
     parsed_many = mime.parse(many_outer.as_bytes())
     assert len(parsed_many.attached_messages) == mime.MAX_ATTACHED_MESSAGES
-    assert [m.subject for m in parsed_many.attached_messages] == [f"Sub {i}" for i in range(5)]
+    assert [m.subject for m in parsed_many.attached_messages] == [
+        f"Sub {i}" for i in range(5)
+    ]
     assert len(parsed_many.attachments) == 7
 
     # Malformed message/rfc822 part never raises
@@ -335,9 +392,18 @@ def test_attached_rfc822_depth_and_count_limits_and_hostile_nesting():
 
 
 def test_pec_unwrapping_preserved_and_non_pec_eml_never_overrides_outer():
-    inner = _make_plain_email("mittente@pec.example.test", "Comunicazione PEC", "Corpo PEC")
-    inner.add_attachment(_make_ics(summary="Udienza PEC"), maintype="text", subtype="calendar", filename="udienza.ics")
-    outer = _make_plain_email("busta@pec.example.test", "POSTA CERTIFICATA: Comunicazione PEC", "Busta")
+    inner = _make_plain_email(
+        "mittente@pec.example.test", "Comunicazione PEC", "Corpo PEC"
+    )
+    inner.add_attachment(
+        _make_ics(summary="Udienza PEC"),
+        maintype="text",
+        subtype="calendar",
+        filename="udienza.ics",
+    )
+    outer = _make_plain_email(
+        "busta@pec.example.test", "POSTA CERTIFICATA: Comunicazione PEC", "Busta"
+    )
     outer["X-Trasporto"] = "posta-certificata"
     outer.add_attachment(inner, filename="postacert.eml")
 
@@ -374,8 +440,12 @@ def test_service_read_message_and_read_messages_expose_untrusted_calendar_and_at
     )
     cal_email = _make_calendar_only_email(ics)
 
-    forwarded_inner = _make_plain_email("orig@example.test", "Thread originale", "Testo interno " + ("Z" * 2000))
-    fwd_email = _make_plain_email("fwd@example.test", "Fwd: Thread originale", "Guarda sotto.")
+    forwarded_inner = _make_plain_email(
+        "orig@example.test", "Thread originale", "Testo interno " + ("Z" * 2000)
+    )
+    fwd_email = _make_plain_email(
+        "fwd@example.test", "Fwd: Thread originale", "Guarda sotto."
+    )
     fwd_email.add_attachment(forwarded_inner, filename="orig.eml")
 
     class MultiProvider:
@@ -385,8 +455,26 @@ def test_service_read_message_and_read_messages_expose_untrusted_calendar_and_at
 
         def search(self, criteria, limit, cursor):
             return [
-                Summary("m_cal", "2026-12-21T09:00:00Z", len(cal_email), True, "Invito", "mario@example.test", [], ""),
-                Summary("m_fwd", "2026-12-21T09:05:00Z", len(fwd_email.as_bytes()), True, "Fwd", "fwd@example.test", [], ""),
+                Summary(
+                    "m_cal",
+                    "2026-12-21T09:00:00Z",
+                    len(cal_email),
+                    True,
+                    "Invito",
+                    "mario@example.test",
+                    [],
+                    "",
+                ),
+                Summary(
+                    "m_fwd",
+                    "2026-12-21T09:05:00Z",
+                    len(fwd_email.as_bytes()),
+                    True,
+                    "Fwd",
+                    "fwd@example.test",
+                    [],
+                    "",
+                ),
             ], None
 
         def fetch(self, native_id):
@@ -396,11 +484,18 @@ def test_service_read_message_and_read_messages_expose_untrusted_calendar_and_at
 
     try:
         service = MailService({"g": MultiProvider()})
-        ids = [m["message_id"] for m in service.dispatch("search_messages", {"account_id": "g"})["messages"]]
+        ids = [
+            m["message_id"]
+            for m in service.dispatch("search_messages", {"account_id": "g"})[
+                "messages"
+            ]
+        ]
         cal_id, fwd_id = ids
 
         # Single read_message on calendar-only email
-        cal_res = service.dispatch("read_message", {"account_id": "g", "message_id": cal_id})
+        cal_res = service.dispatch(
+            "read_message", {"account_id": "g", "message_id": cal_id}
+        )
         assert not {"calendar_events", "attached_messages"} & set(cal_res)
         cal_uc = cal_res["untrusted_content"]
         assert cal_uc["body_text"] == ""
@@ -409,12 +504,18 @@ def test_service_read_message_and_read_messages_expose_untrusted_calendar_and_at
         assert ev["summary"] == "Standup giornaliero"
         assert ev["meeting_urls"] == [canary_url]
         assert len(ev["description"]) > 1000
-        assert ev["attendees"] == [{"address": "anna@example.test", "name": "Anna", "status": "ACCEPTED"}]
+        assert ev["attendees"] == [
+            {"address": "anna@example.test", "name": "Anna", "status": "ACCEPTED"}
+        ]
         assert len(cal_res["attachments"]) == 1
-        assert cal_res["attachments"][0]["untrusted_content"]["filename"] == "invite.ics"
+        assert (
+            cal_res["attachments"][0]["untrusted_content"]["filename"] == "invite.ics"
+        )
 
         # Single read_message on forwarded .eml
-        fwd_res = service.dispatch("read_message", {"account_id": "g", "message_id": fwd_id})
+        fwd_res = service.dispatch(
+            "read_message", {"account_id": "g", "message_id": fwd_id}
+        )
         assert not {"calendar_events", "attached_messages"} & set(fwd_res)
         assert fwd_res["body_source"] == "message"
         fwd_uc = fwd_res["untrusted_content"]
@@ -430,9 +531,14 @@ def test_service_read_message_and_read_messages_expose_untrusted_calendar_and_at
         assert fwd_res["attachments"][0]["untrusted_content"]["filename"] == "orig.eml"
 
         # Batch read_messages: compact calendar_events & metadata-only attached_messages, respects max_total_chars
-        batch = service.dispatch("read_messages", {
-            "account_id": "g", "message_ids": [cal_id, fwd_id], "max_total_chars": 10,
-        })
+        batch = service.dispatch(
+            "read_messages",
+            {
+                "account_id": "g",
+                "message_ids": [cal_id, fwd_id],
+                "max_total_chars": 10,
+            },
+        )
         assert batch["retrieved_count"] == 2 and batch["failed_count"] == 0
         b_cal, b_fwd = batch["messages"]
         assert not {"calendar_events", "attached_messages"} & set(b_cal)
@@ -450,7 +556,9 @@ def test_service_read_message_and_read_messages_expose_untrusted_calendar_and_at
         assert b_am["from"] == "orig@example.test"
         assert "body_text" not in b_am
 
-        total_body = sum(len(m["untrusted_content"]["body_text"]) for m in batch["messages"])
+        total_body = sum(
+            len(m["untrusted_content"]["body_text"]) for m in batch["messages"]
+        )
         assert total_body <= 10
         assert canary.requests == []  # zero remote fetches
     finally:
@@ -460,7 +568,9 @@ def test_service_read_message_and_read_messages_expose_untrusted_calendar_and_at
 
 def test_cache_estimate_size_counts_calendar_and_attached():
     base = mime.ParsedMessage(subject="s", body="b")
-    with_extra = mime.parse(_make_calendar_only_email(_make_ics(summary="Evento cache")))
+    with_extra = mime.parse(
+        _make_calendar_only_email(_make_ics(summary="Evento cache"))
+    )
     meta = MessageMeta(received_at="2026-12-21T09:00:00Z")
     assert estimate_size(meta, with_extra) > estimate_size(meta, base)
 
@@ -484,33 +594,53 @@ def _unfold_reference(text: str) -> list[str]:
 
 
 def test_unfold_lines_keeps_the_same_result():
-    cases = ["", "\n", " iniziale\r\n piegata", "\ufeffA:1\r\n 2\r3\n\t4", "a\n\n \tb", "a\n \n b", "a\n  due spazi"]
+    cases = [
+        "",
+        "\n",
+        " iniziale\r\n piegata",
+        "\ufeffA:1\r\n 2\r3\n\t4",
+        "a\n\n \tb",
+        "a\n \n b",
+        "a\n  due spazi",
+    ]
     rng = random.Random(116)
-    cases += ["".join(rng.choices(["\ufeff", " ", "\t", "\r", "\n", "a", ":"], k=rng.randrange(40)))
-              for _ in range(3000)]
+    cases += [
+        "".join(
+            rng.choices(
+                ["\ufeff", " ", "\t", "\r", "\n", "a", ":"], k=rng.randrange(40)
+            )
+        )
+        for _ in range(3000)
+    ]
     for text in cases:
         assert calendar_ics._unfold_lines(text) == _unfold_reference(text), repr(text)
 
 
 def test_unfold_lines_is_linear_on_many_short_folds():
     # Margine larghissimo: lineare sta in pochi centesimi, quadratico supera di molto la soglia.
-    text = "X-A:\U0001F600" + "a" * (512 * 1024) + "\r\n b" * 120_000
+    text = "X-A:\U0001f600" + "a" * (512 * 1024) + "\r\n b" * 120_000
     started = time.perf_counter()
     lines = calendar_ics._unfold_lines(text)
     assert time.perf_counter() - started < 2.0
     assert len(lines) == 1 and len(lines[0]) == 5 + 512 * 1024 + 120_000
 
 
-@pytest.mark.parametrize("charset", ["punycode", "PunyCode", "idna", "nessuno", "rot13", "a\x00b"])
+@pytest.mark.parametrize(
+    "charset", ["punycode", "PunyCode", "idna", "nessuno", "rot13", "a\x00b"]
+)
 def test_calendar_unsafe_or_unknown_charset_is_read_as_utf8(charset):
     events = calendar_ics.parse_ics(_make_ics(summary="Riunione è"), charset=charset)
     assert [e.summary for e in events] == ["Riunione è"]
 
 
-def _email_with_calendars(sizes: list[int], *, attach: EmailMessage | None = None) -> EmailMessage:
+def _email_with_calendars(
+    sizes: list[int], *, attach: EmailMessage | None = None
+) -> EmailMessage:
     msg = _make_plain_email("mario@example.test", "Calendari", "testo")
     for number, size in enumerate(sizes):
-        msg.add_attachment(b"X" * size, maintype="text", subtype="calendar", filename=f"{number}.ics")
+        msg.add_attachment(
+            b"X" * size, maintype="text", subtype="calendar", filename=f"{number}.ics"
+        )
     if attach is not None:
         msg.add_attachment(attach, filename="inoltrata.eml")
     return msg
@@ -536,7 +666,9 @@ def test_calendar_work_is_bounded_per_message_even_without_events(monkeypatch):
 
     # Una parte che non sta nei byte rimasti è saltata, una più piccola dopo si legge ancora.
     analyzed.clear()
-    parsed = mime.parse(_email_with_calendars([MIB, MIB - 2048, 500_000, 1000]).as_bytes())
+    parsed = mime.parse(
+        _email_with_calendars([MIB, MIB - 2048, 500_000, 1000]).as_bytes()
+    )
     assert analyzed == [MIB, MIB - 2048, 1000]
     assert parsed.calendar_truncated is True
 
@@ -553,20 +685,30 @@ def test_calendar_oversized_part_and_event_limit_are_flagged():
     assert mime.parse(big).calendar_truncated is True
 
     def _many(count):
-        ics = b"BEGIN:VCALENDAR\r\n" + b"BEGIN:VEVENT\r\nSUMMARY:x\r\nEND:VEVENT\r\n" * count + b"END:VCALENDAR\r\n"
+        ics = (
+            b"BEGIN:VCALENDAR\r\n"
+            + b"BEGIN:VEVENT\r\nSUMMARY:x\r\nEND:VEVENT\r\n" * count
+            + b"END:VCALENDAR\r\n"
+        )
         return mime.parse(_make_calendar_only_email(ics))
 
     exact, over = _many(20), _many(21)
     assert (len(exact.calendar_events), exact.calendar_truncated) == (20, False)
     assert (len(over.calendar_events), over.calendar_truncated) == (20, True)
-    assert mime.parse(_make_calendar_only_email(_make_ics())).calendar_truncated is False
+    assert (
+        mime.parse(_make_calendar_only_email(_make_ics())).calendar_truncated is False
+    )
 
 
-def _pec(inner: EmailMessage | None, envelope_sizes: list[int], invite: bytes | None = None) -> bytes:
+def _pec(
+    inner: EmailMessage | None, envelope_sizes: list[int], invite: bytes | None = None
+) -> bytes:
     msg = _email_with_calendars(envelope_sizes)
     msg["X-Trasporto"] = "posta-certificata"
     if invite is not None:
-        msg.add_attachment(invite, maintype="text", subtype="calendar", filename="busta.ics")
+        msg.add_attachment(
+            invite, maintype="text", subtype="calendar", filename="busta.ics"
+        )
     if inner is not None:
         msg.add_attachment(inner, filename="postacert.eml")
     return msg.as_bytes()
@@ -574,23 +716,33 @@ def _pec(inner: EmailMessage | None, envelope_sizes: list[int], invite: bytes | 
 
 def test_calendar_limits_with_pec_envelope():
     inner = _make_plain_email("orig@example.test", "Interno", "corpo")
-    inner.add_attachment(_make_ics(summary="Invito interno"), maintype="text", subtype="calendar", filename="a.ics")
+    inner.add_attachment(
+        _make_ics(summary="Invito interno"),
+        maintype="text",
+        subtype="calendar",
+        filename="a.ics",
+    )
     # I calendari della busta sono scartati: non devono consumare il limite del messaggio interno.
     parsed = mime.parse(_pec(inner, [MIB, MIB]), pec=True)
     assert [e.summary for e in parsed.calendar_events] == ["Invito interno"]
     assert parsed.calendar_truncated is False
 
     # Busta senza postacert.eml: la seconda lettura tiene i suoi eventi.
-    parsed = mime.parse(_pec(None, [], invite=_make_ics(summary="Invito busta")), pec=True)
+    parsed = mime.parse(
+        _pec(None, [], invite=_make_ics(summary="Invito busta")), pec=True
+    )
     assert [e.summary for e in parsed.calendar_events] == ["Invito busta"]
     assert parsed.calendar_truncated is False
 
 
 def _heavy_ics(events: int = 20) -> bytes:
-    attendee = 'ATTENDEE;CN="Persona Numero %d";PARTSTAT=ACCEPTED:mailto:persona%d@example.test\r\n'
+    attendees = "".join(
+        f'ATTENDEE;CN="Persona Numero {i}";PARTSTAT=ACCEPTED:mailto:persona{i}@example.test\r\n'
+        for i in range(50)
+    )
+    quotes = '"' * 1900
     body = "".join(
-        "BEGIN:VEVENT\r\nSUMMARY:Evento %d\r\nDESCRIPTION:%s https://meet.example.test/%d\r\n%sEND:VEVENT\r\n"
-        % (n, '"' * 1900, n, "".join(attendee % (i, i) for i in range(50)))
+        f"BEGIN:VEVENT\r\nSUMMARY:Evento {n}\r\nDESCRIPTION:{quotes} https://meet.example.test/{n}\r\n{attendees}END:VEVENT\r\n"
         for n in range(events)
     )
     return f"BEGIN:VCALENDAR\r\n{body}END:VCALENDAR\r\n".encode()
@@ -611,8 +763,19 @@ class _StaticProvider:
         self._raws = raws
 
     def search(self, criteria, limit, cursor):
-        return [Summary(str(n), "2026-12-22T09:00:00Z", len(raw), True, "s", "a@example.test", [], "")
-                for n, raw in enumerate(self._raws)], None
+        return [
+            Summary(
+                str(n),
+                "2026-12-22T09:00:00Z",
+                len(raw),
+                True,
+                "s",
+                "a@example.test",
+                [],
+                "",
+            )
+            for n, raw in enumerate(self._raws)
+        ], None
 
     def fetch(self, native_id):
         return Fetched(self._raws[int(native_id)], "2026-12-22T09:00:00Z")
@@ -620,16 +783,26 @@ class _StaticProvider:
 
 def test_calendar_output_is_capped_and_flagged():
     forwarded = _email_with_calendars([])
-    forwarded.add_attachment(_heavy_ics(10), maintype="text", subtype="calendar", filename="f.ics")
+    forwarded.add_attachment(
+        _heavy_ics(10), maintype="text", subtype="calendar", filename="f.ics"
+    )
     heavy = _email_with_calendars([], attach=forwarded)
-    heavy.add_attachment(_heavy_ics(10), maintype="text", subtype="calendar", filename="h.ics")
+    heavy.add_attachment(
+        _heavy_ics(10), maintype="text", subtype="calendar", filename="h.ics"
+    )
     small = _make_calendar_only_email(_make_ics(summary="Invito piccolo"))
-    service = MailService({"g": _StaticProvider([heavy.as_bytes(), small, _heavy_ics_email()])})
+    service = MailService(
+        {"g": _StaticProvider([heavy.as_bytes(), small, _heavy_ics_email()])}
+    )
     heavy_id, small_id, other_id = [
-        m["message_id"] for m in service.dispatch("search_messages", {"account_id": "g"})["messages"]]
+        m["message_id"]
+        for m in service.dispatch("search_messages", {"account_id": "g"})["messages"]
+    ]
 
     def _read(message_id):
-        return service.dispatch("read_message", {"account_id": "g", "message_id": message_id})
+        return service.dispatch(
+            "read_message", {"account_id": "g", "message_id": message_id}
+        )
 
     first = _read(heavy_id)
     content = first["untrusted_content"]
@@ -637,7 +810,9 @@ def test_calendar_output_is_capped_and_flagged():
     assert _events_chars(content) <= 20_000
     nested = content["attached_messages"][0]["calendar_events"]
     assert len(content["calendar_events"]) == 10 and len(nested) == 10
-    assert [e["summary"] for e in content["calendar_events"]] == [f"Evento {n}" for n in range(10)]
+    assert [e["summary"] for e in content["calendar_events"]] == [
+        f"Evento {n}" for n in range(10)
+    ]
     # La cache non è stata modificata: la seconda lettura dà lo stesso risultato.
     assert _read(heavy_id) == first
 
@@ -646,7 +821,9 @@ def test_calendar_output_is_capped_and_flagged():
     assert plain["untrusted_content"]["calendar_events"][0]["description"]
 
     ids = [heavy_id, other_id, small_id]
-    batch = service.dispatch("read_messages", {"account_id": "g", "message_ids": ids})["messages"]
+    batch = service.dispatch("read_messages", {"account_id": "g", "message_ids": ids})[
+        "messages"
+    ]
     assert sum(_events_chars(item["untrusted_content"]) for item in batch) <= 20_000
     # Il tetto è unico per il batch: a restare fuori sono gli eventi grandi, non quelli piccoli.
     assert batch[0]["calendar_events_truncated"] is False
@@ -654,19 +831,28 @@ def test_calendar_output_is_capped_and_flagged():
     assert 0 < len(batch[1]["untrusted_content"]["calendar_events"]) < 20
     # L'invito piccolo resta intero anche se gli altri messaggi del batch sono enormi.
     assert batch[2]["calendar_events_truncated"] is False
-    assert batch[2]["untrusted_content"]["calendar_events"][0]["summary"] == "Invito piccolo"
+    assert (
+        batch[2]["untrusted_content"]["calendar_events"][0]["summary"]
+        == "Invito piccolo"
+    )
 
 
 def _heavy_ics_email() -> bytes:
     # Sommari lunghi: anche gli eventi compatti del batch superano il tetto.
     body = "".join(
-        "BEGIN:VEVENT\r\nSUMMARY:%s\r\nLOCATION:%s\r\nEND:VEVENT\r\n" % ("s" * 500, "l" * 500)
-        for _ in range(20))
-    return _make_calendar_only_email(f"BEGIN:VCALENDAR\r\n{body}END:VCALENDAR\r\n".encode())
+        f"BEGIN:VEVENT\r\nSUMMARY:{'s' * 500}\r\nLOCATION:{'l' * 500}\r\nEND:VEVENT\r\n"
+        for _ in range(20)
+    )
+    return _make_calendar_only_email(
+        f"BEGIN:VCALENDAR\r\n{body}END:VCALENDAR\r\n".encode()
+    )
 
 
 def test_calendar_output_cap_trims_one_huge_event_instead_of_dropping_it():
-    content = {"calendar_events": [calendar_ics.parse_ics(_heavy_ics(1))[0].to_dict()], "attached_messages": []}
+    content = {
+        "calendar_events": [calendar_ics.parse_ics(_heavy_ics(1))[0].to_dict()],
+        "attached_messages": [],
+    }
     assert calendar_ics.cap_calendar_output([content], 3_000) == [True]
     [event] = content["calendar_events"]
     assert len(json.dumps(event, ensure_ascii=False)) <= 3_000
@@ -685,7 +871,11 @@ def _calendar_part(summary: str = "Invito vero") -> bytes:
 def _multipart(parts: list[bytes], tag: str = "m", headers: bytes = b"") -> bytes:
     mark = tag.encode()
     body = b"".join(b"--%s\r\n%s\r\n" % (mark, part) for part in parts)
-    return headers + b"Content-Type: multipart/mixed; boundary=%s\r\n\r\n%s--%s--\r\n" % (mark, body, mark)
+    return (
+        headers
+        + b"Content-Type: multipart/mixed; boundary=%s\r\n\r\n%s--%s--\r\n"
+        % (mark, body, mark)
+    )
 
 
 def _forward(inner: bytes, name: str = "inoltrata.eml") -> bytes:
@@ -695,15 +885,20 @@ def _forward(inner: bytes, name: str = "inoltrata.eml") -> bytes:
 
 def _nested(containers: int, leaf: bytes) -> bytes:
     """`leaf` dentro `containers` multipart annidati (costruito senza ricorsione)."""
-    head = b"".join(b"Content-Type: multipart/mixed; boundary=n%d\r\n\r\n--n%d\r\n" % (n, n)
-                    for n in range(containers))
+    head = b"".join(
+        b"Content-Type: multipart/mixed; boundary=n%d\r\n\r\n--n%d\r\n" % (n, n)
+        for n in range(containers)
+    )
     tail = b"".join(b"\r\n--n%d--\r\n" % n for n in reversed(range(containers)))
     return head + leaf + tail
 
 
 def _pec_with(inner: bytes) -> bytes:
-    return _multipart([_forward(inner, "postacert.eml")], "busta",
-                      headers=b"X-Trasporto: posta-certificata\r\n")
+    return _multipart(
+        [_forward(inner, "postacert.eml")],
+        "busta",
+        headers=b"X-Trasporto: posta-certificata\r\n",
+    )
 
 
 def _summaries(parsed) -> list[str]:
@@ -716,8 +911,11 @@ def _outcome(raw: bytes, pec: bool = False) -> tuple[bool, bool]:
     return "Invito vero" in _summaries(parsed), parsed.calendar_truncated
 
 
-@pytest.mark.parametrize("wrap", [lambda m: m, lambda m: _multipart([_forward(m)], "w")],
-                         ids=["diretta", "inoltrata"])
+@pytest.mark.parametrize(
+    "wrap",
+    [lambda m: m, lambda m: _multipart([_forward(m)], "w")],
+    ids=["diretta", "inoltrata"],
+)
 def test_truncation_flag_at_part_limit(wrap):
     at_limit = _multipart([_TEXT_PART] * 199 + [_calendar_part()])
     over = _multipart([_TEXT_PART] * 200 + [_calendar_part()])
@@ -728,7 +926,7 @@ def test_truncation_flag_at_part_limit(wrap):
 def test_truncation_flag_at_attached_message_limit():
     def _forwards(count):
         fillers = [_forward(_TEXT_PART)] * (count - 1)
-        return _multipart(fillers + [_forward(_calendar_part())])
+        return _multipart([*fillers, _forward(_calendar_part())])
 
     assert _outcome(_forwards(5)) == (True, False)
     assert _outcome(_forwards(6)) == (False, True)
@@ -749,7 +947,9 @@ def test_truncation_flag_at_attached_depth_limit():
 
 
 # Le profondità oltre qualche centinaio arrivano anche al limite di ricorsione di Python.
-@pytest.mark.parametrize("containers", [21, 25, 200, 500, 800, 900, 950, 990, 1000, 1200, 3000])
+@pytest.mark.parametrize(
+    "containers", [21, 25, 200, 500, 800, 900, 950, 990, 1000, 1200, 3000]
+)
 def test_truncation_flag_beyond_container_limit(containers):
     deep = _nested(containers, _calendar_part())
     assert _outcome(deep) == (False, True)
@@ -774,23 +974,46 @@ def _ics_of(*events: str, header: str = "") -> bytes:
 
 def test_events_without_fields_are_dropped_and_do_not_use_the_event_limit():
     header = "METHOD:REQUEST\r\nX-WR-TIMEZONE:Europe/Rome\r\n"
-    empty = ["", "SUMMARY:\r\n", "SUMMARY:   \r\n", "SUMMARY:\\n\r\n", "DTSTART;TZID=Europe/Rome:\r\n",
-             "URL:ftp://example.test/x\r\n", "X-ALTRO:valore\r\n"] * 10
+    empty = [
+        "",
+        "SUMMARY:\r\n",
+        "SUMMARY:   \r\n",
+        "SUMMARY:\\n\r\n",
+        "DTSTART;TZID=Europe/Rome:\r\n",
+        "URL:ftp://example.test/x\r\n",
+        "X-ALTRO:valore\r\n",
+    ] * 10
     ics = _ics_of(*empty, "SUMMARY:Invito vero\r\n", *empty, header=header)
     parsed = mime.parse(_make_calendar_only_email(ics))
     assert _summaries(parsed) == ["Invito vero"]
     assert parsed.calendar_truncated is False
     # Basta un campo proprio dell'evento per tenerlo.
-    for line in ("UID:a", "STATUS:CANCELLED", "DTSTART:20261222T100000Z", "DURATION:PT1H", "RRULE:FREQ=DAILY",
-                 "RECURRENCE-ID:20261222", "LOCATION:Sala", "DESCRIPTION:testo", "ORGANIZER:mailto:a@example.test",
-                 "ATTENDEE:mailto:a@example.test", "URL:https://example.test/x", "DTEND:20261222"):
+    for line in (
+        "UID:a",
+        "STATUS:CANCELLED",
+        "DTSTART:20261222T100000Z",
+        "DURATION:PT1H",
+        "RRULE:FREQ=DAILY",
+        "RECURRENCE-ID:20261222",
+        "LOCATION:Sala",
+        "DESCRIPTION:testo",
+        "ORGANIZER:mailto:a@example.test",
+        "ATTENDEE:mailto:a@example.test",
+        "URL:https://example.test/x",
+        "DTEND:20261222",
+    ):
         assert len(calendar_ics.parse_ics(_ics_of(line + "\r\n"))) == 1, line
 
 
 def _batch(raws: list[bytes]):
     service = MailService({"g": _StaticProvider(raws)})
-    ids = [m["message_id"] for m in service.dispatch("search_messages", {"account_id": "g"})["messages"]]
-    items = service.dispatch("read_messages", {"account_id": "g", "message_ids": ids})["messages"]
+    ids = [
+        m["message_id"]
+        for m in service.dispatch("search_messages", {"account_id": "g"})["messages"]
+    ]
+    items = service.dispatch("read_messages", {"account_id": "g", "message_ids": ids})[
+        "messages"
+    ]
     return service, ids, items
 
 
@@ -807,7 +1030,9 @@ def _many_empty_events() -> bytes:
     return _make_calendar_only_email(_ics_of(*[""] * 20))
 
 
-@pytest.mark.parametrize("noisy", [_many_small_events, _many_empty_events, _heavy_ics_email])
+@pytest.mark.parametrize(
+    "noisy", [_many_small_events, _many_empty_events, _heavy_ics_email]
+)
 @pytest.mark.parametrize("count", [6, 7, 8, 9])
 @pytest.mark.parametrize("position", ["prima", "ultima"])
 def test_batch_invite_survives_other_emails(noisy, count, position):
@@ -823,27 +1048,43 @@ def test_batch_invite_survives_other_emails(noisy, count, position):
         assert all(item["untrusted_content"]["calendar_events"] for item in items)
 
 
-_TEAMS_LINK = ("https://teams.microsoft.com/l/meetup-join/19%3ameeting_" + "N2Y0" * 12 + "%40thread.v2/0"
-               "?context=%7b%22Tid%22%3a%2200000000-0000-0000-0000-000000000000%22%2c%22Oid%22%3a%22"
-               "11111111-1111-1111-1111-111111111111%22%7d")
-_TEAMS_OPTIONS = ("https://teams.microsoft.com/meetingOptions/?organizerId=11111111-1111-1111-1111-111111111111"
-                  "&tenantId=00000000-0000-0000-0000-000000000000&threadId=19_meeting_" + "N2Y0" * 12 +
-                  "@thread.v2&messageId=0&language=it-IT")
+_TEAMS_LINK = (
+    "https://teams.microsoft.com/l/meetup-join/19%3ameeting_"
+    + "N2Y0" * 12
+    + "%40thread.v2/0"
+    "?context=%7b%22Tid%22%3a%2200000000-0000-0000-0000-000000000000%22%2c%22Oid%22%3a%22"
+    "11111111-1111-1111-1111-111111111111%22%7d"
+)
+_TEAMS_OPTIONS = (
+    "https://teams.microsoft.com/meetingOptions/?organizerId=11111111-1111-1111-1111-111111111111"
+    "&tenantId=00000000-0000-0000-0000-000000000000&threadId=19_meeting_"
+    + "N2Y0" * 12
+    + "@thread.v2&messageId=0&language=it-IT"
+)
 _REAL_INVITES = {
     "google": _make_ics(
-        uid="7kq2m4p9c1d8e5f0a3b6@google.com", summary="Allineamento trimestrale con il cliente",
+        uid="7kq2m4p9c1d8e5f0a3b6@google.com",
+        summary="Allineamento trimestrale con il cliente",
         location="https://meet.google.com/abc-defg-hij",
         description="Partecipa con Google Meet: https://meet.google.com/abc-defg-hij\\nAltri numeri: "
-                    "https://tel.meet/abc-defg-hij?pin=1234567890123\\nAssistenza: "
-                    "https://support.google.com/a/users/answer/9282720"),
+        "https://tel.meet/abc-defg-hij?pin=1234567890123\\nAssistenza: "
+        "https://support.google.com/a/users/answer/9282720",
+    ),
     "teams": _make_ics(
-        uid="040000008200E00074C5B7101A82E008" + "0" * 80, summary="Stato avanzamento lavori - settimana 52",
-        location="Riunione di Microsoft Teams", url="",
-        description=f"Partecipa: {_TEAMS_LINK}\\nOpzioni: {_TEAMS_OPTIONS}\\nInfo: https://aka.ms/JoinTeamsMeeting"),
+        uid="040000008200E00074C5B7101A82E008" + "0" * 80,
+        summary="Stato avanzamento lavori - settimana 52",
+        location="Riunione di Microsoft Teams",
+        url="",
+        description=f"Partecipa: {_TEAMS_LINK}\\nOpzioni: {_TEAMS_OPTIONS}\\nInfo: https://aka.ms/JoinTeamsMeeting",
+    ),
     "apple": _make_ics(
-        uid="6B1F0C1E-2D7A-4C1B-9E55-0F6A3C2D8B41", summary="Pranzo di lavoro",
+        uid="6B1F0C1E-2D7A-4C1B-9E55-0F6A3C2D8B41",
+        summary="Pranzo di lavoro",
         location="Trattoria di Prova\\nVia Roma 1\\, 20063 Cernusco sul Naviglio MI\\, Italia",
-        description="", url="", organizer='ORGANIZER;CN="Anna Bianchi":mailto:anna.bianchi@example.test'),
+        description="",
+        url="",
+        organizer='ORGANIZER;CN="Anna Bianchi":mailto:anna.bianchi@example.test',
+    ),
 }
 
 
@@ -854,17 +1095,24 @@ def test_batch_usual_invite_fits_in_the_smallest_share(kind):
     assert items[9]["untrusted_content"]["calendar_events"] == _alone(invite)
     assert items[9]["calendar_events_truncated"] is False
     assert sum(_events_chars(item["untrusted_content"]) for item in items) <= 20_000
-    assert all(item["untrusted_content"]["calendar_events"] and item["calendar_events_truncated"]
-               for item in items[:9])
+    assert all(
+        item["untrusted_content"]["calendar_events"]
+        and item["calendar_events_truncated"]
+        for item in items[:9]
+    )
 
 
 def test_calendar_output_cap_counts_separators_and_empty_lists():
     def _contents():
         small = {"method": "", "summary": "x" * 80}
-        full = {"calendar_events": [dict(small) for _ in range(20)],
-                "attached_messages": [{"calendar_events": [dict(small)], "attached_messages": []}]}
+        full = {
+            "calendar_events": [dict(small) for _ in range(20)],
+            "attached_messages": [
+                {"calendar_events": [dict(small)], "attached_messages": []}
+            ],
+        }
         empty = [{"calendar_events": [], "attached_messages": []} for _ in range(9)]
-        return empty + [full]
+        return [*empty, full]
 
     exact = sum(_events_chars(c) for c in _contents())
     contents = _contents()
@@ -873,14 +1121,20 @@ def test_calendar_output_cap_counts_separators_and_empty_lists():
 
     for limit in (exact - 1, exact - 40, exact // 2, 300):
         contents = _contents()
-        assert calendar_ics.cap_calendar_output(contents, limit) == [False] * 9 + [True], limit
+        assert calendar_ics.cap_calendar_output(contents, limit) == [False] * 9 + [
+            True
+        ], limit
         assert sum(_events_chars(c) for c in contents) <= limit, limit
 
 
 def test_batch_with_deep_or_oversized_messages_is_flagged():
     over = _multipart([_TEXT_PART] * 200 + [_calendar_part()])
-    service, ids, items = _batch([over, _nested(3000, _calendar_part()), _make_calendar_only_email(_make_ics())])
+    service, ids, items = _batch(
+        [over, _nested(3000, _calendar_part()), _make_calendar_only_email(_make_ics())]
+    )
     assert [item["calendar_events_truncated"] for item in items] == [True, True, False]
-    for message_id, flag in zip(ids, [True, True, False]):
-        read = service.dispatch("read_message", {"account_id": "g", "message_id": message_id})
+    for message_id, flag in zip(ids, [True, True, False], strict=False):
+        read = service.dispatch(
+            "read_message", {"account_id": "g", "message_id": message_id}
+        )
         assert read["calendar_events_truncated"] is flag

@@ -1,4 +1,5 @@
 """Test della shell HTML5 condivisa e delle pagine secondarie di appapi."""
+
 import http.client
 import threading
 from html.parser import HTMLParser
@@ -66,13 +67,18 @@ class _DocParser(HTMLParser):
             self._buf.append(data)
 
 
-def _assert_semantic_document(body: str, *, expected_title: str, expected_h1: str, styled: bool):
+def _assert_semantic_document(
+    body: str, *, expected_title: str, expected_h1: str, styled: bool
+):
     assert body.lower().startswith("<!doctype html>")
     parser = _DocParser()
     parser.feed(body)
     assert parser.html_attrs == {"lang": "it"}
     assert {"charset": "utf-8"} in parser.metas
-    assert {"name": "viewport", "content": "width=device-width,initial-scale=1"} in parser.metas
+    assert {
+        "name": "viewport",
+        "content": "width=device-width,initial-scale=1",
+    } in parser.metas
     assert parser.titles == [expected_title]
     assert parser.main_count == 1
     assert parser.h1_outside_main == []
@@ -88,7 +94,7 @@ def _assert_semantic_document(body: str, *, expected_title: str, expected_h1: st
 
 
 def test_render_status_page_escapes_special_characters():
-    hostile = '<script>alert("x")</script> & \'quote\''
+    hostile = "<script>alert(\"x\")</script> & 'quote'"
     page = html_page.render_status_page(
         hostile,
         hostile,
@@ -97,15 +103,22 @@ def test_render_status_page_escapes_special_characters():
         stylesheet="/style.css",
     )
     assert "<script>" not in page
-    assert "&lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt; &amp; &#x27;quote&#x27;" in page
-    parser = _assert_semantic_document(page, expected_title=hostile, expected_h1=hostile, styled=True)
+    assert (
+        "&lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt; &amp; &#x27;quote&#x27;"
+        in page
+    )
+    parser = _assert_semantic_document(
+        page, expected_title=hostile, expected_h1=hostile, styled=True
+    )
     assert len(parser.flashes) == 2
     assert parser.flashes[0] == {"class": "flash err", "role": "alert"}
     assert parser.flashes[1] == {"class": "flash", "role": "status"}
 
 
 def test_render_status_page_card_override_without_stylesheet():
-    page = html_page.render_status_page("Titolo", "Intestazione", ("Testo.",), stylesheet=None, card=True)
+    page = html_page.render_status_page(
+        "Titolo", "Intestazione", ("Testo.",), stylesheet=None, card=True
+    )
     parser = _DocParser()
     parser.feed(page)
     assert parser.links == []
@@ -113,7 +126,7 @@ def test_render_status_page_card_override_without_stylesheet():
 
 
 def test_appapi_status_page_escapes_and_uses_shared_shell():
-    hostile = '<script>alert("x")</script> & \'quote\''
+    hostile = "<script>alert(\"x\")</script> & 'quote'"
     page = appapi._status_page(hostile, hostile, kind="ok", hint=hostile)
     assert "<script>" not in page
     assert "status-card ok" in page
@@ -178,7 +191,13 @@ def test_appapi_status_page_escapes_and_uses_shared_shell():
     ],
 )
 def test_appapi_callback_responses_use_shared_html_shell_and_strict_csp(
-    path, host_override, outcome, expected_status, expected_title, expected_h1, expected_text
+    path,
+    host_override,
+    outcome,
+    expected_status,
+    expected_title,
+    expected_h1,
+    expected_text,
 ):
     class _StubApi:
         def finish_callback(self, query):

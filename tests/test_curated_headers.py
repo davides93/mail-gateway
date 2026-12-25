@@ -1,4 +1,5 @@
 """Tests for curated auth_headers and triage_headers in untrusted_content."""
+
 import base64
 import json
 import logging
@@ -91,7 +92,9 @@ def _start_canary():
     server = ThreadingHTTPServer(("127.0.0.1", 0), _CanaryHandler)
     server.daemon_threads = True
     server.requests = []
-    threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
+    threading.Thread(
+        target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True
+    ).start()
     return server
 
 
@@ -147,7 +150,7 @@ def test_hostile_headers_are_sanitized_and_never_fetched():
                 "\t\u2066\u200c<mailto:u@example.test>\u200d\r\n"
                 "Auto-Submitted: auto-\x08replied\r\n"
                 "\r\nBody.\r\n"
-            ).encode("utf-8")
+            ).encode()
         )
         parsed = mime.parse(raw)
         assert parsed.auth_headers == ["mx.example.test; spf=pass dkim=fail dmarc=none"]
@@ -155,8 +158,25 @@ def test_hostile_headers_are_sanitized_and_never_fetched():
             "list_unsubscribe": f"<{canary_url}> <mailto:u@example.test>",
             "auto_submitted": "auto-replied",
         }
-        serialized = json.dumps({"auth": parsed.auth_headers, "triage": parsed.triage_headers}, ensure_ascii=False)
-        for forbidden in ("\x00", "\x07", "\x08", "\x1b", "\r", "\n", "\u202e", "\u202c", "\u2066", "\u200b", "\u200c", "\u200d", "\ufeff"):
+        serialized = json.dumps(
+            {"auth": parsed.auth_headers, "triage": parsed.triage_headers},
+            ensure_ascii=False,
+        )
+        for forbidden in (
+            "\x00",
+            "\x07",
+            "\x08",
+            "\x1b",
+            "\r",
+            "\n",
+            "\u202e",
+            "\u202c",
+            "\u2066",
+            "\u200b",
+            "\u200c",
+            "\u200d",
+            "\ufeff",
+        ):
             assert forbidden not in serialized
         assert canary.requests == []
     finally:
@@ -170,23 +190,35 @@ def test_caps_on_auth_count_per_value_length_and_2500_total_budget():
     for i in range(8):
         val = f"mx{i}.example.test; " + (chr(ord("a") + i) * 700)
         lines.append(f"Authentication-Results: {val}\r\n".encode("ascii"))
-    lines.append(f"List-Unsubscribe: <https://example.test/{'u' * 600}>\r\n".encode("ascii"))
+    lines.append(
+        f"List-Unsubscribe: <https://example.test/{'u' * 600}>\r\n".encode("ascii")
+    )
     lines.append(f"List-Id: {'l' * 600}\r\n".encode("ascii"))
     lines.append(b"\r\nBody\r\n")
 
     parsed = mime.parse(b"".join(lines))
     assert len(parsed.auth_headers) == 5
-    assert [h[:4] for h in parsed.auth_headers] == ["mx0.", "mx1.", "mx2.", "mx3.", "mx4."]
+    assert [h[:4] for h in parsed.auth_headers] == [
+        "mx0.",
+        "mx1.",
+        "mx2.",
+        "mx3.",
+        "mx4.",
+    ]
     assert all(len(h) == 500 for h in parsed.auth_headers)
     # 5 * 500 == 2500 already exhausts aggregate budget, so triage_headers are deterministically omitted
     assert parsed.triage_headers == {}
-    total = sum(len(h) for h in parsed.auth_headers) + sum(len(v) for v in parsed.triage_headers.values())
+    total = sum(len(h) for h in parsed.auth_headers) + sum(
+        len(v) for v in parsed.triage_headers.values()
+    )
     assert total == 2500
 
     # Partial budget spillover into triage_headers: 4 * 500 = 2000 auth + 500 triage remaining
     lines2 = [b"From: sender@example.test\r\n"]
     for i in range(4):
-        lines2.append(f"Authentication-Results: {chr(ord('A') + i) * 600}\r\n".encode("ascii"))
+        lines2.append(
+            f"Authentication-Results: {chr(ord('A') + i) * 600}\r\n".encode("ascii")
+        )
     lines2.append(f"List-Unsubscribe: {'U' * 400}\r\n".encode("ascii"))
     lines2.append(f"List-Unsubscribe-Post: {'P' * 300}\r\n".encode("ascii"))
     lines2.append(b"Precedence: bulk\r\n")
@@ -195,25 +227,31 @@ def test_caps_on_auth_count_per_value_length_and_2500_total_budget():
     parsed2 = mime.parse(b"".join(lines2))
     assert len(parsed2.auth_headers) == 4
     assert all(len(h) == 500 for h in parsed2.auth_headers)
-    assert list(parsed2.triage_headers.keys()) == ["list_unsubscribe", "list_unsubscribe_post"]
+    assert list(parsed2.triage_headers.keys()) == [
+        "list_unsubscribe",
+        "list_unsubscribe_post",
+    ]
     assert len(parsed2.triage_headers["list_unsubscribe"]) == 400
     assert len(parsed2.triage_headers["list_unsubscribe_post"]) == 100
     assert "precedence" not in parsed2.triage_headers
-    total2 = sum(len(h) for h in parsed2.auth_headers) + sum(len(v) for v in parsed2.triage_headers.values())
+    total2 = sum(len(h) for h in parsed2.auth_headers) + sum(
+        len(v) for v in parsed2.triage_headers.values()
+    )
     assert total2 == 2500
 
 
 def test_unreadable_message_extracts_curated_headers_from_first_64k():
-    nested = "".join(f'Content-Type: multipart/mixed; boundary="b{i}"\n\n--b{i}\n' for i in range(3000))
+    nested = "".join(
+        f'Content-Type: multipart/mixed; boundary="b{i}"\n\n--b{i}\n'
+        for i in range(3000)
+    )
     raw = (
         "Subject: Malformed\n"
         "From: sender@example.test\n"
         "Authentication-Results: mx.example.test; spf=softfail\r\n"
         "\t\u202edkim=none\n"
         "List-Unsubscribe: <mailto:unsub@example.test>\n"
-        "Precedence: bulk\n"
-        + nested
-        + "payload"
+        "Precedence: bulk\n" + nested + "payload"
     ).encode("utf-8")
     parsed = mime.parse(raw)
     assert parsed.body == mime.UNREADABLE
@@ -227,7 +265,9 @@ def test_unreadable_message_extracts_curated_headers_from_first_64k():
 def test_pec_unwrap_preserves_outer_auth_and_inner_triage_headers():
     # Even if inner has huge Authentication-Results (which would fill 2500 chars on its own),
     # PEC unwrap replaces them with outer.auth_headers and preserves inner.triage_headers.
-    inner_auth = [("Authentication-Results", f"inner{i}.test; " + ("x" * 500)) for i in range(5)]
+    inner_auth = [
+        ("Authentication-Results", f"inner{i}.test; " + ("x" * 500)) for i in range(5)
+    ]
     raw = _make_pec_email(
         envelope_from="posta-certificata@pec.test",
         inner_from="mittente@pec.example.test",
@@ -237,7 +277,8 @@ def test_pec_unwrap_preserves_outer_auth_and_inner_triage_headers():
             ("Authentication-Results", "pec-mx.example.test; spf=pass; dkim=pass"),
             ("Precedence", "outer-should-not-win"),
         ],
-        inner_headers=inner_auth + [
+        inner_headers=[
+            *inner_auth,
             ("List-Id", "Avvisi <avvisi.pec.example.test>"),
             ("Auto-Submitted", "auto-generated"),
         ],
@@ -274,12 +315,12 @@ def test_cache_estimate_size_counts_utf8_bytes_of_curated_headers():
         },
     )
     expected_delta = (
-        len("mx.example.test; spf=pass".encode("utf-8"))
+        len(b"mx.example.test; spf=pass")
         + len("caf\u00e9".encode("utf-8"))
-        + len("list_unsubscribe".encode("utf-8"))
-        + len("<https://example.test/u>".encode("utf-8"))
-        + len("precedence".encode("utf-8"))
-        + len("bulk".encode("utf-8"))
+        + len(b"list_unsubscribe")
+        + len(b"<https://example.test/u>")
+        + len(b"precedence")
+        + len(b"bulk")
     )
     assert estimate_size(meta, rich_msg) == base_size + expected_delta
 
@@ -323,14 +364,22 @@ class _MultiHttpHandler(BaseHTTPRequestHandler):
                 return self._reply(200, json.dumps(data).encode())
             return self._reply(200, json.dumps({"payload": {"headers": []}}).encode())
         if path == "/v1.0/me/mailFolders/inbox/messages":
-            vals = [{"id": k, "subject": k, "from": {"emailAddress": {"address": "a@example.test"}}}
-                    for k in self.server.outlook_messages]
+            vals = [
+                {
+                    "id": k,
+                    "subject": k,
+                    "from": {"emailAddress": {"address": "a@example.test"}},
+                }
+                for k in self.server.outlook_messages
+            ]
             return self._reply(200, json.dumps({"value": vals}).encode())
         if path.startswith("/v1.0/me/messages/") and path.endswith("/$value"):
-            mid = path[len("/v1.0/me/messages/"):-len("/$value")]
+            mid = path[len("/v1.0/me/messages/") : -len("/$value")]
             return self._reply(200, self.server.outlook_messages[mid], "message/rfc822")
         if path.startswith("/v1.0/me/messages/"):
-            return self._reply(200, json.dumps({"receivedDateTime": "2026-12-07T09:00:00Z"}).encode())
+            return self._reply(
+                200, json.dumps({"receivedDateTime": "2026-12-07T09:00:00Z"}).encode()
+            )
         return self._reply(404, b"{}")
 
 
@@ -346,7 +395,7 @@ class _MultiImapHandler(socketserver.StreamRequestHandler):
                 self.send("+ ok")
                 self.rfile.read(int(match[1]))
                 self.rfile.readline()
-                text = text[:match.start()]
+                text = text[: match.start()]
             tag, command = text.split(" ", 1)
             verb = command.split()[0]
             if verb == "CAPABILITY":
@@ -361,13 +410,21 @@ class _MultiImapHandler(socketserver.StreamRequestHandler):
                 uid = int(command.split()[2])
                 raw = self.server.messages[uid]
                 if "RFC822.SIZE" in command:
-                    self.send(f'* 1 FETCH (UID {uid} RFC822.SIZE {len(raw)} '
-                              'INTERNALDATE " 7-Dec-2026 10:00:00 +0100")')
+                    self.send(
+                        f"* 1 FETCH (UID {uid} RFC822.SIZE {len(raw)} "
+                        'INTERNALDATE " 7-Dec-2026 10:00:00 +0100")'
+                    )
                 else:
-                    data = raw if "BODY.PEEK[]" in command else raw.split(b"\r\n\r\n")[0] + b"\r\n\r\n"
+                    data = (
+                        raw
+                        if "BODY.PEEK[]" in command
+                        else raw.split(b"\r\n\r\n")[0] + b"\r\n\r\n"
+                    )
                     self.wfile.write(
                         (f"* 1 FETCH (UID {uid} BODY[] {{{len(data)}}}\r\n").encode()
-                        + data + b")\r\n")
+                        + data
+                        + b")\r\n"
+                    )
             elif verb == "LOGOUT":
                 self.send("* BYE")
                 self.send(f"{tag} OK")
@@ -382,7 +439,10 @@ def test_read_message_and_read_messages_across_gmail_outlook_and_pec(caplog):
         "Newsletter",
         "Latest updates.",
         headers=[
-            ("Authentication-Results", "mx.google.com; spf=pass; dkim=pass; dmarc=pass"),
+            (
+                "Authentication-Results",
+                "mx.google.com; spf=pass; dkim=pass; dmarc=pass",
+            ),
             ("List-Unsubscribe", "<https://news.example.test/unsub>"),
             ("List-Id", "News <news.example.test>"),
             ("Precedence", "bulk"),
@@ -410,30 +470,53 @@ def test_read_message_and_read_messages_across_gmail_outlook_and_pec(caplog):
     http_srv.daemon_threads = True
     http_srv.gmail_messages = {"gm1": gmail_raw}
     http_srv.outlook_messages = {"ol1": outlook_raw}
-    threading.Thread(target=http_srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
+    threading.Thread(
+        target=http_srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True
+    ).start()
 
     imap_srv = socketserver.ThreadingTCPServer(("127.0.0.1", 0), _MultiImapHandler)
     imap_srv.daemon_threads = True
     imap_srv.messages = {10: pec_raw}
-    threading.Thread(target=imap_srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
+    threading.Thread(
+        target=imap_srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True
+    ).start()
 
     p_provider = None
     try:
         host, port = http_srv.server_address
         g_provider = GmailProvider(
             "me@gmail.test",
-            HttpTransport(f"http://{host}:{port}", frozenset({(host, port)}),
-                          gmail_mod.ROUTES, lambda: "tok", allow_loopback_http=True))
+            HttpTransport(
+                f"http://{host}:{port}",
+                frozenset({(host, port)}),
+                gmail_mod.ROUTES,
+                lambda: "tok",
+                allow_loopback_http=True,
+            ),
+        )
         o_provider = OutlookProvider(
             "me@outlook.test",
-            HttpTransport(f"http://{host}:{port}", frozenset({(host, port)}),
-                          outlook_mod.ROUTES, lambda: "tok", allow_loopback_http=True))
+            HttpTransport(
+                f"http://{host}:{port}",
+                frozenset({(host, port)}),
+                outlook_mod.ROUTES,
+                lambda: "tok",
+                allow_loopback_http=True,
+            ),
+        )
         ihost, iport = imap_srv.server_address
         p_provider = ImapPecProvider(
-            "me@pec.test", ihost, iport, "Bozze", lambda: "pw",
+            "me@pec.test",
+            ihost,
+            iport,
+            "Bozze",
+            lambda: "pw",
             allowed_endpoints={(ihost, iport)},
-            connect=lambda h, p: GuardedIMAP4(h, p))
-        service = MailService({"gmail": g_provider, "outlook": o_provider, "pec": p_provider})
+            connect=GuardedIMAP4,
+        )
+        service = MailService(
+            {"gmail": g_provider, "outlook": o_provider, "pec": p_provider}
+        )
 
         for account, expected_auth, expected_triage, expected_source in (
             (
@@ -459,15 +542,21 @@ def test_read_message_and_read_messages_across_gmail_outlook_and_pec(caplog):
                 "pec_inner",
             ),
         ):
-            mid = service.dispatch("search_messages", {"account_id": account})["messages"][0]["message_id"]
+            mid = service.dispatch("search_messages", {"account_id": account})[
+                "messages"
+            ][0]["message_id"]
 
-            single = service.dispatch("read_message", {"account_id": account, "message_id": mid})
+            single = service.dispatch(
+                "read_message", {"account_id": account, "message_id": mid}
+            )
             assert not {"auth_headers", "triage_headers"} & set(single)
             assert single["body_source"] == expected_source
             assert single["untrusted_content"]["auth_headers"] == expected_auth
             assert single["untrusted_content"]["triage_headers"] == expected_triage
 
-            batch = service.dispatch("read_messages", {"account_id": account, "message_ids": [mid]})
+            batch = service.dispatch(
+                "read_messages", {"account_id": account, "message_ids": [mid]}
+            )
             item = batch["messages"][0]
             assert item["ok"] is True
             assert not {"auth_headers", "triage_headers"} & set(item)
@@ -476,7 +565,11 @@ def test_read_message_and_read_messages_across_gmail_outlook_and_pec(caplog):
             assert item["untrusted_content"]["triage_headers"] == expected_triage
 
         # Curated header values must never leak into logs
-        for secret_marker in ("mx.google.com", "news.example.test/unsub", "pec-gw.test"):
+        for secret_marker in (
+            "mx.google.com",
+            "news.example.test/unsub",
+            "pec-gw.test",
+        ):
             assert secret_marker not in caplog.text
     finally:
         if p_provider is not None:
@@ -488,17 +581,29 @@ def test_read_message_and_read_messages_across_gmail_outlook_and_pec(caplog):
 
 
 def test_schema_and_mcp_tools_unchanged_with_additional_properties_false():
-    assert SCHEMA["read_message"] == (("message_id",), ("account_id", "offset", "max_chars"))
-    assert SCHEMA["read_messages"] == (("message_ids",), ("account_id", "max_chars", "max_total_chars"))
+    assert SCHEMA["read_message"] == (
+        ("message_id",),
+        ("account_id", "offset", "max_chars"),
+    )
+    assert SCHEMA["read_messages"] == (
+        ("message_ids",),
+        ("account_id", "max_chars", "max_total_chars"),
+    )
 
     by_name = {t["name"]: t for t in TOOLS}
     assert by_name["read_message"]["inputSchema"]["additionalProperties"] is False
     assert set(by_name["read_message"]["inputSchema"]["properties"]) == {
-        "account_id", "message_id", "offset", "max_chars",
+        "account_id",
+        "message_id",
+        "offset",
+        "max_chars",
     }
     assert by_name["read_messages"]["inputSchema"]["additionalProperties"] is False
     assert set(by_name["read_messages"]["inputSchema"]["properties"]) == {
-        "account_id", "message_ids", "max_chars", "max_total_chars",
+        "account_id",
+        "message_ids",
+        "max_chars",
+        "max_total_chars",
     }
 
     class StubProvider:
@@ -519,5 +624,8 @@ def test_schema_and_mcp_tools_unchanged_with_additional_properties_false():
 
     proxy = McpProxy(DirectClient(), None)
     with pytest.raises(GatewayError) as exc:
-        proxy.call_tool("read_message", {"account_id": "g", "message_id": "m_1", "include_headers": ["Received"]})
+        proxy.call_tool(
+            "read_message",
+            {"account_id": "g", "message_id": "m_1", "include_headers": ["Received"]},
+        )
     assert exc.value.code == "INVALID_ARGUMENT"

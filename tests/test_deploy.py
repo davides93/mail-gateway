@@ -1,4 +1,5 @@
 """Script di deploy: prova senza privilegi del launcher e coerenza dell'elenco verificato."""
+
 import hashlib
 import json
 import os
@@ -41,8 +42,14 @@ def _copy_permit_helper(box: Path):
         (box / PERMIT_HELPER).chmod(0o755)
 
 
-def _prepare_installer(box: Path, script: str, *, manifest_uid: int = 0,
-                       commit_uid: int = 0, copy_commit: bool = True):
+def _prepare_installer(
+    box: Path,
+    script: str,
+    *,
+    manifest_uid: int = 0,
+    commit_uid: int = 0,
+    copy_commit: bool = True,
+):
     """Prepara install.sh o upgrade.sh in una cartella temporanea con comandi di sistema simulati."""
     stubs = box / "bin"
     stubs.mkdir(parents=True, exist_ok=True)
@@ -50,7 +57,7 @@ def _prepare_installer(box: Path, script: str, *, manifest_uid: int = 0,
         'case "$2" in '
         f'%u) case "$3" in *manifest.sh) echo {manifest_uid};; *commit-config.sh) echo {commit_uid};; *) echo 0;; esac;; '
         '*) case "$3" in *secrets) echo "_mailgw 700";; *) echo "root 644";; esac;; '
-        'esac'
+        "esac"
     )
     scripts = {
         "id": 'case "${1:-}" in -un) echo client;; *) echo 0;; esac',
@@ -69,7 +76,10 @@ def _prepare_installer(box: Path, script: str, *, manifest_uid: int = 0,
             ("export PATH=", f"export PATH={stubs}:"),
             ('BASE="/Library/Application Support/mailgw"', f'BASE="{base}"'),
             ("RUN=/var/db/mailgw-run", f"RUN={box}/run"),
-            ("PLIST=/Library/LaunchDaemons/it.mailgw.plist", f"PLIST={box}/it.mailgw.plist"),
+            (
+                "PLIST=/Library/LaunchDaemons/it.mailgw.plist",
+                f"PLIST={box}/it.mailgw.plist",
+            ),
             ("/var/root/mailgw-stage", f"{box}/stage"),
             ("LOG=/var/log/mailgw.log", f"LOG={box}/log"),
         )
@@ -83,7 +93,10 @@ def _prepare_installer(box: Path, script: str, *, manifest_uid: int = 0,
         replacements = (
             ("export PATH=", f"export PATH={stubs}:"),
             ('BASE="/Library/Application Support/mailgw"', f'BASE="{base}"'),
-            ("PLIST=/Library/LaunchDaemons/it.mailgw.plist", f"PLIST={box}/it.mailgw.plist"),
+            (
+                "PLIST=/Library/LaunchDaemons/it.mailgw.plist",
+                f"PLIST={box}/it.mailgw.plist",
+            ),
             ('APP="$BASE/Configura Mail Gateway.app"', f'APP="{box}/Configura.app"'),
             ("/var/root/mailgw-stage", f"{box}/stage"),
             ("/var/log/mailgw.log", f"{box}/log"),
@@ -104,11 +117,21 @@ def _prepare_installer(box: Path, script: str, *, manifest_uid: int = 0,
 
     def run(src: Path, digest: str, flag: str = "--execute"):
         if script == "install.sh":
-            args = ["/bin/bash", str(target), flag, str(src), digest,
-                    str(box / "python.tar.gz"), "0" * 64, "501"]
+            args = [
+                "/bin/bash",
+                str(target),
+                flag,
+                str(src),
+                digest,
+                str(box / "python.tar.gz"),
+                "0" * 64,
+                "501",
+            ]
         else:
             args = ["/bin/bash", str(target), flag, str(src), digest]
-        return subprocess.run(args, capture_output=True, text=True, timeout=30)
+        return subprocess.run(
+            args, capture_output=True, text=True, timeout=30, check=False
+        )
 
     return run
 
@@ -120,10 +143,14 @@ def _copy_project(dst: Path) -> Path:
 
 
 def test_manifest_digest_parity_and_no_duplicate_pipeline():
-    default_out = subprocess.run(["/bin/bash", str(DEPLOY / "manifest.sh")],
-                                 capture_output=True, check=True).stdout
-    explicit_out = subprocess.run(["/bin/bash", str(DEPLOY / "manifest.sh"), str(ROOT)],
-                                  capture_output=True, check=True).stdout
+    default_out = subprocess.run(
+        ["/bin/bash", str(DEPLOY / "manifest.sh")], capture_output=True, check=True
+    ).stdout
+    explicit_out = subprocess.run(
+        ["/bin/bash", str(DEPLOY / "manifest.sh"), str(ROOT)],
+        capture_output=True,
+        check=True,
+    ).stdout
     assert default_out == explicit_out
     listed = {line.split("  ", 1)[1] for line in default_out.decode().splitlines()}
     assert "deploy/register-key.sh" in listed
@@ -137,8 +164,13 @@ def test_manifest_digest_parity_and_no_duplicate_pipeline():
 def test_manifest_rejects_whitespace_filenames(tmp_path):
     proj = _copy_project(tmp_path / "proj")
     (proj / "src/mailgw/nome con spazio.py").write_text("x = 1\n")
-    res = subprocess.run(["/bin/bash", str(DEPLOY / "manifest.sh"), str(proj)],
-                         capture_output=True, text=True, timeout=30)
+    res = subprocess.run(
+        ["/bin/bash", str(DEPLOY / "manifest.sh"), str(proj)],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
     assert res.returncode != 0
     assert "nome di file non ammesso" in res.stderr
 
@@ -147,15 +179,20 @@ def test_manifest_rejects_whitespace_filenames(tmp_path):
 def test_installers_invoke_sibling_manifest_and_verify_digest(box, script):
     src = _copy_project(box / "src")
     poison_marker = box / "poisoned"
-    (src / "deploy/manifest.sh").write_text(f"#!/bin/bash\ntouch '{poison_marker}'\nexit 99\n")
+    (src / "deploy/manifest.sh").write_text(
+        f"#!/bin/bash\ntouch '{poison_marker}'\nexit 99\n"
+    )
     (src / "deploy/manifest.sh").chmod(0o755)
 
     shutil.copy2(DEPLOY / "manifest.sh", box / "manifest.sh")
     (box / "manifest.sh").chmod(0o755)
     run = _prepare_installer(box, script)
 
-    manifest = subprocess.run(["/bin/bash", str(DEPLOY / "manifest.sh"), str(src)],
-                              capture_output=True, check=True).stdout
+    manifest = subprocess.run(
+        ["/bin/bash", str(DEPLOY / "manifest.sh"), str(src)],
+        capture_output=True,
+        check=True,
+    ).stdout
     digest = hashlib.sha256(manifest).hexdigest()
 
     # Digest corretto: supera il controllo del manifest senza mai eseguire src/deploy/manifest.sh.
@@ -172,7 +209,9 @@ def test_installers_invoke_sibling_manifest_and_verify_digest(box, script):
 
     # Verifica esplicita che lo script invochi il fratello $HERE/manifest.sh passandogli $STAGE.
     spy_arg = box / "spy_arg"
-    (box / "manifest.sh").write_text(f"#!/bin/bash\nprintf '%s' \"$1\" > '{spy_arg}'\necho spy\n")
+    (box / "manifest.sh").write_text(
+        f"#!/bin/bash\nprintf '%s' \"$1\" > '{spy_arg}'\necho spy\n"
+    )
     (box / "manifest.sh").chmod(0o755)
     spy_digest = hashlib.sha256(b"spy\n").hexdigest()
     spy_res = run(src, spy_digest)
@@ -220,15 +259,25 @@ def _fake_v2(box: Path, healthy: bool):
     for name, value in (("gmail1-id", "FINTO-id"), ("gmail1-secret", "FINTO-secret")):
         (base / "secrets" / name).write_text(value)
         os.chmod(base / "secrets" / name, 0o400)
-    cfg = {"socket_path": str(box / "run/s"), "socket_gid": 20, "allowed_uids": [501],
-           "secrets_dir": str(base / "secrets"), "accounts": {}}
+    cfg = {
+        "socket_path": str(box / "run/s"),
+        "socket_gid": 20,
+        "allowed_uids": [501],
+        "secrets_dir": str(base / "secrets"),
+        "accounts": {},
+    }
     (base / "etc/config.json").write_text(json.dumps(cfg))
     (box / "it.mailgw.plist").write_bytes((DEPLOY / "it.mailgw.plist").read_bytes())
-    sock = (f"{sys.executable} -c 'import socket,os\np=\"{box}/run/s\"\n"
-            "os.path.exists(p) or socket.socket(socket.AF_UNIX).bind(p)'")
+    sock = (
+        f'{sys.executable} -c \'import socket,os\np="{box}/run/s"\n'
+        "os.path.exists(p) or socket.socket(socket.AF_UNIX).bind(p)'"
+    )
     # guasto simulato: parte solo il codice vecchio
-    kick = (f"{sock}\ntouch '{base}/state/mailgw.pid'" if healthy else
-            f"[ -e '{base}/app/mailgw/vecchio' ] || exit 1\n{sock}")
+    kick = (
+        f"{sock}\ntouch '{base}/state/mailgw.pid'"
+        if healthy
+        else f"[ -e '{base}/app/mailgw/vecchio' ] || exit 1\n{sock}"
+    )
     scripts = {
         "id": "echo 0",
         "stat": 'case "$2" in %u) echo 0;; *) case "$3" in *secrets) echo "_mailgw 700";; *) echo "root 644";; esac;; esac',
@@ -245,7 +294,10 @@ def _fake_v2(box: Path, healthy: bool):
     for old, new in (
         ("export PATH=", f"export PATH={stubs}:"),
         ('BASE="/Library/Application Support/mailgw"', f'BASE="{base}"'),
-        ("PLIST=/Library/LaunchDaemons/it.mailgw.plist", f"PLIST={box}/it.mailgw.plist"),
+        (
+            "PLIST=/Library/LaunchDaemons/it.mailgw.plist",
+            f"PLIST={box}/it.mailgw.plist",
+        ),
         ('APP="$BASE/Configura Mail Gateway.app"', f'APP="{box}/Configura.app"'),
         ("/var/root/mailgw-stage", f"{box}/stage"),
         ("/var/log/mailgw.log", f"{box}/log"),
@@ -265,30 +317,42 @@ def _fake_v2(box: Path, healthy: bool):
     (box / "commit-config.sh").write_text(commit_text)
     (box / "commit-config.sh").chmod(0o755)
     _copy_permit_helper(box)
-    manifest = subprocess.run(["/bin/bash", str(DEPLOY / "manifest.sh")], capture_output=True, check=True).stdout
+    manifest = subprocess.run(
+        ["/bin/bash", str(DEPLOY / "manifest.sh")], capture_output=True, check=True
+    ).stdout
     digest = hashlib.sha256(manifest).hexdigest()
 
     def run():
-        return subprocess.run(["/bin/bash", str(box / "upgrade.sh"), "--esegui", str(ROOT), digest],
-                              capture_output=True, text=True, timeout=60)
+        return subprocess.run(
+            ["/bin/bash", str(box / "upgrade.sh"), "--esegui", str(ROOT), digest],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+
     return base, cfg, run
 
 
 @pytest.fixture
 def box():
-    with tempfile.TemporaryDirectory(prefix="mgw", dir="/tmp") as d:   # percorso corto per il socket
+    with tempfile.TemporaryDirectory(
+        prefix="mgw", dir="/tmp"
+    ) as d:  # percorso corto per il socket
         yield Path(d)
 
 
 @pytest.mark.macos
 @pytest.mark.skipif(os.geteuid() == 0, reason="simulazione senza privilegi")
 def test_upgrade_dry_run_reuses_google_app_and_is_repeatable(box):
-    base, cfg, run = _fake_v2(box, healthy=True)
+    base, _cfg, run = _fake_v2(box, healthy=True)
     # Simula un'installazione precedente con settings.json e Configura Mail Gateway.app
     (base / "state").mkdir(mode=0o700)
     os.chmod(base / "state", 0o700)
     settings = base / "state/settings.json"
-    settings.write_text(json.dumps({"enabled_tools": ["list_accounts", "create_draft"]}))
+    settings.write_text(
+        json.dumps({"enabled_tools": ["list_accounts", "create_draft"]})
+    )
     os.chmod(settings, 0o600)
     (box / "Configura.app").mkdir()
     for _ in range(2):
@@ -299,7 +363,10 @@ def test_upgrade_dry_run_reuses_google_app_and_is_repeatable(box):
     assert (secrets / "google-client-secret").read_text() == "FINTO-secret"
     assert (secrets / "gmail1-id").exists()
     new = json.loads((base / "etc/config.json").read_text())
-    assert new["accounts_file"] == f"{base}/state/accounts.json" and "google" in new["providers"]
+    assert (
+        new["accounts_file"] == f"{base}/state/accounts.json"
+        and "google" in new["providers"]
+    )
     assert json.loads((base / "state/accounts.json").read_text()) == {"accounts": {}}
     assert not settings.exists()
     saved = json.loads((base / "state/modes.json").read_text())["modes"]
@@ -308,7 +375,10 @@ def test_upgrade_dry_run_reuses_google_app_and_is_repeatable(box):
     assert modes["list_accounts"] == "free" and modes["create_draft"] == "ask"
     assert modes["read_message"] == "off" and modes["save_attachment"] == "off"
     assert not (base / "app/setup-ui.sh").exists() and not (base / "app.prev").exists()
-    assert not (box / "Configura.app").exists() and "FINTO" not in result.stdout + result.stderr
+    assert (
+        not (box / "Configura.app").exists()
+        and "FINTO" not in result.stdout + result.stderr
+    )
 
 
 @pytest.mark.macos
@@ -317,7 +387,9 @@ def test_upgrade_dry_run_restores_previous_install_if_service_fails(box):
     base, cfg, run = _fake_v2(box, healthy=False)
     result = run()
     assert result.returncode != 0 and "ripristino" in result.stderr, result.stderr
-    assert (base / "app/mailgw/vecchio").exists() and "RIPRISTINO FALLITO" not in result.stderr
+    assert (
+        base / "app/mailgw/vecchio"
+    ).exists() and "RIPRISTINO FALLITO" not in result.stderr
     assert json.loads((base / "etc/config.json").read_text()) == cfg
     assert not (box / "Configura.app").exists()
 
@@ -334,9 +406,18 @@ def test_register_key_wrapper_finds_the_installed_module(tmp_path):
     assert old in text
     script = tmp_path / "register-key.sh"
     script.write_text(text.replace(old, f'BASE="{base}"'))
-    run = subprocess.run(["/bin/bash", str(script)], capture_output=True, text=True,
-                         env={"PYTHONPATH": "/nonexistent"}, cwd="/", timeout=30)
-    assert run.returncode == 2 and run.stderr.startswith("uso: register-key.sh"), run.stderr
+    run = subprocess.run(
+        ["/bin/bash", str(script)],
+        capture_output=True,
+        text=True,
+        env={"PYTHONPATH": "/nonexistent"},
+        cwd="/",
+        timeout=30,
+        check=False,
+    )
+    assert run.returncode == 2 and run.stderr.startswith("uso: register-key.sh"), (
+        run.stderr
+    )
     for installer in ("install.sh", "upgrade.sh"):
         assert "/register-key.sh" in (DEPLOY / installer).read_text()
 
@@ -355,8 +436,12 @@ def test_config_commit_delegated_with_no_duplication():
         assert '"$HERE/commit-config.sh"' in text, script
         assert "config.load(" not in text, script
         assert 'cp -p "$CFG" "$CFG.prev"' not in text, script
-    manifest_out = subprocess.run(["/bin/bash", str(DEPLOY / "manifest.sh")],
-                                  capture_output=True, text=True, check=True).stdout
+    manifest_out = subprocess.run(
+        ["/bin/bash", str(DEPLOY / "manifest.sh")],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
     assert "deploy/commit-config.sh" not in manifest_out
     readme = (DEPLOY / "README.md").read_text()
     assert "deploy/commit-config.sh" in readme
@@ -386,13 +471,15 @@ def test_root_mode_scripts_reject_unverified_sibling_commit_config(box, script, 
     for d in ("etc", "secrets", "python/bin"):
         (base / d).mkdir(parents=True, exist_ok=True)
     stubs.mkdir(parents=True, exist_ok=True)
-    (base / "etc/config.json").write_text('{"socket_path": "/x", "allowed_uids": [501], "accounts": {}}')
+    (base / "etc/config.json").write_text(
+        '{"socket_path": "/x", "allowed_uids": [501], "accounts": {}}'
+    )
     (base / "python/bin/python3").symlink_to(sys.executable)
     stat_body = (
         'case "$2" in '
         f'%u) case "$3" in *commit-config.sh) echo {commit_uid};; *) echo 0;; esac;; '
         '*) case "$3" in *secrets) echo "_mailgw 700";; *) echo "root 644";; esac;; '
-        'esac'
+        "esac"
     )
     for name, body in (("id", "echo 0"), ("stat", stat_body)):
         (stubs / name).write_text(f"#!/bin/bash\n{body}\n")
@@ -409,9 +496,19 @@ def test_root_mode_scripts_reject_unverified_sibling_commit_config(box, script, 
         shutil.copy2(DEPLOY / "commit-config.sh", box / "commit-config.sh")
         (box / "commit-config.sh").chmod(0o755)
     before = (base / "etc/config.json").read_text()
-    args = ["gmail", "g1", "me@gmail.com"] if script == "add-account.sh" else ["set", "list_accounts"]
-    res = subprocess.run(["/bin/bash", str(target), *args],
-                         env={"PATH": "/usr/bin:/bin"}, capture_output=True, text=True, timeout=30)
+    args = (
+        ["gmail", "g1", "me@gmail.com"]
+        if script == "add-account.sh"
+        else ["set", "list_accounts"]
+    )
+    res = subprocess.run(
+        ["/bin/bash", str(target), *args],
+        env={"PATH": "/usr/bin:/bin"},
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
     assert res.returncode != 0
     assert "commit-config.sh" in res.stderr
     assert (base / "etc/config.json").read_text() == before
@@ -459,7 +556,11 @@ def test_commit_config_cleans_temp_file_on_validation_failure(box):
     work.write_text('{"not_valid_config": true}\n')
     res = subprocess.run(
         ["/bin/bash", str(helper), str(base), str(work), str(cfg), sys.executable],
-        env=env, capture_output=True, text=True, timeout=30,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
     )
     assert res.returncode != 0
     assert not work.exists()
@@ -470,21 +571,27 @@ def test_commit_config_cleans_temp_file_on_validation_failure(box):
 def test_commit_config_chmod_before_chown_and_verify_account(box):
     base, helper, log, env = _prepare_commit_helper(box)
     cfg = base / "etc/config.json"
-    original = json.dumps({
-        "socket_path": "/x", "allowed_uids": [501],
-        "secrets_dir": str(base / "secrets"), "accounts": {},
-    })
+    original = json.dumps(
+        {
+            "socket_path": "/x",
+            "allowed_uids": [501],
+            "secrets_dir": str(base / "secrets"),
+            "accounts": {},
+        }
+    )
     cfg.write_text(original)
     for name in ("gmail1-id", "gmail1-secret", "gmail1-refresh"):
         p = base / "secrets" / name
         p.write_text("val")
         os.chmod(p, 0o400)
     staged = {
-        "socket_path": "/x", "allowed_uids": [501],
+        "socket_path": "/x",
+        "allowed_uids": [501],
         "secrets_dir": str(base / "secrets"),
         "accounts": {
             "gmail1": {
-                "type": "gmail", "address": "me@gmail.com",
+                "type": "gmail",
+                "address": "me@gmail.com",
                 "client_id_name": "gmail1-id",
                 "client_secret_name": "gmail1-secret",
                 "refresh_token_name": "gmail1-refresh",
@@ -494,9 +601,21 @@ def test_commit_config_chmod_before_chown_and_verify_account(box):
     work = base / "etc/.config.ok1234"
     work.write_text(json.dumps(staged))
     res = subprocess.run(
-        ["/bin/bash", str(helper), "--verify-account", "gmail1",
-         str(base), str(work), str(cfg), sys.executable],
-        env=env, capture_output=True, text=True, timeout=30,
+        [
+            "/bin/bash",
+            str(helper),
+            "--verify-account",
+            "gmail1",
+            str(base),
+            str(work),
+            str(cfg),
+            sys.executable,
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
     )
     assert res.returncode == 0, res.stderr
     assert not work.exists()
@@ -511,9 +630,21 @@ def test_commit_config_chmod_before_chown_and_verify_account(box):
     work2 = base / "etc/.config.badacc"
     work2.write_text(json.dumps(staged))
     res2 = subprocess.run(
-        ["/bin/bash", str(helper), "--verify-account", "gmail1",
-         str(base), str(work2), str(cfg), sys.executable],
-        env=env, capture_output=True, text=True, timeout=30,
+        [
+            "/bin/bash",
+            str(helper),
+            "--verify-account",
+            "gmail1",
+            str(base),
+            str(work2),
+            str(cfg),
+            sys.executable,
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
     )
     assert res2.returncode != 0
     assert not work2.exists()
@@ -527,8 +658,11 @@ def test_install_and_upgrade_accept_english_and_italian_flags(box, script, flag)
     shutil.copy2(DEPLOY / "manifest.sh", box / "manifest.sh")
     (box / "manifest.sh").chmod(0o755)
     run = _prepare_installer(box, script)
-    manifest = subprocess.run(["/bin/bash", str(DEPLOY / "manifest.sh"), str(src)],
-                              capture_output=True, check=True).stdout
+    manifest = subprocess.run(
+        ["/bin/bash", str(DEPLOY / "manifest.sh"), str(src)],
+        capture_output=True,
+        check=True,
+    ).stdout
     digest = hashlib.sha256(manifest).hexdigest()
 
     res = run(src, digest, flag=flag)
@@ -573,10 +707,16 @@ def test_uninstall_accepts_english_and_italian_flags(box, flag):
         ("/Library/LaunchDaemons/it.mailgw.plist", str(plist)),
         ("/var/log/mailgw.log", str(log)),
         ("/var/root/mailgw-test.expected", str(expected)),
-        ('"/Library/Application Support/mailgw/Configura Mail Gateway.app"', f'"{base}/Configura Mail Gateway.app"'),
+        (
+            '"/Library/Application Support/mailgw/Configura Mail Gateway.app"',
+            f'"{base}/Configura Mail Gateway.app"',
+        ),
         ('"/Library/Application Support/mailgw"', f'"{base}"'),
         ("/var/db/mailgw-run", str(run_dir)),
-        ('LEGACY_APP="/Applications/Configura Mail Gateway.app"', f'LEGACY_APP="{legacy_app}"'),
+        (
+            'LEGACY_APP="/Applications/Configura Mail Gateway.app"',
+            f'LEGACY_APP="{legacy_app}"',
+        ),
     ):
         assert old in text, old
         text = text.replace(old, new)
@@ -584,31 +724,56 @@ def test_uninstall_accepts_english_and_italian_flags(box, flag):
     target.write_text(text)
     target.chmod(0o755)
 
-    res = subprocess.run(["/bin/bash", str(target), flag], capture_output=True, text=True, timeout=30)
+    res = subprocess.run(
+        ["/bin/bash", str(target), flag],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
     assert res.returncode == 0, res.stdout + res.stderr
     for p in (plist, log, expected, base, run_dir, legacy_app):
         assert not p.exists()
 
-    bad = subprocess.run(["/bin/bash", str(target), "--invalid"], capture_output=True, text=True, timeout=30)
+    bad = subprocess.run(
+        ["/bin/bash", str(target), "--invalid"],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
     assert bad.returncode == 2
     assert "--execute" in bad.stdout and "--esegui" in bad.stdout
 
 
 def test_one_user_app_hash_english_and_italian_aliases():
-    en = subprocess.run(["/bin/bash", str(DEPLOY / "one-user.sh"), "app-hash", str(ROOT)],
-                        capture_output=True, text=True, timeout=30)
-    it = subprocess.run(["/bin/bash", str(DEPLOY / "one-user.sh"), "impronta-app", str(ROOT)],
-                        capture_output=True, text=True, timeout=30)
+    en = subprocess.run(
+        ["/bin/bash", str(DEPLOY / "one-user.sh"), "app-hash", str(ROOT)],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    it = subprocess.run(
+        ["/bin/bash", str(DEPLOY / "one-user.sh"), "impronta-app", str(ROOT)],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
     assert en.returncode == 0, en.stderr
     assert it.returncode == 0, it.stderr
     assert re.fullmatch(r"[0-9a-f]{64}", en.stdout.strip())
     assert en.stdout == it.stdout
 
 
-@pytest.mark.parametrize("commands", [
-    ("prepare", "upgrade", "restore", "remove-app"),
-    ("prepara", "aggiorna", "ripristina", "rimuovi-app"),
-])
+@pytest.mark.parametrize(
+    "commands",
+    [
+        ("prepare", "upgrade", "restore", "remove-app"),
+        ("prepara", "aggiorna", "ripristina", "rimuovi-app"),
+    ],
+)
 def test_one_user_privileged_subcommands_english_and_italian_aliases(box, commands):
     cmd_prepare, cmd_upgrade, cmd_restore, cmd_remove = commands
     stubs = box / "bin"
@@ -663,12 +828,26 @@ def test_one_user_privileged_subcommands_english_and_italian_aliases(box, comman
 
     app_hash = subprocess.run(
         ["/bin/bash", str(target), "app-hash", str(ROOT)],
-        capture_output=True, text=True, check=True, timeout=30,
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=30,
     ).stdout.strip()
 
     res_prepare = subprocess.run(
-        ["/bin/bash", str(target), cmd_prepare, str(ROOT), app_hash, "ABCDE12345", "A" * 40],
-        capture_output=True, text=True, timeout=30,
+        [
+            "/bin/bash",
+            str(target),
+            cmd_prepare,
+            str(ROOT),
+            app_hash,
+            "ABCDE12345",
+            "A" * 40,
+        ],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
     )
     assert res_prepare.returncode == 0, res_prepare.stdout + res_prepare.stderr
     assert (appdir / "conf").is_file()
@@ -677,7 +856,10 @@ def test_one_user_privileged_subcommands_english_and_italian_aliases(box, comman
 
     res_upgrade = subprocess.run(
         ["/bin/bash", str(target), cmd_upgrade, str(ROOT), "f" * 64],
-        capture_output=True, text=True, timeout=30,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
     )
     assert res_upgrade.returncode == 0, res_upgrade.stdout + res_upgrade.stderr
     assert (backup / "app/marker").read_text() == "original"
@@ -687,7 +869,10 @@ def test_one_user_privileged_subcommands_english_and_italian_aliases(box, comman
     (base / "etc/config.json").write_text('{"version": 2}\n')
     res_restore = subprocess.run(
         ["/bin/bash", str(target), cmd_restore],
-        capture_output=True, text=True, timeout=30,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
     )
     assert res_restore.returncode == 0, res_restore.stdout + res_restore.stderr
     assert (base / "app/marker").read_text() == "original"
@@ -695,7 +880,10 @@ def test_one_user_privileged_subcommands_english_and_italian_aliases(box, comman
 
     res_remove = subprocess.run(
         ["/bin/bash", str(target), cmd_remove],
-        capture_output=True, text=True, timeout=30,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
     )
     assert res_remove.returncode == 0, res_remove.stdout + res_remove.stderr
     assert not appdir.exists()
@@ -703,7 +891,10 @@ def test_one_user_privileged_subcommands_english_and_italian_aliases(box, comman
 
     bad = subprocess.run(
         ["/bin/bash", str(target), "unknown-cmd"],
-        capture_output=True, text=True, timeout=30,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
     )
     assert bad.returncode == 2
     assert "prepare" in bad.stdout and "prepara" in bad.stdout
@@ -726,7 +917,9 @@ def test_build_app_selects_architecture_dynamically(tmp_path, arch):
     stubs.mkdir()
     swiftc_args = tmp_path / "swiftc_args"
     (stubs / "uname").write_text(f"#!/bin/sh\necho {arch}\n")
-    (stubs / "xcrun").write_text(f"#!/bin/sh\nprintf '%s\\n' \"$@\" > '{swiftc_args}'\nexit 42\n")
+    (stubs / "xcrun").write_text(
+        f"#!/bin/sh\nprintf '%s\\n' \"$@\" > '{swiftc_args}'\nexit 42\n"
+    )
     for name in ("uname", "xcrun"):
         (stubs / name).chmod(0o755)
 
@@ -735,7 +928,12 @@ def test_build_app_selects_architecture_dynamically(tmp_path, arch):
     script = work_app / "build-app.sh"
     text = script.read_text()
     assert "export PATH=/usr/bin:/bin:/usr/sbin:/sbin" in text
-    script.write_text(text.replace("export PATH=/usr/bin:/bin:/usr/sbin:/sbin", f"export PATH={stubs}:/usr/bin:/bin:/usr/sbin:/sbin"))
+    script.write_text(
+        text.replace(
+            "export PATH=/usr/bin:/bin:/usr/sbin:/sbin",
+            f"export PATH={stubs}:/usr/bin:/bin:/usr/sbin:/sbin",
+        )
+    )
     script.chmod(0o755)
 
     env = {
@@ -746,7 +944,14 @@ def test_build_app_selects_architecture_dynamically(tmp_path, arch):
         "TEAM_ID": "AAAAAAAAAA",
         "SIGN_ID": "-",
     }
-    res = subprocess.run(["/bin/sh", str(script), str(tmp_path / "Out.app")], env=env, capture_output=True, text=True, timeout=30)
+    res = subprocess.run(
+        ["/bin/sh", str(script), str(tmp_path / "Out.app")],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
     assert res.returncode == 42, res.stderr
     assert f"{arch}-apple-macos14.0" in swiftc_args.read_text().splitlines()
 
@@ -779,12 +984,21 @@ def test_renew_detects_arch_and_preserves_xcode_log_0600_on_failure(tmp_path, ar
 
     renew = base / "Rinnova.command"
     text = (ROOT / "app/renew.sh").read_text()
-    text = text.replace('BASE="/Library/Application Support/mailgw-app"', f'BASE="{base}"')
+    text = text.replace(
+        'BASE="/Library/Application Support/mailgw-app"', f'BASE="{base}"'
+    )
     renew.write_text(text)
     renew.chmod(0o755)
 
     env = {"HOME": str(home), "PATH": f"{stubs}:/usr/bin:/bin:/usr/sbin:/sbin"}
-    res = subprocess.run(["/bin/sh", str(renew), "--pulito"], env=env, capture_output=True, text=True, timeout=30)
+    res = subprocess.run(
+        ["/bin/sh", str(renew), "--pulito"],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
     assert res.returncode != 0
     assert f"platform=macOS,arch={arch}" in xcode_args.read_text().splitlines()
     saved_log = home / "Library/Logs/mailgw-renew.log"
@@ -810,13 +1024,17 @@ def _fake_v2_cross_platform(box: Path, *, healthy: bool, plist_differs: bool):
         "accounts": {},
     }
     (base / "etc/config.json").write_text(json.dumps(cfg))
-    orig_plist = b"<plist>OLD</plist>\n" if plist_differs else (DEPLOY / "it.mailgw.plist").read_bytes()
+    orig_plist = (
+        b"<plist>OLD</plist>\n"
+        if plist_differs
+        else (DEPLOY / "it.mailgw.plist").read_bytes()
+    )
     (box / "it.mailgw.plist").write_bytes(orig_plist)
     (box / "log").write_text("")
     launchctl_log = box / "launchctl.log"
 
     sock = (
-        f"{sys.executable} -c 'import socket,os\np=\"{box}/run/s\"\n"
+        f'{sys.executable} -c \'import socket,os\np="{box}/run/s"\n'
         "os.path.exists(p) or socket.socket(socket.AF_UNIX).bind(p)'"
     )
     start_cmd = (
@@ -834,9 +1052,9 @@ def _fake_v2_cross_platform(box: Path, *, healthy: bool, plist_differs: bool):
             f'printf "%s\\n" "$*" >> "{launchctl_log}"\n'
             'case "$1" in\n'
             '  print) echo "state = running";;\n'
-            '  bootout) exit 0;;\n'
-            f'  bootstrap|kickstart) {start_cmd};;\n'
-            'esac'
+            "  bootout) exit 0;;\n"
+            f"  bootstrap|kickstart) {start_cmd};;\n"
+            "esac"
         ),
         "sleep": "exit 0",
     }
@@ -848,7 +1066,10 @@ def _fake_v2_cross_platform(box: Path, *, healthy: bool, plist_differs: bool):
     for old, new in (
         ("export PATH=", f"export PATH={stubs}:"),
         ('BASE="/Library/Application Support/mailgw"', f'BASE="{base}"'),
-        ("PLIST=/Library/LaunchDaemons/it.mailgw.plist", f"PLIST={box}/it.mailgw.plist"),
+        (
+            "PLIST=/Library/LaunchDaemons/it.mailgw.plist",
+            f"PLIST={box}/it.mailgw.plist",
+        ),
         ('APP="$BASE/Configura Mail Gateway.app"', f'APP="{box}/Configura.app"'),
         ("/var/root/mailgw-stage", f"{box}/stage"),
         ("/var/log/mailgw.log", f"{box}/log"),
@@ -868,7 +1089,9 @@ def _fake_v2_cross_platform(box: Path, *, healthy: bool, plist_differs: bool):
     (box / "commit-config.sh").write_text(commit_text)
     (box / "commit-config.sh").chmod(0o755)
     _copy_permit_helper(box)
-    manifest = subprocess.run(["/bin/bash", str(DEPLOY / "manifest.sh")], capture_output=True, check=True).stdout
+    manifest = subprocess.run(
+        ["/bin/bash", str(DEPLOY / "manifest.sh")], capture_output=True, check=True
+    ).stdout
     digest = hashlib.sha256(manifest).hexdigest()
 
     def run():
@@ -877,6 +1100,7 @@ def _fake_v2_cross_platform(box: Path, *, healthy: bool, plist_differs: bool):
             capture_output=True,
             text=True,
             timeout=60,
+            check=False,
         )
 
     return base, orig_plist, launchctl_log, run
@@ -884,19 +1108,27 @@ def _fake_v2_cross_platform(box: Path, *, healthy: bool, plist_differs: bool):
 
 @pytest.mark.skipif(os.geteuid() == 0, reason="simulazione senza privilegi")
 def test_upgrade_applies_modified_plist_with_bootout_and_bootstrap(box):
-    base, orig_plist, launchctl_log, run = _fake_v2_cross_platform(box, healthy=True, plist_differs=True)
+    _base, orig_plist, launchctl_log, run = _fake_v2_cross_platform(
+        box, healthy=True, plist_differs=True
+    )
     res = run()
     assert res.returncode == 0, res.stderr
-    assert (box / "it.mailgw.plist").read_bytes() == (DEPLOY / "it.mailgw.plist").read_bytes()
+    assert (box / "it.mailgw.plist").read_bytes() == (
+        DEPLOY / "it.mailgw.plist"
+    ).read_bytes()
     assert (box / "it.mailgw.plist").read_bytes() != orig_plist
     calls = launchctl_log.read_text().splitlines()
     assert any(c.startswith("bootout system/it.mailgw") for c in calls), calls
-    assert any(c.startswith(f"bootstrap system {box}/it.mailgw.plist") for c in calls), calls
+    assert any(
+        c.startswith(f"bootstrap system {box}/it.mailgw.plist") for c in calls
+    ), calls
 
 
 @pytest.mark.skipif(os.geteuid() == 0, reason="simulazione senza privilegi")
 def test_upgrade_rolls_back_modified_plist_on_failed_restart(box):
-    base, orig_plist, launchctl_log, run = _fake_v2_cross_platform(box, healthy=False, plist_differs=True)
+    base, orig_plist, launchctl_log, run = _fake_v2_cross_platform(
+        box, healthy=False, plist_differs=True
+    )
     res = run()
     assert res.returncode != 0 and "ripristino" in res.stderr, res.stderr
     assert "RIPRISTINO FALLITO" not in res.stderr
@@ -934,12 +1166,12 @@ def test_one_user_rotates_backup_and_restores_plist_and_setup_app(box):
         f'  echo \'{{"v": 2}}\' > "{base}/etc/config.json"\n'
         f'  echo app-v2 > "{base}/Configura Mail Gateway.app/marker"\n'
         f'  echo plist-v2 > "{plist}"\n'
-        'else\n'
+        "else\n"
         f'  echo v3 > "{base}/app/version"\n'
         f'  echo \'{{"v": 3}}\' > "{base}/etc/config.json"\n'
         f'  echo app-v3 > "{base}/Configura Mail Gateway.app/marker"\n'
         f'  echo plist-v3 > "{plist}"\n'
-        'fi\n'
+        "fi\n"
     )
     fake_upgrade.chmod(0o755)
 
@@ -973,22 +1205,44 @@ def test_one_user_rotates_backup_and_restores_plist_and_setup_app(box):
     one_user.chmod(0o755)
 
     # First aggiorna: backs up v1, upgrades to v2
-    r1 = subprocess.run(["/bin/bash", str(one_user), "aggiorna", str(ROOT), "0" * 64], capture_output=True, text=True, timeout=30)
+    r1 = subprocess.run(
+        ["/bin/bash", str(one_user), "aggiorna", str(ROOT), "0" * 64],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
     assert r1.returncode == 0, r1.stderr
     assert (backup / "app/version").read_text().strip() == "v1"
-    assert (backup / "Configura Mail Gateway.app/marker").read_text().strip() == "app-v1"
+    assert (
+        backup / "Configura Mail Gateway.app/marker"
+    ).read_text().strip() == "app-v1"
     assert (backup / "it.mailgw.plist").read_text().strip() == "plist-v1"
 
     # Second aggiorna: rotates backup to v2, upgrades to v3
-    r2 = subprocess.run(["/bin/bash", str(one_user), "aggiorna", str(ROOT), "0" * 64], capture_output=True, text=True, timeout=30)
+    r2 = subprocess.run(
+        ["/bin/bash", str(one_user), "aggiorna", str(ROOT), "0" * 64],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
     assert r2.returncode == 0, r2.stderr
     assert (backup / "app/version").read_text().strip() == "v2"
-    assert (backup / "Configura Mail Gateway.app/marker").read_text().strip() == "app-v2"
+    assert (
+        backup / "Configura Mail Gateway.app/marker"
+    ).read_text().strip() == "app-v2"
     assert (backup / "it.mailgw.plist").read_text().strip() == "plist-v2"
     assert (base / "app/version").read_text().strip() == "v3"
 
     # Ripristina: restores v2 including Configura Mail Gateway.app and it.mailgw.plist
-    r3 = subprocess.run(["/bin/bash", str(one_user), "ripristina"], capture_output=True, text=True, timeout=30)
+    r3 = subprocess.run(
+        ["/bin/bash", str(one_user), "ripristina"],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
     assert r3.returncode == 0, r3.stderr
     assert (base / "app/version").read_text().strip() == "v2"
     assert (base / "etc/config.json").read_text().strip() == '{"v": 2}'
@@ -1009,7 +1263,9 @@ PERMIT_TOOL = "read_attachment_text"
 # [] = solo allegati e poi il vecchio "set none"; l'altra = lista riscritta identica.
 PERMIT_LISTS = [[], ["list_accounts", "read_message"]]
 SWAP = 'mv "$BASE/app" "$BASE/app.prev"; SWAPPED=1; mv "$BASE/app.new" "$BASE/app"'
-unprivileged = pytest.mark.skipif(os.geteuid() == 0, reason="simulazione senza privilegi")
+unprivileged = pytest.mark.skipif(
+    os.geteuid() == 0, reason="simulazione senza privilegi"
+)
 
 
 def _install_code(app: Path, source: str):
@@ -1026,7 +1282,7 @@ def _put_permit(path: Path, tools: list):
 def _assert_permit_revoked(path: Path, tools: list):
     cfg = json.loads(path.read_text())
     assert PERMIT_KEY not in cfg
-    assert cfg["enabled_tools"] == tools   # gli strumenti preesistenti non cambiano
+    assert cfg["enabled_tools"] == tools  # gli strumenti preesistenti non cambiano
 
 
 def _assert_effective_ceiling(path: Path, tools: list, *, attachment: bool):
@@ -1034,7 +1290,9 @@ def _assert_effective_ceiling(path: Path, tools: list, *, attachment: bool):
     assert ceiling == frozenset(tools) | ({PERMIT_TOOL} if attachment else set())
 
 
-def _permit_upgrade(box: Path, tools: list, installed: str = OLD_CONFIG_PY, healthy: bool = True):
+def _permit_upgrade(
+    box: Path, tools: list, installed: str = OLD_CONFIG_PY, healthy: bool = True
+):
     base, _, _, run = _fake_v2_cross_platform(box, healthy=healthy, plist_differs=False)
     _install_code(base / "app", installed)
     _put_permit(base / "etc/config.json", tools)
@@ -1107,18 +1365,26 @@ def test_upgrade_stops_before_the_swap_if_the_permit_cannot_be_checked(box):
 
 
 def _revoke(app: Path, cfg: Path):
-    return subprocess.run(["/bin/bash", str(DEPLOY / PERMIT_HELPER), str(app), str(cfg), sys.executable],
-                          capture_output=True, text=True, timeout=30)
+    return subprocess.run(
+        ["/bin/bash", str(DEPLOY / PERMIT_HELPER), str(app), str(cfg), sys.executable],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
 
 
-@pytest.mark.parametrize("source", [
-    None,                                                    # config.py assente
-    OLD_CONFIG_PY,
-    "def (:\n",                                              # illeggibile come Python
-    '"""ATTACHMENT_TEXT_CEILING_KEY = "read_attachment_text_ceiling\"\"\"\n',
-    'ATTACHMENT_TEXT_CEILING_KEY = "altro"\n',
-    'if False:\n    ATTACHMENT_TEXT_CEILING_KEY = "read_attachment_text_ceiling"\n',
-])
+@pytest.mark.parametrize(
+    "source",
+    [
+        None,  # config.py assente
+        OLD_CONFIG_PY,
+        "def (:\n",  # illeggibile come Python
+        '"""ATTACHMENT_TEXT_CEILING_KEY = "read_attachment_text_ceiling"""\n',
+        'ATTACHMENT_TEXT_CEILING_KEY = "altro"\n',
+        'if False:\n    ATTACHMENT_TEXT_CEILING_KEY = "read_attachment_text_ceiling"\n',
+    ],
+)
 def test_permit_helper_revokes_unless_the_code_is_recognised(tmp_path, source):
     app, cfg = tmp_path / "app", tmp_path / "config.json"
     (app / "mailgw").mkdir(parents=True)
@@ -1129,7 +1395,7 @@ def test_permit_helper_revokes_unless_the_code_is_recognised(tmp_path, source):
     res = _revoke(app, cfg)
     assert res.returncode == 0, res.stderr
     assert "PERMESSO TOLTO" in res.stdout
-    _assert_permit_revoked(cfg, ["save_attachment", "list_accounts"])   # ordine compreso
+    _assert_permit_revoked(cfg, ["save_attachment", "list_accounts"])  # ordine compreso
     assert cfg.stat().st_mode & 0o777 == 0o644
     assert sorted(p.name for p in tmp_path.iterdir()) == ["app", "config.json"]
 
@@ -1146,7 +1412,9 @@ def test_permit_helper_does_not_follow_links(tmp_path, linked):
     _assert_permit_revoked(cfg, [])
 
 
-def test_permit_helper_leaves_recognised_code_alone_and_never_runs_the_old_one(tmp_path):
+def test_permit_helper_leaves_recognised_code_alone_and_never_runs_the_old_one(
+    tmp_path,
+):
     app, cfg, marker = tmp_path / "app", tmp_path / "config.json", tmp_path / "eseguito"
     _put_permit(cfg, ["list_accounts"])
     before = cfg.read_bytes()
@@ -1177,23 +1445,38 @@ def test_permit_helper_fails_on_a_config_it_cannot_read(tmp_path, content):
     assert cfg.read_text() == content
 
 
-@pytest.mark.parametrize("cfg_data, expected", [
-    ({PERMIT_KEY: []}, "tutti gli strumenti restano attivi"),
-    ({"enabled_tools": [PERMIT_TOOL, "list_accounts"], PERMIT_KEY: []}, "resta consentita"),
-    ({"enabled_tools": "rotto", PERMIT_KEY: []}, "enabled_tools non valido"),
-])
-def test_permit_helper_message_matches_what_the_config_really_allows(tmp_path, cfg_data, expected):
+@pytest.mark.parametrize(
+    "cfg_data, expected",
+    [
+        ({PERMIT_KEY: []}, "tutti gli strumenti restano attivi"),
+        (
+            {"enabled_tools": [PERMIT_TOOL, "list_accounts"], PERMIT_KEY: []},
+            "resta consentita",
+        ),
+        ({"enabled_tools": "rotto", PERMIT_KEY: []}, "enabled_tools non valido"),
+    ],
+)
+def test_permit_helper_message_matches_what_the_config_really_allows(
+    tmp_path, cfg_data, expected
+):
     cfg = tmp_path / "config.json"
     cfg.write_text(json.dumps(cfg_data))
     res = _revoke(tmp_path / "app", cfg)
     assert res.returncode == 0, res.stderr
     assert expected in res.stdout and "set-tools.sh set " not in res.stdout
-    assert json.loads(cfg.read_text()) == {k: v for k, v in cfg_data.items() if k != PERMIT_KEY}
+    assert json.loads(cfg.read_text()) == {
+        k: v for k, v in cfg_data.items() if k != PERMIT_KEY
+    }
 
 
 def _one_user_restore(box: Path, installed: str, saved: str, tools: list):
     """Servizio installato + salvataggio con permesso, e one-user.sh pronto per "ripristina"."""
-    base, stubs, backup, plist = box / "base", box / "bin", box / "backup", box / "it.mailgw.plist"
+    base, stubs, backup, plist = (
+        box / "base",
+        box / "bin",
+        box / "backup",
+        box / "it.mailgw.plist",
+    )
     for d in (base / "etc", base / "state", base / "python/bin", stubs, backup):
         d.mkdir(parents=True)
     (base / "python/bin/python3").symlink_to(sys.executable)
@@ -1223,21 +1506,32 @@ def _one_user_restore(box: Path, installed: str, saved: str, tools: list):
     _copy_permit_helper(box)
 
     def run():
-        return subprocess.run(["/bin/bash", str(box / "one-user.sh"), "ripristina"],
-                              capture_output=True, text=True, timeout=30)
+        return subprocess.run(
+            ["/bin/bash", str(box / "one-user.sh"), "ripristina"],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
 
     return base, backup, run
 
 
 @unprivileged
-@pytest.mark.parametrize("installed, saved, kept", [
-    (OLD_CONFIG_PY, NEW_CONFIG_PY, False),
-    (NEW_CONFIG_PY, OLD_CONFIG_PY, False),
-    (OLD_CONFIG_PY, OLD_CONFIG_PY, False),
-    (NEW_CONFIG_PY, NEW_CONFIG_PY, True),
-], ids=["old-to-new", "new-to-old", "old-to-old", "new-to-new"])
+@pytest.mark.parametrize(
+    "installed, saved, kept",
+    [
+        (OLD_CONFIG_PY, NEW_CONFIG_PY, False),
+        (NEW_CONFIG_PY, OLD_CONFIG_PY, False),
+        (OLD_CONFIG_PY, OLD_CONFIG_PY, False),
+        (NEW_CONFIG_PY, NEW_CONFIG_PY, True),
+    ],
+    ids=["old-to-new", "new-to-old", "old-to-old", "new-to-new"],
+)
 @pytest.mark.parametrize("tools", PERMIT_LISTS)
-def test_restore_keeps_the_permit_only_if_both_versions_know_it(box, tools, installed, saved, kept):
+def test_restore_keeps_the_permit_only_if_both_versions_know_it(
+    box, tools, installed, saved, kept
+):
     base, backup, run = _one_user_restore(box, installed, saved, tools)
     res = run()
     assert res.returncode == 0, res.stderr
@@ -1248,7 +1542,9 @@ def test_restore_keeps_the_permit_only_if_both_versions_know_it(box, tools, inst
 
 
 @unprivileged
-@pytest.mark.parametrize("after", ['rm -rf "$BASE/app"\n', 'cp -Rp "$BACKUP/app" "$BASE/app"\n'])
+@pytest.mark.parametrize(
+    "after", ['rm -rf "$BASE/app"\n', 'cp -Rp "$BACKUP/app" "$BASE/app"\n']
+)
 def test_interrupted_restore_never_leaves_new_code_next_to_the_permit(box, after):
     base, _, run = _one_user_restore(box, OLD_CONFIG_PY, NEW_CONFIG_PY, [])
     script = box / "one-user.sh"
@@ -1256,7 +1552,9 @@ def test_interrupted_restore_never_leaves_new_code_next_to_the_permit(box, after
     assert original.count(after) == 1
     script.write_text(original.replace(after, after + "kill -9 $$\n"))
     assert run().returncode == -9
-    _assert_permit_revoked(base / "etc/config.json", [])   # già prima che il servizio possa ripartire
+    _assert_permit_revoked(
+        base / "etc/config.json", []
+    )  # già prima che il servizio possa ripartire
     script.write_text(original)
     res = run()
     assert res.returncode == 0, res.stderr

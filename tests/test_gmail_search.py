@@ -1,4 +1,5 @@
 """Unit and benchmark tests for concurrent Gmail metadata fetching."""
+
 import datetime
 import json
 import threading
@@ -46,10 +47,14 @@ class _GmailStubHandler(BaseHTTPRequestHandler):
             if s.token_delay:
                 time.sleep(s.token_delay)
             with s.lock:
-                s.token_requests.append({k: v[0] for k, v in parse_qs(body.decode()).items()})
+                s.token_requests.append(
+                    {k: v[0] for k, v in parse_qs(body.decode()).items()}
+                )
                 number = len(s.token_requests)
                 s.valid_token = f"FINTO-access-{number}"
-            return self._reply(200, {"access_token": f"FINTO-access-{number}", "expires_in": 3600})
+            return self._reply(
+                200, {"access_token": f"FINTO-access-{number}", "expires_in": 3600}
+            )
         self._reply(404, {})
 
     def do_GET(self):
@@ -73,14 +78,16 @@ class _GmailStubHandler(BaseHTTPRequestHandler):
 
         prefix = "/gmail/v1/users/me/messages/"
         if path.startswith(prefix):
-            msg_id = path[len(prefix):]
+            msg_id = path[len(prefix) :]
             with s.lock:
                 s.in_flight += 1
                 if s.in_flight > s.max_conc:
                     s.max_conc = s.in_flight
                 s.meta_calls.append(msg_id)
                 barrier = s.meta_barrier
-                wait_on_barrier = barrier is not None and s.barrier_entered < barrier.parties
+                wait_on_barrier = (
+                    barrier is not None and s.barrier_entered < barrier.parties
+                )
                 if wait_on_barrier:
                     s.barrier_entered += 1
             try:
@@ -100,19 +107,34 @@ class _GmailStubHandler(BaseHTTPRequestHandler):
                 elif msg_id in s.fail_status:
                     status, payload = s.fail_status[msg_id], {}
                 else:
-                    status, payload = 200, s.metadata.get(msg_id, {
-                        "internalDate": "1796634000000",
-                        "sizeEstimate": 1024,
-                        "snippet": f"Snippet {msg_id}",
-                        "payload": {
-                            "headers": [
-                                {"name": "Subject", "value": f"Subject {msg_id}"},
-                                {"name": "From", "value": f"Sender <{msg_id}@example.test>"},
-                                {"name": "To", "value": "io@example.test"},
-                                {"name": "Date", "value": "Mon, 07 Dec 2026 10:00:00 +0000"},
-                            ]
-                        },
-                    })
+                    status, payload = (
+                        200,
+                        s.metadata.get(
+                            msg_id,
+                            {
+                                "internalDate": "1796634000000",
+                                "sizeEstimate": 1024,
+                                "snippet": f"Snippet {msg_id}",
+                                "payload": {
+                                    "headers": [
+                                        {
+                                            "name": "Subject",
+                                            "value": f"Subject {msg_id}",
+                                        },
+                                        {
+                                            "name": "From",
+                                            "value": f"Sender <{msg_id}@example.test>",
+                                        },
+                                        {"name": "To", "value": "io@example.test"},
+                                        {
+                                            "name": "Date",
+                                            "value": "Mon, 07 Dec 2026 10:00:00 +0000",
+                                        },
+                                    ]
+                                },
+                            },
+                        ),
+                    )
             finally:
                 # A client may schedule its next request as soon as it receives
                 # the body. End the work measurement before sending that body.
@@ -155,9 +177,13 @@ def gmail_stub():
     server.server_close()
 
 
-def test_zero_and_one_message_execute_inline_without_thread_pool(gmail_stub, monkeypatch):
+def test_zero_and_one_message_execute_inline_without_thread_pool(
+    gmail_stub, monkeypatch
+):
     def fail_executor(*args, **kwargs):
-        raise AssertionError("ThreadPoolExecutor must not be instantiated for <= 1 messages")
+        raise AssertionError(
+            "ThreadPoolExecutor must not be instantiated for <= 1 messages"
+        )
 
     monkeypatch.setattr(gmail, "ThreadPoolExecutor", fail_executor)
     provider = _make_provider(gmail_stub.server_address[1])
@@ -197,7 +223,10 @@ def test_preserves_exact_order_when_responses_arrive_out_of_order(gmail_stub):
                 "headers": [
                     {"name": "Subject", "value": f"=?utf-8?q?Oggetto_{idx}?="},
                     {"name": "From", "value": f"Mittente {idx} <s{idx}@example.test>"},
-                    {"name": "To", "value": f"a{idx}@example.test, b{idx}@example.test"},
+                    {
+                        "name": "To",
+                        "value": f"a{idx}@example.test, b{idx}@example.test",
+                    },
                 ],
                 "parts": [{"filename": f"doc_{idx}.pdf"}] if idx % 3 == 0 else [],
             },
@@ -238,15 +267,20 @@ def test_50_message_search_runs_concurrently_with_bounded_workers(gmail_stub):
     assert gmail_stub.list_calls == 1
     assert len(gmail_stub.meta_calls) == 50
     # The barrier opens only with MAX_METADATA_WORKERS requests in flight: no clock needed.
-    assert not gmail_stub.barrier_broken, "expected MAX_METADATA_WORKERS concurrent metadata requests"
+    assert not gmail_stub.barrier_broken, (
+        "expected MAX_METADATA_WORKERS concurrent metadata requests"
+    )
     assert 1 < gmail_stub.max_conc <= gmail.MAX_METADATA_WORKERS
 
 
-@pytest.mark.parametrize("status,expected_code", [
-    (404, "NOT_FOUND"),
-    (429, "RATE_LIMITED"),
-    (500, "PROVIDER_UNAVAILABLE"),
-])
+@pytest.mark.parametrize(
+    "status,expected_code",
+    [
+        (404, "NOT_FOUND"),
+        (429, "RATE_LIMITED"),
+        (500, "PROVIDER_UNAVAILABLE"),
+    ],
+)
 def test_error_cancels_pending_work_propagates_code_and_leaks_no_threads(
     gmail_stub, status, expected_code
 ):
@@ -294,9 +328,13 @@ def test_concurrent_401_triggers_single_oauth_refresh_and_succeeds(gmail_stub):
     assert len(gmail_stub.token_requests) == 2
 
 
-def test_asc_zero_and_one_message_execute_inline_without_thread_pool(gmail_stub, monkeypatch):
+def test_asc_zero_and_one_message_execute_inline_without_thread_pool(
+    gmail_stub, monkeypatch
+):
     def fail_executor(*args, **kwargs):
-        raise AssertionError("ThreadPoolExecutor must not be instantiated for <= 1 messages")
+        raise AssertionError(
+            "ThreadPoolExecutor must not be instantiated for <= 1 messages"
+        )
 
     monkeypatch.setattr(gmail, "ThreadPoolExecutor", fail_executor)
     provider = _make_provider(gmail_stub.server_address[1])
@@ -331,17 +369,27 @@ def test_asc_zero_and_one_message_execute_inline_without_thread_pool(gmail_stub,
     assert gmail_stub.meta_calls == ["m_new"]
 
 
-def test_asc_preserves_exact_order_out_of_order_and_resumes_discarded_tail(gmail_stub, monkeypatch):
+def test_asc_preserves_exact_order_out_of_order_and_resumes_discarded_tail(
+    gmail_stub, monkeypatch
+):
     # Ascending order: r0..r4 (rejected), m0..m14 (in range). Gmail returns newest-first.
-    t_rejected = int(datetime.datetime(2026, 12, 16, 8, 0, tzinfo=datetime.timezone.utc).timestamp() * 1000)
-    t_in_range = int(datetime.datetime(2026, 12, 16, 12, 0, tzinfo=datetime.timezone.utc).timestamp() * 1000)
+    t_rejected = int(
+        datetime.datetime(2026, 12, 16, 8, 0, tzinfo=datetime.UTC).timestamp() * 1000
+    )
+    t_in_range = int(
+        datetime.datetime(2026, 12, 16, 12, 0, tzinfo=datetime.UTC).timestamp() * 1000
+    )
     asc_ids = [f"r{i:02d}" for i in range(5)] + [f"m{i:02d}" for i in range(15)]
     gmail_stub.message_ids = list(reversed(asc_ids))
     # Earlier ascending messages take longer so later messages in each chunk complete first.
-    gmail_stub.delays = {mid: (len(asc_ids) - idx) * 0.004 for idx, mid in enumerate(asc_ids)}
+    gmail_stub.delays = {
+        mid: (len(asc_ids) - idx) * 0.004 for idx, mid in enumerate(asc_ids)
+    }
     gmail_stub.metadata = {
         mid: {
-            "internalDate": str(t_rejected if mid.startswith("r") else t_in_range + idx * 1000),
+            "internalDate": str(
+                t_rejected if mid.startswith("r") else t_in_range + idx * 1000
+            ),
             "sizeEstimate": 500 + idx,
             "snippet": f"Snippet {mid}",
             "payload": {
@@ -369,7 +417,7 @@ def test_asc_preserves_exact_order_out_of_order_and_resumes_discarded_tail(gmail
     criteria = Criteria(
         folder="inbox",
         order="asc",
-        after=datetime.datetime(2026, 12, 16, 10, 0, tzinfo=datetime.timezone.utc),
+        after=datetime.datetime(2026, 12, 16, 10, 0, tzinfo=datetime.UTC),
     )
 
     # Page 1 (limit=5): chunk 1 fetches r00..r04 + m00..m02 (8 items, 3 matches),
@@ -408,12 +456,18 @@ def test_asc_50_message_benchmark_under_250ms_and_bounded_concurrency(gmail_stub
     assert gmail_stub.list_calls == 1
     assert len(gmail_stub.meta_calls) == 50
     assert 1 < gmail_stub.max_conc <= gmail.MAX_METADATA_WORKERS
-    assert elapsed_ms < 250.0, f"50-message asc search took {elapsed_ms:.2f} ms (limit 250 ms)"
+    assert elapsed_ms < 250.0, (
+        f"50-message asc search took {elapsed_ms:.2f} ms (limit 250 ms)"
+    )
 
 
 def test_asc_boundary_rejections_parallel_exact_order_and_cursor(gmail_stub):
-    t_rejected = int(datetime.datetime(2026, 12, 16, 8, 0, tzinfo=datetime.timezone.utc).timestamp() * 1000)
-    t_match = int(datetime.datetime(2026, 12, 16, 12, 0, tzinfo=datetime.timezone.utc).timestamp() * 1000)
+    t_rejected = int(
+        datetime.datetime(2026, 12, 16, 8, 0, tzinfo=datetime.UTC).timestamp() * 1000
+    )
+    t_match = int(
+        datetime.datetime(2026, 12, 16, 12, 0, tzinfo=datetime.UTC).timestamp() * 1000
+    )
     rejected_ids = [f"r{i:03d}" for i in range(100)]
     match_ids = [f"m{i:03d}" for i in range(52)]
     asc_ids = rejected_ids + match_ids
@@ -432,7 +486,7 @@ def test_asc_boundary_rejections_parallel_exact_order_and_cursor(gmail_stub):
     criteria = Criteria(
         folder="inbox",
         order="asc",
-        after=datetime.datetime(2026, 12, 16, 10, 0, tzinfo=datetime.timezone.utc),
+        after=datetime.datetime(2026, 12, 16, 10, 0, tzinfo=datetime.UTC),
     )
 
     start = time.perf_counter()
@@ -443,7 +497,9 @@ def test_asc_boundary_rejections_parallel_exact_order_and_cursor(gmail_stub):
     assert cursor is not None and cursor.endswith(":150")
     assert len(gmail_stub.meta_calls) == 150
     assert 1 < gmail_stub.max_conc <= gmail.MAX_METADATA_WORKERS
-    assert elapsed_ms < 700.0, f"asc boundary-rejection search took {elapsed_ms:.2f} ms (limit 700 ms)"
+    assert elapsed_ms < 700.0, (
+        f"asc boundary-rejection search took {elapsed_ms:.2f} ms (limit 700 ms)"
+    )
 
     # Resuming returns the remaining 2 matches and terminates cleanly.
     page2, cursor2 = provider.search(criteria, 50, cursor)
@@ -451,11 +507,14 @@ def test_asc_boundary_rejections_parallel_exact_order_and_cursor(gmail_stub):
     assert cursor2 is None
 
 
-@pytest.mark.parametrize("status,expected_code", [
-    (404, "NOT_FOUND"),
-    (429, "RATE_LIMITED"),
-    (500, "PROVIDER_UNAVAILABLE"),
-])
+@pytest.mark.parametrize(
+    "status,expected_code",
+    [
+        (404, "NOT_FOUND"),
+        (429, "RATE_LIMITED"),
+        (500, "PROVIDER_UNAVAILABLE"),
+    ],
+)
 def test_asc_error_cancels_pending_work_propagates_code_and_leaks_no_threads(
     gmail_stub, status, expected_code
 ):
@@ -501,4 +560,3 @@ def test_asc_concurrent_401_triggers_single_oauth_refresh_and_succeeds(gmail_stu
     assert [r.native_id for r in results] == asc_ids
     # 1 initial token fetch (for list) + 1 deduplicated refresh (for concurrent 401s on metadata)
     assert len(gmail_stub.token_requests) == 2
-

@@ -1,16 +1,34 @@
 """Microsoft Graph. Nessuna rotta per send, move, delete o PATCH."""
-from collections.abc import Callable
+
 import threading
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from functools import partial
 from urllib.parse import parse_qs, quote, urlsplit
 
 from ..errors import GatewayError
 from ..sanitize import one_line
-from .base import (DEFAULT_FETCH_WORKERS, MAX_ASC_SCAN, MAX_FOLDERS, MAX_MESSAGE_BYTES,
-                   MAX_THREAD_SCAN, AscCursorCache, Criteria, Draft, Fetched, Folder, SearchResult,
-                   Summary, Thread,
-                   collect_asc_pages, in_range, iso_utc, opt_int, run_concurrent_batch,
-                   thread_window)
+from .base import (
+    DEFAULT_FETCH_WORKERS,
+    MAX_ASC_SCAN,
+    MAX_FOLDERS,
+    MAX_MESSAGE_BYTES,
+    MAX_THREAD_SCAN,
+    AscCursorCache,
+    Criteria,
+    Draft,
+    Fetched,
+    Folder,
+    SearchResult,
+    Summary,
+    Thread,
+    collect_asc_pages,
+    in_range,
+    iso_utc,
+    opt_int,
+    run_concurrent_batch,
+    thread_window,
+)
 from .http import HttpTransport
 
 ALLOWED_HOSTS = frozenset({("graph.microsoft.com", 443)})
@@ -56,7 +74,9 @@ def _term(value: str) -> str:
 
 
 def _has_kql(criteria: Criteria) -> bool:
-    return bool(criteria.text or criteria.sender or criteria.recipient or criteria.subject)
+    return bool(
+        criteria.text or criteria.sender or criteria.recipient or criteria.subject
+    )
 
 
 def build_search(criteria: Criteria) -> str:
@@ -111,19 +131,26 @@ def _is_flagged(item: dict) -> bool | None:
 
 def _summary(item: dict) -> Summary:
     return Summary(
-        item["id"], item.get("receivedDateTime"), None, item.get("hasAttachments"),
-        one_line(item.get("subject") or ""), _address(item.get("from")),
+        item["id"],
+        item.get("receivedDateTime"),
+        None,
+        item.get("hasAttachments"),
+        one_line(item.get("subject") or ""),
+        _address(item.get("from")),
         [_address(r) for r in (item.get("toRecipients") or [])[:50]],
         one_line(item.get("bodyPreview") or "", 300),
         thread_id=item.get("conversationId"),
         is_unread=None if item.get("isRead") is None else not bool(item["isRead"]),
-        is_flagged=_is_flagged(item))
+        is_flagged=_is_flagged(item),
+    )
 
 
 def _next_page_token(found: dict) -> str | None:
     # Dal nextLink si prende solo il token di pagina, mai l'URL.
     query = parse_qs(urlsplit(found.get("@odata.nextLink", "")).query)
-    return next((f"{k}={query[k][0]}" for k in ("$skiptoken", "$skip") if k in query), None)
+    return next(
+        (f"{k}={query[k][0]}" for k in ("$skiptoken", "$skip") if k in query), None
+    )
 
 
 def _is_excluded_folder(item: dict) -> bool:
@@ -151,7 +178,9 @@ def _folder_role(item: dict) -> str:
 class OutlookProvider:
     kind = "outlook"
 
-    def __init__(self, address: str, transport: HttpTransport, max_asc_scan: int = MAX_ASC_SCAN):
+    def __init__(
+        self, address: str, transport: HttpTransport, max_asc_scan: int = MAX_ASC_SCAN
+    ):
         self.address = address
         self._http = transport
         self._max_asc_scan = max_asc_scan
@@ -161,7 +190,9 @@ class OutlookProvider:
         self._excluded_loaded = False
         self._excluded_event: threading.Event | None = None
 
-    def _fetch_folder_pages(self, path: str, max_items: int) -> tuple[list[dict], list[str], bool]:
+    def _fetch_folder_pages(
+        self, path: str, max_items: int
+    ) -> tuple[list[dict], list[str], bool]:
         kept: list[dict] = []
         excluded: list[str] = []
         token: str | None = None
@@ -201,8 +232,11 @@ class OutlookProvider:
                     truncated = True
                     break
                 remaining = MAX_FOLDERS - len(out)
+                level_results: list = []
                 if len(frontier) == 1:
-                    level_results = [self._fetch_folder_pages(frontier[0][0], remaining)]
+                    level_results = [
+                        self._fetch_folder_pages(frontier[0][0], remaining)
+                    ]
                 else:
                     if executor is None:
                         executor = ThreadPoolExecutor(
@@ -218,7 +252,9 @@ class OutlookProvider:
                         level_results[future_to_index[future]] = future.result()
 
                 next_frontier: list[tuple[str, str | None]] = []
-                for (_, parent_id), (items, page_excluded, page_truncated) in zip(frontier, level_results):
+                for (_, parent_id), (items, page_excluded, page_truncated) in zip(
+                    frontier, level_results, strict=False
+                ):
                     excluded.update(page_excluded)
                     if page_truncated:
                         truncated = True
@@ -228,10 +264,16 @@ class OutlookProvider:
                             break
                         folder_id = item["id"]
                         display_name = one_line(item.get("displayName") or folder_id)
-                        out.append(Folder(
-                            folder_id, display_name, _folder_role(item), parent_id,
-                            unread_count=opt_int(item.get("unreadItemCount")),
-                            total_count=opt_int(item.get("totalItemCount"))))
+                        out.append(
+                            Folder(
+                                folder_id,
+                                display_name,
+                                _folder_role(item),
+                                parent_id,
+                                unread_count=opt_int(item.get("unreadItemCount")),
+                                total_count=opt_int(item.get("totalItemCount")),
+                            )
+                        )
                         if (item.get("childFolderCount") or 0) > 0:
                             if depth < MAX_FOLDER_DEPTH:
                                 child_path = f"/v1.0/me/mailFolders/{quote(folder_id, safe='=')}/childFolders"
@@ -279,13 +321,18 @@ class OutlookProvider:
         """Id di Cestino e Indesiderata e di tutte le loro sottocartelle. Graph v1.0 non ha
         wellKnownName e i nomi sono nella lingua della casella: si parte dai nomi riservati nel
         percorso. Se non si riesce a sapere quali sono, errore: mai inclusione silenziosa."""
-        failure = GatewayError("PROVIDER_UNAVAILABLE",
-                               "Cestino o posta indesiderata non identificabili: nulla letto")
+        failure = GatewayError(
+            "PROVIDER_UNAVAILABLE",
+            "Cestino o posta indesiderata non identificabili: nulla letto",
+        )
         ids: set[str] = set()
         try:
-            queue = [self._http.json("GET", f"/v1.0/me/mailFolders/{name}",
-                                     params={"$select": "id"}).get("id")
-                     for name in sorted(_EXCLUDED_WELL_KNOWN)]
+            queue = [
+                self._http.json(
+                    "GET", f"/v1.0/me/mailFolders/{name}", params={"$select": "id"}
+                ).get("id")
+                for name in sorted(_EXCLUDED_WELL_KNOWN)
+            ]
             while queue:
                 folder_id = queue.pop()
                 if not folder_id or len(ids) >= _MAX_EXCLUDED_FOLDERS:
@@ -294,7 +341,11 @@ class OutlookProvider:
                     continue
                 ids.add(folder_id)
                 path = f"/v1.0/me/mailFolders/{quote(folder_id, safe='=')}/childFolders"
-                params = {"$select": "id", "$top": _THREAD_PAGE_SIZE, "includeHiddenFolders": "true"}
+                params = {
+                    "$select": "id",
+                    "$top": _THREAD_PAGE_SIZE,
+                    "includeHiddenFolders": "true",
+                }
                 for _ in range(_MAX_EXCLUDED_FOLDERS):
                     found = self._http.json("GET", path, params=params)
                     queue.extend(child.get("id") for child in found.get("value", []))
@@ -334,7 +385,9 @@ class OutlookProvider:
             search = build_search(criteria)
             path, select, excluded_ids = self._search_target(criteria)
 
-            def _fetch_page(page_size: int, token: str | None) -> tuple[list[Summary], str | None]:
+            def _fetch_page(
+                page_size: int, token: str | None
+            ) -> tuple[list[Summary], str | None]:
                 params: dict = {"$top": page_size, "$select": select, "$search": search}
                 if token:
                     key, _, value = token.partition("=")
@@ -343,9 +396,11 @@ class OutlookProvider:
                 items = found.get("value", [])
                 if criteria.folder == "all":
                     items = [
-                        item for item in items
+                        item
+                        for item in items
                         if (item.get("parentFolderId") or "") not in excluded_ids
-                        and (item.get("parentFolderId") or "").strip().lower() not in _EXCLUDED_WELL_KNOWN
+                        and (item.get("parentFolderId") or "").strip().lower()
+                        not in _EXCLUDED_WELL_KNOWN
                     ]
                 return [_summary(item) for item in items], _next_page_token(found)
 
@@ -355,19 +410,26 @@ class OutlookProvider:
                 max_page_size=250,
             )
             summaries = [
-                s for s in collected
+                s
+                for s in collected
                 if in_range(s.received_at, criteria.after, criteria.before)
                 and (not criteria.flagged_only or s.is_flagged is True)
             ]
             summaries.reverse()
             scan_id, offset = self._asc_cache.store(summaries), 0
 
-        page = summaries[offset:offset + limit]
+        page = summaries[offset : offset + limit]
         next_offset = offset + len(page)
-        more = AscCursorCache.format_cursor(scan_id, next_offset) if next_offset < len(summaries) else None
+        more = (
+            AscCursorCache.format_cursor(scan_id, next_offset)
+            if next_offset < len(summaries)
+            else None
+        )
         return SearchResult(page, more, total_count=len(summaries), total_estimate=None)
 
-    def search(self, criteria: Criteria, limit: int, cursor: str | None) -> SearchResult:
+    def search(
+        self, criteria: Criteria, limit: int, cursor: str | None
+    ) -> SearchResult:
         use_kql = _has_kql(criteria)
         if use_kql and criteria.order == "asc":
             return self._search_kql_asc(criteria, limit, cursor)
@@ -390,12 +452,15 @@ class OutlookProvider:
         items = found.get("value", [])
         if criteria.folder == "all":
             items = [
-                item for item in items
+                item
+                for item in items
                 if (item.get("parentFolderId") or "") not in excluded_ids
-                and (item.get("parentFolderId") or "").strip().lower() not in _EXCLUDED_WELL_KNOWN
+                and (item.get("parentFolderId") or "").strip().lower()
+                not in _EXCLUDED_WELL_KNOWN
             ]
         results = [
-            s for s in (_summary(item) for item in items[:limit])
+            s
+            for s in (_summary(item) for item in items[:limit])
             if in_range(s.received_at, criteria.after, criteria.before)
             and (not (use_kql and criteria.flagged_only) or s.is_flagged is True)
         ]
@@ -403,11 +468,18 @@ class OutlookProvider:
         total_count: int | None = None
         if single_folder_filter:
             total_count = opt_int(found.get("@odata.count"))
-            if total_count is None and cursor is None and next_token is None and len(items) <= limit:
+            if (
+                total_count is None
+                and cursor is None
+                and next_token is None
+                and len(items) <= limit
+            ):
                 total_count = len(results)
         elif cursor is None and next_token is None and len(items) <= limit:
             total_count = len(results)
-        return SearchResult(results, next_token, total_count=total_count, total_estimate=None)
+        return SearchResult(
+            results, next_token, total_count=total_count, total_estimate=None
+        )
 
     def _batch_workers(self) -> int:
         pool_size = getattr(self._http, "max_connections", DEFAULT_FETCH_WORKERS)
@@ -417,9 +489,15 @@ class OutlookProvider:
 
     def fetch(self, native_id: str) -> Fetched:
         path = f"/v1.0/me/messages/{quote(native_id, safe='=')}"
-        meta = self._http.json("GET", path, params={"$select": "receivedDateTime,conversationId"})
-        return Fetched(self._http.request("GET", path + "/$value"), meta.get("receivedDateTime"),
-                       meta.get("conversationId"), native_id=native_id)
+        meta = self._http.json(
+            "GET", path, params={"$select": "receivedDateTime,conversationId"}
+        )
+        return Fetched(
+            self._http.request("GET", path + "/$value"),
+            meta.get("receivedDateTime"),
+            meta.get("conversationId"),
+            native_id=native_id,
+        )
 
     def _conversation(self, native_thread_id: str) -> tuple[list[dict], bool]:
         """Tutti i messaggi della conversazione, seguendo nextLink; True se ne restano fuori."""
@@ -435,7 +513,9 @@ class OutlookProvider:
             items.extend(found.get("value", []))
             token = _next_page_token(found)
             if len(items) >= MAX_THREAD_SCAN:
-                return items[:MAX_THREAD_SCAN], bool(token) or len(items) > MAX_THREAD_SCAN
+                return items[:MAX_THREAD_SCAN], bool(token) or len(
+                    items
+                ) > MAX_THREAD_SCAN
             if not token:
                 if found.get("@odata.nextLink"):
                     break  # pagina successiva che non sappiamo seguire: si dichiara
@@ -444,45 +524,75 @@ class OutlookProvider:
             params[key] = value
         return items, True
 
-    def fetch_thread(self, native_thread_id: str, limit: int, start_id: str | None = None,
-                     include_trash_and_spam: bool = False) -> Thread:
+    def fetch_thread(
+        self,
+        native_thread_id: str,
+        limit: int,
+        start_id: str | None = None,
+        include_trash_and_spam: bool = False,
+    ) -> Thread:
         excluded = None if include_trash_and_spam else self._excluded_folder_ids()
         items, capped = self._conversation(native_thread_id)
         if excluded is not None:
             if any(not m.get("parentFolderId") for m in items):
-                raise GatewayError("PROVIDER_UNAVAILABLE",
-                                   "cartella di un messaggio sconosciuta: nulla letto")
+                raise GatewayError(
+                    "PROVIDER_UNAVAILABLE",
+                    "cartella di un messaggio sconosciuta: nulla letto",
+                )
             kept = [m for m in items if m["parentFolderId"] not in excluded]
             if items and not kept:
                 raise GatewayError(
-                    "NOT_FOUND", "conversazione solo nel Cestino o in posta indesiderata: "
-                                 "per leggerla serve include_trash_and_spam")
+                    "NOT_FOUND",
+                    "conversazione solo nel Cestino o in posta indesiderata: "
+                    "per leggerla serve include_trash_and_spam",
+                )
             items = kept
         items.sort(key=lambda m: (m.get("receivedDateTime") or "", m["id"]))
         page, next_id = thread_window(items, [m["id"] for m in items], start_id, limit)
         results: list[Fetched] = []
         for item in page:
             path = f"/v1.0/me/messages/{quote(item['id'], safe='=')}"
-            results.append(Fetched(
-                self._http.request("GET", path + "/$value"),
-                item.get("receivedDateTime"),
-                item.get("conversationId") or native_thread_id,
-                native_id=item["id"]))
-        return Thread(results, len(items), next_id,
-                      limits=("scan_limit_reached",) if capped else ())
+            results.append(
+                Fetched(
+                    self._http.request("GET", path + "/$value"),
+                    item.get("receivedDateTime"),
+                    item.get("conversationId") or native_thread_id,
+                    native_id=item["id"],
+                )
+            )
+        return Thread(
+            results,
+            len(items),
+            next_id,
+            limits=("scan_limit_reached",) if capped else (),
+        )
 
-    def fetch_many(self, native_ids: list[str], deadline: float | None = None,
-                   clock: Callable[[], float] | None = None) -> dict[str, Fetched | GatewayError]:
+    def fetch_many(
+        self,
+        native_ids: list[str],
+        deadline: float | None = None,
+        clock: Callable[[], float] | None = None,
+    ) -> dict[str, Fetched | GatewayError]:
         unique_ids = list(dict.fromkeys(native_ids))
         if not unique_ids:
             return {}
         tasks: list[tuple[tuple[str, str], Callable[[], object]]] = []
         for nid in unique_ids:
             path = f"/v1.0/me/messages/{quote(nid, safe='=')}"
-            tasks.append(((nid, "meta"), lambda p=path: self._http.json(
-                "GET", p, params={"$select": "receivedDateTime,conversationId"})))
-            tasks.append(((nid, "raw"), lambda p=path: self._http.request(
-                "GET", p + "/$value")))
+            tasks.append(
+                (
+                    (nid, "meta"),
+                    partial(
+                        self._http.json,
+                        "GET",
+                        path,
+                        params={"$select": "receivedDateTime,conversationId"},
+                    ),
+                )
+            )
+            tasks.append(
+                ((nid, "raw"), partial(self._http.request, "GET", path + "/$value"))
+            )
         raw_results = run_concurrent_batch(
             tasks,
             max_workers=self._batch_workers(),
@@ -503,8 +613,12 @@ class OutlookProvider:
             elif len(raw) > MAX_MESSAGE_BYTES:
                 results[nid] = GatewayError("LIMIT_EXCEEDED")
             else:
-                results[nid] = Fetched(raw, meta.get("receivedDateTime"),
-                                       meta.get("conversationId"), native_id=nid)
+                results[nid] = Fetched(
+                    raw,
+                    meta.get("receivedDateTime"),
+                    meta.get("conversationId"),
+                    native_id=nid,
+                )
         return results
 
     def create_draft(self, draft: Draft) -> None:

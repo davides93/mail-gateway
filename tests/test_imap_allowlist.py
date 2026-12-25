@@ -1,4 +1,5 @@
 """Unit and integration tests for expanded IMAP allowlist, custom hosts, and SSRF protection."""
+
 import json
 import os
 import socket
@@ -19,7 +20,6 @@ from mailgw.providers.imap_pec import (
     default_folders_for_host,
 )
 from mailgw.service import MailService
-
 
 EXPECTED_CURATED_HOSTS = {
     "imap.fastmail.com",
@@ -54,7 +54,10 @@ def test_curated_hosts_accepted_on_993_and_unlisted_or_non_993_rejected():
     assert default_folders_for_host("imap.mail.me.com") == ("Drafts", "Sent Messages")
     assert default_folders_for_host("imap.mail.yahoo.com") == ("Draft", "Sent")
     assert default_folders_for_host("mail.postecert.it") == ("Bozze", "Inviata")
-    assert default_folders_for_host("imaps.pec.aruba.it") == ("INBOX.Drafts", "INBOX.Sent")
+    assert default_folders_for_host("imaps.pec.aruba.it") == (
+        "INBOX.Drafts",
+        "INBOX.Sent",
+    )
     assert default_folders_for_host("imap.custom.example") == ("Drafts", "Sent")
 
     # Unlisted hosts and non-993 ports must be rejected with ConfigError
@@ -66,14 +69,18 @@ def test_curated_hosts_accepted_on_993_and_unlisted_or_non_993_rejected():
         ("mail.postecert.it", 995),
     ]:
         with pytest.raises(ConfigError):
-            ImapPecProvider("user@example.com", bad_host, bad_port, "Drafts", lambda: "pw")
+            ImapPecProvider(
+                "user@example.com", bad_host, bad_port, "Drafts", lambda: "pw"
+            )
 
 
 # ------------------------------------------------------------------ config.py custom hosts
 
 
 def test_parse_allowed_imap_hosts_merges_valid_public_hosts():
-    merged = config.parse_allowed_imap_hosts(["IMAP.Custom-Corp.COM", "mail.example.org"])
+    merged = config.parse_allowed_imap_hosts(
+        ["IMAP.Custom-Corp.COM", "mail.example.org"]
+    )
     assert ALLOWED_ENDPOINTS.issubset(merged)
     assert ("imap.custom-corp.com", 993) in merged
     assert ("mail.example.org", 993) in merged
@@ -81,37 +88,40 @@ def test_parse_allowed_imap_hosts_merges_valid_public_hosts():
     assert config.parse_allowed_imap_hosts([]) == ALLOWED_ENDPOINTS
 
 
-@pytest.mark.parametrize("bad_value", [
-    "imap.example.com",
-    {"host": "imap.example.com"},
-    123,
-    [123],
-    [""],
-    ["   "],
-    [" imap.example.com"],
-    ["imap.example.com "],
-    ["127.0.0.1"],
-    ["10.0.0.1"],
-    ["93.184.216.34"],
-    ["::1"],
-    ["[::1]"],
-    ["2001:db8::1"],
-    ["localhost"],
-    ["mail.localhost"],
-    ["mail.local"],
-    ["mail.localdomain"],
-    ["mail.internal"],
-    ["mail.home.arpa"],
-    ["singlelabel"],
-    ["imap.example.com:993"],
-    ["imaps://imap.example.com"],
-    ["*.example.com"],
-    ["imap.example.com."],
-    ["-bad.example.com"],
-    ["bad-.example.com"],
-    ["imap..example.com"],
-    ["imap.123"],
-])
+@pytest.mark.parametrize(
+    "bad_value",
+    [
+        "imap.example.com",
+        {"host": "imap.example.com"},
+        123,
+        [123],
+        [""],
+        ["   "],
+        [" imap.example.com"],
+        ["imap.example.com "],
+        ["127.0.0.1"],
+        ["10.0.0.1"],
+        ["93.184.216.34"],
+        ["::1"],
+        ["[::1]"],
+        ["2001:db8::1"],
+        ["localhost"],
+        ["mail.localhost"],
+        ["mail.local"],
+        ["mail.localdomain"],
+        ["mail.internal"],
+        ["mail.home.arpa"],
+        ["singlelabel"],
+        ["imap.example.com:993"],
+        ["imaps://imap.example.com"],
+        ["*.example.com"],
+        ["imap.example.com."],
+        ["-bad.example.com"],
+        ["bad-.example.com"],
+        ["imap..example.com"],
+        ["imap.123"],
+    ],
+)
 def test_parse_allowed_imap_hosts_rejects_malformed_or_ip_literals(bad_value):
     with pytest.raises(ConfigError):
         config.parse_allowed_imap_hosts(bad_value)
@@ -161,29 +171,32 @@ def test_config_load_allows_custom_hosts_in_accounts_json(tmp_path, monkeypatch)
 # ------------------------------------------------------------------ tls_connect SSRF protection
 
 
-@pytest.mark.parametrize("bad_ips", [
-    ["127.0.0.1"],
-    ["127.0.0.2"],
-    ["::1"],
-    ["10.0.0.1"],
-    ["172.16.0.1"],
-    ["192.168.1.1"],
-    ["169.254.169.254"],
-    ["100.64.0.1"],
-    ["0.0.0.0"],
-    ["224.0.0.1"],
-    ["240.0.0.1"],
-    ["fc00::1"],
-    ["fd12:3456::1"],
-    ["fe80::1"],
-    ["ff02::1"],
-    ["::"],
-    ["::ffff:127.0.0.1"],
-    ["::ffff:10.0.0.1"],
-    ["::ffff:169.254.169.254"],
-    # Mixed public + private DNS response must also be rejected
-    ["93.184.216.34", "127.0.0.1"],
-])
+@pytest.mark.parametrize(
+    "bad_ips",
+    [
+        ["127.0.0.1"],
+        ["127.0.0.2"],
+        ["::1"],
+        ["10.0.0.1"],
+        ["172.16.0.1"],
+        ["192.168.1.1"],
+        ["169.254.169.254"],
+        ["100.64.0.1"],
+        ["0.0.0.0"],
+        ["224.0.0.1"],
+        ["240.0.0.1"],
+        ["fc00::1"],
+        ["fd12:3456::1"],
+        ["fe80::1"],
+        ["ff02::1"],
+        ["::"],
+        ["::ffff:127.0.0.1"],
+        ["::ffff:10.0.0.1"],
+        ["::ffff:169.254.169.254"],
+        # Mixed public + private DNS response must also be rejected
+        ["93.184.216.34", "127.0.0.1"],
+    ],
+)
 def test_tls_connect_blocks_non_public_ips_before_socket(monkeypatch, bad_ips):
     def fake_getaddrinfo(host, port, type=0):
         res = []
@@ -219,15 +232,21 @@ def test_tls_connect_rejects_dns_failure_and_non_993_port(monkeypatch):
     assert exc.value.code == "PROVIDER_UNAVAILABLE"
 
 
-@pytest.mark.parametrize("public_ip,family", [
-    ("93.184.216.34", socket.AF_INET),
-    ("2606:2800:220:1:248:1893:25c8:1946", socket.AF_INET6),
-])
+@pytest.mark.parametrize(
+    "public_ip,family",
+    [
+        ("93.184.216.34", socket.AF_INET),
+        ("2606:2800:220:1:248:1893:25c8:1946", socket.AF_INET6),
+    ],
+)
 def test_tls_connect_allows_public_ip(monkeypatch, public_ip, family):
     sockaddr = (public_ip, 993, 0, 0) if family == socket.AF_INET6 else (public_ip, 993)
     monkeypatch.setattr(
-        socket, "getaddrinfo",
-        lambda host, port, type=0: [(family, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", sockaddr)],
+        socket,
+        "getaddrinfo",
+        lambda host, port, type=0: [
+            (family, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", sockaddr)
+        ],
     )
     opened = []
 
@@ -263,36 +282,49 @@ def _make_env(tmp_path, extra_cfg=None):
     return cfg_path, secrets_dir, state_dir
 
 
-def test_account_store_onboards_curated_and_custom_hosts_with_probe(tmp_path, monkeypatch):
+def test_account_store_onboards_curated_and_custom_hosts_with_probe(
+    tmp_path, monkeypatch
+):
     cfg_path, secrets_dir, state_dir = _make_env(
-        tmp_path, {"allowed_imap_hosts": ["imap.custom-corp.example"]},
+        tmp_path,
+        {"allowed_imap_hosts": ["imap.custom-corp.example"]},
     )
-    store = accounts.AccountStore(str(cfg_path), root_check=lambda p: None, reload_service=lambda d: True)
+    store = accounts.AccountStore(
+        str(cfg_path), root_check=lambda p: None, reload_service=lambda d: True
+    )
 
     # Probe runs real ImapPecProvider against local fake IMAP (overriding only connect)
     fake = fake_imap(hostile_email("http://127.0.0.1:9"))
     real_provider = config.ImapPecProvider
 
     def fake_tls_provider(*args, **kwargs):
-        kwargs["connect"] = lambda h, p: GuardedIMAP4("127.0.0.1", fake.server_address[1], timeout=5)
+        kwargs["connect"] = lambda h, p: GuardedIMAP4(
+            "127.0.0.1", fake.server_address[1], timeout=5
+        )
         return real_provider(*args, **kwargs)
 
     monkeypatch.setattr(config, "ImapPecProvider", fake_tls_provider)
     try:
-        store.add_pec({
-            "name": "corp1",
-            "address": "me@custom-corp.example",
-            "host": "imap.custom-corp.example",
-            "drafts_folder": "Drafts",
-            "password": "APP-PASSWORD-1",
-        })
+        store.add_pec(
+            {
+                "name": "corp1",
+                "address": "me@custom-corp.example",
+                "host": "imap.custom-corp.example",
+                "drafts_folder": "Drafts",
+                "password": "APP-PASSWORD-1",
+            }
+        )
         assert any(kind == "ok" for kind, _ in store.flash), store.flash
         assert any(c.startswith("EXAMINE INBOX") for c in fake.commands)
-        assert not any(c.startswith(("APPEND", "STORE", "EXPUNGE")) for c in fake.commands)
+        assert not any(
+            c.startswith(("APPEND", "STORE", "EXPUNGE")) for c in fake.commands
+        )
 
         saved = config.load_accounts_file(
             str(state_dir / "accounts.json"),
-            allowed_endpoints=config.parse_allowed_imap_hosts(["imap.custom-corp.example"]),
+            allowed_endpoints=config.parse_allowed_imap_hosts(
+                ["imap.custom-corp.example"]
+            ),
         )
         assert saved["corp1"]["host"] == "imap.custom-corp.example"
         assert stat.S_IMODE(os.stat(secrets_dir / "corp1-pec").st_mode) == 0o400
@@ -300,13 +332,15 @@ def test_account_store_onboards_curated_and_custom_hosts_with_probe(tmp_path, mo
         # Unlisted host must be rejected before probing
         store.flash.clear()
         before_cmds = len(fake.commands)
-        store.add_pec({
-            "name": "bad1",
-            "address": "me@evil.example",
-            "host": "imap.evil.example",
-            "drafts_folder": "Drafts",
-            "password": "APP-PASSWORD-2",
-        })
+        store.add_pec(
+            {
+                "name": "bad1",
+                "address": "me@evil.example",
+                "host": "imap.evil.example",
+                "drafts_folder": "Drafts",
+                "password": "APP-PASSWORD-2",
+            }
+        )
         assert any(kind == "err" for kind, _ in store.flash)
         assert len(fake.commands) == before_cmds
     finally:
@@ -314,24 +348,43 @@ def test_account_store_onboards_curated_and_custom_hosts_with_probe(tmp_path, mo
         fake.server_close()
 
 
-def test_account_store_probe_blocks_custom_host_resolving_to_private_ip(tmp_path, monkeypatch):
+def test_account_store_probe_blocks_custom_host_resolving_to_private_ip(
+    tmp_path, monkeypatch
+):
     cfg_path, secrets_dir, state_dir = _make_env(
-        tmp_path, {"allowed_imap_hosts": ["imap.internal-rebind.example"]},
+        tmp_path,
+        {"allowed_imap_hosts": ["imap.internal-rebind.example"]},
     )
-    store = accounts.AccountStore(str(cfg_path), root_check=lambda p: None, reload_service=lambda d: True)
+    store = accounts.AccountStore(
+        str(cfg_path), root_check=lambda p: None, reload_service=lambda d: True
+    )
 
     monkeypatch.setattr(
-        socket, "getaddrinfo",
-        lambda host, port, type=0: [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("192.168.1.50", port))],
+        socket,
+        "getaddrinfo",
+        lambda host, port, type=0: [
+            (
+                socket.AF_INET,
+                socket.SOCK_STREAM,
+                socket.IPPROTO_TCP,
+                "",
+                ("192.168.1.50", port),
+            )
+        ],
     )
-    store.add_pec({
-        "name": "rebind1",
-        "address": "me@internal-rebind.example",
-        "host": "imap.internal-rebind.example",
-        "drafts_folder": "Drafts",
-        "password": "APP-PASSWORD-3",
-    })
-    assert any(kind == "err" and "server IMAP non raggiungibile" in msg for kind, msg in store.flash)
+    store.add_pec(
+        {
+            "name": "rebind1",
+            "address": "me@internal-rebind.example",
+            "host": "imap.internal-rebind.example",
+            "drafts_folder": "Drafts",
+            "password": "APP-PASSWORD-3",
+        }
+    )
+    assert any(
+        kind == "err" and "server IMAP non raggiungibile" in msg
+        for kind, msg in store.flash
+    )
     assert not any("192.168.1.50" in msg for _, msg in store.flash)
     assert not (state_dir / "accounts.json").exists()
     assert list(secrets_dir.iterdir()) == []
@@ -339,29 +392,40 @@ def test_account_store_probe_blocks_custom_host_resolving_to_private_ip(tmp_path
 
 def test_appapi_account_list_returns_merged_curated_and_custom_hosts(tmp_path):
     cfg_path, _, state_dir = _make_env(
-        tmp_path, {"allowed_imap_hosts": ["imap.custom-corp.example"]},
+        tmp_path,
+        {"allowed_imap_hosts": ["imap.custom-corp.example"]},
     )
     accounts_file = state_dir / "accounts.json"
-    accounts_file.write_text(json.dumps({"accounts": {
-        "corp": {
-            "type": "pec",
-            "address": "me@custom-corp.example",
-            "host": "imap.custom-corp.example",
-            "port": 993,
-            "drafts_folder": "Drafts",
-            "secret_name": "corp-pec",
-        }
-    }}))
+    accounts_file.write_text(
+        json.dumps(
+            {
+                "accounts": {
+                    "corp": {
+                        "type": "pec",
+                        "address": "me@custom-corp.example",
+                        "host": "imap.custom-corp.example",
+                        "port": 993,
+                        "drafts_folder": "Drafts",
+                        "secret_name": "corp-pec",
+                    }
+                }
+            }
+        )
+    )
     os.chmod(accounts_file, 0o600)
 
-    store = accounts.AccountStore(str(cfg_path), root_check=lambda p: None, reload_service=lambda d: True)
+    store = accounts.AccountStore(
+        str(cfg_path), root_check=lambda p: None, reload_service=lambda d: True
+    )
 
     class StubGate:
         service = MailService({})
 
     api = appapi.AppApi(StubGate(), accounts=store)
     listed = api._account_list()
-    assert set(listed["pec"]["hosts"]) == EXPECTED_CURATED_HOSTS | {"imap.custom-corp.example"}
+    assert set(listed["pec"]["hosts"]) == EXPECTED_CURATED_HOSTS | {
+        "imap.custom-corp.example"
+    }
     assert listed["pec"]["hosts"] == sorted(listed["pec"]["hosts"])
     assert set(listed["pec"]["drafts_folders"]) == set(ALLOWED_DRAFTS)
     assert any(a["name"] == "corp" and a["managed"] is True for a in listed["accounts"])

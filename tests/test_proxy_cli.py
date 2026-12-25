@@ -1,4 +1,5 @@
 """Cross-platform CLI tests for mailgw-proxy packaging and --print-config helper."""
+
 import json
 import shlex
 import shutil
@@ -8,15 +9,26 @@ import sys
 import pytest
 
 from mailgw.errors import GatewayError
-from mailgw.gate import Gate, REQUESTER, validate_requester
+from mailgw.gate import REQUESTER, Gate, validate_requester
 from mailgw.service import MailService
-from mailgw_proxy.__main__ import DEFAULT_SOCKET, UVX_SOURCE, _format_http_url, main, render_client_config
+from mailgw_proxy.__main__ import (
+    DEFAULT_SOCKET,
+    UVX_SOURCE,
+    _format_http_url,
+    main,
+    render_client_config,
+)
 from mailgw_proxy.http_transport import StreamableHttpServer
 
 
 @pytest.fixture(autouse=True)
 def _clean_env(monkeypatch):
-    for key in ("MAILGW_SOCKET", "MAILGW_ATTACHMENTS_ROOT", "MAILGW_REQUESTER", "MAILGW_HTTP_TOKEN"):
+    for key in (
+        "MAILGW_SOCKET",
+        "MAILGW_ATTACHMENTS_ROOT",
+        "MAILGW_REQUESTER",
+        "MAILGW_HTTP_TOKEN",
+    ):
         monkeypatch.delenv(key, raising=False)
 
 
@@ -148,8 +160,10 @@ def test_console_script_entrypoint_runs_without_socket():
 def test_print_codex_config_preserves_read_only(capsys):
     import tomllib
 
-    rc = main(["--print-config", "codex", "--read-only", "--requester", "codex"],
-              server_uid=_forbid_server_uid)
+    rc = main(
+        ["--print-config", "codex", "--read-only", "--requester", "codex"],
+        server_uid=_forbid_server_uid,
+    )
     assert rc == 0
     captured = capsys.readouterr()
     assert captured.err == ""
@@ -162,7 +176,13 @@ def test_print_codex_config_preserves_read_only(capsys):
 
 def test_print_config_vscode_schema(capsys):
     rc = main(
-        ["--print-config", "vscode", "--attachments-root", "/Users/alice/att", "--read-only"],
+        [
+            "--print-config",
+            "vscode",
+            "--attachments-root",
+            "/Users/alice/att",
+            "--read-only",
+        ],
         server_uid=_forbid_server_uid,
     )
     assert rc == 0
@@ -255,10 +275,23 @@ def test_print_config_uvx_mode_across_stdio_clients(capsys):
         "args": ["--from", UVX_SOURCE, "mailgw-proxy"],
     }
 
-    rc = main(["--print-config", "claude-code", "--uvx", "--requester", "bot"], server_uid=_forbid_server_uid)
+    rc = main(
+        ["--print-config", "claude-code", "--uvx", "--requester", "bot"],
+        server_uid=_forbid_server_uid,
+    )
     assert rc == 0
     assert shlex.split(capsys.readouterr().out.strip()) == [
-        "claude", "mcp", "add", "mail-gateway", "--", "uvx", "--from", UVX_SOURCE, "mailgw-proxy", "--requester", "bot",
+        "claude",
+        "mcp",
+        "add",
+        "mail-gateway",
+        "--",
+        "uvx",
+        "--from",
+        UVX_SOURCE,
+        "mailgw-proxy",
+        "--requester",
+        "bot",
     ]
 
     rc = main(["--print-config", "codex", "--uvx"], server_uid=_forbid_server_uid)
@@ -274,22 +307,38 @@ def test_cli_rejects_conflicting_check_and_json_flags(capsys):
     assert main(["--json"], server_uid=_forbid_server_uid) == 2
     assert "--check" in capsys.readouterr().err
 
-    assert main(["--check", "--print-config", "cursor"], server_uid=_forbid_server_uid) == 2
+    assert (
+        main(["--check", "--print-config", "cursor"], server_uid=_forbid_server_uid)
+        == 2
+    )
     assert "esclusivi" in capsys.readouterr().err
 
 
 # ---- --check diagnostics ----
 
 
-def _make_fake_unix_gateway(sock_path: str, *, accounts_reply: dict | None = None, enabled_tools=None):
+def _make_fake_unix_gateway(
+    sock_path: str, *, accounts_reply: dict | None = None, enabled_tools=None
+):
     import socket as socket_mod
     import threading
+
     from mailgw import frames
 
-    all_tools = list(enabled_tools) if enabled_tools is not None else [
-        "list_accounts", "list_folders", "search_messages", "read_message",
-        "read_messages", "list_attachments", "save_attachment", "create_draft",
-    ]
+    all_tools = (
+        list(enabled_tools)
+        if enabled_tools is not None
+        else [
+            "list_accounts",
+            "list_folders",
+            "search_messages",
+            "read_message",
+            "read_messages",
+            "list_attachments",
+            "save_attachment",
+            "create_draft",
+        ]
+    )
     stop = threading.Event()
     srv = socket_mod.socket(socket_mod.AF_UNIX, socket_mod.SOCK_STREAM)
     srv.bind(sock_path)
@@ -310,7 +359,12 @@ def _make_fake_unix_gateway(sock_path: str, *, accounts_reply: dict | None = Non
                     req = json.loads(raw.decode("utf-8"))
                     op = req["op"]
                     if op == "get_capabilities":
-                        reply = {"v": 1, "id": req["id"], "ok": True, "result": {"enabled_tools": all_tools}}
+                        reply = {
+                            "v": 1,
+                            "id": req["id"],
+                            "ok": True,
+                            "result": {"enabled_tools": all_tools},
+                        }
                     elif op == "list_accounts":
                         if accounts_reply is not None:
                             reply = {"v": 1, "id": req["id"], **accounts_reply}
@@ -331,7 +385,12 @@ def _make_fake_unix_gateway(sock_path: str, *, accounts_reply: dict | None = Non
                                 },
                             }
                     else:
-                        reply = {"v": 1, "id": req["id"], "ok": False, "error": {"code": "INTERNAL", "message": "unexpected"}}
+                        reply = {
+                            "v": 1,
+                            "id": req["id"],
+                            "ok": False,
+                            "error": {"code": "INTERNAL", "message": "unexpected"},
+                        }
                     frames.send(conn, json.dumps(reply).encode("utf-8"))
                 except (OSError, ValueError):
                     pass
@@ -377,13 +436,22 @@ def test_check_passes_and_is_strictly_readonly(tmp_path, monkeypatch, capsys):
 
             # JSON output mode
             rc_json = main(
-                ["--check", "--json", "--socket", sock_path, "--attachments-root", str(att_root)],
+                [
+                    "--check",
+                    "--json",
+                    "--socket",
+                    sock_path,
+                    "--attachments-root",
+                    str(att_root),
+                ],
                 server_uid=os.getuid,
             )
             assert rc_json == 0
             report = json.loads(capsys.readouterr().out)
             assert report["ok"] is True
-            assert report["accounts"] == [{"account_id": "pec1", "provider": "pec", "status": "ready"}]
+            assert report["accounts"] == [
+                {"account_id": "pec1", "provider": "pec", "status": "ready"}
+            ]
             assert all(c["ok"] for c in report["checks"])
         finally:
             close()
@@ -401,7 +469,9 @@ def test_check_fails_when_service_user_missing(capsys):
     assert by_name["list_accounts"]["ok"] is False
 
 
-def test_check_fails_on_socket_errors_and_peer_uid_mismatch(tmp_path, monkeypatch, capsys):
+def test_check_fails_on_socket_errors_and_peer_uid_mismatch(
+    tmp_path, monkeypatch, capsys
+):
     import os
     import tempfile
 
@@ -418,8 +488,12 @@ def test_check_fails_on_socket_errors_and_peer_uid_mismatch(tmp_path, monkeypatc
         sock_path = os.path.join(sock_dir, "mailgw.sock")
         close = _make_fake_unix_gateway(sock_path)
         try:
-            monkeypatch.setattr("mailgw_proxy.client.peer_uid", lambda _sock: os.getuid() + 999)
-            rc_mismatch = main(["--check", "--json", "--socket", sock_path], server_uid=os.getuid)
+            monkeypatch.setattr(
+                "mailgw_proxy.client.peer_uid", lambda _sock: os.getuid() + 999
+            )
+            rc_mismatch = main(
+                ["--check", "--json", "--socket", sock_path], server_uid=os.getuid
+            )
             assert rc_mismatch == 1
             report = json.loads(capsys.readouterr().out)
             by_name = {c["name"]: c for c in report["checks"]}
@@ -429,7 +503,9 @@ def test_check_fails_on_socket_errors_and_peer_uid_mismatch(tmp_path, monkeypatc
             close()
 
 
-def test_check_fails_on_socket_permission_denied_with_mailgwclients_hint(monkeypatch, capsys):
+def test_check_fails_on_socket_permission_denied_with_mailgwclients_hint(
+    monkeypatch, capsys
+):
     import errno
     import os
     import socket as socket_mod
@@ -448,7 +524,9 @@ def test_check_fails_on_socket_permission_denied_with_mailgwclients_hint(monkeyp
             raise PermissionError(errno.EACCES, "denied")
 
     monkeypatch.setattr(socket_mod, "socket", lambda *a, **kw: _DeniedSocket())
-    rc = main(["--check", "--json", "--socket", "/tmp/denied.sock"], server_uid=os.getuid)
+    rc = main(
+        ["--check", "--json", "--socket", "/tmp/denied.sock"], server_uid=os.getuid
+    )
     assert rc == 1
     report = json.loads(capsys.readouterr().out)
     by_name = {c["name"]: c for c in report["checks"]}
@@ -488,7 +566,14 @@ def test_check_validates_attachments_root_safety(tmp_path, monkeypatch, capsys):
                 str(symlink_dir),
             ):
                 rc = main(
-                    ["--check", "--json", "--socket", sock_path, "--attachments-root", bad_root],
+                    [
+                        "--check",
+                        "--json",
+                        "--socket",
+                        sock_path,
+                        "--attachments-root",
+                        bad_root,
+                    ],
                     server_uid=os.getuid,
                 )
                 assert rc == 1, bad_root
@@ -500,9 +585,13 @@ def test_check_validates_attachments_root_safety(tmp_path, monkeypatch, capsys):
             close()
 
 
-@pytest.mark.parametrize("bad", ["Codex", "AIWorkspace", "app", "", "a" * 33, "Bad!", "codex\n"])
+@pytest.mark.parametrize(
+    "bad", ["Codex", "AIWorkspace", "app", "", "a" * 33, "Bad!", "codex\n"]
+)
 def test_print_config_rejects_invalid_requester_flag(bad, capsys):
-    rc = main(["--print-config", "codex", "--requester", bad], server_uid=_forbid_server_uid)
+    rc = main(
+        ["--print-config", "codex", "--requester", bad], server_uid=_forbid_server_uid
+    )
     assert rc == 2
     captured = capsys.readouterr()
     assert captured.out == ""
@@ -568,20 +657,28 @@ def test_help_mentions_requester_format_and_reserved_name(capsys):
 @pytest.mark.parametrize("good", ["codex", "ai-workspace", "a", "a" * 32, "bot_1"])
 def test_shared_requester_validation_accepts_valid_names_in_cli_and_gate(good, capsys):
     assert validate_requester(good) == good
-    rc = main(["--print-config", "codex", "--requester", good], server_uid=_forbid_server_uid)
+    rc = main(
+        ["--print-config", "codex", "--requester", good], server_uid=_forbid_server_uid
+    )
     assert rc == 0
     assert f'"--requester", "{good}"' in capsys.readouterr().out
 
-    gate = Gate(MailService({}), lambda: (_ for _ in ()).throw(OSError()), None, state_dir=None)
+    gate = Gate(
+        MailService({}), lambda: (_ for _ in ()).throw(OSError()), None, state_dir=None
+    )
     result = gate.dispatch("get_capabilities", {}, requester=good)
     assert "enabled_tools" in result
 
 
-@pytest.mark.parametrize("bad", ["Codex", "AIWorkspace", "app", "", "a" * 33, "Bad!", 123])
+@pytest.mark.parametrize(
+    "bad", ["Codex", "AIWorkspace", "app", "", "a" * 33, "Bad!", 123]
+)
 def test_shared_requester_validation_rejects_invalid_names_in_helper_and_gate(bad):
     with pytest.raises(ValueError):
         validate_requester(bad)
-    gate = Gate(MailService({}), lambda: (_ for _ in ()).throw(OSError()), None, state_dir=None)
+    gate = Gate(
+        MailService({}), lambda: (_ for _ in ()).throw(OSError()), None, state_dir=None
+    )
     with pytest.raises(GatewayError) as excinfo:
         gate.dispatch("get_capabilities", {}, requester=bad)
     assert excinfo.value.code == "INVALID_ARGUMENT"
@@ -596,7 +693,10 @@ def test_shared_requester_validation_rejects_invalid_names_in_helper_and_gate(ba
         (["--port", "8765"], "--port"),
         (["--port", "0"], "--port"),
         (["--auth-token-file", "/tmp/token"], "--auth-token-file"),
-        (["--transport", "streamable-http", "--host", "127.0.0.1", "--port", "9000"], "--port"),
+        (
+            ["--transport", "streamable-http", "--host", "127.0.0.1", "--port", "9000"],
+            "--port",
+        ),
     ],
 )
 def test_print_config_rejects_http_flags(extra_args, expected_flag, capsys):
@@ -610,7 +710,10 @@ def test_print_config_rejects_http_flags(extra_args, expected_flag, capsys):
 
 
 def test_print_config_accepts_explicit_stdio_transport(capsys):
-    rc = main(["--print-config", "cursor", "--transport", "stdio"], server_uid=_forbid_server_uid)
+    rc = main(
+        ["--print-config", "cursor", "--transport", "stdio"],
+        server_uid=_forbid_server_uid,
+    )
     assert rc == 0
     captured = capsys.readouterr()
     assert captured.err == ""
@@ -637,14 +740,18 @@ def test_print_config_read_only_omits_attachments_root_and_warns_stderr(capsys):
 
 
 def test_render_client_config_omits_attachments_root_when_read_only():
-    rendered = render_client_config("cursor", read_only=True, attachments_root="/tmp/att")
+    rendered = render_client_config(
+        "cursor", read_only=True, attachments_root="/tmp/att"
+    )
     data = json.loads(rendered)
     assert data["mcpServers"]["mail-gateway"]["args"] == ["--read-only"]
 
 
 def test_print_config_read_only_warns_for_env_attachments_root(monkeypatch, capsys):
     monkeypatch.setenv("MAILGW_ATTACHMENTS_ROOT", "/tmp/env-att")
-    rc = main(["--print-config", "cursor", "--read-only"], server_uid=_forbid_server_uid)
+    rc = main(
+        ["--print-config", "cursor", "--read-only"], server_uid=_forbid_server_uid
+    )
     assert rc == 0
     captured = capsys.readouterr()
     data = json.loads(captured.out)
@@ -658,8 +765,12 @@ def test_format_http_url_brackets_ipv6():
     assert _format_http_url("::1", 8765) == "http://[::1]:8765/mcp"
 
 
-@pytest.mark.parametrize("read_only,expected_mode", [(False, "read-write"), (True, "read-only")])
-def test_streamable_http_prints_bound_url_and_mode_without_token(monkeypatch, capsys, read_only, expected_mode):
+@pytest.mark.parametrize(
+    "read_only,expected_mode", [(False, "read-write"), (True, "read-only")]
+)
+def test_streamable_http_prints_bound_url_and_mode_without_token(
+    monkeypatch, capsys, read_only, expected_mode
+):
     import re
 
     token = "super-secret-token-never-print-me"
@@ -686,15 +797,28 @@ def test_streamable_http_prints_bound_url_and_mode_without_token(monkeypatch, ca
 
 
 def test_streamable_http_subprocess_flushes_readiness_line_immediately():
-    from pathlib import Path
     import signal
+    from pathlib import Path
 
     root = Path(__file__).resolve().parents[1]
     token = "subprocess-secret-token-12345"
     proc = subprocess.Popen(
-        [sys.executable, "-m", "mailgw_proxy", "--transport", "streamable-http", "--port", "0", "--read-only"],
+        [
+            sys.executable,
+            "-m",
+            "mailgw_proxy",
+            "--transport",
+            "streamable-http",
+            "--port",
+            "0",
+            "--read-only",
+        ],
         cwd=root,
-        env={"PYTHONPATH": str(root / "src"), "MAILGW_HTTP_TOKEN": token, "PYTHONDONTWRITEBYTECODE": "1"},
+        env={
+            "PYTHONPATH": str(root / "src"),
+            "MAILGW_HTTP_TOKEN": token,
+            "PYTHONDONTWRITEBYTECODE": "1",
+        },
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
@@ -709,4 +833,3 @@ def test_streamable_http_subprocess_flushes_readiness_line_immediately():
         proc.send_signal(signal.SIGINT)
         out, _ = proc.communicate(timeout=5)
         assert out == ""
-

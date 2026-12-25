@@ -93,6 +93,12 @@ jobs:
           version: "0.13.5"
           enable-cache: true
           cache-dependency-glob: "uv.lock"
+      - name: Ruff lint
+        run: uv run --locked --python 3.12 ruff check src tests tools deploy/launch.py
+      - name: Ruff format
+        run: uv run --locked --python 3.12 ruff format --check src tests tools deploy/launch.py
+      - name: Mypy
+        run: uv run --locked --python 3.12 mypy --python-version 3.12 src
       - name: Test (Linux cross-platform)
         run: uv run --locked --python 3.12 pytest -q -m "not macos"
 

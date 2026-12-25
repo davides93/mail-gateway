@@ -2,9 +2,10 @@
 
 Nessuna dipendenza esterna, nessuna richiesta di rete, nessuna eccezione propagata.
 """
-from dataclasses import dataclass, field
+
 import json
 import re
+from dataclasses import dataclass, field
 from urllib.parse import urlsplit
 
 from .charsets import decode_text
@@ -22,11 +23,13 @@ MAX_CALENDAR_TOTAL_BYTES = 2 * MAX_CALENDAR_PART_BYTES
 # Caratteri JSON degli eventi in una risposta (tutto il batch), come una pagina di corpo.
 MAX_CALENDAR_OUTPUT_CHARS = 20_000
 
-CALENDAR_CONTENT_TYPES = frozenset({
-    "text/calendar",
-    "application/ics",
-    "text/x-vcalendar",
-})
+CALENDAR_CONTENT_TYPES = frozenset(
+    {
+        "text/calendar",
+        "application/ics",
+        "text/x-vcalendar",
+    }
+)
 
 _FOLD = re.compile(r"\n[ \t]")
 _ICAL_ESCAPE = re.compile(r"\\([nN,;\\])")
@@ -129,7 +132,7 @@ def _split_property(line: str) -> tuple[str, dict[str, str], str] | None:
     if colon_idx <= 0:
         return None
     head = line[:colon_idx]
-    value = line[colon_idx + 1:]
+    value = line[colon_idx + 1 :]
 
     segments: list[str] = []
     start = 0
@@ -311,11 +314,23 @@ def _new_raw_event() -> dict:
 
 def _has_fields(event: CalendarEvent) -> bool:
     """Un campo proprio dell'evento; metodo e fuso possono venire dal calendario e non contano."""
-    return any((
-        event.status, event.uid, event.recurrence_id, event.summary, event.start, event.end,
-        event.duration, event.recurrence, event.location, event.organizer, event.description,
-        event.attendees, event.meeting_urls,
-    ))
+    return any(
+        (
+            event.status,
+            event.uid,
+            event.recurrence_id,
+            event.summary,
+            event.start,
+            event.end,
+            event.duration,
+            event.recurrence,
+            event.location,
+            event.organizer,
+            event.description,
+            event.attendees,
+            event.meeting_urls,
+        )
+    )
 
 
 def parse_ics(
@@ -416,7 +431,7 @@ def parse_ics(
                         current["attendees"].append(attendee)
 
         return events
-    except Exception:
+    except Exception:  # noqa: BLE001
         return []
 
 
@@ -478,7 +493,9 @@ def _fit_events(slots: list[tuple[int, list, int]], budget: int) -> tuple[int, b
     """
     left = budget
     truncated = False
-    for position, (size, events, index) in enumerate(sorted(slots, key=lambda slot: slot[0])):
+    for position, (size, events, index) in enumerate(
+        sorted(slots, key=lambda slot: slot[0])
+    ):
         share = left // (len(slots) - position) - 2
         if size > share:
             event = events[index]
@@ -490,12 +507,15 @@ def _fit_events(slots: list[tuple[int, list, int]], budget: int) -> tuple[int, b
             events[index] = fitted
             if fitted is None:
                 continue
-            size = _json_chars(fitted)
-        left -= size + 2
+            left -= _json_chars(fitted) + 2
+        else:
+            left -= size + 2
     return budget - left, truncated
 
 
-def cap_calendar_output(contents: list[dict], max_chars: int = MAX_CALENDAR_OUTPUT_CHARS) -> list[bool]:
+def cap_calendar_output(
+    contents: list[dict], max_chars: int = MAX_CALENDAR_OUTPUT_CHARS
+) -> list[bool]:
     """Fa stare le liste di eventi di tutti i contenuti in `max_chars`; indica quali ha ridotto.
 
     Modifica le liste `calendar_events` (copie create per la risposta, mai quelle in cache).
@@ -507,14 +527,22 @@ def cap_calendar_output(contents: list[dict], max_chars: int = MAX_CALENDAR_OUTP
     if sum(_json_chars(events) for own in lists for events in own) <= max_chars:
         return truncated
     slots = [
-        [(_json_chars(event), events, index) for events in own for index, event in enumerate(events)]
+        [
+            (_json_chars(event), events, index)
+            for events in own
+            for index, event in enumerate(events)
+        ]
         for own in lists
     ]
     demand = [sum(size + 2 for size, _, _ in own) for own in slots]
     remaining = max_chars - 2 * sum(len(own) for own in lists)  # "[]" di ogni lista
     # Prima chi chiede meno: chi sta nella sua quota resta intero.
-    for position, owner in enumerate(sorted(range(len(contents)), key=demand.__getitem__)):
-        used, truncated[owner] = _fit_events(slots[owner], remaining // (len(contents) - position))
+    for position, owner in enumerate(
+        sorted(range(len(contents)), key=demand.__getitem__)
+    ):
+        used, truncated[owner] = _fit_events(
+            slots[owner], remaining // (len(contents) - position)
+        )
         remaining -= used
     for own in lists:
         for events in own:

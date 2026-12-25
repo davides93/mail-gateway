@@ -73,12 +73,16 @@ class FakeGitHubClient:
         self.calls.append(("create_ruleset", copy.deepcopy(payload)))
         return {"id": 9001, **payload}
 
-    def update_ruleset(self, ruleset_id: int, payload: dict[str, Any]) -> dict[str, Any]:
+    def update_ruleset(
+        self, ruleset_id: int, payload: dict[str, Any]
+    ) -> dict[str, Any]:
         self.calls.append(("update_ruleset", (ruleset_id, copy.deepcopy(payload))))
         return {"id": ruleset_id, **payload}
 
 
-def _live_from_manifest(manifest: dict[str, Any], ruleset_id: int = 42) -> dict[str, Any]:
+def _live_from_manifest(
+    manifest: dict[str, Any], ruleset_id: int = 42
+) -> dict[str, Any]:
     """Build a realistic GitHub API GET /rulesets/{id} response from a manifest."""
     live = copy.deepcopy(manifest)
     live.update(
@@ -90,7 +94,11 @@ def _live_from_manifest(manifest: dict[str, Any], ruleset_id: int = 42) -> dict[
             "created_at": "2026-12-20T00:00:00Z",
             "updated_at": "2026-12-21T00:00:00Z",
             "current_user_can_bypass": "never",
-            "_links": {"self": {"href": f"https://api.github.com/repos/davides93/mail-gateway/rulesets/{ruleset_id}"}},
+            "_links": {
+                "self": {
+                    "href": f"https://api.github.com/repos/davides93/mail-gateway/rulesets/{ruleset_id}"
+                }
+            },
         }
     )
     # Reverse rule order and inject GitHub default parameters to verify normalization.
@@ -114,7 +122,9 @@ def test_real_manifest_preserves_ci_gate_contract() -> None:
     assert manifest["name"] == "main"
     assert manifest["target"] == "branch"
     assert manifest["enforcement"] == "active"
-    checks_rules = [r for r in manifest["rules"] if r["type"] == "required_status_checks"]
+    checks_rules = [
+        r for r in manifest["rules"] if r["type"] == "required_status_checks"
+    ]
     assert len(checks_rules) == 1
     assert checks_rules[0]["parameters"]["required_status_checks"] == [
         {"context": "ci-gate", "integration_id": 15368}
@@ -290,7 +300,11 @@ def test_apply_updates_ruleset_when_drifted() -> None:
     assert result.ok is True
     assert result.action == "updated"
     assert result.ruleset_id == 42
-    assert [name for name, _ in client.calls] == ["list_rulesets", "get_ruleset", "update_ruleset"]
+    assert [name for name, _ in client.calls] == [
+        "list_rulesets",
+        "get_ruleset",
+        "update_ruleset",
+    ]
 
 
 def test_apply_refuses_on_duplicate_rulesets() -> None:
@@ -342,10 +356,25 @@ def test_token_resolution_precedence() -> None:
     }
     assert sync_ruleset.resolve_token(explicit_token="cli-tok", env=env) == "cli-tok"
     assert sync_ruleset.resolve_token(env=env) == "admin-tok"
-    assert sync_ruleset.resolve_token(env={"GH_TOKEN": "gh-tok", "GITHUB_TOKEN": "github-tok"}) == "gh-tok"
-    assert sync_ruleset.resolve_token(env={"GITHUB_TOKEN": "github-tok"}) == "github-tok"
-    assert sync_ruleset.resolve_token(env={"GITHUB_ACTIONS": "true"}, gh_runner=lambda: "local") is None
-    assert sync_ruleset.resolve_token(env={}, gh_runner=lambda: "local-gh-tok") == "local-gh-tok"
+    assert (
+        sync_ruleset.resolve_token(
+            env={"GH_TOKEN": "gh-tok", "GITHUB_TOKEN": "github-tok"}
+        )
+        == "gh-tok"
+    )
+    assert (
+        sync_ruleset.resolve_token(env={"GITHUB_TOKEN": "github-tok"}) == "github-tok"
+    )
+    assert (
+        sync_ruleset.resolve_token(
+            env={"GITHUB_ACTIONS": "true"}, gh_runner=lambda: "local"
+        )
+        is None
+    )
+    assert (
+        sync_ruleset.resolve_token(env={}, gh_runner=lambda: "local-gh-tok")
+        == "local-gh-tok"
+    )
 
 
 def test_cli_check_prints_remediation_on_drift(
@@ -431,30 +460,38 @@ def test_end_to_end_http_check_apply_check() -> None:
             self.end_headers()
             self.wfile.write(encoded)
 
-        def do_GET(self) -> None:  # noqa: N802
-            state["requests"].append(("GET", self.path, self.headers.get("Authorization")))
+        def do_GET(self) -> None:
+            state["requests"].append(
+                ("GET", self.path, self.headers.get("Authorization"))
+            )
             if self.path.startswith("/repos/davides93/mail-gateway/rulesets?"):
                 if state["ruleset"] is None:
                     self._send_json(200, [])
                 else:
-                    self._send_json(200, [{"id": 77, "name": "main", "source_type": "Repository"}])
+                    self._send_json(
+                        200, [{"id": 77, "name": "main", "source_type": "Repository"}]
+                    )
                 return
             if self.path == "/repos/davides93/mail-gateway/rulesets/77":
                 self._send_json(200, state["ruleset"])
                 return
             self._send_json(404, {"message": "Not Found"})
 
-        def do_POST(self) -> None:  # noqa: N802
+        def do_POST(self) -> None:
             length = int(self.headers.get("Content-Length", "0"))
             payload = json.loads(self.rfile.read(length).decode("utf-8"))
-            state["requests"].append(("POST", self.path, self.headers.get("Authorization")))
+            state["requests"].append(
+                ("POST", self.path, self.headers.get("Authorization"))
+            )
             state["ruleset"] = _live_from_manifest(payload, ruleset_id=77)
             self._send_json(201, state["ruleset"])
 
-        def do_PUT(self) -> None:  # noqa: N802
+        def do_PUT(self) -> None:
             length = int(self.headers.get("Content-Length", "0"))
             payload = json.loads(self.rfile.read(length).decode("utf-8"))
-            state["requests"].append(("PUT", self.path, self.headers.get("Authorization")))
+            state["requests"].append(
+                ("PUT", self.path, self.headers.get("Authorization"))
+            )
             state["ruleset"] = _live_from_manifest(payload, ruleset_id=77)
             self._send_json(200, state["ruleset"])
 

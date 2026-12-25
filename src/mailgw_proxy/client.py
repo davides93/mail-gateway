@@ -8,10 +8,14 @@ from mailgw.peercred import peer_uid
 
 
 class GatewayClient:
-    def __init__(self, socket_path: str, server_uid: int | None, requester: str | None = None):
+    def __init__(
+        self, socket_path: str, server_uid: int | None, requester: str | None = None
+    ):
         self._path = socket_path
-        self._server_uid = server_uid  # None = utente di servizio assente: si rifiuta tutto
-        self._requester = requester    # nome dichiarato: etichetta, non prova di identità
+        self._server_uid = (
+            server_uid  # None = utente di servizio assente: si rifiuta tutto
+        )
+        self._requester = requester  # nome dichiarato: etichetta, non prova di identità
 
     def call(self, operation: str, params: dict) -> dict:
         request_id = str(uuid.uuid4())
@@ -33,10 +37,14 @@ class GatewayClient:
                 sock.connect(self._path)
                 # Contro un socket finto: dall'altra parte deve esserci il servizio.
                 if peer_uid(sock) != self._server_uid:
-                    raise GatewayError("SERVICE_UNAVAILABLE", "il servizio non ha l'identità attesa")
+                    raise GatewayError(
+                        "SERVICE_UNAVAILABLE", "il servizio non ha l'identità attesa"
+                    )
                 frames.send(sock, payload)
                 sent = True
-                response = json.loads(frames.receive(sock, frames.MAX_RESPONSE_BYTES, 60))
+                response = json.loads(
+                    frames.receive(sock, frames.MAX_RESPONSE_BYTES, 60)
+                )
         except FileNotFoundError:
             raise GatewayError(
                 "SERVICE_UNAVAILABLE",

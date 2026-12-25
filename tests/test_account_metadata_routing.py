@@ -1,5 +1,6 @@
 """Tests for account metadata (description, default), local secret readiness,
 optional account_id default routing, MCP schema/instructions, AppApi listing, and Gate binding."""
+
 import json
 import os
 
@@ -16,7 +17,7 @@ from mailgw.history import History
 from mailgw.providers import gmail
 from mailgw.service import MailService
 from mailgw_proxy.attachments import AttachmentStore
-from mailgw_proxy.mcp import TOOLS, _INSTRUCTIONS, McpProxy
+from mailgw_proxy.mcp import _INSTRUCTIONS, TOOLS, McpProxy
 from test_gate import SoftKey
 
 
@@ -69,31 +70,34 @@ def _write_accounts_file(root, accounts: dict):
 def test_load_accounts_file_accepts_description_and_default(tmp_path):
     root, _, _ = _make_env(tmp_path)
     desc_4096 = "a" * 4096
-    path = _write_accounts_file(root, {
-        "work": {
-            "type": "gmail",
-            "address": "work@gmail.com",
-            "refresh_token_name": "work-refresh",
-            "description": desc_4096,
-            "default": True,
+    path = _write_accounts_file(
+        root,
+        {
+            "work": {
+                "type": "gmail",
+                "address": "work@gmail.com",
+                "refresh_token_name": "work-refresh",
+                "description": desc_4096,
+                "default": True,
+            },
+            "personal": {
+                "type": "outlook",
+                "address": "me@hotmail.com",
+                "refresh_token_name": "personal-refresh",
+                "description": "Casella personale — ricevute e famiglia",
+                "default": False,
+            },
+            "pec1": {
+                "type": "pec",
+                "address": "me@pec.it",
+                "host": "mail.postecert.it",
+                "port": 993,
+                "drafts_folder": "Bozze",
+                "secret_name": "pec1-pec",
+                "description": "PEC legale",
+            },
         },
-        "personal": {
-            "type": "outlook",
-            "address": "me@hotmail.com",
-            "refresh_token_name": "personal-refresh",
-            "description": "Casella personale — ricevute e famiglia",
-            "default": False,
-        },
-        "pec1": {
-            "type": "pec",
-            "address": "me@pec.it",
-            "host": "mail.postecert.it",
-            "port": 993,
-            "drafts_folder": "Bozze",
-            "secret_name": "pec1-pec",
-            "description": "PEC legale",
-        },
-    })
+    )
     loaded = config.load_accounts_file(path)
     assert loaded["work"]["description"] == desc_4096
     assert loaded["work"]["default"] is True
@@ -101,31 +105,37 @@ def test_load_accounts_file_accepts_description_and_default(tmp_path):
     assert "default" not in loaded["pec1"]
 
 
-@pytest.mark.parametrize("bad_desc", [
-    "a" * 4097,                 # > 4096 ASCII bytes
-    "€" * 1366,                 # 1366 * 3 = 4098 UTF-8 bytes
-    "line1\nline2",             # LF control char
-    "line1\rline2",             # CR control char
-    "tab\there",                # TAB control char
-    "nul\x00here",              # NUL control char
-    "bidi\u202eoverride",       # RLO bidi override
-    "bidi\u2066isolate",        # LRI bidi isolate
-    "sep\u2028line",            # Unicode LINE SEPARATOR
-    "sep\u2029para",            # Unicode PARAGRAPH SEPARATOR
-    123,                        # non-string
-    None,                       # null
-    ["list"],                   # list
-])
+@pytest.mark.parametrize(
+    "bad_desc",
+    [
+        "a" * 4097,  # > 4096 ASCII bytes
+        "€" * 1366,  # 1366 * 3 = 4098 UTF-8 bytes
+        "line1\nline2",  # LF control char
+        "line1\rline2",  # CR control char
+        "tab\there",  # TAB control char
+        "nul\x00here",  # NUL control char
+        "bidi\u202eoverride",  # RLO bidi override
+        "bidi\u2066isolate",  # LRI bidi isolate
+        "sep\u2028line",  # Unicode LINE SEPARATOR
+        "sep\u2029para",  # Unicode PARAGRAPH SEPARATOR
+        123,  # non-string
+        None,  # null
+        ["list"],  # list
+    ],
+)
 def test_load_accounts_file_rejects_invalid_description(tmp_path, bad_desc):
     root, _, _ = _make_env(tmp_path)
-    path = _write_accounts_file(root, {
-        "work": {
-            "type": "gmail",
-            "address": "work@gmail.com",
-            "refresh_token_name": "work-refresh",
-            "description": bad_desc,
+    path = _write_accounts_file(
+        root,
+        {
+            "work": {
+                "type": "gmail",
+                "address": "work@gmail.com",
+                "refresh_token_name": "work-refresh",
+                "description": bad_desc,
+            },
         },
-    })
+    )
     with pytest.raises(ConfigError):
         config.load_accounts_file(path)
 
@@ -133,14 +143,17 @@ def test_load_accounts_file_rejects_invalid_description(tmp_path, bad_desc):
 @pytest.mark.parametrize("bad_default", [1, 0, "true", "false", None, []])
 def test_load_accounts_file_rejects_non_boolean_default(tmp_path, bad_default):
     root, _, _ = _make_env(tmp_path)
-    path = _write_accounts_file(root, {
-        "work": {
-            "type": "gmail",
-            "address": "work@gmail.com",
-            "refresh_token_name": "work-refresh",
-            "default": bad_default,
+    path = _write_accounts_file(
+        root,
+        {
+            "work": {
+                "type": "gmail",
+                "address": "work@gmail.com",
+                "refresh_token_name": "work-refresh",
+                "default": bad_default,
+            },
         },
-    })
+    )
     with pytest.raises(ConfigError):
         config.load_accounts_file(path)
 
@@ -148,23 +161,39 @@ def test_load_accounts_file_rejects_non_boolean_default(tmp_path, bad_default):
 def test_load_accounts_file_rejects_unknown_keys_and_two_defaults(tmp_path):
     root, _, _ = _make_env(tmp_path)
     # Unknown key still rejected
-    path = _write_accounts_file(root, {
-        "work": {
-            "type": "gmail",
-            "address": "work@gmail.com",
-            "refresh_token_name": "work-refresh",
-            "description": "ok",
-            "unknown_key": True,
+    path = _write_accounts_file(
+        root,
+        {
+            "work": {
+                "type": "gmail",
+                "address": "work@gmail.com",
+                "refresh_token_name": "work-refresh",
+                "description": "ok",
+                "unknown_key": True,
+            },
         },
-    })
+    )
     with pytest.raises(ConfigError):
         config.load_accounts_file(path)
 
     # Two defaults in accounts.json rejected
-    path = _write_accounts_file(root, {
-        "a": {"type": "gmail", "address": "a@gmail.com", "refresh_token_name": "a-r", "default": True},
-        "b": {"type": "gmail", "address": "b@gmail.com", "refresh_token_name": "b-r", "default": True},
-    })
+    path = _write_accounts_file(
+        root,
+        {
+            "a": {
+                "type": "gmail",
+                "address": "a@gmail.com",
+                "refresh_token_name": "a-r",
+                "default": True,
+            },
+            "b": {
+                "type": "gmail",
+                "address": "b@gmail.com",
+                "refresh_token_name": "b-r",
+                "default": True,
+            },
+        },
+    )
     with pytest.raises(ConfigError):
         config.load_accounts_file(path)
 
@@ -230,16 +259,27 @@ def test_local_secret_readiness_checks_without_network(tmp_path):
     # All secrets missing -> all report needs_reauth immediately (no network calls)
     listed = {a["account_id"]: a for a in service.list_accounts()["accounts"]}
     assert listed["g1"] == {
-        "account_id": "g1", "provider": "gmail", "address": "g1@gmail.com",
-        "description": "Fatture aziendali", "default": True, "status": "needs_reauth",
+        "account_id": "g1",
+        "provider": "gmail",
+        "address": "g1@gmail.com",
+        "description": "Fatture aziendali",
+        "default": True,
+        "status": "needs_reauth",
     }
     assert listed["o1"] == {
-        "account_id": "o1", "provider": "outlook", "address": "o1@hotmail.com",
-        "default": False, "status": "needs_reauth",
+        "account_id": "o1",
+        "provider": "outlook",
+        "address": "o1@hotmail.com",
+        "default": False,
+        "status": "needs_reauth",
     }
     assert listed["p1"] == {
-        "account_id": "p1", "provider": "pec", "address": "p1@pec.it",
-        "description": "PEC", "default": False, "status": "needs_reauth",
+        "account_id": "p1",
+        "provider": "pec",
+        "address": "p1@pec.it",
+        "description": "PEC",
+        "default": False,
+        "status": "needs_reauth",
     }
     assert "description" not in listed["o1"]
 
@@ -261,21 +301,29 @@ def test_local_secret_readiness_checks_without_network(tmp_path):
     listed = {a["account_id"]: a for a in service.list_accounts()["accounts"]}
     assert listed["g1"]["status"] == "needs_reauth"
     os.chmod(secrets_dir / "google-client-secret", 0o400)
-    assert {a["account_id"]: a["status"] for a in service.list_accounts()["accounts"]}["g1"] == "ready"
+    assert {a["account_id"]: a["status"] for a in service.list_accounts()["accounts"]}[
+        "g1"
+    ] == "ready"
 
     # Stessa regola della lettura vera: basta che gruppo e altri non abbiano diritti
     os.chmod(secrets_dir / "g1-refresh", 0o700)
     assert config.file_secret(str(secrets_dir), "g1-refresh")() == "gref"
-    assert {a["account_id"]: a["status"] for a in service.list_accounts()["accounts"]}["g1"] == "ready"
+    assert {a["account_id"]: a["status"] for a in service.list_accounts()["accounts"]}[
+        "g1"
+    ] == "ready"
     os.chmod(secrets_dir / "g1-refresh", 0o400)
 
     # Empty / newline-only secret -> needs_reauth
     _put_secret(secrets_dir, "p1-pec", "\r\n", 0o400)
-    assert {a["account_id"]: a["status"] for a in service.list_accounts()["accounts"]}["p1"] == "needs_reauth"
+    assert {a["account_id"]: a["status"] for a in service.list_accounts()["accounts"]}[
+        "p1"
+    ] == "needs_reauth"
 
     # Oversized secret (> MAX_SECRET_BYTES) -> needs_reauth
     _put_secret(secrets_dir, "p1-pec", "x" * (config.MAX_SECRET_BYTES + 1), 0o400)
-    assert {a["account_id"]: a["status"] for a in service.list_accounts()["accounts"]}["p1"] == "needs_reauth"
+    assert {a["account_id"]: a["status"] for a in service.list_accounts()["accounts"]}[
+        "p1"
+    ] == "needs_reauth"
 
     # Symlink secret -> needs_reauth
     target = tmp_path / "outside"
@@ -283,44 +331,56 @@ def test_local_secret_readiness_checks_without_network(tmp_path):
     os.chmod(target, 0o400)
     (secrets_dir / "p1-pec").unlink()
     (secrets_dir / "p1-pec").symlink_to(target)
-    assert {a["account_id"]: a["status"] for a in service.list_accounts()["accounts"]}["p1"] == "needs_reauth"
+    assert {a["account_id"]: a["status"] for a in service.list_accounts()["accounts"]}[
+        "p1"
+    ] == "needs_reauth"
 
     # Restore valid secret -> ready again
     (secrets_dir / "p1-pec").unlink()
     _put_secret(secrets_dir, "p1-pec", "valid-pass", 0o400)
-    assert {a["account_id"]: a["status"] for a in service.list_accounts()["accounts"]}["p1"] == "ready"
+    assert {a["account_id"]: a["status"] for a in service.list_accounts()["accounts"]}[
+        "p1"
+    ] == "ready"
 
 
 def test_appapi_account_list_exposes_description_default_and_local_readiness(tmp_path):
     root, cfg_path, raw = _make_env(tmp_path)
     secrets_dir = root / "secrets"
-    _write_accounts_file(root, {
-        "work": {
-            "type": "pec",
-            "address": "work@pec.it",
-            "host": "mail.postecert.it",
-            "port": 993,
-            "drafts_folder": "Bozze",
-            "secret_name": "work-pec",
-            "description": "Casella lavoro",
-            "default": True,
+    _write_accounts_file(
+        root,
+        {
+            "work": {
+                "type": "pec",
+                "address": "work@pec.it",
+                "host": "mail.postecert.it",
+                "port": 993,
+                "drafts_folder": "Bozze",
+                "secret_name": "work-pec",
+                "description": "Casella lavoro",
+                "default": True,
+            },
+            "other": {
+                "type": "pec",
+                "address": "other@pec.it",
+                "host": "mail.postecert.it",
+                "port": 993,
+                "drafts_folder": "Bozze",
+                "secret_name": "other-pec",
+            },
         },
-        "other": {
-            "type": "pec",
-            "address": "other@pec.it",
-            "host": "mail.postecert.it",
-            "port": 993,
-            "drafts_folder": "Bozze",
-            "secret_name": "other-pec",
-        },
-    })
+    )
     _put_secret(secrets_dir, "work-pec", "secret-ok", 0o400)
     # other-pec intentionally missing
 
     extra = config.load_accounts_file(raw["accounts_file"])
     cfg = config.build(raw, extra)
     service = MailService(cfg.accounts, account_meta=cfg.account_meta)
-    gate = Gate(service, lambda: (_ for _ in ()).throw(OSError("no keys")), History(None), state_dir=None)
+    gate = Gate(
+        service,
+        lambda: (_ for _ in ()).throw(OSError("no keys")),
+        History(None),
+        state_dir=None,
+    )
     store = AccountStore(str(cfg_path), root_check=lambda p: None)
     app = AppApi(gate, store)
 
@@ -369,22 +429,32 @@ def _run_all_seven_tools_without_account_id(service, tmp_path):
     aid = atts["attachments"][0]["attachment_id"]
 
     # 6. fetch_attachment (and save_attachment schema validation via proxy)
-    fetched = service.dispatch("fetch_attachment", {"message_id": mid, "attachment_id": aid})
+    fetched = service.dispatch(
+        "fetch_attachment", {"message_id": mid, "attachment_id": aid}
+    )
     assert fetched["sha256"]
     # Verify McpProxy accepts save_attachment without account_id (quarantine patched if needed)
     from mailgw_proxy import attachments as att_mod
+
     orig_q = att_mod._quarantine
     att_mod._quarantine = lambda fd: None
     try:
-        saved = proxy.call_tool("save_attachment", {"message_id": mid, "attachment_id": aid})
+        saved = proxy.call_tool(
+            "save_attachment", {"message_id": mid, "attachment_id": aid}
+        )
         assert saved["sha256"] == fetched["sha256"]
     finally:
         att_mod._quarantine = orig_q
 
     # 7. create_draft
-    draft = service.dispatch("create_draft", {
-        "to": ["a@example.test"], "subject": "Oggetto", "body_text": "Corpo",
-    })
+    draft = service.dispatch(
+        "create_draft",
+        {
+            "to": ["a@example.test"],
+            "subject": "Oggetto",
+            "body_text": "Corpo",
+        },
+    )
     return draft
 
 
@@ -419,9 +489,15 @@ def test_multi_account_default_routing_and_explicit_override(tmp_path):
         assert draft["account_id"] == "work"
 
         # Explicit account_id overrides default
-        draft2 = service.dispatch("create_draft", {
-            "account_id": "personal", "to": ["a@example.test"], "subject": "S", "body_text": "B",
-        })
+        draft2 = service.dispatch(
+            "create_draft",
+            {
+                "account_id": "personal",
+                "to": ["a@example.test"],
+                "subject": "S",
+                "body_text": "B",
+            },
+        )
         assert draft2["account_id"] == "personal"
     finally:
         imap.shutdown()
@@ -461,9 +537,17 @@ def test_ambiguous_omission_lists_account_ids_without_addresses_or_secrets():
 def test_mcp_schemas_and_instructions_reflect_optional_account_id():
     assert len(TOOLS) == 10
     by_name = {t["name"]: t for t in TOOLS}
-    for name in ("list_folders", "search_messages", "read_message", "read_messages",
-                 "list_attachments", "save_attachment", "create_draft",
-                 "read_thread", "read_attachment_text"):
+    for name in (
+        "list_folders",
+        "search_messages",
+        "read_message",
+        "read_messages",
+        "list_attachments",
+        "save_attachment",
+        "create_draft",
+        "read_thread",
+        "read_attachment_text",
+    ):
         schema = by_name[name]["inputSchema"]
         assert schema["additionalProperties"] is False
         assert "account_id" not in schema["required"]
@@ -491,11 +575,16 @@ def test_gate_binds_omitted_account_id_to_history_drop_and_content_changed(tmp_p
         p2.address = "personal@pec.example.test"
         accounts = {"work": p1, "personal": p2}
         meta_work_default = {"work": {"default": True}, "personal": {"default": False}}
-        meta_personal_default = {"work": {"default": False}, "personal": {"default": True}}
+        meta_personal_default = {
+            "work": {"default": False},
+            "personal": {"default": True},
+        }
 
         service = MailService(accounts, account_meta=meta_work_default)
         hist = History(str(tmp_path / "history.sqlite3"))
-        gate = Gate(service, lambda: (approval.pem, channel.pem), hist, state_dir=None, wait=0.2)
+        gate = Gate(
+            service, lambda: (approval.pem, channel.pem), hist, state_dir=None, wait=0.2
+        )
 
         draft_no_acc = {"to": ["a@example.test"], "subject": "S", "body_text": "B"}
 
@@ -518,14 +607,23 @@ def test_gate_binds_omitted_account_id_to_history_drop_and_content_changed(tmp_p
             gate.dispatch("create_draft", draft_no_acc, requester="bot-a")
         assert exc.value.code == "APPROVAL_PENDING"
         [item] = gate.pending()
-        sig = approval.sign(approval_message(
-            item["requester"], item["op"], item["details"].encode(), item["nonce"], item["expires"],
-        ))
+        sig = approval.sign(
+            approval_message(
+                item["requester"],
+                item["op"],
+                item["details"].encode(),
+                item["nonce"],
+                item["expires"],
+            )
+        )
         import base64
+
         gate.approve(item["nonce"], base64.b64decode(sig))
 
         # Default changes from "work" to "personal" before bot executes
-        service.reload(accounts, None, 10 * 1024 * 1024, account_meta=meta_personal_default)
+        service.reload(
+            accounts, None, 10 * 1024 * 1024, account_meta=meta_personal_default
+        )
 
         with pytest.raises(GatewayError) as exc:
             gate.dispatch("create_draft", draft_no_acc, requester="bot-a")
@@ -547,9 +645,15 @@ def test_gate_binds_omitted_account_id_to_history_drop_and_content_changed(tmp_p
         assert exc.value.code == "APPROVAL_PENDING"
         [item2] = gate.pending()
         assert json.loads(item2["details"])["params"]["account_id"] == "personal"
-        sig2 = approval.sign(approval_message(
-            item2["requester"], item2["op"], item2["details"].encode(), item2["nonce"], item2["expires"],
-        ))
+        sig2 = approval.sign(
+            approval_message(
+                item2["requester"],
+                item2["op"],
+                item2["details"].encode(),
+                item2["nonce"],
+                item2["expires"],
+            )
+        )
         gate.approve(item2["nonce"], base64.b64decode(sig2))
         result = gate.dispatch("create_draft", draft_no_acc_2, requester="bot-a")
         assert result["account_id"] == "personal"
@@ -560,7 +664,10 @@ def test_gate_binds_omitted_account_id_to_history_drop_and_content_changed(tmp_p
         # 4. La predefinita cambia a bozza già creata: la ripetizione non perde l'esito
         service.reload(accounts, None, 10 * 1024 * 1024, account_meta=meta_work_default)
         for _ in range(2):
-            assert gate.dispatch("create_draft", draft_no_acc_2, requester="bot-a") == result
+            assert (
+                gate.dispatch("create_draft", draft_no_acc_2, requester="bot-a")
+                == result
+            )
         assert gate.pending() == []
         assert len([c for c in imap2.commands if "APPEND" in c.upper()]) == 1
         assert not [c for c in imap1.commands if "APPEND" in c.upper()]

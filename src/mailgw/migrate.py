@@ -3,6 +3,7 @@ eventuali `state/settings.json` in `state/modes.json`.
 
 Non tocca account né segreti: aggiunge solo i campi nuovi se mancano. Usato da deploy/upgrade.sh.
 """
+
 import json
 import os
 import sys
@@ -10,13 +11,22 @@ import sys
 from . import config
 from .errors import ConfigError
 from .gate import (
-    ATTACHMENT_TEXT_MODE_NAME, DEFAULT_MODES, LEGACY_MODE_TOOLS, MODES_NAME, OFF, legacy_mode_overrides,
-    read_mode_overrides, split_attachment_text_mode,
+    ATTACHMENT_TEXT_MODE_NAME,
+    DEFAULT_MODES,
+    LEGACY_MODE_TOOLS,
+    MODES_NAME,
+    OFF,
+    legacy_mode_overrides,
+    read_mode_overrides,
+    split_attachment_text_mode,
 )
 from .service import ALL_TOOLS, parse_enabled_tools
 
 DEFAULT_PROVIDERS = {
-    "google": {"client_id_name": "google-client-id", "client_secret_name": "google-client-secret"},
+    "google": {
+        "client_id_name": "google-client-id",
+        "client_secret_name": "google-client-secret",
+    },
     "microsoft": {"client_id_name": "microsoft-client-id", "tenant": "consumers"},
 }
 # Credenziali OAuth già presenti (v2 con gmail1) riusate come app di Google.
@@ -66,9 +76,14 @@ def migrate_settings(state_dir: str) -> bool:
 def migrate(cfg: dict, state_dir: str) -> dict:
     out = dict(cfg)
     current = config.attachment_text_snapshot_matches(out)
-    if isinstance(out.get("enabled_tools"), list) and "read_attachment_text" in out["enabled_tools"]:
+    if (
+        isinstance(out.get("enabled_tools"), list)
+        and "read_attachment_text" in out["enabled_tools"]
+    ):
         parse_enabled_tools(out["enabled_tools"])
-        out["enabled_tools"] = [tool for tool in out["enabled_tools"] if tool != "read_attachment_text"]
+        out["enabled_tools"] = [
+            tool for tool in out["enabled_tools"] if tool != "read_attachment_text"
+        ]
         out[config.ATTACHMENT_TEXT_CEILING_KEY] = list(out["enabled_tools"])
     elif not current:
         # Una fotografia superata va tolta: tornando per caso alla vecchia lista riaprirebbe lo strumento.

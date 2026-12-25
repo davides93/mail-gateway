@@ -1,4 +1,5 @@
 """Unit, concurrency, cache-invalidation, and leak tests for in-process verification and KeyCache."""
+
 from __future__ import annotations
 
 import base64
@@ -14,19 +15,29 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
-from mailgw import config, verify as verify_mod
+from mailgw import config
+from mailgw import verify as verify_mod
 from mailgw.__main__ import build_app
 from mailgw.errors import GatewayError
 from mailgw.gate import Gate
 from mailgw.history import History
 from mailgw.service import MailService
-from mailgw.verify import KeyCache, KeyError_, load_keys, pem_to_der, verify
+from mailgw.verify import KeyCache, KeyError_, pem_to_der, verify
 
 
 def _gen_keypair(folder, name: str) -> tuple[str, bytes, bytes]:
     priv = str(folder / f"{name}.key")
     subprocess.run(
-        ["/usr/bin/openssl", "ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", priv],
+        [
+            "/usr/bin/openssl",
+            "ecparam",
+            "-name",
+            "prime256v1",
+            "-genkey",
+            "-noout",
+            "-out",
+            priv,
+        ],
         check=True,
         capture_output=True,
     )
@@ -47,11 +58,15 @@ def _sign(priv: str, message: bytes) -> bytes:
     ).stdout
 
 
-def _write_keys_file(path, approval_der: bytes, channel_der: bytes, mode: int = 0o644) -> None:
-    payload = json.dumps({
-        "approval": base64.b64encode(approval_der).decode("ascii"),
-        "channel": base64.b64encode(channel_der).decode("ascii"),
-    }).encode("utf-8")
+def _write_keys_file(
+    path, approval_der: bytes, channel_der: bytes, mode: int = 0o644
+) -> None:
+    payload = json.dumps(
+        {
+            "approval": base64.b64encode(approval_der).decode("ascii"),
+            "channel": base64.b64encode(channel_der).decode("ascii"),
+        }
+    ).encode("utf-8")
     tmp = f"{path}.tmp.{os.getpid()}.{time.monotonic_ns()}"
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, mode)
     with os.fdopen(fd, "wb") as handle:
@@ -63,7 +78,11 @@ def _write_keys_file(path, approval_der: bytes, channel_der: bytes, mode: int = 
 @pytest.fixture(scope="module")
 def keypairs(tmp_path_factory):
     folder = tmp_path_factory.mktemp("verify-keys")
-    return _gen_keypair(folder, "a"), _gen_keypair(folder, "b"), _gen_keypair(folder, "c")
+    return (
+        _gen_keypair(folder, "a"),
+        _gen_keypair(folder, "b"),
+        _gen_keypair(folder, "c"),
+    )
 
 
 @pytest.fixture
@@ -121,7 +140,12 @@ def test_verify_rejects_malformed_inputs(keypairs):
     assert verify(pem_a, msg, b"\x30\x44" + b"\x00" * 68) is False
     # Invalid PEM / non-P256 key
     assert verify(b"not a pem", msg, sig) is False
-    assert verify(b"-----BEGIN PUBLIC KEY-----\nAAAA\n-----END PUBLIC KEY-----\n", msg, sig) is False
+    assert (
+        verify(
+            b"-----BEGIN PUBLIC KEY-----\nAAAA\n-----END PUBLIC KEY-----\n", msg, sig
+        )
+        is False
+    )
     # Wrong types
     assert verify("not-bytes", msg, sig) is False  # type: ignore[arg-type]
     assert verify(pem_a, "not-bytes", sig) is False  # type: ignore[arg-type]
@@ -157,7 +181,9 @@ def test_verify_concurrent_and_no_memory_leak(keypairs):
 
     # Concurrent 4-thread check
     def worker(i: int) -> bool:
-        return verify(pem_a, msg, sig) if i % 2 == 0 else (not verify(pem_a, msg, bad_sig))
+        return (
+            verify(pem_a, msg, sig) if i % 2 == 0 else (not verify(pem_a, msg, bad_sig))
+        )
 
     with ThreadPoolExecutor(max_workers=4) as pool:
         assert all(pool.map(worker, range(200)))
@@ -180,7 +206,9 @@ def test_verify_concurrent_and_no_memory_leak(keypairs):
         assert verify(pem_a, msg, bad_sig) is False
     after_kb = rss_kb()
     # Allow small allocator variance, fail on any real native handle leak
-    assert after_kb - before_kb < 4096, f"RSS grew by {after_kb - before_kb} KiB over 10,000 calls"
+    assert after_kb - before_kb < 4096, (
+        f"RSS grew by {after_kb - before_kb} KiB over 10,000 calls"
+    )
 
 
 # ---- acl_allows() CDLL caching --------------------------------------------------------------
@@ -200,7 +228,9 @@ def test_acl_allows_initializes_cdll_once(monkeypatch):
                 return self._fn(*args)
 
         def __init__(self):
-            self.acl_get_link_np = self._Fn(lambda path, typ: (ctypes.set_errno(2), None)[1])
+            self.acl_get_link_np = self._Fn(
+                lambda path, typ: (ctypes.set_errno(2), None)[1]
+            )
             self.acl_to_text = self._Fn(lambda acl, lp: None)
             self.acl_free = self._Fn(lambda ptr: 0)
 
@@ -220,7 +250,9 @@ def test_acl_allows_initializes_cdll_once(monkeypatch):
 # ---- KeyCache -------------------------------------------------------------------------------
 
 
-def test_key_cache_hits_and_reloads_on_create_and_replace(trusted_dir, keypairs, monkeypatch):
+def test_key_cache_hits_and_reloads_on_create_and_replace(
+    trusted_dir, keypairs, monkeypatch
+):
     (_, pem_a, der_a), (_, pem_b, der_b), (_, pem_c, der_c) = keypairs
     keys_path = trusted_dir / "keys.json"
     cache = KeyCache(str(keys_path), owner_uid=os.getuid())
@@ -265,7 +297,9 @@ def test_key_cache_hits_and_reloads_on_create_and_replace(trusted_dir, keypairs,
     assert load_count == 3
 
 
-def test_key_cache_rejects_after_chmod_or_symlink_on_file_or_ancestor(trusted_dir, keypairs):
+def test_key_cache_rejects_after_chmod_or_symlink_on_file_or_ancestor(
+    trusted_dir, keypairs
+):
     (_, pem_a, der_a), (_, pem_b, der_b), _ = keypairs
     sub = trusted_dir / "sub"
     sub.mkdir(mode=0o700)
@@ -367,7 +401,12 @@ def test_gate_open_does_not_hold_changed_lock_during_key_load(keypairs):
         try:
             gate.dispatch(
                 "create_draft",
-                {"account_id": "pec", "to": ["a@example.test"], "subject": "s", "body_text": "b"},
+                {
+                    "account_id": "pec",
+                    "to": ["a@example.test"],
+                    "subject": "s",
+                    "body_text": "b",
+                },
                 requester="bot-a",
             )
         except GatewayError as exc:
@@ -390,7 +429,9 @@ def test_gate_open_does_not_hold_changed_lock_during_key_load(keypairs):
     reader = threading.Thread(target=concurrent_reader)
     reader.start()
     try:
-        assert acquired.wait(timeout=1.0), "gate.changed was held during uncached key load!"
+        assert acquired.wait(timeout=1.0), (
+            "gate.changed was held during uncached key load!"
+        )
     finally:
         release_load.set()
         reader.join(timeout=5)

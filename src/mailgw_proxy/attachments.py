@@ -1,4 +1,5 @@
 """Unico punto del sistema che scrive un file: radice fissata all'avvio del proxy."""
+
 import contextlib
 import ctypes
 import errno
@@ -15,11 +16,33 @@ SUBDIR = "mail-attachments"
 MAX_NAME_BYTES = 120
 BLOCKED_SUFFIX = ".bloccato"
 # Estensioni che un doppio clic può eseguire, installare o usare per aprire indirizzi.
-ACTIVE = frozenset({
-    "app", "appimage", "applescript", "command", "deb", "desktop", "dmg", "fileloc",
-    "inetloc", "jar", "mobileconfig", "mpkg", "pkg", "prefpane", "rpm", "run", "scpt",
-    "sh", "terminal", "tool", "url", "webloc", "workflow",
-})
+ACTIVE = frozenset(
+    {
+        "app",
+        "appimage",
+        "applescript",
+        "command",
+        "deb",
+        "desktop",
+        "dmg",
+        "fileloc",
+        "inetloc",
+        "jar",
+        "mobileconfig",
+        "mpkg",
+        "pkg",
+        "prefpane",
+        "rpm",
+        "run",
+        "scpt",
+        "sh",
+        "terminal",
+        "tool",
+        "url",
+        "webloc",
+        "workflow",
+    }
+)
 QUARANTINE = b"com.apple.quarantine"
 LINUX_QUARANTINE = "user.xdg.origin.url"
 LINUX_QUARANTINE_VALUE = b"mailgw://attachment"
@@ -31,7 +54,10 @@ def _quarantine(fd: int) -> None:
         libc = ctypes.CDLL(None, use_errno=True)
         value = f"0081;{int(time.time()):08x};mailgw;".encode()
         # int fsetxattr(fd, name, value, size, position, options) su macOS
-        if libc.fsetxattr(fd, QUARANTINE, value, ctypes.c_size_t(len(value)), 0, 0) != 0:
+        if (
+            libc.fsetxattr(fd, QUARANTINE, value, ctypes.c_size_t(len(value)), 0, 0)
+            != 0
+        ):
             raise OSError(ctypes.get_errno(), "quarantena non impostata")
         return
     if sys.platform.startswith("linux"):
@@ -47,12 +73,17 @@ def _quarantine(fd: int) -> None:
 
 def safe_name(name: str) -> str:
     name = unicodedata.normalize("NFC", name).replace("\\", "/").rsplit("/", 1)[-1]
-    name = "".join(c if c.isalnum() or c in "._- " else "_"
-                   for c in name if unicodedata.category(c)[0] != "C")
+    name = "".join(
+        c if c.isalnum() or c in "._- " else "_"
+        for c in name
+        if unicodedata.category(c)[0] != "C"
+    )
     name = name.lstrip(". ").rstrip(". ")
     stem, ext = os.path.splitext(name)
     ext = ext if len(ext.encode()) <= 20 else ""
-    while len((stem + ext).encode()) > MAX_NAME_BYTES - 9 - len(BLOCKED_SUFFIX):  # "xxxxxxxx-"
+    while len((stem + ext).encode()) > MAX_NAME_BYTES - 9 - len(
+        BLOCKED_SUFFIX
+    ):  # "xxxxxxxx-"
         stem = stem[:-1]
     name = stem + ext if stem else "allegato" + ext
     return name + BLOCKED_SUFFIX if ext[1:].lower() in ACTIVE else name
@@ -65,7 +96,11 @@ class _UnsafeDirError(OSError):
 def _open_dir(path: str, dir_fd: int | None = None) -> int:
     fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
     info = os.fstat(fd)
-    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o022:
+    if (
+        not stat.S_ISDIR(info.st_mode)
+        or info.st_uid != os.geteuid()
+        or info.st_mode & 0o022
+    ):
         os.close(fd)
         raise _UnsafeDirError("cartella non sicura")
     return fd
@@ -165,7 +200,9 @@ class AttachmentStore:
             try:
                 with os.fdopen(fd, "wb") as handle:
                     os.fchmod(handle.fileno(), 0o600)
-                    _quarantine(handle.fileno())  # prima dei byte: se fallisce, niente file
+                    _quarantine(
+                        handle.fileno()
+                    )  # prima dei byte: se fallisce, niente file
                     handle.write(data)
             except OSError:
                 os.unlink(filename, dir_fd=dir_fd)  # solo il file appena creato

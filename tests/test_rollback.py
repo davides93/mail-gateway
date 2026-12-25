@@ -3,6 +3,7 @@
 Le versioni precedenti sono riprodotte qui dalle sole regole che contano (lettori di stato e scrittura
 di `set-tools.sh`): otto strumenti senza `read_attachment_text`, oppure sei più `settings.json`.
 """
+
 import json
 import os
 import subprocess
@@ -13,7 +14,11 @@ import pytest
 
 from mailgw import config, migrate
 from mailgw.errors import ConfigError
-from mailgw.gate import ATTACHMENT_TEXT_MODE_NAME, DEFAULT_MODES, split_attachment_text_mode
+from mailgw.gate import (
+    ATTACHMENT_TEXT_MODE_NAME,
+    DEFAULT_MODES,
+    split_attachment_text_mode,
+)
 from mailgw.service import ALL_TOOLS
 
 SCRIPT = Path(__file__).resolve().parents[1] / "deploy" / "set-tools.sh"
@@ -75,21 +80,44 @@ CASES = {
     "no list, stale key": ({KEY: LIST}, True),
     "list, no key": ({"enabled_tools": LIST}, False),
     "matching key": ({"enabled_tools": LIST, KEY: LIST}, True),
-    "old boolean is ignored": ({"enabled_tools": LIST, "read_attachment_text_enabled": True}, False),
+    "old boolean is ignored": (
+        {"enabled_tools": LIST, "read_attachment_text_enabled": True},
+        False,
+    ),
     "reordered list": ({"enabled_tools": LIST[::-1], KEY: LIST}, False),
     "shorter list": ({"enabled_tools": LIST[:1], KEY: LIST}, False),
-    "longer list": ({"enabled_tools": LIST + ["create_draft"], KEY: LIST}, False),
+    "longer list": ({"enabled_tools": [*LIST, "create_draft"], KEY: LIST}, False),
     "emptied list": ({"enabled_tools": [], KEY: LIST}, False),
     "empty and matching": ({"enabled_tools": [], KEY: []}, True),
-    "list names the tool": ({"enabled_tools": LIST + [NEW], KEY: []}, True),
+    "list names the tool": ({"enabled_tools": [*LIST, NEW], KEY: []}, True),
 }
 
-MALFORMED = [None, True, "list_accounts", {}, [1], [["x"]], ["nope"], [NEW], ["list_accounts", "list_accounts"]]
+MALFORMED = [
+    None,
+    True,
+    "list_accounts",
+    {},
+    [1],
+    [["x"]],
+    ["nope"],
+    [NEW],
+    ["list_accounts", "list_accounts"],
+]
 
 
 def run_script(root, *args):
-    env = {"PATH": "/usr/bin:/bin", "MAILGW_TEST_ROOT": str(root), "MAILGW_TEST_PY": sys.executable}
-    return subprocess.run(["/bin/bash", str(SCRIPT), *args], env=env, capture_output=True, text=True)
+    env = {
+        "PATH": "/usr/bin:/bin",
+        "MAILGW_TEST_ROOT": str(root),
+        "MAILGW_TEST_PY": sys.executable,
+    }
+    return subprocess.run(
+        ["/bin/bash", str(SCRIPT), *args],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
 
 
 def script_root(tmp_path, cfg):
@@ -103,7 +131,9 @@ def test_ceiling_rule_is_the_same_in_service_upgrade_and_script(tmp_path, name):
     fields, allowed = CASES[name]
     cfg = {**BASE, **fields}
     assert (NEW in config.build(cfg).enabled_tools) is allowed
-    assert (NEW in config.build(migrate.migrate(cfg, "/state")).enabled_tools) is allowed
+    assert (
+        NEW in config.build(migrate.migrate(cfg, "/state")).enabled_tools
+    ) is allowed
     result = run_script(script_root(tmp_path, cfg), "show")
     assert result.returncode == 0, result.stderr
     shown = result.stdout.strip().removeprefix("attivi: ")
@@ -124,7 +154,7 @@ def test_malformed_snapshot_is_refused_and_can_be_rewritten(tmp_path, value, fie
     config.build(json.loads((root / "etc" / "config.json").read_text()))
 
 
-@pytest.mark.parametrize("names", [[], ["list_accounts"], LIST + ["create_draft"]])
+@pytest.mark.parametrize("names", [[], ["list_accounts"], [*LIST, "create_draft"]])
 def test_old_script_changing_the_list_keeps_the_new_tool_closed_for_good(names):
     back = migrate.migrate(old_set_tools(granted(LIST), names), "/state")
     assert KEY not in back
@@ -149,11 +179,14 @@ def test_migrate_alone_cannot_detect_an_identical_rewrite(names):
 
 
 def test_upgrade_takes_a_new_snapshot_when_the_list_names_the_tool():
-    out = migrate.migrate({**BASE, "enabled_tools": ["read_message", NEW], KEY: LIST}, "/state")
+    out = migrate.migrate(
+        {**BASE, "enabled_tools": ["read_message", NEW], KEY: LIST}, "/state"
+    )
     assert out["enabled_tools"] == ["read_message"] and out[KEY] == ["read_message"]
 
 
 # ---- settings.json -------------------------------------------------------------------------
+
 
 @pytest.mark.parametrize("enabled", [list(SIX), ["list_accounts"], []])
 @pytest.mark.parametrize("mode", ["ask", "free"])
@@ -186,9 +219,15 @@ def test_settings_migration_replaces_an_unreadable_dedicated_file_with_off(state
 
 
 @pytest.mark.parametrize("fail_at", [1, 2, 3, 4])
-def test_interrupted_settings_migration_stays_closed_and_converges(state, monkeypatch, fail_at):
+def test_interrupted_settings_migration_stays_closed_and_converges(
+    state, monkeypatch, fail_at
+):
     """Scritture: file dedicato (scorporo), modes.json normalizzato, file dedicato off, modes.json."""
-    put_state(state, "modes.json", {"modes": {**DEFAULT_MODES, NEW: "free", "read_message": "ask"}})
+    put_state(
+        state,
+        "modes.json",
+        {"modes": {**DEFAULT_MODES, NEW: "free", "read_message": "ask"}},
+    )
     put_state(state, "settings.json", {"enabled_tools": ["read_message"]})
     write, calls = config.write_json_atomic, []
 
@@ -216,25 +255,41 @@ def test_interrupted_settings_migration_stays_closed_and_converges(state, monkey
 
 # ---- modes.json ----------------------------------------------------------------------------
 
+
 def test_upgrade_makes_an_eight_name_modes_file_readable_by_the_six_tool_version(state):
-    written_by_eight = {**{t: DEFAULT_MODES[t] for t in EIGHT}, "search_messages": "off", "read_message": "ask"}
+    written_by_eight = {
+        **{t: DEFAULT_MODES[t] for t in EIGHT},
+        "search_messages": "off",
+        "read_message": "ask",
+    }
     put_state(state, "modes.json", {"modes": written_by_eight})
     assert set(six_tool_modes(state).values()) == {"off"}
     assert migrate.migrate_settings(str(state)) is False
-    assert get_state(state, "modes.json") == {"modes": {"search_messages": "off", "read_message": "ask"}}
-    assert six_tool_modes(state) == {**{t: DEFAULT_MODES[t] for t in SIX},
-                                     "search_messages": "off", "read_message": "ask"}
+    assert get_state(state, "modes.json") == {
+        "modes": {"search_messages": "off", "read_message": "ask"}
+    }
+    assert six_tool_modes(state) == {
+        **{t: DEFAULT_MODES[t] for t in SIX},
+        "search_messages": "off",
+        "read_message": "ask",
+    }
     assert not (state / ATTACHMENT_TEXT_MODE_NAME).exists()
 
 
 def test_normalized_modes_file_is_not_rewritten(state, monkeypatch):
     put_state(state, "modes.json", {"modes": {"read_message": "ask"}})
-    monkeypatch.setattr(config, "write_json_atomic", lambda *a: pytest.fail("scrittura inutile"))
+    monkeypatch.setattr(
+        config, "write_json_atomic", lambda *a: pytest.fail("scrittura inutile")
+    )
     split_attachment_text_mode(str(state))
 
 
-def test_known_limit_six_tool_version_rejects_a_mode_the_eight_tool_version_needs(state):
+def test_known_limit_six_tool_version_rejects_a_mode_the_eight_tool_version_needs(
+    state,
+):
     put_state(state, "modes.json", {"modes": {"list_folders": "ask"}})
     assert migrate.migrate_settings(str(state)) is False
-    assert set(six_tool_modes(state).values()) == {"off"}               # chiuso
-    assert get_state(state, "modes.json") == {"modes": {"list_folders": "ask"}}   # recuperabile
+    assert set(six_tool_modes(state).values()) == {"off"}  # chiuso
+    assert get_state(state, "modes.json") == {
+        "modes": {"list_folders": "ask"}
+    }  # recuperabile

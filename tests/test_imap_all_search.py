@@ -1,4 +1,5 @@
 """Regression and benchmark tests for bounded concurrent IMAP folder='all' search and folder caching."""
+
 import json
 import re
 import socketserver
@@ -13,8 +14,12 @@ from mailgw.providers.base import Criteria
 from mailgw.providers.imap_pec import GuardedIMAP4, ImapPecProvider
 
 
-def _make_email(subject: str, sender: str = "mittente@example.test", body: str = "corpo",
-                attachment: tuple[str, bytes] | None = None) -> bytes:
+def _make_email(
+    subject: str,
+    sender: str = "mittente@example.test",
+    body: str = "corpo",
+    attachment: tuple[str, bytes] | None = None,
+) -> bytes:
     msg = EmailMessage()
     msg["From"] = sender
     msg["To"] = "io@example.test"
@@ -23,15 +28,18 @@ def _make_email(subject: str, sender: str = "mittente@example.test", body: str =
     msg["Message-ID"] = f"<{abs(hash(subject))}@example.test>"
     msg.set_content(body)
     if attachment is not None:
-        msg.add_attachment(attachment[1], maintype="application", subtype="pdf",
-                           filename=attachment[0])
+        msg.add_attachment(
+            attachment[1], maintype="application", subtype="pdf", filename=attachment[0]
+        )
     return msg.as_bytes()
 
 
 _BS_PLAIN = '("TEXT" "PLAIN" ("CHARSET" "UTF-8") NIL NIL "7BIT" 10 1 NIL NIL NIL)'
-_BS_PDF = ('(("TEXT" "PLAIN" ("CHARSET" "UTF-8") NIL NIL "7BIT" 20 1)'
-           '("APPLICATION" "PDF" ("NAME" "doc.pdf") NIL NIL "BASE64" 100 NIL '
-           '("ATTACHMENT" ("FILENAME" "doc.pdf"))) "MIXED")')
+_BS_PDF = (
+    '(("TEXT" "PLAIN" ("CHARSET" "UTF-8") NIL NIL "7BIT" 20 1)'
+    '("APPLICATION" "PDF" ("NAME" "doc.pdf") NIL NIL "BASE64" 100 NIL '
+    '("ATTACHMENT" ("FILENAME" "doc.pdf"))) "MIXED")'
+)
 
 
 class _ConcurrentImapHandler(socketserver.StreamRequestHandler):
@@ -43,7 +51,10 @@ class _ConcurrentImapHandler(socketserver.StreamRequestHandler):
     def handle(self):
         srv = self.server
         with srv.lock:
-            if srv.max_connections is not None and srv.active_connections >= srv.max_connections:
+            if (
+                srv.max_connections is not None
+                and srv.active_connections >= srv.max_connections
+            ):
                 srv.rejected_connections += 1
                 self.send("* BYE too many simultaneous connections")
                 return
@@ -60,7 +71,7 @@ class _ConcurrentImapHandler(socketserver.StreamRequestHandler):
                     self.send("+ ok")
                     literal = self.rfile.read(int(match[1]))
                     self.rfile.readline()
-                    text = text[:match.start()]
+                    text = text[: match.start()]
                 tag, command = text.split(" ", 1)
                 with srv.lock:
                     srv.commands.append((selected, command))
@@ -85,7 +96,7 @@ class _ConcurrentImapHandler(socketserver.StreamRequestHandler):
                     for entry in lines:
                         self.send(f"* LIST {entry}")
                 elif verb == "EXAMINE":
-                    mb = command[len("EXAMINE "):].strip()
+                    mb = command[len("EXAMINE ") :].strip()
                     if len(mb) >= 2 and mb[0] == mb[-1] == '"':
                         mb = mb[1:-1]
                     with srv.lock:
@@ -104,8 +115,10 @@ class _ConcurrentImapHandler(socketserver.StreamRequestHandler):
                     if literal is not None:
                         needle = literal.decode("utf-8").lower()
                         uids = [
-                            u for u in uids
-                            if needle in _msg_raw(msgs[u]).decode("utf-8", "replace").lower()
+                            u
+                            for u in uids
+                            if needle
+                            in _msg_raw(msgs[u]).decode("utf-8", "replace").lower()
                         ]
                     self.send("* SEARCH " + " ".join(str(u) for u in uids))
                 elif command.startswith("UID FETCH"):
@@ -114,7 +127,11 @@ class _ConcurrentImapHandler(socketserver.StreamRequestHandler):
                         with srv.lock:
                             entry = srv.mailboxes[selected]["messages"][uid]
                         raw = _msg_raw(entry)
-                        bs = entry["bodystructure"] if isinstance(entry, dict) else _BS_PLAIN
+                        bs = (
+                            entry["bodystructure"]
+                            if isinstance(entry, dict)
+                            else _BS_PLAIN
+                        )
                         internaldate = (
                             entry.get("internaldate", " 7-Dec-2026 10:00:00 +0100")
                             if isinstance(entry, dict)
@@ -122,16 +139,22 @@ class _ConcurrentImapHandler(socketserver.StreamRequestHandler):
                         )
                         if "RFC822.SIZE" in command:
                             self.send(
-                                f'* {seq} FETCH (UID {uid} RFC822.SIZE {len(raw)} '
+                                f"* {seq} FETCH (UID {uid} RFC822.SIZE {len(raw)} "
                                 f'INTERNALDATE "{internaldate}" FLAGS (\\Seen))'
                             )
                         elif "BODYSTRUCTURE" in command:
                             self.send(f"* {seq} FETCH (UID {uid} BODYSTRUCTURE {bs})")
                         else:
-                            data = raw if "BODY.PEEK[]" in command else raw.split(b"\r\n\r\n")[0] + b"\r\n\r\n"
+                            data = (
+                                raw
+                                if "BODY.PEEK[]" in command
+                                else raw.split(b"\r\n\r\n")[0] + b"\r\n\r\n"
+                            )
                             self.wfile.write(
-                                b"* %d FETCH (UID %d BODY[] {%d}\r\n" % (seq, uid, len(data))
-                                + data + b")\r\n"
+                                b"* %d FETCH (UID %d BODY[] {%d}\r\n"
+                                % (seq, uid, len(data))
+                                + data
+                                + b")\r\n"
                             )
                 elif verb == "LOGOUT":
                     self.send("* BYE")
@@ -147,8 +170,13 @@ def _msg_raw(entry) -> bytes:
     return entry["raw"] if isinstance(entry, dict) else entry
 
 
-def _concurrent_imap(list_lines: list[str], mailboxes: dict, *,
-                     command_delay: float = 0.0, max_connections: int | None = None):
+def _concurrent_imap(
+    list_lines: list[str],
+    mailboxes: dict,
+    *,
+    command_delay: float = 0.0,
+    max_connections: int | None = None,
+):
     server = socketserver.ThreadingTCPServer(("127.0.0.1", 0), _ConcurrentImapHandler)
     server.daemon_threads = True
     server.lock = threading.Lock()
@@ -162,14 +190,19 @@ def _concurrent_imap(list_lines: list[str], mailboxes: dict, *,
     server.rejected_connections = 0
     server.accept_logins = None  # quanti LOGIN accettare ancora (None: tutti)
     server.refused_logins = 0
-    threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
+    threading.Thread(
+        target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True
+    ).start()
     return server
 
 
 def _provider(srv, **kwargs) -> ImapPecProvider:
     ep = ("127.0.0.1", srv.server_address[1])
     return ImapPecProvider(
-        "io@pec.example.test", *ep, "Bozze", lambda: "pw",
+        "io@pec.example.test",
+        *ep,
+        "Bozze",
+        lambda: "pw",
         allowed_endpoints=frozenset({ep}),
         connect=lambda h, p: GuardedIMAP4(h, p, timeout=5),
         **kwargs,
@@ -226,15 +259,21 @@ def test_folder_cache_single_list_across_cursor_pages_and_refresh_rules():
         '(\\HasNoChildren) "/" "Archive"',
     ]
     mailboxes = {
-        "INBOX": {"validity": 10, "messages": {
-            1: _make_email("Inbox 1"),
-            2: _make_email("Inbox 2"),
-        }},
+        "INBOX": {
+            "validity": 10,
+            "messages": {
+                1: _make_email("Inbox 1"),
+                2: _make_email("Inbox 2"),
+            },
+        },
         "Sent": {"validity": 20, "messages": {}},
         "Bozze": {"validity": 30, "messages": {}},
-        "Archive": {"validity": 40, "messages": {
-            5: _make_email("Archive 5"),
-        }},
+        "Archive": {
+            "validity": 40,
+            "messages": {
+                5: _make_email("Archive 5"),
+            },
+        },
     }
     srv = _concurrent_imap(list_lines, mailboxes)
     prov = _provider(srv, clock=lambda: now[0], folder_cache_ttl=60.0)
@@ -266,7 +305,10 @@ def test_folder_cache_single_list_across_cursor_pages_and_refresh_rules():
         # Cursor referencing a newly added mailbox succeeds after the single cache refresh
         with srv.lock:
             srv.list_lines.append('(\\HasNoChildren) "/" "NewBox"')
-            srv.mailboxes["NewBox"] = {"validity": 77, "messages": {3: _make_email("New msg")}}
+            srv.mailboxes["NewBox"] = {
+                "validity": 77,
+                "messages": {3: _make_email("New msg")},
+            }
         new_cursor = json.dumps({"m": "NewBox", "v": "77", "u": None})
         p3, c3 = prov.search(Criteria(folder="all"), limit=2, cursor=new_cursor)
         assert [s.subject for s in p3] == ["New msg"]
@@ -293,29 +335,54 @@ def test_concurrent_search_matches_sequential_order_cursors_and_attachments():
         '(\\HasNoChildren) "/" "Clients/Gamma"',
     ]
     mailboxes = {
-        "INBOX": {"validity": 1, "messages": {
-            1: {"raw": _make_email("Inbox plain 1"), "bodystructure": _BS_PLAIN},
-            2: {"raw": _make_email("Inbox pdf 2", attachment=("a.pdf", b"%PDF")), "bodystructure": _BS_PDF},
-            3: {"raw": _make_email("Inbox plain 3"), "bodystructure": _BS_PLAIN},
-        }},
+        "INBOX": {
+            "validity": 1,
+            "messages": {
+                1: {"raw": _make_email("Inbox plain 1"), "bodystructure": _BS_PLAIN},
+                2: {
+                    "raw": _make_email("Inbox pdf 2", attachment=("a.pdf", b"%PDF")),
+                    "bodystructure": _BS_PDF,
+                },
+                3: {"raw": _make_email("Inbox plain 3"), "bodystructure": _BS_PLAIN},
+            },
+        },
         "Sent": {"validity": 2, "messages": {}},
-        "Bozze": {"validity": 3, "messages": {
-            4: {"raw": _make_email("Draft pdf 4", attachment=("b.pdf", b"%PDF")), "bodystructure": _BS_PDF},
-        }},
-        "Clients/Alpha": {"validity": 4, "messages": {
-            10: {"raw": _make_email("Alpha plain 10"), "bodystructure": _BS_PLAIN},
-            11: {"raw": _make_email("Alpha pdf 11", attachment=("c.pdf", b"%PDF")), "bodystructure": _BS_PDF},
-        }},
+        "Bozze": {
+            "validity": 3,
+            "messages": {
+                4: {
+                    "raw": _make_email("Draft pdf 4", attachment=("b.pdf", b"%PDF")),
+                    "bodystructure": _BS_PDF,
+                },
+            },
+        },
+        "Clients/Alpha": {
+            "validity": 4,
+            "messages": {
+                10: {"raw": _make_email("Alpha plain 10"), "bodystructure": _BS_PLAIN},
+                11: {
+                    "raw": _make_email("Alpha pdf 11", attachment=("c.pdf", b"%PDF")),
+                    "bodystructure": _BS_PDF,
+                },
+            },
+        },
         "Clients/Beta": {"validity": 5, "messages": {}},
-        "Clients/Gamma": {"validity": 6, "messages": {
-            20: {"raw": _make_email("Gamma plain 20"), "bodystructure": _BS_PLAIN},
-            21: {"raw": _make_email("Gamma pdf 21", attachment=("d.pdf", b"%PDF")), "bodystructure": _BS_PDF},
-        }},
+        "Clients/Gamma": {
+            "validity": 6,
+            "messages": {
+                20: {"raw": _make_email("Gamma plain 20"), "bodystructure": _BS_PLAIN},
+                21: {
+                    "raw": _make_email("Gamma pdf 21", attachment=("d.pdf", b"%PDF")),
+                    "bodystructure": _BS_PDF,
+                },
+            },
+        },
     }
     srv = _concurrent_imap(list_lines, mailboxes)
     seq_prov = _provider(srv, max_all_workers=1, max_bodystructure_scan=2)
     par_prov = _provider(srv, max_all_workers=4, max_bodystructure_scan=2)
     try:
+
         def drain(prov, criteria, limit):
             pages = []
             cursor = None
@@ -332,7 +399,9 @@ def test_concurrent_search_matches_sequential_order_cursors_and_attachments():
             (Criteria(folder="all", has_attachments=True), 2),
             (Criteria(folder="all", has_attachments=True), 5),
         ):
-            assert drain(par_prov, criteria, limit) == drain(seq_prov, criteria, limit), (criteria, limit)
+            assert drain(par_prov, criteria, limit) == drain(
+                seq_prov, criteria, limit
+            ), (criteria, limit)
 
         # Verify CURSOR_EXPIRED parity on UIDVALIDITY change
         _, c1 = par_prov.search(Criteria(folder="all"), limit=2, cursor=None)
@@ -361,13 +430,21 @@ def test_worker_failure_on_secondary_connections_degrades_gracefully(conn_cap):
             "validity": i + 2,
             "messages": {10 + i: _make_email(f"Msg {i:02d}")} if i % 3 == 0 else {},
         }
-    srv = _concurrent_imap(list_lines, mailboxes, command_delay=0.003, max_connections=conn_cap)
+    srv = _concurrent_imap(
+        list_lines, mailboxes, command_delay=0.003, max_connections=conn_cap
+    )
     prov = _provider(srv, max_all_workers=4, max_idle=4)
     try:
         # Warm cache first so all 4 workers attempt to run in batch 1
         prov.list_folders()
         results, cursor = prov.search(Criteria(folder="all"), limit=20, cursor=None)
-        assert [s.subject for s in results] == ["Inbox msg", "Msg 00", "Msg 03", "Msg 06", "Msg 09"]
+        assert [s.subject for s in results] == [
+            "Inbox msg",
+            "Msg 00",
+            "Msg 03",
+            "Msg 06",
+            "Msg 09",
+        ]
         assert cursor is None
         assert srv.peak_connections <= conn_cap
     finally:
@@ -389,7 +466,10 @@ def test_search_all_deadline_returns_provider_unavailable():
     ]
     mailboxes = {"INBOX": {"validity": 1, "messages": {}}}
     for i in range(10):
-        mailboxes[f"Folder/{i:02d}"] = {"validity": i + 2, "messages": {1: _make_email(f"M {i}")}}
+        mailboxes[f"Folder/{i:02d}"] = {
+            "validity": i + 2,
+            "messages": {1: _make_email(f"M {i}")},
+        }
 
     srv = _concurrent_imap(list_lines, mailboxes)
     prov = _provider(srv, clock=ticking_clock, search_deadline=25.0)
@@ -460,7 +540,9 @@ def _remove_folder(srv, name: str) -> None:
 
 @pytest.mark.parametrize("has_attachments", [False, True])
 @pytest.mark.parametrize("workers", [1, 4])
-def test_folder_deleted_with_warm_cache_does_not_break_global_search(workers, has_attachments):
+def test_folder_deleted_with_warm_cache_does_not_break_global_search(
+    workers, has_attachments
+):
     srv = _six_folders()
     for box in srv.mailboxes.values():
         box["messages"] = {1: {"raw": box["messages"][1], "bodystructure": _BS_PDF}}
@@ -518,7 +600,9 @@ def test_rejected_password_costs_a_single_login(warm_folders):
 
 
 @pytest.mark.parametrize("already_connected", [False, True])
-def test_login_refused_only_for_extra_connections_degrades_to_the_open_one(already_connected):
+def test_login_refused_only_for_extra_connections_degrades_to_the_open_one(
+    already_connected,
+):
     srv = _six_folders(command_delay=0.003)
     prov = _provider(srv, max_all_workers=4)
     try:
@@ -529,7 +613,11 @@ def test_login_refused_only_for_extra_connections_degrades_to_the_open_one(alrea
         results, cursor = prov.search(Criteria(folder="all"), limit=20, cursor=None)
         assert len(results) == 6 and cursor is None
         # con una connessione già aperta il primo rifiuto ferma gli altri tentativi
-        assert srv.refused_logins == 1 if already_connected else 1 <= srv.refused_logins <= 3
+        assert (
+            srv.refused_logins == 1
+            if already_connected
+            else 1 <= srv.refused_logins <= 3
+        )
     finally:
         prov.close()
         srv.shutdown()

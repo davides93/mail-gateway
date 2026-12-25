@@ -1,4 +1,5 @@
 """Test suite for read-only list_folders, custom folder search, and all-mail search."""
+
 import base64
 import imaplib
 import json
@@ -13,7 +14,6 @@ from urllib.parse import parse_qs, unquote, urlsplit
 import pytest
 
 from conftest import http_provider
-from fakes import hostile_email
 from mailgw.errors import GatewayError
 from mailgw.gate import DEFAULT_MODES, Gate
 from mailgw.history import History
@@ -24,8 +24,12 @@ from mailgw.service import ALL_TOOLS, MailService
 from mailgw_proxy.mcp import TOOLS, McpProxy
 
 
-def _make_email(subject: str, sender: str = "mittente@example.test", body: str = "corpo",
-                attachment: tuple[str, bytes] | None = None) -> bytes:
+def _make_email(
+    subject: str,
+    sender: str = "mittente@example.test",
+    body: str = "corpo",
+    attachment: tuple[str, bytes] | None = None,
+) -> bytes:
     msg = EmailMessage()
     msg["From"] = sender
     msg["To"] = "io@example.test"
@@ -34,20 +38,23 @@ def _make_email(subject: str, sender: str = "mittente@example.test", body: str =
     msg["Message-ID"] = f"<{abs(hash(subject))}@example.test>"
     msg.set_content(body)
     if attachment is not None:
-        msg.add_attachment(attachment[1], maintype="application", subtype="pdf",
-                           filename=attachment[0])
+        msg.add_attachment(
+            attachment[1], maintype="application", subtype="pdf", filename=attachment[0]
+        )
     return msg.as_bytes()
 
 
 def _serve(server):
-    threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05},
-                     daemon=True).start()
+    threading.Thread(
+        target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True
+    ).start()
     return server
 
 
 # ---------------------------------------------------------------------------
 # Rich fake HTTP server for Gmail and Outlook folder + all-mail tests
 # ---------------------------------------------------------------------------
+
 
 class _RichHttpHandler(BaseHTTPRequestHandler):
     def log_message(self, *args):
@@ -73,17 +80,29 @@ class _RichHttpHandler(BaseHTTPRequestHandler):
 
         # --- Gmail endpoints ---
         if path == "/gmail/v1/users/me/labels":
-            return self._reply(200, json.dumps({"labels": self.server.gmail_labels}).encode())
+            return self._reply(
+                200, json.dumps({"labels": self.server.gmail_labels}).encode()
+            )
         if path == "/gmail/v1/users/me/messages":
             label_ids = qs.get("labelIds")
             if label_ids:
                 want = label_ids[0]
-                ids = [mid for mid, m in self.server.gmail_messages.items()
-                       if want in m["labels"] and "TRASH" not in m["labels"] and "SPAM" not in m["labels"]]
+                ids = [
+                    mid
+                    for mid, m in self.server.gmail_messages.items()
+                    if want in m["labels"]
+                    and "TRASH" not in m["labels"]
+                    and "SPAM" not in m["labels"]
+                ]
             else:
-                ids = [mid for mid, m in self.server.gmail_messages.items()
-                       if "TRASH" not in m["labels"] and "SPAM" not in m["labels"]]
-            return self._reply(200, json.dumps({"messages": [{"id": i} for i in ids]}).encode())
+                ids = [
+                    mid
+                    for mid, m in self.server.gmail_messages.items()
+                    if "TRASH" not in m["labels"] and "SPAM" not in m["labels"]
+                ]
+            return self._reply(
+                200, json.dumps({"messages": [{"id": i} for i in ids]}).encode()
+            )
         if path.startswith("/gmail/v1/users/me/messages/"):
             mid = path.rsplit("/", 1)[-1]
             msg = self.server.gmail_messages.get(mid)
@@ -101,44 +120,61 @@ class _RichHttpHandler(BaseHTTPRequestHandler):
                     "internalDate": "1796634000000",
                     "sizeEstimate": len(msg["raw"]),
                     "snippet": msg["subject"],
-                    "payload": {"headers": [
-                        {"name": "Subject", "value": msg["subject"]},
-                        {"name": "From", "value": msg["sender"]},
-                        {"name": "To", "value": "io@example.test"},
-                    ]},
+                    "payload": {
+                        "headers": [
+                            {"name": "Subject", "value": msg["subject"]},
+                            {"name": "From", "value": msg["sender"]},
+                            {"name": "To", "value": "io@example.test"},
+                        ]
+                    },
                 }
             return self._reply(200, json.dumps(data).encode())
 
         # --- Outlook endpoints ---
-        if path in ("/v1.0/me/mailFolders/deleteditems", "/v1.0/me/mailFolders/junkemail"):
+        if path in (
+            "/v1.0/me/mailFolders/deleteditems",
+            "/v1.0/me/mailFolders/junkemail",
+        ):
             folder_id = "F_DEL" if path.endswith("deleteditems") else "F_JUNK"
             return self._reply(200, json.dumps({"id": folder_id}).encode())
         if path == "/v1.0/me/mailFolders":
-            return self._reply(200, json.dumps({"value": self.server.outlook_folders}).encode())
+            return self._reply(
+                200, json.dumps({"value": self.server.outlook_folders}).encode()
+            )
         if path.startswith("/v1.0/me/mailFolders/") and path.endswith("/childFolders"):
-            parent_id = path[len("/v1.0/me/mailFolders/"):-len("/childFolders")]
+            parent_id = path[len("/v1.0/me/mailFolders/") : -len("/childFolders")]
             children = self.server.outlook_children.get(parent_id, [])
             return self._reply(200, json.dumps({"value": children}).encode())
         if path.startswith("/v1.0/me/mailFolders/") and path.endswith("/messages"):
-            folder_id = path[len("/v1.0/me/mailFolders/"):-len("/messages")]
-            items = [m for m in self.server.outlook_messages.values()
-                     if m["folder_match"](folder_id)]
-            return self._reply(200, json.dumps({"value": [m["meta"] for m in items]}).encode())
+            folder_id = path[len("/v1.0/me/mailFolders/") : -len("/messages")]
+            items = [
+                m
+                for m in self.server.outlook_messages.values()
+                if m["folder_match"](folder_id)
+            ]
+            return self._reply(
+                200, json.dumps({"value": [m["meta"] for m in items]}).encode()
+            )
         if path == "/v1.0/me/messages":
             items = [m["meta"] for m in self.server.outlook_messages.values()]
             return self._reply(200, json.dumps({"value": items}).encode())
         if path.startswith("/v1.0/me/messages/") and path.endswith("/$value"):
-            mid = path[len("/v1.0/me/messages/"):-len("/$value")]
+            mid = path[len("/v1.0/me/messages/") : -len("/$value")]
             msg = self.server.outlook_messages.get(mid)
             if not msg:
                 return self._reply(404, b"{}")
             return self._reply(200, msg["raw"], "message/rfc822")
         if path.startswith("/v1.0/me/messages/"):
-            mid = path[len("/v1.0/me/messages/"):]
+            mid = path[len("/v1.0/me/messages/") :]
             msg = self.server.outlook_messages.get(mid)
             if not msg:
                 return self._reply(404, b"{}")
-            return self._reply(200, json.dumps({"receivedDateTime": msg["meta"]["receivedDateTime"]}).encode())
+            return self._reply(
+                200,
+                json.dumps(
+                    {"receivedDateTime": msg["meta"]["receivedDateTime"]}
+                ).encode(),
+            )
 
         return self._reply(404, b"{}")
 
@@ -161,6 +197,7 @@ def _rich_http():
 # Rich fake IMAP server with multiple mailboxes, LIST flags, and UIDVALIDITY
 # ---------------------------------------------------------------------------
 
+
 class _RichImapHandler(socketserver.StreamRequestHandler):
     def send(self, line: str):
         self.wfile.write(line.encode("utf-8") + b"\r\n")
@@ -175,7 +212,7 @@ class _RichImapHandler(socketserver.StreamRequestHandler):
                 self.send("+ ok")
                 literal = self.rfile.read(int(match[1]))
                 self.rfile.readline()
-                text = text[:match.start()]
+                text = text[: match.start()]
             tag, command = text.split(" ", 1)
             self.server.commands.append(command)
             verb = command.split()[0]
@@ -185,7 +222,7 @@ class _RichImapHandler(socketserver.StreamRequestHandler):
                 for entry in self.server.list_lines:
                     self.send(f"* LIST {entry}")
             elif verb == "EXAMINE":
-                mb = command[len("EXAMINE "):].strip()
+                mb = command[len("EXAMINE ") :].strip()
                 if len(mb) >= 2 and mb[0] == mb[-1] == '"':
                     mb = mb[1:-1]
                 if mb not in self.server.mailboxes:
@@ -200,26 +237,44 @@ class _RichImapHandler(socketserver.StreamRequestHandler):
                 uids = sorted(box["messages"].keys())
                 if literal is not None:
                     needle = literal.decode("utf-8").lower()
-                    uids = [u for u in uids if needle in box["messages"][u].decode("utf-8", "replace").lower()]
+                    uids = [
+                        u
+                        for u in uids
+                        if needle
+                        in box["messages"][u].decode("utf-8", "replace").lower()
+                    ]
                 self.send("* SEARCH " + " ".join(str(u) for u in uids))
             elif command.startswith("UID FETCH"):
                 parts = command.split()
                 for seq, uid in enumerate((int(u) for u in parts[2].split(",")), 1):
                     raw = self.server.mailboxes[selected]["messages"][uid]
                     if "RFC822.SIZE" in command:
-                        self.send(f'* {seq} FETCH (UID {uid} RFC822.SIZE {len(raw)} '
-                                  'INTERNALDATE " 7-Dec-2026 10:00:00 +0100")')
+                        self.send(
+                            f"* {seq} FETCH (UID {uid} RFC822.SIZE {len(raw)} "
+                            'INTERNALDATE " 7-Dec-2026 10:00:00 +0100")'
+                        )
                     elif "BODYSTRUCTURE" in command:
                         if b"Content-Disposition: attachment" in raw:
-                            bs = ('(("TEXT" "PLAIN" ("CHARSET" "UTF-8") NIL NIL "7BIT" 10 1)'
-                                  '("APPLICATION" "PDF" ("NAME" "doc.pdf") NIL NIL "BASE64" 100 NIL '
-                                  '("ATTACHMENT" ("FILENAME" "doc.pdf"))) "MIXED")')
+                            bs = (
+                                '(("TEXT" "PLAIN" ("CHARSET" "UTF-8") NIL NIL "7BIT" 10 1)'
+                                '("APPLICATION" "PDF" ("NAME" "doc.pdf") NIL NIL "BASE64" 100 NIL '
+                                '("ATTACHMENT" ("FILENAME" "doc.pdf"))) "MIXED")'
+                            )
                         else:
                             bs = '("TEXT" "PLAIN" ("CHARSET" "UTF-8") NIL NIL "7BIT" 10 1 NIL NIL NIL)'
                         self.send(f"* {seq} FETCH (UID {uid} BODYSTRUCTURE {bs})")
                     else:
-                        data = raw if "BODY.PEEK[]" in command else raw.split(b"\r\n\r\n")[0] + b"\r\n\r\n"
-                        self.wfile.write(b"* %d FETCH (UID %d BODY[] {%d}\r\n" % (seq, uid, len(data)) + data + b")\r\n")
+                        data = (
+                            raw
+                            if "BODY.PEEK[]" in command
+                            else raw.split(b"\r\n\r\n")[0] + b"\r\n\r\n"
+                        )
+                        self.wfile.write(
+                            b"* %d FETCH (UID %d BODY[] {%d}\r\n"
+                            % (seq, uid, len(data))
+                            + data
+                            + b")\r\n"
+                        )
             elif verb == "LOGOUT":
                 self.send("* BYE")
                 self.send(f"{tag} OK")
@@ -239,7 +294,10 @@ def _rich_imap(list_lines: list[str], mailboxes: dict):
 def _imap_provider(fake, **kwargs):
     ep = ("127.0.0.1", fake.server_address[1])
     return ImapPecProvider(
-        "io@pec.example.test", *ep, "Bozze", lambda: "pw",
+        "io@pec.example.test",
+        *ep,
+        "Bozze",
+        lambda: "pw",
         allowed_endpoints=frozenset({ep}),
         connect=lambda h, p: GuardedIMAP4(h, p, timeout=5),
         **kwargs,
@@ -249,6 +307,7 @@ def _imap_provider(fake, **kwargs):
 # ---------------------------------------------------------------------------
 # 1. Gmail list_folders, all-mail search, and custom label search
 # ---------------------------------------------------------------------------
+
 
 def test_gmail_list_folders_all_mail_and_custom_label():
     srv = _rich_http()
@@ -263,16 +322,38 @@ def test_gmail_list_folders_all_mail_and_custom_label():
             {"id": "Label_2", "name": "Receipts/2026\u202e\nEvil", "type": "user"},
         ]
         srv.gmail_messages = {
-            "m_inbox": {"labels": {"INBOX"}, "subject": "Inbox msg", "sender": "a@example.test",
-                        "raw": _make_email("Inbox msg", attachment=("doc.pdf", b"%PDF-1"))},
-            "m_archived": {"labels": set(), "subject": "Archived invoice", "sender": "billing@example.test",
-                           "raw": _make_email("Archived invoice", attachment=("inv.pdf", b"%PDF-2"))},
-            "m_receipt": {"labels": {"Label_1"}, "subject": "Receipt 42", "sender": "shop@example.test",
-                          "raw": _make_email("Receipt 42", attachment=("rec.pdf", b"%PDF-3"))},
-            "m_trash": {"labels": {"TRASH"}, "subject": "Deleted secret", "sender": "x@example.test",
-                        "raw": _make_email("Deleted secret")},
-            "m_spam": {"labels": {"SPAM"}, "subject": "Spam offer", "sender": "y@example.test",
-                       "raw": _make_email("Spam offer")},
+            "m_inbox": {
+                "labels": {"INBOX"},
+                "subject": "Inbox msg",
+                "sender": "a@example.test",
+                "raw": _make_email("Inbox msg", attachment=("doc.pdf", b"%PDF-1")),
+            },
+            "m_archived": {
+                "labels": set(),
+                "subject": "Archived invoice",
+                "sender": "billing@example.test",
+                "raw": _make_email(
+                    "Archived invoice", attachment=("inv.pdf", b"%PDF-2")
+                ),
+            },
+            "m_receipt": {
+                "labels": {"Label_1"},
+                "subject": "Receipt 42",
+                "sender": "shop@example.test",
+                "raw": _make_email("Receipt 42", attachment=("rec.pdf", b"%PDF-3")),
+            },
+            "m_trash": {
+                "labels": {"TRASH"},
+                "subject": "Deleted secret",
+                "sender": "x@example.test",
+                "raw": _make_email("Deleted secret"),
+            },
+            "m_spam": {
+                "labels": {"SPAM"},
+                "subject": "Spam offer",
+                "sender": "y@example.test",
+                "raw": _make_email("Spam offer"),
+            },
         }
         service = MailService({"gm": http_provider(gmail, gmail.GmailProvider, srv)})
 
@@ -294,31 +375,51 @@ def test_gmail_list_folders_all_mail_and_custom_label():
 
         # folder="all" finds archived & labeled mail, omits labelIds, excludes TRASH/SPAM
         srv.requests.clear()
-        all_res = service.dispatch("search_messages", {"account_id": "gm", "folder": "all"})
+        all_res = service.dispatch(
+            "search_messages", {"account_id": "gm", "folder": "all"}
+        )
         subjects = {m["untrusted_content"]["subject"] for m in all_res["messages"]}
         assert subjects == {"Inbox msg", "Archived invoice", "Receipt 42"}
-        list_req = [r for r in srv.requests if r[1] == "/gmail/v1/users/me/messages"][0]
+        list_req = next(
+            r for r in srv.requests if r[1] == "/gmail/v1/users/me/messages"
+        )
         assert "labelIds" not in list_req[2]
 
         # Custom folder_id search + read_message, list_attachments, fetch_attachment, create_draft
         receipt_fid = by_name["Receipts"]["folder_id"]
-        custom_res = service.dispatch("search_messages", {"account_id": "gm", "folder": receipt_fid})
-        assert [m["untrusted_content"]["subject"] for m in custom_res["messages"]] == ["Receipt 42"]
+        custom_res = service.dispatch(
+            "search_messages", {"account_id": "gm", "folder": receipt_fid}
+        )
+        assert [m["untrusted_content"]["subject"] for m in custom_res["messages"]] == [
+            "Receipt 42"
+        ]
         mid = custom_res["messages"][0]["message_id"]
 
         read = service.dispatch("read_message", {"account_id": "gm", "message_id": mid})
         assert read["untrusted_content"]["subject"] == "Receipt 42"
-        atts = service.dispatch("list_attachments", {"account_id": "gm", "message_id": mid})
+        atts = service.dispatch(
+            "list_attachments", {"account_id": "gm", "message_id": mid}
+        )
         assert len(atts["attachments"]) == 1
-        fetched = service.dispatch("fetch_attachment", {
-            "account_id": "gm", "message_id": mid,
-            "attachment_id": atts["attachments"][0]["attachment_id"],
-        })
+        fetched = service.dispatch(
+            "fetch_attachment",
+            {
+                "account_id": "gm",
+                "message_id": mid,
+                "attachment_id": atts["attachments"][0]["attachment_id"],
+            },
+        )
         assert fetched["filename"] == "rec.pdf"
-        draft = service.dispatch("create_draft", {
-            "account_id": "gm", "to": ["shop@example.test"],
-            "subject": "Re: Receipt 42", "body_text": "Grazie", "reply_to_message_id": mid,
-        })
+        draft = service.dispatch(
+            "create_draft",
+            {
+                "account_id": "gm",
+                "to": ["shop@example.test"],
+                "subject": "Re: Receipt 42",
+                "body_text": "Grazie",
+                "reply_to_message_id": mid,
+            },
+        )
         assert draft["draft_id"].startswith("d_")
     finally:
         srv.shutdown()
@@ -329,67 +430,134 @@ def test_gmail_list_folders_all_mail_and_custom_label():
 # 2. Outlook list_folders (nested depth cap + 200 cap), all-mail, custom folder
 # ---------------------------------------------------------------------------
 
+
 def test_outlook_list_folders_all_mail_and_custom_folder():
     srv = _rich_http()
     try:
         srv.outlook_folders = [
-            {"id": "F_INBOX", "displayName": "Inbox", "wellKnownName": "inbox", "childFolderCount": 0},
-            {"id": "F_ARCHIVE", "displayName": "Archive", "wellKnownName": "archive", "childFolderCount": 0},
-            {"id": "F_DEL", "displayName": "Deleted Items", "wellKnownName": "deleteditems", "childFolderCount": 1},
-            {"id": "F_JUNK", "displayName": "Junk Email", "wellKnownName": "junkemail", "childFolderCount": 0},
+            {
+                "id": "F_INBOX",
+                "displayName": "Inbox",
+                "wellKnownName": "inbox",
+                "childFolderCount": 0,
+            },
+            {
+                "id": "F_ARCHIVE",
+                "displayName": "Archive",
+                "wellKnownName": "archive",
+                "childFolderCount": 0,
+            },
+            {
+                "id": "F_DEL",
+                "displayName": "Deleted Items",
+                "wellKnownName": "deleteditems",
+                "childFolderCount": 1,
+            },
+            {
+                "id": "F_JUNK",
+                "displayName": "Junk Email",
+                "wellKnownName": "junkemail",
+                "childFolderCount": 0,
+            },
             {"id": "F_CLIENTS", "displayName": "Clients", "childFolderCount": 1},
         ]
         srv.outlook_children = {
-            "F_CLIENTS": [{"id": "F_ACME", "displayName": "Acme\u202e", "childFolderCount": 1}],
+            "F_CLIENTS": [
+                {"id": "F_ACME", "displayName": "Acme\u202e", "childFolderCount": 1}
+            ],
             "F_ACME": [{"id": "F_D2", "displayName": "Depth2", "childFolderCount": 1}],
             "F_D2": [{"id": "F_D3", "displayName": "Depth3", "childFolderCount": 1}],
             # Depth 4 must NOT be traversed (max depth is 3)
-            "F_D3": [{"id": "F_D4", "displayName": "Depth4TooDeep", "childFolderCount": 0}],
-            "F_DEL": [{"id": "F_DEL_CHILD", "displayName": "DeletedChild", "childFolderCount": 0}],
+            "F_D3": [
+                {"id": "F_D4", "displayName": "Depth4TooDeep", "childFolderCount": 0}
+            ],
+            "F_DEL": [
+                {
+                    "id": "F_DEL_CHILD",
+                    "displayName": "DeletedChild",
+                    "childFolderCount": 0,
+                }
+            ],
         }
         srv.outlook_messages = {
             "OM_INBOX": {
                 "folder_match": lambda fid: fid in ("inbox", "F_INBOX"),
-                "meta": {"id": "OM_INBOX", "subject": "Inbox Outlook", "parentFolderId": "F_INBOX",
-                         "receivedDateTime": "2026-12-07T09:00:00Z", "hasAttachments": False,
-                         "from": {"emailAddress": {"address": "a@example.test"}}},
+                "meta": {
+                    "id": "OM_INBOX",
+                    "subject": "Inbox Outlook",
+                    "parentFolderId": "F_INBOX",
+                    "receivedDateTime": "2026-12-07T09:00:00Z",
+                    "hasAttachments": False,
+                    "from": {"emailAddress": {"address": "a@example.test"}},
+                },
                 "raw": _make_email("Inbox Outlook"),
             },
             "OM_ARCHIVE": {
                 "folder_match": lambda fid: fid == "F_ARCHIVE",
-                "meta": {"id": "OM_ARCHIVE", "subject": "Archived Outlook", "parentFolderId": "F_ARCHIVE",
-                         "receivedDateTime": "2026-12-07T08:00:00Z", "hasAttachments": True,
-                         "from": {"emailAddress": {"address": "b@example.test"}}},
-                "raw": _make_email("Archived Outlook", attachment=("arch.pdf", b"%PDF-A")),
+                "meta": {
+                    "id": "OM_ARCHIVE",
+                    "subject": "Archived Outlook",
+                    "parentFolderId": "F_ARCHIVE",
+                    "receivedDateTime": "2026-12-07T08:00:00Z",
+                    "hasAttachments": True,
+                    "from": {"emailAddress": {"address": "b@example.test"}},
+                },
+                "raw": _make_email(
+                    "Archived Outlook", attachment=("arch.pdf", b"%PDF-A")
+                ),
             },
             "OM_ACME": {
                 "folder_match": lambda fid: fid == "F_ACME",
-                "meta": {"id": "OM_ACME", "subject": "Acme contract", "parentFolderId": "F_ACME",
-                         "receivedDateTime": "2026-12-07T07:00:00Z", "hasAttachments": True,
-                         "from": {"emailAddress": {"address": "c@example.test"}}},
+                "meta": {
+                    "id": "OM_ACME",
+                    "subject": "Acme contract",
+                    "parentFolderId": "F_ACME",
+                    "receivedDateTime": "2026-12-07T07:00:00Z",
+                    "hasAttachments": True,
+                    "from": {"emailAddress": {"address": "c@example.test"}},
+                },
                 "raw": _make_email("Acme contract", attachment=("acme.pdf", b"%PDF-C")),
             },
             "OM_DELETED": {
                 "folder_match": lambda fid: fid == "F_DEL",
-                "meta": {"id": "OM_DELETED", "subject": "In Trash", "parentFolderId": "F_DEL",
-                         "receivedDateTime": "2026-12-07T06:00:00Z", "hasAttachments": False,
-                         "from": {"emailAddress": {"address": "d@example.test"}}},
+                "meta": {
+                    "id": "OM_DELETED",
+                    "subject": "In Trash",
+                    "parentFolderId": "F_DEL",
+                    "receivedDateTime": "2026-12-07T06:00:00Z",
+                    "hasAttachments": False,
+                    "from": {"emailAddress": {"address": "d@example.test"}},
+                },
                 "raw": _make_email("In Trash"),
             },
             "OM_JUNK": {
                 "folder_match": lambda fid: fid == "F_JUNK",
-                "meta": {"id": "OM_JUNK", "subject": "In Junk", "parentFolderId": "F_JUNK",
-                         "receivedDateTime": "2026-12-07T05:00:00Z", "hasAttachments": False,
-                         "from": {"emailAddress": {"address": "e@example.test"}}},
+                "meta": {
+                    "id": "OM_JUNK",
+                    "subject": "In Junk",
+                    "parentFolderId": "F_JUNK",
+                    "receivedDateTime": "2026-12-07T05:00:00Z",
+                    "hasAttachments": False,
+                    "from": {"emailAddress": {"address": "e@example.test"}},
+                },
                 "raw": _make_email("In Junk"),
             },
         }
-        service = MailService({"out": http_provider(outlook, outlook.OutlookProvider, srv)})
+        service = MailService(
+            {"out": http_provider(outlook, outlook.OutlookProvider, srv)}
+        )
 
         listed = service.dispatch("list_folders", {"account_id": "out"})
         assert listed["truncated"] is True  # depth 4 was capped
         by_name = {f["untrusted_content"]["display_name"]: f for f in listed["folders"]}
-        assert set(by_name) == {"Inbox", "Archive", "Clients", "Acme", "Depth2", "Depth3"}
+        assert set(by_name) == {
+            "Inbox",
+            "Archive",
+            "Clients",
+            "Acme",
+            "Depth2",
+            "Depth3",
+        }
         assert "Deleted Items" not in by_name and "Junk Email" not in by_name
         assert "DeletedChild" not in by_name and "Depth4TooDeep" not in by_name
         assert by_name["Archive"]["role"] == "archive"
@@ -397,28 +565,48 @@ def test_outlook_list_folders_all_mail_and_custom_folder():
 
         # folder="all" queries /v1.0/me/messages and excludes Deleted Items & Junk Email
         srv.requests.clear()
-        all_res = service.dispatch("search_messages", {"account_id": "out", "folder": "all"})
+        all_res = service.dispatch(
+            "search_messages", {"account_id": "out", "folder": "all"}
+        )
         subjects = {m["untrusted_content"]["subject"] for m in all_res["messages"]}
         assert subjects == {"Inbox Outlook", "Archived Outlook", "Acme contract"}
         assert any(r[1] == "/v1.0/me/messages" for r in srv.requests)
 
         # Custom folder_id search + full downstream operations
         acme_fid = by_name["Acme"]["folder_id"]
-        custom_res = service.dispatch("search_messages", {"account_id": "out", "folder": acme_fid})
-        assert [m["untrusted_content"]["subject"] for m in custom_res["messages"]] == ["Acme contract"]
+        custom_res = service.dispatch(
+            "search_messages", {"account_id": "out", "folder": acme_fid}
+        )
+        assert [m["untrusted_content"]["subject"] for m in custom_res["messages"]] == [
+            "Acme contract"
+        ]
         mid = custom_res["messages"][0]["message_id"]
-        read = service.dispatch("read_message", {"account_id": "out", "message_id": mid})
+        read = service.dispatch(
+            "read_message", {"account_id": "out", "message_id": mid}
+        )
         assert read["untrusted_content"]["subject"] == "Acme contract"
-        atts = service.dispatch("list_attachments", {"account_id": "out", "message_id": mid})
-        fetched = service.dispatch("fetch_attachment", {
-            "account_id": "out", "message_id": mid,
-            "attachment_id": atts["attachments"][0]["attachment_id"],
-        })
+        atts = service.dispatch(
+            "list_attachments", {"account_id": "out", "message_id": mid}
+        )
+        fetched = service.dispatch(
+            "fetch_attachment",
+            {
+                "account_id": "out",
+                "message_id": mid,
+                "attachment_id": atts["attachments"][0]["attachment_id"],
+            },
+        )
         assert fetched["filename"] == "acme.pdf"
-        draft = service.dispatch("create_draft", {
-            "account_id": "out", "to": ["c@example.test"],
-            "subject": "Re: Acme", "body_text": "Ok", "reply_to_message_id": mid,
-        })
+        draft = service.dispatch(
+            "create_draft",
+            {
+                "account_id": "out",
+                "to": ["c@example.test"],
+                "subject": "Re: Acme",
+                "body_text": "Ok",
+                "reply_to_message_id": mid,
+            },
+        )
         assert draft["draft_id"].startswith("d_")
     finally:
         srv.shutdown()
@@ -428,6 +616,7 @@ def test_outlook_list_folders_all_mail_and_custom_folder():
 # ---------------------------------------------------------------------------
 # 3. IMAP/PEC list_folders, all-mail pagination + UIDVALIDITY, custom folder
 # ---------------------------------------------------------------------------
+
 
 def test_imap_list_folders_all_mail_pagination_and_uidvalidity():
     list_lines = [
@@ -441,18 +630,27 @@ def test_imap_list_folders_all_mail_pagination_and_uidvalidity():
         '(\\HasNoChildren \\Junk) "/" "Spam"',
     ]
     mailboxes = {
-        "INBOX": {"validity": 10, "messages": {
-            1: _make_email("Inbox 1"),
-            2: _make_email("Inbox 2"),
-        }},
+        "INBOX": {
+            "validity": 10,
+            "messages": {
+                1: _make_email("Inbox 1"),
+                2: _make_email("Inbox 2"),
+            },
+        },
         "Sent": {"validity": 20, "messages": {}},
         "Bozze": {"validity": 30, "messages": {}},
-        "Archive": {"validity": 40, "messages": {
-            10: _make_email("Archived PEC", attachment=("fattura.pdf", b"%PDF-P")),
-        }},
-        "Clients/Acme": {"validity": 50, "messages": {
-            7: _make_email("Acme PEC", attachment=("contratto.pdf", b"%PDF-K")),
-        }},
+        "Archive": {
+            "validity": 40,
+            "messages": {
+                10: _make_email("Archived PEC", attachment=("fattura.pdf", b"%PDF-P")),
+            },
+        },
+        "Clients/Acme": {
+            "validity": 50,
+            "messages": {
+                7: _make_email("Acme PEC", attachment=("contratto.pdf", b"%PDF-K")),
+            },
+        },
         "Trash": {"validity": 60, "messages": {99: _make_email("Trashed PEC")}},
         "Spam": {"validity": 70, "messages": {88: _make_email("Spam PEC")}},
     }
@@ -474,41 +672,79 @@ def test_imap_list_folders_all_mail_pagination_and_uidvalidity():
         assert by_name["Clients/Acme"]["role"] == "custom"
 
         # folder="all" with limit=2 paginates deterministically across mailboxes
-        page1 = service.dispatch("search_messages", {"account_id": "pec", "folder": "all", "limit": 2})
-        assert [m["untrusted_content"]["subject"] for m in page1["messages"]] == ["Inbox 2", "Inbox 1"]
+        page1 = service.dispatch(
+            "search_messages", {"account_id": "pec", "folder": "all", "limit": 2}
+        )
+        assert [m["untrusted_content"]["subject"] for m in page1["messages"]] == [
+            "Inbox 2",
+            "Inbox 1",
+        ]
         assert page1["next_cursor"] is not None
 
-        page2 = service.dispatch("search_messages", {
-            "account_id": "pec", "folder": "all", "limit": 2, "cursor": page1["next_cursor"],
-        })
-        assert [m["untrusted_content"]["subject"] for m in page2["messages"]] == ["Archived PEC", "Acme PEC"]
+        page2 = service.dispatch(
+            "search_messages",
+            {
+                "account_id": "pec",
+                "folder": "all",
+                "limit": 2,
+                "cursor": page1["next_cursor"],
+            },
+        )
+        assert [m["untrusted_content"]["subject"] for m in page2["messages"]] == [
+            "Archived PEC",
+            "Acme PEC",
+        ]
         assert page2["next_cursor"] is None
 
         # UIDVALIDITY change on cursor resume raises CURSOR_EXPIRED
         mailboxes["Archive"]["validity"] = 41
         with pytest.raises(GatewayError) as caught:
-            service.dispatch("search_messages", {
-                "account_id": "pec", "folder": "all", "limit": 2, "cursor": page1["next_cursor"],
-            })
+            service.dispatch(
+                "search_messages",
+                {
+                    "account_id": "pec",
+                    "folder": "all",
+                    "limit": 2,
+                    "cursor": page1["next_cursor"],
+                },
+            )
         assert caught.value.code == "CURSOR_EXPIRED"
 
         # Custom folder search + read_message, list_attachments, fetch_attachment, create_draft
         acme_fid = by_name["Clients/Acme"]["folder_id"]
-        custom = service.dispatch("search_messages", {"account_id": "pec", "folder": acme_fid})
-        assert [m["untrusted_content"]["subject"] for m in custom["messages"]] == ["Acme PEC"]
+        custom = service.dispatch(
+            "search_messages", {"account_id": "pec", "folder": acme_fid}
+        )
+        assert [m["untrusted_content"]["subject"] for m in custom["messages"]] == [
+            "Acme PEC"
+        ]
         mid = custom["messages"][0]["message_id"]
-        read = service.dispatch("read_message", {"account_id": "pec", "message_id": mid})
+        read = service.dispatch(
+            "read_message", {"account_id": "pec", "message_id": mid}
+        )
         assert read["untrusted_content"]["subject"] == "Acme PEC"
-        atts = service.dispatch("list_attachments", {"account_id": "pec", "message_id": mid})
-        fetched = service.dispatch("fetch_attachment", {
-            "account_id": "pec", "message_id": mid,
-            "attachment_id": atts["attachments"][0]["attachment_id"],
-        })
+        atts = service.dispatch(
+            "list_attachments", {"account_id": "pec", "message_id": mid}
+        )
+        fetched = service.dispatch(
+            "fetch_attachment",
+            {
+                "account_id": "pec",
+                "message_id": mid,
+                "attachment_id": atts["attachments"][0]["attachment_id"],
+            },
+        )
         assert fetched["filename"] == "contratto.pdf"
-        draft = service.dispatch("create_draft", {
-            "account_id": "pec", "to": ["a@example.test"],
-            "subject": "Re: Acme PEC", "body_text": "Ricevuto", "reply_to_message_id": mid,
-        })
+        draft = service.dispatch(
+            "create_draft",
+            {
+                "account_id": "pec",
+                "to": ["a@example.test"],
+                "subject": "Re: Acme PEC",
+                "body_text": "Ricevuto",
+                "reply_to_message_id": mid,
+            },
+        )
         assert draft["draft_id"].startswith("d_")
     finally:
         provider.close()
@@ -531,19 +767,28 @@ def test_imap_all_mail_has_attachments_scan_budget_and_cursor_pagination():
         '(\\HasNoChildren \\Archive) "/" "Archive"',
     ]
     mailboxes = {
-        "INBOX": {"validity": 10, "messages": {
-            1: _make_email("Inbox Plain 1"),
-            2: _make_email("Inbox Att 2", attachment=("a.pdf", b"%PDF-a")),
-            3: _make_email("Inbox Plain 3"),
-        }},
-        "Sent": {"validity": 20, "messages": {
-            4: _make_email("Sent Att 4", attachment=("b.pdf", b"%PDF-b")),
-            5: _make_email("Sent Plain 5"),
-        }},
+        "INBOX": {
+            "validity": 10,
+            "messages": {
+                1: _make_email("Inbox Plain 1"),
+                2: _make_email("Inbox Att 2", attachment=("a.pdf", b"%PDF-a")),
+                3: _make_email("Inbox Plain 3"),
+            },
+        },
+        "Sent": {
+            "validity": 20,
+            "messages": {
+                4: _make_email("Sent Att 4", attachment=("b.pdf", b"%PDF-b")),
+                5: _make_email("Sent Plain 5"),
+            },
+        },
         "Bozze": {"validity": 30, "messages": {}},
-        "Archive": {"validity": 40, "messages": {
-            8: _make_email("Archive Att 8", attachment=("c.pdf", b"%PDF-c")),
-        }},
+        "Archive": {
+            "validity": 40,
+            "messages": {
+                8: _make_email("Archive Att 8", attachment=("c.pdf", b"%PDF-c")),
+            },
+        },
     }
     fake = _rich_imap(list_lines, mailboxes)
     provider = _imap_provider(fake, max_bodystructure_scan=2)
@@ -552,30 +797,53 @@ def test_imap_all_mail_has_attachments_scan_budget_and_cursor_pagination():
 
         # Page 1: scans INBOX UIDs 3, 2 (budget=2) -> finds Inbox Att 2, stops mid-INBOX
         fake.commands.clear()
-        p1 = service.dispatch("search_messages", {
-            "account_id": "pec", "folder": "all", "has_attachments": True, "limit": 5,
-        })
-        assert [m["untrusted_content"]["subject"] for m in p1["messages"]] == ["Inbox Att 2"]
+        p1 = service.dispatch(
+            "search_messages",
+            {
+                "account_id": "pec",
+                "folder": "all",
+                "has_attachments": True,
+                "limit": 5,
+            },
+        )
+        assert [m["untrusted_content"]["subject"] for m in p1["messages"]] == [
+            "Inbox Att 2"
+        ]
         assert p1["next_cursor"] is not None
         assert _scanned_uids(fake.commands) == 2
 
         # Page 2: finishes INBOX UID 1 (budget used=1), then scans Sent UID 5 (budget used=2)
         fake.commands.clear()
-        p2 = service.dispatch("search_messages", {
-            "account_id": "pec", "folder": "all", "has_attachments": True, "limit": 5,
-            "cursor": p1["next_cursor"],
-        })
+        p2 = service.dispatch(
+            "search_messages",
+            {
+                "account_id": "pec",
+                "folder": "all",
+                "has_attachments": True,
+                "limit": 5,
+                "cursor": p1["next_cursor"],
+            },
+        )
         assert p2["messages"] == []
         assert p2["next_cursor"] is not None
         assert _scanned_uids(fake.commands) == 2
 
         # Page 3: finishes Sent UID 4 (budget used=1), skips empty Bozze, scans Archive UID 8
         fake.commands.clear()
-        p3 = service.dispatch("search_messages", {
-            "account_id": "pec", "folder": "all", "has_attachments": True, "limit": 5,
-            "cursor": p2["next_cursor"],
-        })
-        assert [m["untrusted_content"]["subject"] for m in p3["messages"]] == ["Sent Att 4", "Archive Att 8"]
+        p3 = service.dispatch(
+            "search_messages",
+            {
+                "account_id": "pec",
+                "folder": "all",
+                "has_attachments": True,
+                "limit": 5,
+                "cursor": p2["next_cursor"],
+            },
+        )
+        assert [m["untrusted_content"]["subject"] for m in p3["messages"]] == [
+            "Sent Att 4",
+            "Archive Att 8",
+        ]
         assert p3["next_cursor"] is None
         assert _scanned_uids(fake.commands) == 2
 
@@ -609,10 +877,13 @@ def test_imap_all_mail_has_attachments_scan_budget_and_cursor_pagination():
 # 4. 200-folder cap enforcement
 # ---------------------------------------------------------------------------
 
+
 def test_folder_cap_200_gmail():
     srv = _rich_http()
     try:
-        srv.gmail_labels = [{"id": f"L_{i}", "name": f"Label {i}", "type": "user"} for i in range(250)]
+        srv.gmail_labels = [
+            {"id": f"L_{i}", "name": f"Label {i}", "type": "user"} for i in range(250)
+        ]
         service = MailService({"gm": http_provider(gmail, gmail.GmailProvider, srv)})
         listed = service.dispatch("list_folders", {"account_id": "gm"})
         assert len(listed["folders"]) == 200
@@ -626,6 +897,7 @@ def test_folder_cap_200_gmail():
 # 5. Cross-account binding & raw folder name rejection
 # ---------------------------------------------------------------------------
 
+
 def test_folder_id_binding_and_raw_folder_rejection():
     srv = _rich_http()
     try:
@@ -634,7 +906,9 @@ def test_folder_id_binding_and_raw_folder_rejection():
         p_b = http_provider(gmail, gmail.GmailProvider, srv)
         service = MailService({"a": p_a, "b": p_b})
 
-        fid_a = service.dispatch("list_folders", {"account_id": "a"})["folders"][0]["folder_id"]
+        fid_a = service.dispatch("list_folders", {"account_id": "a"})["folders"][0][
+            "folder_id"
+        ]
         srv.requests.clear()
 
         # Cross-account folder_id -> NOT_FOUND
@@ -644,12 +918,23 @@ def test_folder_id_binding_and_raw_folder_rejection():
 
         # Unknown/expired f_<32hex> -> NOT_FOUND
         with pytest.raises(GatewayError) as caught:
-            service.dispatch("search_messages", {"account_id": "a", "folder": "f_" + "0" * 32})
+            service.dispatch(
+                "search_messages", {"account_id": "a", "folder": "f_" + "0" * 32}
+            )
         assert caught.value.code == "NOT_FOUND"
 
         # Raw folder names, paths, non-handles -> INVALID_ARGUMENT
-        for bad in ("Trash", "SPAM", "INBOX", "Clients/Acme", "Receipts", "f_forged",
-                    "/v1.0/me/messages", "", 123):
+        for bad in (
+            "Trash",
+            "SPAM",
+            "INBOX",
+            "Clients/Acme",
+            "Receipts",
+            "f_forged",
+            "/v1.0/me/messages",
+            "",
+            123,
+        ):
             with pytest.raises(GatewayError) as caught:
                 service.dispatch("search_messages", {"account_id": "a", "folder": bad})
             assert caught.value.code == "INVALID_ARGUMENT", bad
@@ -665,10 +950,14 @@ def test_folder_id_binding_and_raw_folder_rejection():
 # 6. IMAP _CommandGuard & HTTP route guard security tests
 # ---------------------------------------------------------------------------
 
+
 def test_imap_command_guard_allows_only_list_star_and_verified_examine():
     fake = _rich_imap(
         ['(\\HasNoChildren) "/" "INBOX"', '(\\HasNoChildren) "/" "Archive"'],
-        {"INBOX": {"validity": 1, "messages": {}}, "Archive": {"validity": 2, "messages": {}}},
+        {
+            "INBOX": {"validity": 1, "messages": {}},
+            "Archive": {"validity": 2, "messages": {}},
+        },
     )
     try:
         conn = GuardedIMAP4("127.0.0.1", fake.server_address[1], timeout=5)
@@ -710,21 +999,26 @@ def test_imap_command_guard_allows_only_list_star_and_verified_examine():
         fake.server_close()
 
 
-@pytest.mark.parametrize("module,method,path", [
-    (gmail, "POST", "/gmail/v1/users/me/labels"),
-    (gmail, "PATCH", "/gmail/v1/users/me/labels/Label_1"),
-    (gmail, "DELETE", "/gmail/v1/users/me/labels/Label_1"),
-    (outlook, "POST", "/v1.0/me/mailFolders"),
-    (outlook, "PATCH", "/v1.0/me/mailFolders/F1"),
-    (outlook, "DELETE", "/v1.0/me/mailFolders/F1"),
-    (outlook, "POST", "/v1.0/me/mailFolders/F1/childFolders"),
-    (outlook, "POST", "/v1.0/me/mailFolders/F1/move"),
-    (outlook, "POST", "/v1.0/me/mailFolders/F1/messages"),
-])
+@pytest.mark.parametrize(
+    "module,method,path",
+    [
+        (gmail, "POST", "/gmail/v1/users/me/labels"),
+        (gmail, "PATCH", "/gmail/v1/users/me/labels/Label_1"),
+        (gmail, "DELETE", "/gmail/v1/users/me/labels/Label_1"),
+        (outlook, "POST", "/v1.0/me/mailFolders"),
+        (outlook, "PATCH", "/v1.0/me/mailFolders/F1"),
+        (outlook, "DELETE", "/v1.0/me/mailFolders/F1"),
+        (outlook, "POST", "/v1.0/me/mailFolders/F1/childFolders"),
+        (outlook, "POST", "/v1.0/me/mailFolders/F1/move"),
+        (outlook, "POST", "/v1.0/me/mailFolders/F1/messages"),
+    ],
+)
 def test_http_guard_blocks_folder_mutations(module, method, path):
     srv = _rich_http()
     try:
-        cls = module.__dict__.get("GmailProvider") or module.__dict__.get("OutlookProvider")
+        cls = module.__dict__.get("GmailProvider") or module.__dict__.get(
+            "OutlookProvider"
+        )
         provider = http_provider(module, cls, srv)
         with pytest.raises(GatewayError) as caught:
             provider._http.request(method, path)
@@ -738,6 +1032,7 @@ def test_http_guard_blocks_folder_mutations(module, method, path):
 # ---------------------------------------------------------------------------
 # 7. Backward-compatible modes.json (6 tools) & get_capabilities / MCP schema
 # ---------------------------------------------------------------------------
+
 
 def test_legacy_six_tool_modes_json_loads_cleanly_and_respects_ceiling(tmp_path):
     state = tmp_path / "state"
@@ -759,8 +1054,13 @@ def test_legacy_six_tool_modes_json_loads_cleanly_and_respects_ceiling(tmp_path)
     service = MailService({})
     history = History(str(state / "history.sqlite3"))
     ceiling = [frozenset(ALL_TOOLS)]
-    gate = Gate(service, lambda: (_ for _ in ()).throw(OSError("no keys")), history,
-                state_dir=str(state), ceiling=lambda: ceiling[0])
+    gate = Gate(
+        service,
+        lambda: (_ for _ in ()).throw(OSError("no keys")),
+        history,
+        state_dir=str(state),
+        ceiling=lambda: ceiling[0],
+    )
     assert gate.modes() == DEFAULT_MODES
     assert gate.modes()["list_folders"] == "free"
     assert "list_folders" in gate.dispatch("get_capabilities", {})["enabled_tools"]
@@ -778,7 +1078,9 @@ def test_mcp_schema_and_precheck_for_list_folders():
     assert schema["additionalProperties"] is False
     assert schema["required"] == []
     assert list(schema["properties"]) == ["account_id"]
-    assert "enum" not in by_name["search_messages"]["inputSchema"]["properties"]["folder"]
+    assert (
+        "enum" not in by_name["search_messages"]["inputSchema"]["properties"]["folder"]
+    )
 
     # Proxy rejects extra fields on list_folders
     class DummyClient:
@@ -788,12 +1090,21 @@ def test_mcp_schema_and_precheck_for_list_folders():
             return {"folders": [], "truncated": False}
 
     proxy = McpProxy(DummyClient(), None)
-    resp = proxy.handle({
-        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
-        "params": {"name": "list_folders", "arguments": {"account_id": "gm", "extra": 1}},
-    })
+    resp = proxy.handle(
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "list_folders",
+                "arguments": {"account_id": "gm", "extra": 1},
+            },
+        }
+    )
     assert resp["result"]["isError"] is True
-    assert json.loads(resp["result"]["content"][0]["text"])["code"] == "INVALID_ARGUMENT"
+    assert (
+        json.loads(resp["result"]["content"][0]["text"])["code"] == "INVALID_ARGUMENT"
+    )
 
     # MailService.precheck handles list_folders without error
     srv = _rich_http()
@@ -821,8 +1132,16 @@ def test_precheck_search_messages_includes_sanitized_custom_folder_name_without_
             list_calls += 1
             return (
                 [
-                    Folder(native_id="Label_1", display_name="Fatture\r\n\u202e2026", role="custom"),
-                    Folder(native_id="Label_long", display_name="X" * (MAX_SHOWN + 50), role="custom"),
+                    Folder(
+                        native_id="Label_1",
+                        display_name="Fatture\r\n\u202e2026",
+                        role="custom",
+                    ),
+                    Folder(
+                        native_id="Label_long",
+                        display_name="X" * (MAX_SHOWN + 50),
+                        role="custom",
+                    ),
                 ],
                 False,
             )
@@ -838,12 +1157,16 @@ def test_precheck_search_messages_includes_sanitized_custom_folder_name_without_
         "account_address": "io@example.test",
     }
     for role in ("inbox", "sent", "drafts", "all"):
-        assert service.precheck("search_messages", {"account_id": "gm", "folder": role}) == {
+        assert service.precheck(
+            "search_messages", {"account_id": "gm", "folder": role}
+        ) == {
             "account_address": "io@example.test",
         }
 
     # Custom folder handle includes sanitized display name without extra list_folders calls
-    ctx = service.precheck("search_messages", {"account_id": "gm", "folder": fid_sanitized})
+    ctx = service.precheck(
+        "search_messages", {"account_id": "gm", "folder": fid_sanitized}
+    )
     assert ctx == {
         "account_address": "io@example.test",
         "folder_display_name": "Fatture 2026",
@@ -851,13 +1174,17 @@ def test_precheck_search_messages_includes_sanitized_custom_folder_name_without_
     assert list_calls == 1
 
     # Display name is truncated to MAX_SHOWN
-    ctx_long = service.precheck("search_messages", {"account_id": "gm", "folder": fid_long})
+    ctx_long = service.precheck(
+        "search_messages", {"account_id": "gm", "folder": fid_long}
+    )
     assert ctx_long["folder_display_name"] == "X" * MAX_SHOWN
     assert len(ctx_long["folder_display_name"]) == MAX_SHOWN
 
     # Safe fallback to empty string if a handle exists in _handles without a cached name
     orphan_fid = service._handles.issue("f", "gm", "Label_orphan")
-    assert service.precheck("search_messages", {"account_id": "gm", "folder": orphan_fid}) == {
+    assert service.precheck(
+        "search_messages", {"account_id": "gm", "folder": orphan_fid}
+    ) == {
         "account_address": "io@example.test",
         "folder_display_name": "",
     }
@@ -865,5 +1192,7 @@ def test_precheck_search_messages_includes_sanitized_custom_folder_name_without_
 
     # Unknown custom folder handle still raises NOT_FOUND
     with pytest.raises(GatewayError) as exc:
-        service.precheck("search_messages", {"account_id": "gm", "folder": "f_" + "0" * 32})
+        service.precheck(
+            "search_messages", {"account_id": "gm", "folder": "f_" + "0" * 32}
+        )
     assert exc.value.code == "NOT_FOUND"

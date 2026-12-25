@@ -1,4 +1,5 @@
 """Helper condiviso per generare documenti HTML5 accessibili (solo libreria standard)."""
+
 import html
 from collections.abc import Iterable
 
@@ -12,7 +13,11 @@ def document_head(
 ) -> str:
     """Restituisce l'intestazione HTML5 fino all'apertura di `<main>`."""
     e = html.escape
-    link = f"<link rel='stylesheet' href='{e(stylesheet, quote=True)}'>" if stylesheet else ""
+    link = (
+        f"<link rel='stylesheet' href='{e(stylesheet, quote=True)}'>"
+        if stylesheet
+        else ""
+    )
     mcls = f" class='{e(main_class, quote=True)}'" if main_class else ""
     return (
         f"<!doctype html><html lang='{e(lang, quote=True)}'><head>"
@@ -43,7 +48,9 @@ def render_status_page(
     """Costruisce una pagina di stato HTML5 completa con landmark `<main>` e `<h1>`."""
     e = html.escape
     use_card = (stylesheet is not None) if card is None else card
-    parts = [document_head(title, stylesheet=stylesheet, lang=lang, main_class=main_class)]
+    parts = [
+        document_head(title, stylesheet=stylesheet, lang=lang, main_class=main_class)
+    ]
     if use_card:
         scls = f" class='{e(card_class, quote=True)}'" if card_class else ""
         parts.append(f"<section{scls}>")

@@ -28,7 +28,9 @@ MESSAGES = {
     "TOOL_LOCKED": "strumento bloccato dalla configurazione di amministratore",
     "INTERNAL": "errore interno",
 }
-RETRYABLE = frozenset({"RATE_LIMITED", "PROVIDER_UNAVAILABLE", "SERVICE_UNAVAILABLE", "APPROVAL_PENDING"})
+RETRYABLE = frozenset(
+    {"RATE_LIMITED", "PROVIDER_UNAVAILABLE", "SERVICE_UNAVAILABLE", "APPROVAL_PENDING"}
+)
 
 
 class GatewayError(Exception):
@@ -47,7 +49,11 @@ class GatewayError(Exception):
         super().__init__(self.message)
 
     def as_dict(self) -> dict:
-        data = {"code": self.code, "message": self.message, "retryable": self.code in RETRYABLE}
+        data = {
+            "code": self.code,
+            "message": self.message,
+            "retryable": self.code in RETRYABLE,
+        }
         if self.retry_after is not None:
             data["retry_after"] = int(self.retry_after)
         if self.expires_at is not None:

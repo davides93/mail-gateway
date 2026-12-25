@@ -1,4 +1,5 @@
 """Unit, concurrency, security, and benchmark tests for Outlook folder traversal and exclusion lookup."""
+
 import json
 import threading
 import time
@@ -53,7 +54,10 @@ class _OutlookStubHandler(BaseHTTPRequestHandler):
             return self._reply(400, {"error": {"code": "BadRequest"}})
 
         # Well-known single-folder lookup: /v1.0/me/mailFolders/{deleteditems|junkemail}
-        if path in ("/v1.0/me/mailFolders/deleteditems", "/v1.0/me/mailFolders/junkemail"):
+        if path in (
+            "/v1.0/me/mailFolders/deleteditems",
+            "/v1.0/me/mailFolders/junkemail",
+        ):
             well_known = path.rsplit("/", 1)[-1]
             with s.lock:
                 s.exclusion_calls.append((well_known, qs))
@@ -72,7 +76,10 @@ class _OutlookStubHandler(BaseHTTPRequestHandler):
                     status = fail_seq.pop(0)
                     if status != 200:
                         return self._reply(status, {})
-                if well_known in s.well_known_status and s.well_known_status[well_known] != 200:
+                if (
+                    well_known in s.well_known_status
+                    and s.well_known_status[well_known] != 200
+                ):
                     return self._reply(s.well_known_status[well_known], {})
                 folder = s.well_known.get(well_known)
             if folder is None:
@@ -97,7 +104,7 @@ class _OutlookStubHandler(BaseHTTPRequestHandler):
 
         # Child folders list
         if path.startswith("/v1.0/me/mailFolders/") and path.endswith("/childFolders"):
-            parent_id = path[len("/v1.0/me/mailFolders/"):-len("/childFolders")]
+            parent_id = path[len("/v1.0/me/mailFolders/") : -len("/childFolders")]
             with s.lock:
                 s.child_in_flight += 1
                 if s.child_in_flight > s.max_child_conc:
@@ -193,7 +200,9 @@ def test_parallel_list_folders_benchmark_3x_speedup_and_bounded_concurrency(
     assert serial_trunc is False
     assert parallel_trunc is False
     assert len(parallel_folders) == 40
-    assert [f.native_id for f in parallel_folders] == [f.native_id for f in serial_folders]
+    assert [f.native_id for f in parallel_folders] == [
+        f.native_id for f in serial_folders
+    ]
     assert 1 < outlook_stub.max_child_conc <= 4
     speedup = serial_elapsed / parallel_elapsed
     assert speedup >= 3.0, (
@@ -203,15 +212,20 @@ def test_parallel_list_folders_benchmark_3x_speedup_and_bounded_concurrency(
 
     # Every folder GET must include $select=id,displayName,wellKnownName,childFolderCount
     folder_reqs = [
-        qs for _, path, qs in outlook_stub.requests
+        qs
+        for _, path, qs in outlook_stub.requests
         if path == "/v1.0/me/mailFolders" or path.endswith("/childFolders")
     ]
     assert len(folder_reqs) == 21
     for qs in folder_reqs:
-        assert qs.get("$select") == ["id,displayName,childFolderCount,unreadItemCount,totalItemCount"]
+        assert qs.get("$select") == [
+            "id,displayName,childFolderCount,unreadItemCount,totalItemCount"
+        ]
 
 
-def test_list_folders_preserves_deterministic_order_under_out_of_order_delays(outlook_stub):
+def test_list_folders_preserves_deterministic_order_under_out_of_order_delays(
+    outlook_stub,
+):
     outlook_stub.root_folders = [
         {"id": f"P_{i}", "displayName": f"Parent {i}", "childFolderCount": 2}
         for i in range(6)
@@ -246,9 +260,22 @@ def test_list_folders_preserves_deterministic_order_under_out_of_order_delays(ou
 def test_list_folders_enforces_max_folders_cap_and_pagination_select(outlook_stub):
     # Paginated root: exactly 200 non-excluded folders + 1 excluded -> truncated must be False
     outlook_stub.root_pages = [
-        [{"id": f"F_{i:03d}", "displayName": f"Folder {i}", "childFolderCount": 0} for i in range(100)],
-        [{"id": f"F_{i:03d}", "displayName": f"Folder {i}", "childFolderCount": 0} for i in range(100, 200)]
-        + [{"id": "F_DEL", "displayName": "Deleted Items", "wellKnownName": "deleteditems", "childFolderCount": 0}],
+        [
+            {"id": f"F_{i:03d}", "displayName": f"Folder {i}", "childFolderCount": 0}
+            for i in range(100)
+        ],
+        [
+            {"id": f"F_{i:03d}", "displayName": f"Folder {i}", "childFolderCount": 0}
+            for i in range(100, 200)
+        ]
+        + [
+            {
+                "id": "F_DEL",
+                "displayName": "Deleted Items",
+                "wellKnownName": "deleteditems",
+                "childFolderCount": 0,
+            }
+        ],
     ]
     provider = _make_provider(outlook_stub.server_address[1])
     try:
@@ -260,7 +287,9 @@ def test_list_folders_enforces_max_folders_cap_and_pagination_select(outlook_stu
     assert truncated is False
     assert len(outlook_stub.requests) == 2
     for _, _, qs in outlook_stub.requests:
-        assert qs.get("$select") == ["id,displayName,childFolderCount,unreadItemCount,totalItemCount"]
+        assert qs.get("$select") == [
+            "id,displayName,childFolderCount,unreadItemCount,totalItemCount"
+        ]
 
     # Exceeding 200 across multiple child branches -> capped at 200 and truncated=True
     outlook_stub.root_pages = None
@@ -291,20 +320,42 @@ def test_cold_all_mail_search_uses_direct_well_known_lookups_only(outlook_stub):
         "junkemail": {"id": "F_JUNK"},
     }
     outlook_stub.messages = [
-        {"id": "M_INBOX", "subject": "Keep inbox", "parentFolderId": "F_INBOX",
-         "receivedDateTime": "2026-12-07T09:00:00Z", "hasAttachments": False},
-        {"id": "M_CUSTOM", "subject": "Keep custom", "parentFolderId": "F_CUSTOM",
-         "receivedDateTime": "2026-12-07T08:00:00Z", "hasAttachments": False},
-        {"id": "M_DEL", "subject": "Drop deleted", "parentFolderId": "F_DEL",
-         "receivedDateTime": "2026-12-07T07:00:00Z", "hasAttachments": False},
-        {"id": "M_JUNK", "subject": "Drop junk", "parentFolderId": "F_JUNK",
-         "receivedDateTime": "2026-12-07T06:00:00Z", "hasAttachments": False},
+        {
+            "id": "M_INBOX",
+            "subject": "Keep inbox",
+            "parentFolderId": "F_INBOX",
+            "receivedDateTime": "2026-12-07T09:00:00Z",
+            "hasAttachments": False,
+        },
+        {
+            "id": "M_CUSTOM",
+            "subject": "Keep custom",
+            "parentFolderId": "F_CUSTOM",
+            "receivedDateTime": "2026-12-07T08:00:00Z",
+            "hasAttachments": False,
+        },
+        {
+            "id": "M_DEL",
+            "subject": "Drop deleted",
+            "parentFolderId": "F_DEL",
+            "receivedDateTime": "2026-12-07T07:00:00Z",
+            "hasAttachments": False,
+        },
+        {
+            "id": "M_JUNK",
+            "subject": "Drop junk",
+            "parentFolderId": "F_JUNK",
+            "receivedDateTime": "2026-12-07T06:00:00Z",
+            "hasAttachments": False,
+        },
     ]
 
     provider = _make_provider(outlook_stub.server_address[1])
     try:
         service = MailService({"out": provider})
-        res = service.dispatch("search_messages", {"account_id": "out", "folder": "all"})
+        res = service.dispatch(
+            "search_messages", {"account_id": "out", "folder": "all"}
+        )
         subjects = [m["untrusted_content"]["subject"] for m in res["messages"]]
         assert subjects == ["Keep inbox", "Keep custom"]
 
@@ -323,23 +374,38 @@ def test_cold_all_mail_search_uses_direct_well_known_lookups_only(outlook_stub):
 
         # Subsequent search reuses cached exclusion IDs without additional folder lookups
         outlook_stub.requests.clear()
-        res2 = service.dispatch("search_messages", {"account_id": "out", "folder": "all"})
-        assert [m["untrusted_content"]["subject"] for m in res2["messages"]] == ["Keep inbox", "Keep custom"]
+        res2 = service.dispatch(
+            "search_messages", {"account_id": "out", "folder": "all"}
+        )
+        assert [m["untrusted_content"]["subject"] for m in res2["messages"]] == [
+            "Keep inbox",
+            "Keep custom",
+        ]
         assert [path for _, path, _ in outlook_stub.requests] == ["/v1.0/me/messages"]
     finally:
         provider.close()
 
 
-@pytest.mark.parametrize("present", [
-    {"junkemail": {"id": "F_JUNK"}},
-    {"deleteditems": {"id": "F_DEL"}},
-    {},
-])
-def test_cold_all_mail_search_fails_when_well_known_folders_are_not_found(outlook_stub, present):
+@pytest.mark.parametrize(
+    "present",
+    [
+        {"junkemail": {"id": "F_JUNK"}},
+        {"deleteditems": {"id": "F_DEL"}},
+        {},
+    ],
+)
+def test_cold_all_mail_search_fails_when_well_known_folders_are_not_found(
+    outlook_stub, present
+):
     outlook_stub.well_known = present
     outlook_stub.messages = [
-        {"id": "M_INBOX", "subject": "Keep inbox", "parentFolderId": "F_INBOX",
-         "receivedDateTime": "2026-12-07T09:00:00Z", "hasAttachments": False},
+        {
+            "id": "M_INBOX",
+            "subject": "Keep inbox",
+            "parentFolderId": "F_INBOX",
+            "receivedDateTime": "2026-12-07T09:00:00Z",
+            "hasAttachments": False,
+        },
     ]
 
     provider = _make_provider(outlook_stub.server_address[1])
@@ -359,12 +425,27 @@ def test_concurrent_cold_all_mail_searches_single_flight(outlook_stub):
     }
     outlook_stub.exclusion_rtt = 0.05
     outlook_stub.messages = [
-        {"id": "M_INBOX", "subject": "Keep inbox", "parentFolderId": "F_INBOX",
-         "receivedDateTime": "2026-12-07T09:00:00Z", "hasAttachments": False},
-        {"id": "M_DEL", "subject": "Drop deleted", "parentFolderId": "F_DEL",
-         "receivedDateTime": "2026-12-07T07:00:00Z", "hasAttachments": False},
-        {"id": "M_JUNK", "subject": "Drop junk", "parentFolderId": "F_JUNK",
-         "receivedDateTime": "2026-12-07T06:00:00Z", "hasAttachments": False},
+        {
+            "id": "M_INBOX",
+            "subject": "Keep inbox",
+            "parentFolderId": "F_INBOX",
+            "receivedDateTime": "2026-12-07T09:00:00Z",
+            "hasAttachments": False,
+        },
+        {
+            "id": "M_DEL",
+            "subject": "Drop deleted",
+            "parentFolderId": "F_DEL",
+            "receivedDateTime": "2026-12-07T07:00:00Z",
+            "hasAttachments": False,
+        },
+        {
+            "id": "M_JUNK",
+            "subject": "Drop junk",
+            "parentFolderId": "F_JUNK",
+            "receivedDateTime": "2026-12-07T06:00:00Z",
+            "hasAttachments": False,
+        },
     ]
 
     provider = _make_provider(outlook_stub.server_address[1])
@@ -385,7 +466,10 @@ def test_concurrent_cold_all_mail_searches_single_flight(outlook_stub):
 
     assert outputs == [["Keep inbox"]] * n_callers
     # Only one exclusion lookup pair (deleteditems + junkemail) across all 6 concurrent callers
-    assert [wk for wk, _ in outlook_stub.exclusion_calls] == ["deleteditems", "junkemail"]
+    assert [wk for wk, _ in outlook_stub.exclusion_calls] == [
+        "deleteditems",
+        "junkemail",
+    ]
 
 
 def test_single_flight_releases_waiters_and_retries_after_transient_error(outlook_stub):
@@ -396,10 +480,20 @@ def test_single_flight_releases_waiters_and_retries_after_transient_error(outloo
     # First deleteditems request returns 500; subsequent requests succeed
     outlook_stub.fail_sequence["/v1.0/me/mailFolders/deleteditems"] = [500]
     outlook_stub.messages = [
-        {"id": "M_INBOX", "subject": "Keep inbox", "parentFolderId": "F_INBOX",
-         "receivedDateTime": "2026-12-07T09:00:00Z", "hasAttachments": False},
-        {"id": "M_DEL", "subject": "Drop deleted", "parentFolderId": "F_DEL",
-         "receivedDateTime": "2026-12-07T07:00:00Z", "hasAttachments": False},
+        {
+            "id": "M_INBOX",
+            "subject": "Keep inbox",
+            "parentFolderId": "F_INBOX",
+            "receivedDateTime": "2026-12-07T09:00:00Z",
+            "hasAttachments": False,
+        },
+        {
+            "id": "M_DEL",
+            "subject": "Drop deleted",
+            "parentFolderId": "F_DEL",
+            "receivedDateTime": "2026-12-07T07:00:00Z",
+            "hasAttachments": False,
+        },
     ]
 
     leader_entered = threading.Event()
@@ -420,7 +514,9 @@ def test_single_flight_releases_waiters_and_retries_after_transient_error(outloo
 
     def run_leader():
         try:
-            leader_outcome.append(("ok", provider.search(Criteria(folder="all"), 20, None)))
+            leader_outcome.append(
+                ("ok", provider.search(Criteria(folder="all"), 20, None))
+            )
         except GatewayError as exc:
             leader_outcome.append(("err", exc.code))
 
@@ -456,16 +552,34 @@ def test_single_flight_releases_waiters_and_retries_after_transient_error(outloo
 
 def test_list_folders_display_name_exclusions_add_to_all_mail_search(outlook_stub):
     # Folder excluded only by displayName (no wellKnownName)
-    outlook_stub.well_known = {"deleteditems": {"id": "F_DEL"}, "junkemail": {"id": "F_JUNK"}}
+    outlook_stub.well_known = {
+        "deleteditems": {"id": "F_DEL"},
+        "junkemail": {"id": "F_JUNK"},
+    }
     outlook_stub.root_folders = [
-        {"id": "F_INBOX", "displayName": "Inbox", "wellKnownName": "inbox", "childFolderCount": 0},
+        {
+            "id": "F_INBOX",
+            "displayName": "Inbox",
+            "wellKnownName": "inbox",
+            "childFolderCount": 0,
+        },
         {"id": "F_CUSTOM_JUNK", "displayName": "Junk Email", "childFolderCount": 0},
     ]
     outlook_stub.messages = [
-        {"id": "M_INBOX", "subject": "Keep inbox", "parentFolderId": "F_INBOX",
-         "receivedDateTime": "2026-12-07T09:00:00Z", "hasAttachments": False},
-        {"id": "M_JUNK", "subject": "Drop display-name junk", "parentFolderId": "F_CUSTOM_JUNK",
-         "receivedDateTime": "2026-12-07T06:00:00Z", "hasAttachments": False},
+        {
+            "id": "M_INBOX",
+            "subject": "Keep inbox",
+            "parentFolderId": "F_INBOX",
+            "receivedDateTime": "2026-12-07T09:00:00Z",
+            "hasAttachments": False,
+        },
+        {
+            "id": "M_JUNK",
+            "subject": "Drop display-name junk",
+            "parentFolderId": "F_CUSTOM_JUNK",
+            "receivedDateTime": "2026-12-07T06:00:00Z",
+            "hasAttachments": False,
+        },
     ]
 
     provider = _make_provider(outlook_stub.server_address[1])
@@ -485,19 +599,21 @@ def test_list_folders_display_name_exclusions_add_to_all_mail_search(outlook_stu
         provider.close()
 
 
-def test_route_guard_allows_only_well_known_exclusions_and_blocks_batch_and_mutations(outlook_stub):
+def test_route_guard_allows_only_well_known_exclusions_and_blocks_batch_and_mutations(
+    outlook_stub,
+):
     outlook_stub.well_known = {
         "deleteditems": {"id": "F_DEL"},
         "junkemail": {"id": "F_JUNK"},
     }
     provider = _make_provider(outlook_stub.server_address[1])
     try:
-        assert provider._http.json("GET", "/v1.0/me/mailFolders/deleteditems", params={"$select": "id"}) == {
-            "id": "F_DEL"
-        }
-        assert provider._http.json("GET", "/v1.0/me/mailFolders/junkemail", params={"$select": "id"}) == {
-            "id": "F_JUNK"
-        }
+        assert provider._http.json(
+            "GET", "/v1.0/me/mailFolders/deleteditems", params={"$select": "id"}
+        ) == {"id": "F_DEL"}
+        assert provider._http.json(
+            "GET", "/v1.0/me/mailFolders/junkemail", params={"$select": "id"}
+        ) == {"id": "F_JUNK"}
 
         outlook_stub.requests.clear()
         for method, path in (
@@ -533,7 +649,9 @@ def test_parallel_list_folders_error_cancels_pending_and_leaks_no_threads(outloo
         assert caught.value.code == "PROVIDER_UNAVAILABLE"
         assert len(outlook_stub.child_calls) < 20
         assert provider._excluded_loaded is False
-        leaked = [t for t in threading.enumerate() if t.name.startswith("outlook-folders")]
+        leaked = [
+            t for t in threading.enumerate() if t.name.startswith("outlook-folders")
+        ]
         assert leaked == []
     finally:
         provider.close()
@@ -551,11 +669,22 @@ def _italian_mailbox(stub):
     stub.well_known = {"deleteditems": {"id": "F_DEL"}, "junkemail": {"id": "F_JUNK"}}
     stub.children = {
         "F_DEL": [{"id": "F_OLD", "displayName": "Vecchie", "childFolderCount": 1}],
-        "F_OLD": [{"id": "F_OLDER", "displayName": "Ancora più vecchie", "childFolderCount": 0}],
+        "F_OLD": [
+            {
+                "id": "F_OLDER",
+                "displayName": "Ancora più vecchie",
+                "childFolderCount": 0,
+            }
+        ],
     }
     stub.messages = [
-        {"id": f"M_{folder}", "subject": folder, "parentFolderId": folder,
-         "receivedDateTime": "2026-12-07T09:00:00Z", "hasAttachments": False}
+        {
+            "id": f"M_{folder}",
+            "subject": folder,
+            "parentFolderId": folder,
+            "receivedDateTime": "2026-12-07T09:00:00Z",
+            "hasAttachments": False,
+        }
         for folder in ("F_IN", "F_DEL", "F_OLD", "F_OLDER", "F_JUNK")
     ]
 
@@ -570,11 +699,15 @@ def test_list_folders_selects_only_graph_v1_properties(outlook_stub):
 
     assert "F_IN" in [f.native_id for f in folders]
     for _, _, qs in outlook_stub.requests:
-        assert qs.get("$select") == ["id,displayName,childFolderCount,unreadItemCount,totalItemCount"]
+        assert qs.get("$select") == [
+            "id,displayName,childFolderCount,unreadItemCount,totalItemCount"
+        ]
 
 
 @pytest.mark.parametrize("list_first", [False, True])
-def test_all_mail_search_excludes_trash_and_junk_with_italian_names(outlook_stub, list_first):
+def test_all_mail_search_excludes_trash_and_junk_with_italian_names(
+    outlook_stub, list_first
+):
     _italian_mailbox(outlook_stub)
     provider = _make_provider(outlook_stub.server_address[1])
     try:
@@ -603,7 +736,10 @@ def test_all_mail_search_fails_when_excluded_ids_cannot_be_read(outlook_stub, br
 
         # Nessun risultato parziale in memoria: alla lettura riuscita l'esclusione è completa
         outlook_stub.child_fail_status.clear()
-        outlook_stub.well_known = {"deleteditems": {"id": "F_DEL"}, "junkemail": {"id": "F_JUNK"}}
+        outlook_stub.well_known = {
+            "deleteditems": {"id": "F_DEL"},
+            "junkemail": {"id": "F_JUNK"},
+        }
         results, _ = provider.search(Criteria(folder="all"), 20, None)
         assert [r.subject for r in results] == ["F_IN"]
     finally:

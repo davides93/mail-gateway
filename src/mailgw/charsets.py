@@ -1,4 +1,5 @@
 """Il charset di un'email lo sceglie il mittente: qui sta l'unica regola su come usarlo."""
+
 import codecs
 from email.message import Message
 

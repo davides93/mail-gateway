@@ -5,6 +5,7 @@
 Avvia il proxy esattamente come lo avvierebbe OpenMausBot, fa initialize, tools/list e
 list_accounts, e stampa solo l'esito. Non scrive file, non usa segreti.
 """
+
 import argparse
 import json
 import os
@@ -12,28 +13,32 @@ import subprocess
 import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-KNOWN_TOOLS = frozenset({
-    "list_accounts",
-    "list_folders",
-    "search_messages",
-    "read_message",
-    "read_messages",
-    "read_thread",
-    "list_attachments",
-    "read_attachment_text",
-    "save_attachment",
-    "create_draft",
-})
-READ_ONLY_TOOLS = frozenset({
-    "list_accounts",
-    "list_folders",
-    "search_messages",
-    "read_message",
-    "read_messages",
-    "read_thread",
-    "list_attachments",
-    "read_attachment_text",
-})
+KNOWN_TOOLS = frozenset(
+    {
+        "list_accounts",
+        "list_folders",
+        "search_messages",
+        "read_message",
+        "read_messages",
+        "read_thread",
+        "list_attachments",
+        "read_attachment_text",
+        "save_attachment",
+        "create_draft",
+    }
+)
+READ_ONLY_TOOLS = frozenset(
+    {
+        "list_accounts",
+        "list_folders",
+        "search_messages",
+        "read_message",
+        "read_messages",
+        "read_thread",
+        "list_attachments",
+        "read_attachment_text",
+    }
+)
 WRITE_TOOLS = KNOWN_TOOLS - READ_ONLY_TOOLS
 
 
@@ -56,12 +61,19 @@ def _extract_result(reply, label: str) -> tuple[dict | None, str | None]:
 def main(argv=None, *, proxy_cmd=None) -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--attachments-root")
-    parser.add_argument("--read-only", action="store_true",
-                        help="Avvia il proxy in modalità sola lettura (--read-only)")
+    parser.add_argument(
+        "--read-only",
+        action="store_true",
+        help="Avvia il proxy in modalità sola lettura (--read-only)",
+    )
     parser.add_argument("--socket", help="Percorso del socket Unix del servizio mailgw")
     args = parser.parse_args(argv)
 
-    cmd = list(proxy_cmd) if proxy_cmd is not None else [sys.executable, "-B", "-s", "-m", "mailgw_proxy"]
+    cmd = (
+        list(proxy_cmd)
+        if proxy_cmd is not None
+        else [sys.executable, "-B", "-s", "-m", "mailgw_proxy"]
+    )
     if args.read_only:
         cmd.append("--read-only")
     if args.socket:
@@ -95,11 +107,21 @@ def main(argv=None, *, proxy_cmd=None) -> int:
             return None
         line = proc.stdout.readline()
         if not line:
-            return {"error": {"code": "EOF", "message": "il proxy ha chiuso stdout senza rispondere"}}
+            return {
+                "error": {
+                    "code": "EOF",
+                    "message": "il proxy ha chiuso stdout senza rispondere",
+                }
+            }
         try:
             return json.loads(line)
         except json.JSONDecodeError as exc:
-            return {"error": {"code": "PARSE", "message": f"risposta non JSON dal proxy: {exc}"}}
+            return {
+                "error": {
+                    "code": "PARSE",
+                    "message": f"risposta non JSON dal proxy: {exc}",
+                }
+            }
 
     def check(label, condition):
         nonlocal ok
@@ -133,18 +155,27 @@ def main(argv=None, *, proxy_cmd=None) -> int:
             check("tools/list: campo tools non valido", False)
             return 1
 
-        names = {t["name"] for t in raw_tools if isinstance(t, dict) and isinstance(t.get("name"), str)}
+        names = {
+            t["name"]
+            for t in raw_tools
+            if isinstance(t, dict) and isinstance(t.get("name"), str)
+        }
         unknown = sorted(names - KNOWN_TOOLS)
         disallowed_in_ro = sorted(names - READ_ONLY_TOOLS) if args.read_only else []
         tools_valid = bool(names) and not unknown and not disallowed_in_ro
         if unknown:
             check(f"tools/list: tool sconosciuti ({', '.join(unknown)})", False)
         elif disallowed_in_ro:
-            check(f"tools/list: tool non consentiti in --read-only ({', '.join(disallowed_in_ro)})", False)
+            check(
+                f"tools/list: tool non consentiti in --read-only ({', '.join(disallowed_in_ro)})",
+                False,
+            )
         elif not names:
             check("tools/list: nessuno strumento abilitato", False)
         else:
-            check(f"tools/list = {len(names)}/{len(KNOWN_TOOLS)} tool validi", tools_valid)
+            check(
+                f"tools/list = {len(names)}/{len(KNOWN_TOOLS)} tool validi", tools_valid
+            )
             missing = sorted(KNOWN_TOOLS - names)
             if missing:
                 if args.read_only and set(missing) == WRITE_TOOLS:
@@ -154,9 +185,16 @@ def main(argv=None, *, proxy_cmd=None) -> int:
                     if args.read_only and (set(missing) & WRITE_TOOLS):
                         reasons.append("modalità --read-only")
                     if set(missing) & WRITE_TOOLS:
-                        reasons.append("chiavi di MailGateway.app non ancora registrate (tool in modalità Chiedi)")
-                    reasons.append("tool disabilitati nella configurazione del servizio")
-                    print(f"info: tool opzionali assenti ({', '.join(missing)}): " + "; ".join(reasons))
+                        reasons.append(
+                            "chiavi di MailGateway.app non ancora registrate (tool in modalità Chiedi)"
+                        )
+                    reasons.append(
+                        "tool disabilitati nella configurazione del servizio"
+                    )
+                    print(
+                        f"info: tool opzionali assenti ({', '.join(missing)}): "
+                        + "; ".join(reasons)
+                    )
 
         call_reply = rpc("tools/call", {"name": "list_accounts", "arguments": {}})
         call_result, call_err = _extract_result(call_reply, "list_accounts")
@@ -167,7 +205,12 @@ def main(argv=None, *, proxy_cmd=None) -> int:
         is_error = bool(call_result.get("isError"))
         content = call_result.get("content")
         body = None
-        if isinstance(content, list) and content and isinstance(content[0], dict) and isinstance(content[0].get("text"), str):
+        if (
+            isinstance(content, list)
+            and content
+            and isinstance(content[0], dict)
+            and isinstance(content[0].get("text"), str)
+        ):
             try:
                 body = json.loads(content[0]["text"])
             except json.JSONDecodeError:
@@ -176,11 +219,21 @@ def main(argv=None, *, proxy_cmd=None) -> int:
             check("list_accounts: payload di risposta non valido", False)
             return 1
 
-        check("list_accounts risponde dal servizio", not is_error and "accounts" in body)
+        check(
+            "list_accounts risponde dal servizio", not is_error and "accounts" in body
+        )
         if not is_error:
-            print("accounts:", [(a["account_id"], a["provider"], a["status"]) for a in body.get("accounts", [])])
+            print(
+                "accounts:",
+                [
+                    (a["account_id"], a["provider"], a["status"])
+                    for a in body.get("accounts", [])
+                ],
+            )
         else:
-            err_info = body.get("error", {}) if isinstance(body.get("error"), dict) else {}
+            err_info = (
+                body.get("error", {}) if isinstance(body.get("error"), dict) else {}
+            )
             print("accounts error:", err_info.get("code"), err_info.get("message", ""))
     finally:
         if proc.stdin and not proc.stdin.closed:

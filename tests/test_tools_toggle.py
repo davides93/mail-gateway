@@ -1,6 +1,6 @@
 """Strumenti attivabili: spenti = assenti da tools/list del proxy E rifiutati dal servizio sul socket."""
+
 import json
-import os
 import subprocess
 import sys
 from pathlib import Path
@@ -31,13 +31,17 @@ def test_get_capabilities_is_internal_not_a_tool(world):
     reply = socket_op(world, "get_capabilities", {})
     assert reply["ok"] and reply["result"] == {"enabled_tools": EXPECTED_TOOLS}
     assert "get_capabilities" not in listed(world)
-    assert "error" in world.proxy.rpc("tools/call", {"name": "get_capabilities", "arguments": {}})
+    assert "error" in world.proxy.rpc(
+        "tools/call", {"name": "get_capabilities", "arguments": {}}
+    )
     assert not socket_op(world, "get_capabilities", {"x": 1})["ok"]
 
 
 def test_disabled_tools_hidden_in_proxy_and_refused_by_service(world):
-    args = attachment_args(world, "pec")           # prima di spegnere
-    world.server._service.set_enabled_tools(["list_accounts", "search_messages", "read_message"])
+    args = attachment_args(world, "pec")  # prima di spegnere
+    world.server._service.set_enabled_tools(
+        ["list_accounts", "search_messages", "read_message"]
+    )
     assert listed(world) == ["list_accounts", "search_messages", "read_message"]
     # il proxy inoltra comunque e il servizio rifiuta
     failed, err = world.proxy.tool("create_draft", **DRAFT)
@@ -47,17 +51,26 @@ def test_disabled_tools_hidden_in_proxy_and_refused_by_service(world):
     assert not (world.attachments.exists() and any(world.attachments.iterdir()))
     # direttamente sul socket (aggira il proxy): create_draft e fetch_attachment bloccati
     assert socket_op(world, "create_draft", DRAFT)["error"]["code"] == "TOOL_DISABLED"
-    assert socket_op(world, "fetch_attachment", args)["error"]["code"] == "TOOL_DISABLED"
-    assert socket_op(world, "list_attachments",
-                     {k: args[k] for k in ("account_id", "message_id")})["error"]["code"] == "TOOL_DISABLED"
+    assert (
+        socket_op(world, "fetch_attachment", args)["error"]["code"] == "TOOL_DISABLED"
+    )
+    assert (
+        socket_op(
+            world,
+            "list_attachments",
+            {k: args[k] for k in ("account_id", "message_id")},
+        )["error"]["code"]
+        == "TOOL_DISABLED"
+    )
     # quelli accesi funzionano
     assert world.proxy.tool("list_accounts")[0] is False
     assert first_message(world, "pec")
 
 
 def test_read_only_pure_and_reenable(world):
-    world.server._service.set_enabled_tools(["list_accounts", "search_messages", "read_message",
-                                             "list_attachments"])
+    world.server._service.set_enabled_tools(
+        ["list_accounts", "search_messages", "read_message", "list_attachments"]
+    )
     assert socket_op(world, "create_draft", DRAFT)["error"]["code"] == "TOOL_DISABLED"
     world.server._service.set_enabled_tools(None)
     assert listed(world) == EXPECTED_TOOLS
@@ -71,14 +84,32 @@ def test_everything_off_even_list_accounts(world):
     assert socket_op(world, "get_capabilities", {})["result"] == {"enabled_tools": []}
 
 
-@pytest.mark.parametrize("bad", [
-    "list_accounts", ["send_message"], ["fetch_attachment"], ["get_capabilities"],
-    ["list_accounts", "list_accounts"], [1], {"a": 1}, ["LIST_ACCOUNTS"], [None]])
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "list_accounts",
+        ["send_message"],
+        ["fetch_attachment"],
+        ["get_capabilities"],
+        ["list_accounts", "list_accounts"],
+        [1],
+        {"a": 1},
+        ["LIST_ACCOUNTS"],
+        [None],
+    ],
+)
 def test_invalid_enabled_tools_rejected(bad):
     with pytest.raises(ValueError):
         parse_enabled_tools(bad)
     with pytest.raises(ConfigError):
-        config.build({"socket_path": "/x", "allowed_uids": [1], "accounts": {}, "enabled_tools": bad})
+        config.build(
+            {
+                "socket_path": "/x",
+                "allowed_uids": [1],
+                "accounts": {},
+                "enabled_tools": bad,
+            }
+        )
     with pytest.raises(ValueError):
         MailService({}, enabled_tools=bad)
 
@@ -86,7 +117,9 @@ def test_invalid_enabled_tools_rejected(bad):
 def test_config_default_and_subset():
     base = {"socket_path": "/x", "allowed_uids": [1], "accounts": {}}
     assert config.build(base).enabled_tools == frozenset(ALL_TOOLS)
-    assert config.build({**base, "enabled_tools": ["read_message"]}).enabled_tools == {"read_message"}
+    assert config.build({**base, "enabled_tools": ["read_message"]}).enabled_tools == {
+        "read_message"
+    }
 
 
 def test_proxy_fails_closed_when_service_cannot_say(world):
@@ -94,9 +127,14 @@ def test_proxy_fails_closed_when_service_cannot_say(world):
     class Old:
         def call(self, op, params):
             from mailgw.errors import GatewayError
+
             raise GatewayError("INVALID_ARGUMENT")
+
     from mailgw_proxy.mcp import McpProxy
-    reply = McpProxy(Old(), None).handle({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+
+    reply = McpProxy(Old(), None).handle(
+        {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
+    )
     assert "error" in reply and "result" not in reply
 
 
@@ -104,14 +142,25 @@ def test_proxy_fails_closed_when_service_cannot_say(world):
 @pytest.fixture
 def root(tmp_path):
     (tmp_path / "etc").mkdir()
-    (tmp_path / "etc" / "config.json").write_text(json.dumps(
-        {"socket_path": "/x", "allowed_uids": [501], "accounts": {}}))
+    (tmp_path / "etc" / "config.json").write_text(
+        json.dumps({"socket_path": "/x", "allowed_uids": [501], "accounts": {}})
+    )
     return tmp_path
 
 
 def sh(root, *args):
-    env = {"PATH": "/usr/bin:/bin", "MAILGW_TEST_ROOT": str(root), "MAILGW_TEST_PY": sys.executable}
-    return subprocess.run(["/bin/bash", str(SCRIPT), *args], env=env, capture_output=True, text=True)
+    env = {
+        "PATH": "/usr/bin:/bin",
+        "MAILGW_TEST_ROOT": str(root),
+        "MAILGW_TEST_PY": sys.executable,
+    }
+    return subprocess.run(
+        ["/bin/bash", str(SCRIPT), *args],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
 
 
 def cfg(root):
@@ -133,9 +182,20 @@ def test_script_set_all_none_show(root):
     config.build({**cfg(root), "enabled_tools": ["create_draft"]})
 
 
-@pytest.mark.parametrize("args", [
-    ("set", "send_message"), ("set", "list_accounts,list_accounts,x"), ("set", "fetch_attachment"),
-    ("set", "a;b"), ("set", ""), ("set",), ("frob",), ("all", "x"), ("set", "../x")])
+@pytest.mark.parametrize(
+    "args",
+    [
+        ("set", "send_message"),
+        ("set", "list_accounts,list_accounts,x"),
+        ("set", "fetch_attachment"),
+        ("set", "a;b"),
+        ("set", ""),
+        ("set",),
+        ("frob",),
+        ("all", "x"),
+        ("set", "../x"),
+    ],
+)
 def test_script_rejects_bad_input(root, args):
     before = (root / "etc" / "config.json").read_text()
     assert sh(root, *args).returncode == 2

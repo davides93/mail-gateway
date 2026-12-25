@@ -1,9 +1,10 @@
 """Cache LRU in memoria con budget in byte, TTL monotono e single-flight per i messaggi."""
+
+import threading
+import time
 from collections import OrderedDict
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
-import threading
-import time
 
 from .errors import GatewayError
 from .mime import ParsedMessage
@@ -76,7 +77,9 @@ def _estimate_attached_message(attached) -> int:
     for addr in attached.cc:
         total += _utf8_len(addr)
     for meta in attached.attachments:
-        total += _utf8_len(str(meta.get("filename", ""))) + _utf8_len(str(meta.get("mime_type", "")))
+        total += _utf8_len(str(meta.get("filename", ""))) + _utf8_len(
+            str(meta.get("mime_type", ""))
+        )
     for event in attached.calendar_events:
         total += _estimate_calendar_event(event)
     for nested in attached.attached_messages:
@@ -197,8 +200,10 @@ class MessageCache:
         if size_bytes > self._max_bytes:
             return False
         with self._lock:
-            if (expected_generation is not None
-                    and self._account_generation_locked(key[0]) != expected_generation):
+            if (
+                expected_generation is not None
+                and self._account_generation_locked(key[0]) != expected_generation
+            ):
                 return False
             self._put_locked(key, value, size_bytes, self._clock())
             return True
@@ -223,8 +228,10 @@ class MessageCache:
         with self._lock:
             now = self._clock()
             for key, value, size_bytes in sized:
-                if (expected_generation is not None
-                        and self._account_generation_locked(key[0]) != expected_generation):
+                if (
+                    expected_generation is not None
+                    and self._account_generation_locked(key[0]) != expected_generation
+                ):
                     continue
                 self._put_locked(key, value, size_bytes, now)
                 stored += 1
@@ -274,7 +281,11 @@ class MessageCache:
             active = self._inflight.get(key) is flight
             if active:
                 del self._inflight[key]
-                if self._max_bytes > 0 and self._ttl_seconds > 0 and size_bytes <= self._max_bytes:
+                if (
+                    self._max_bytes > 0
+                    and self._ttl_seconds > 0
+                    and size_bytes <= self._max_bytes
+                ):
                     self._put_locked(key, value, size_bytes, self._clock())
             flight.done.set()
         return value
@@ -286,7 +297,9 @@ class MessageCache:
             return
         with self._lock:
             for account in targets:
-                self._account_generations[account] = self._account_generations.get(account, 0) + 1
+                self._account_generations[account] = (
+                    self._account_generations.get(account, 0) + 1
+                )
             for key in [k for k in self._entries if k[0] in targets]:
                 self._remove_locked(key)
             for key in [k for k in self._inflight if k[0] in targets]:

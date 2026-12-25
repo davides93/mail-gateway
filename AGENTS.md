@@ -1,5 +1,24 @@
 # Agent & Contributor Guide
 
+## Static analysis & guardrails
+
+- **Stdlib-only runtime**: Keep `dependencies = []` in `pyproject.toml`. Do not add third-party runtime dependencies.
+- **No suppressed checks**: Do not disable enabled lint rules, add broad `# noqa` or `# type: ignore` suppressions, or skip hooks to make checks pass.
+
+Run these static checks from the repository root before committing or opening a pull request (they match `.github/workflows/ci.yml`):
+
+```bash
+uv run --locked --python 3.12 ruff check src tests tools deploy/launch.py
+uv run --locked --python 3.12 ruff format --check src tests tools deploy/launch.py
+uv run --locked --python 3.12 mypy --python-version 3.12 src
+```
+
+To run the configured git hooks across the whole repository:
+
+```bash
+pre-commit run --all-files
+```
+
 ## Running tests locally
 
 Run the exact commands used in `.github/workflows/ci.yml` before opening a pull request:
