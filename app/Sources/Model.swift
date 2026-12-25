@@ -13,7 +13,8 @@ let toolNames = [
     ("list_accounts", "Elenco caselle"), ("list_folders", "Elenco cartelle"),
     ("search_messages", "Cerca messaggi"), ("read_message", "Leggi messaggio"),
     ("read_messages", "Leggi più messaggi"),
-    ("list_attachments", "Elenco allegati"), ("save_attachment", "Salva allegato"),
+    ("list_attachments", "Elenco allegati"), ("read_attachment_text", "Leggi allegato testo"),
+    ("save_attachment", "Salva allegato"),
     ("create_draft", "Crea bozza"),
 ]
 let modeNames = [("off", "Spento"), ("free", "Libero"), ("ask", "Chiedi")]

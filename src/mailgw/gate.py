@@ -31,8 +31,47 @@ ADMIN_PREFIX = "mailgw-admin-v1"         # approvatore (Touch ID): modi e casell
 
 OFF, FREE, ASK = "off", "free", "ask"
 MODES = (OFF, FREE, ASK)
-DEFAULT_MODES = {t: ASK if t in ("create_draft", "save_attachment") else FREE for t in ALL_TOOLS}
+DEFAULT_MODES = {
+    t: OFF if t == "read_attachment_text"
+    else (ASK if t in ("create_draft", "save_attachment") else FREE)
+    for t in ALL_TOOLS
+}
 MODES_NAME = "modes.json"
+ATTACHMENT_TEXT_MODE_NAME = "read-attachment-text-mode.json"
+LEGACY_MODE_TOOLS = frozenset(ALL_TOOLS) - {"read_attachment_text"}
+
+
+def legacy_mode_overrides(modes: dict) -> dict:
+    """Keep the shared file readable by versions without the attachment text tool."""
+    return {tool: mode for tool, mode in modes.items()
+            if tool in LEGACY_MODE_TOOLS and mode != DEFAULT_MODES[tool]}
+
+
+def read_mode_overrides(state_dir: str) -> dict:
+    raw = config.read_state_file(os.path.join(state_dir, MODES_NAME), MODES_NAME)
+    if raw is None:
+        return {}
+    if (not isinstance(raw, dict) or set(raw) != {"modes"} or not isinstance(raw["modes"], dict)
+            or set(raw["modes"]) - set(ALL_TOOLS)
+            or any(mode not in MODES for mode in raw["modes"].values())):
+        raise ConfigError("modes.json: forma non valida")
+    return raw["modes"]
+
+
+def split_attachment_text_mode(state_dir: str) -> None:
+    """Rewrite modes.json so that earlier versions can read it.
+
+    It may hold the attachment text mode, or default values naming tools an earlier version rejects.
+    """
+    modes = read_mode_overrides(state_dir)
+    if "read_attachment_text" in modes:
+        path = os.path.join(state_dir, ATTACHMENT_TEXT_MODE_NAME)
+        # Write the extension first so a partial migration still reads the same mode.
+        if not os.path.lexists(path):
+            config.write_json_atomic(path, {"mode": modes["read_attachment_text"]})
+    normalized = legacy_mode_overrides(modes)
+    if normalized != modes:
+        config.write_json_atomic(os.path.join(state_dir, MODES_NAME), {"modes": normalized})
 
 WAIT_SECONDS = 50            # sotto i 60 s del client
 TTL_SECONDS = 300
@@ -186,40 +225,22 @@ class Gate:
 
     # ---- modi -------------------------------------------------------------------------------
 
-    def _modes_fingerprint(self, path: str) -> tuple[tuple[int, int, int, int, int, int, int],
-                                                     tuple[int, int, int, int, int, int, int] | None]:
-        dir_fp = _stat_tuple(os.lstat(os.path.dirname(path)))
-        try:
-            file_fp = _stat_tuple(os.lstat(path))
-        except FileNotFoundError:
-            file_fp = None
-        return dir_fp, file_fp
+    def _modes_fingerprint(self, path: str) -> tuple:
+        """Cartella, modes.json e file di estensione: un cambio a uno qualsiasi annulla la cache."""
+        folder = os.path.dirname(path)
+        files = []
+        for name in (path, os.path.join(folder, ATTACHMENT_TEXT_MODE_NAME)):
+            try:
+                files.append(_stat_tuple(os.lstat(name)))
+            except FileNotFoundError:
+                files.append(None)
+        return (_stat_tuple(os.lstat(folder)), *files)
 
     def _invalidate_modes_cache(self) -> None:
         with self._modes_cache_lock:
             self._modes_cache_gen += 1
             self._modes_cache_fp = None
             self._modes_cache = None
-
-    def _refresh_modes_cache(self, path: str, modes: dict) -> None:
-        try:
-            dir_info = os.lstat(os.path.dirname(path))
-            file_info = os.lstat(path)
-        except OSError:
-            self._invalidate_modes_cache()
-            return
-        uid = os.geteuid()
-        valid_dir = stat.S_ISDIR(dir_info.st_mode) and dir_info.st_uid == uid and not (dir_info.st_mode & 0o077)
-        valid_file = (stat.S_ISREG(file_info.st_mode) and file_info.st_uid == uid
-                      and not (file_info.st_mode & 0o077))
-        if not (valid_dir and valid_file):
-            self._invalidate_modes_cache()
-            return
-        fp = (_stat_tuple(dir_info), _stat_tuple(file_info))
-        with self._modes_cache_lock:
-            self._modes_cache_gen += 1
-            self._modes_cache_fp = fp
-            self._modes_cache = dict(modes)
 
     def _stored_modes(self) -> dict:
         """Assente = predefiniti. Illeggibile o non valida = tutto spento, mai Libero."""
@@ -239,20 +260,27 @@ class Gate:
         try:
             if not os.path.isdir(self._state_dir):
                 raise ConfigError("cartella di stato assente")
-            raw = config.read_state_file(path, MODES_NAME)
-            if raw is None:
-                modes = dict(DEFAULT_MODES)
-            else:
-                if (not isinstance(raw, dict) or set(raw) != {"modes"} or not isinstance(raw["modes"], dict)
-                        or set(raw["modes"]) - set(ALL_TOOLS)
-                        or any(m not in MODES for m in raw["modes"].values())):
-                    raise ConfigError("forma non valida")
-                modes = {**DEFAULT_MODES, **raw["modes"]}
-            after = self._modes_fingerprint(path)
+            modes = {**DEFAULT_MODES, **read_mode_overrides(self._state_dir)}
         except (ConfigError, OSError) as exc:
             self._invalidate_modes_cache()
             log.error("modi non leggibili (%s): tutto spento", type(exc).__name__)
             return {t: OFF for t in ALL_TOOLS}
+        try:
+            extension = config.read_state_file(os.path.join(self._state_dir, ATTACHMENT_TEXT_MODE_NAME),
+                                               ATTACHMENT_TEXT_MODE_NAME)
+            if extension is not None:
+                if (not isinstance(extension, dict) or set(extension) != {"mode"}
+                        or extension["mode"] not in MODES):
+                    raise ConfigError("forma non valida")
+                modes["read_attachment_text"] = extension["mode"]
+        except (ConfigError, OSError) as exc:
+            log.error("modo lettura allegati non leggibile (%s): strumento spento", type(exc).__name__)
+            modes["read_attachment_text"] = OFF
+            self._invalidate_modes_cache()  # la generazione cambia: questo risultato non va in cache
+        try:
+            after = self._modes_fingerprint(path)
+        except OSError:
+            after = None
         with self._modes_cache_lock:
             if self._modes_cache_gen == gen and after == fp:
                 self._modes_cache_fp = after
@@ -279,13 +307,24 @@ class Gate:
             raise GatewayError("INTERNAL", "nessuna cartella di stato: i modi non si possono salvare")
         path = os.path.join(self._state_dir, MODES_NAME)
         with self._modes_write_lock:
-            modes = {**self._stored_modes(), tool: mode}
             try:
-                config.write_json_atomic(path, {"modes": modes})
+                try:
+                    split_attachment_text_mode(self._state_dir)
+                except ConfigError:
+                    # A deliberate mode edit can still recover an unreadable modes file.
+                    pass
+                if tool == "read_attachment_text":
+                    config.write_json_atomic(os.path.join(self._state_dir, ATTACHMENT_TEXT_MODE_NAME), {"mode": mode})
+                else:
+                    modes = {**self._stored_modes(), tool: mode}
+                    config.write_json_atomic(os.path.join(self._state_dir, MODES_NAME),
+                                             {"modes": legacy_mode_overrides(modes)})
             except OSError:
                 self._invalidate_modes_cache()
                 raise GatewayError("INTERNAL", "modo non salvato") from None
-            self._refresh_modes_cache(path, modes)
+            # Rilegge da disco: i file dei modi sono due e la cache deve riflettere entrambi.
+            self._invalidate_modes_cache()
+            self._stored_modes()
         with self.changed:
             self._drop(lambda r: r["tool"] == tool)
             self.bump()
@@ -341,7 +380,7 @@ class Gate:
                         raise GatewayError("RATE_LIMITED")
                     self._fetches.take(requester, cost)
                     self._all_fetches.take("*", cost)
-        elif op == "read_message" and mode != OFF:
+        elif op in ("read_message", "read_attachment_text") and mode != OFF:
             with self.changed:
                 if (requester, op, frozen) not in self._jobs:
                     if self._all_fetches.full("*", 1):
@@ -523,6 +562,9 @@ class Gate:
             # approvata dall'utente: il limite al minuto, riempibile da altri, non la può bruciare
             result = self.service.dispatch(op, raw_params, approved=True)
             if op == "fetch_attachment" and result.get("sha256") != context.get("sha256"):
+                raise GatewayError("CONTENT_CHANGED")
+            if (op == "read_attachment_text" and MailService.attachment_text_digest(result)
+                    != context.get("representation_sha256")):
                 raise GatewayError("CONTENT_CHANGED")
         except Exception as exc:
             return self._finish(identity, record, "running", error=_safe(exc, op))

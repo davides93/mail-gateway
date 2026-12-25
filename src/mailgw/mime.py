@@ -84,6 +84,7 @@ class Attachment:
     name: str
     content_type: str
     data: bytes
+    charset: str | None = None
 
 
 @dataclass
@@ -198,12 +199,15 @@ def _payload(part) -> bytes:
     return part.get_payload(decode=True) or b""
 
 
-def _decode(part) -> str:
-    data = _payload(part)
+def decode_bytes(data: bytes, charset: str | None = None) -> str:
     try:
-        return data.decode(part.get_content_charset() or "utf-8", "replace")
+        return data.decode(charset or "utf-8", "replace")
     except (LookupError, ValueError):
         return data.decode("utf-8", "replace")
+
+
+def _decode(part) -> str:
+    return decode_bytes(_payload(part), part.get_content_charset())
 
 
 def _is_low_value_plain(plain_text: str, html_text: str) -> bool:
@@ -248,10 +252,13 @@ def _walk(msg, *, apply_budget: bool = True) -> ParsedMessage:
         if name is None and disposition != "attachment" and kind in ("text/plain", "text/html"):
             (plain if kind == "text/plain" else html).append(_decode(part))
             continue
+        raw_charset = part.get_content_charset()
+        charset = raw_charset.strip() if isinstance(raw_charset, str) and raw_charset.strip() else None
         attachments.append(Attachment(
             name=decode_words(str(name)) if name else "allegato",
             content_type=kind if _CONTENT_TYPE.fullmatch(kind) else "application/octet-stream",
             data=_payload(part),
+            charset=charset,
         ))
     message_id = _raw_header(msg, "message-id").strip()
     in_reply_to_ids = _MESSAGE_ID.findall(_raw_header(msg, "in-reply-to"))

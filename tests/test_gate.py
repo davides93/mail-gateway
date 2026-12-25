@@ -184,7 +184,8 @@ def writes(w):
 
 def test_defaults_reads_free_writes_ask(w):
     assert channel(w, "app_status")["result"]["modes"] == gatemod.DEFAULT_MODES
-    assert [t["name"] for t in w.proxy.rpc("tools/list")["result"]["tools"]] == EXPECTED_TOOLS
+    expected_default_listed = [t for t in EXPECTED_TOOLS if gatemod.DEFAULT_MODES[t] != gatemod.OFF]
+    assert [t["name"] for t in w.proxy.rpc("tools/list")["result"]["tools"]] == expected_default_listed
     first_message(w, "pec")  # lettura libera
     assert pending(w) == []
 
@@ -321,7 +322,7 @@ def test_set_mode_requires_approver_and_fresh_challenge(w):
     assert call(w, "app_set_mode", {"tool": "read_message", "mode": "free"})["error"]["code"] \
         == "INVALID_ARGUMENT"
     assert [t["name"] for t in w.proxy.rpc("tools/list")["result"]["tools"]] \
-        == [t for t in EXPECTED_TOOLS if t != "read_message"]
+        == [t for t in EXPECTED_TOOLS if gatemod.DEFAULT_MODES[t] != gatemod.OFF and t != "read_message"]
     response = call(w, "read_message", {"account_id": "pec", "message_id": "x"})
     assert response["error"]["code"] == "TOOL_DISABLED"
     assert os.stat(w.state / "modes.json").st_mode & 0o777 == 0o600
@@ -366,6 +367,38 @@ def test_set_mode_writes_only_modes_and_ceiling_reload_preserves_modes(w):
     assert status["modes"] == {**dict.fromkeys(ALL_TOOLS, "off"), "read_message": "free"}
     assert set(status["locked"]) == set(ALL_TOOLS) - {"read_message"}
     assert (w.state / "modes.json").read_text() == modes_before
+
+
+def test_new_tool_mode_survives_legacy_mode_write_and_ceiling_reload(w):
+    tool = "read_attachment_text"
+    assert admin(w, "app_set_mode", {"tool": "create_draft", "mode": "free"})["ok"]
+    assert admin(w, "app_set_mode", {"tool": tool, "mode": "ask"})["ok"]
+    assert json.loads((w.state / "modes.json").read_text()) == {"modes": {"create_draft": "free"}}
+    assert w.gate.modes()[tool] == "ask"
+
+    config_path = w.root / "etc" / "config.json"
+    raw = json.loads(config_path.read_text())
+    raw["enabled_tools"] = ["create_draft"]
+    config_path.write_text(json.dumps(raw))
+    assert w.app.reload()
+    assert w.gate.modes()[tool] == "off"
+
+    raw["read_attachment_text_ceiling"] = ["create_draft"]
+    config_path.write_text(json.dumps(raw))
+    assert w.app.reload()
+    assert w.gate.modes()[tool] == "ask"
+    assert w.gate.modes()["create_draft"] == "free"
+
+
+def test_first_edit_splits_a_combined_modes_file(make):
+    tool = "read_attachment_text"
+    w = make(modes={"modes": {"read_message": "ask", tool: "free"}})
+    assert w.gate.modes()[tool] == "free"
+    assert admin(w, "app_set_mode", {"tool": "create_draft", "mode": "off"})["ok"]
+    assert json.loads((w.state / "modes.json").read_text()) == {
+        "modes": {"read_message": "ask", "create_draft": "off"},
+    }
+    assert w.gate.modes()[tool] == "free"
 
 
 def test_migration_keeps_disabled_tools_off(make):
@@ -1566,7 +1599,7 @@ def test_modes_cache_hits_and_invalidates_on_fs_changes(short_dir, monkeypatch):
 
     def counting_read(path, what):
         nonlocal reads
-        reads += 1
+        reads += what == gatemod.MODES_NAME  # il file di estensione si conta a parte
         return real_read(path, what)
 
     monkeypatch.setattr(config, "read_state_file", counting_read)
@@ -1604,6 +1637,7 @@ def test_modes_cache_hits_and_invalidates_on_fs_changes(short_dir, monkeypatch):
 
     # set_mode refreshes cache so an immediate modes() call does not re-read from disk
     gate.set_mode("read_message", gatemod.FREE)
+    reads = 3  # la scrittura rilegge da disco: si conta da qui
     assert gate.modes()["read_message"] == gatemod.FREE
     assert reads == 3
 
@@ -1765,7 +1799,7 @@ def test_modes_cache_reduces_read_calls_and_latency(short_dir, monkeypatch):
 
     def counting_read(path, what):
         nonlocal reads
-        reads += 1
+        reads += what == gatemod.MODES_NAME  # il file di estensione si conta a parte
         return real_read(path, what)
 
     monkeypatch.setattr(config, "read_state_file", counting_read)
@@ -1870,3 +1904,22 @@ def test_app_oauth_extend_status_loopback_survival_and_expired_callback_hint(w, 
     assert st["expired_oauth_flows"] == [flow_id2]
     assert channel(w, "app_oauth_extend", {"flow_id": flow_id2})["error"]["code"] == "UNKNOWN_REQUEST"
 
+
+def test_modes_cache_follows_attachment_text_mode_file(short_dir):
+    """La revoca scritta nel file di estensione non deve restare nascosta dietro la cache."""
+    state_dir = short_dir / "ext_mode_state"
+    state_dir.mkdir(mode=0o700)
+    gate = gatemod.Gate(MailService({}), lambda: (b"k1", b"k2"), History(None),
+                        state_dir=str(state_dir))
+    gate.set_mode("read_attachment_text", gatemod.FREE)
+    assert gate.modes()["read_attachment_text"] == gatemod.FREE
+    extension = state_dir / gatemod.ATTACHMENT_TEXT_MODE_NAME
+    config.write_json_atomic(str(extension), {"mode": gatemod.OFF})
+    assert gate.modes()["read_attachment_text"] == gatemod.OFF
+    gate.set_mode("read_attachment_text", gatemod.ASK)
+    assert gate.modes()["read_attachment_text"] == gatemod.ASK
+    os.chmod(extension, 0o644)
+    assert gate.modes()["read_attachment_text"] == gatemod.OFF
+    assert gate.modes()["read_message"] == gatemod.FREE
+    os.chmod(extension, 0o600)
+    assert gate.modes()["read_attachment_text"] == gatemod.ASK

@@ -7,9 +7,9 @@ Stato (2026-12-08): scheletro implementato e provato solo contro server finti; n
 Il **servizio** è il confine di sicurezza: rivalida tutto. Il proxy gira con l'utente del bot e va considerato non fidato.
 
 ## 1. Esclusioni rigide
-- Esistono solo i 8 tool della sezione 4. Nessun invio, risposta, inoltro, cancellazione, cestino, spostamento, creazione/rinomina/rimozione di cartelle o etichette, flag, modifica o invio di bozze.
+- Esistono solo i 9 tool della sezione 4. Nessun invio, risposta, inoltro, cancellazione, cestino, spostamento, creazione/rinomina/rimozione di cartelle o etichette, flag, modifica o invio di bozze.
 - Nessuna API generica: niente comandi IMAP, query native del provider, URL, intestazioni, path, SQL, shell.
-- `save_attachment`: nessun path, cartella, nome file o flag di sovrascrittura negli argomenti.
+- `save_attachment` e `read_attachment_text`: nessun path, cartella, nome file, URL o flag di sovrascrittura negli argomenti. `read_attachment_text` non scrive mai su disco.
 - `create_draft`: solo `text/plain`. Niente HTML, MIME grezzo, allegati, file locali, intestazioni libere, `from`, `bcc`; niente CR/LF/NUL in destinatari e oggetto.
 - Tutti gli schemi hanno `additionalProperties: false`. Un campo sconosciuto dà `INVALID_ARGUMENT` (mai ignorato).
 - Il servizio non carica link, immagini remote o altro contenuto citato nelle email. Host e porte in uscita sono fissi nel codice.
@@ -21,7 +21,7 @@ Il **servizio** è il confine di sicurezza: rivalida tutto. Il proxy gira con l'
 - Una richiesta per connessione. Frame: lunghezza 4 byte big-endian + JSON UTF-8. Richiesta massimo 256 KiB, risposta massimo 15 MiB.
 - Richiesta: `{"v":1,"id":"<uuid>","op":"<nome>","params":{}}`
 - Risposta: `{"v":1,"id":"<uuid>","ok":true,"result":{}}` oppure `{"v":1,"id":"<uuid>","ok":false,"error":{"code":"...","message":"...","retryable":false}}`
-- `op` ammesse: `list_accounts`, `list_folders`, `search_messages`, `read_message`, `read_messages`, `list_attachments`, `fetch_attachment`, `create_draft`. `fetch_attachment` è interna (usata da `save_attachment`) e non è un tool MCP.
+- `op` ammesse: `list_accounts`, `list_folders`, `search_messages`, `read_message`, `read_messages`, `list_attachments`, `read_attachment_text`, `fetch_attachment`, `create_draft`. `fetch_attachment` è interna (usata da `save_attachment`) e non è un tool MCP.
 - Timeout: 60 s per richiesta.
 
 ## 3. Tipi comuni e dati non fidati
@@ -78,7 +78,7 @@ Ogni strumento esposto da `tools/list` dichiara sia `inputSchema` sia `outputSch
 
 ### 4.3 `read_message`
 - Input: `account_id` (facoltativo), `message_id`*; `offset` 0-200000 (default 0); `max_chars` 1-20000 (default 20000).
-- Output: `{"message_id","received_at","total_chars","truncated","next_offset","body_source":"message|pec_inner","attachments":[{"attachment_id","size_bytes","downloadable","untrusted_content":{source,notice,filename,mime_type}}],"attachments_truncated":false,"untrusted_content":{source,notice,subject,from,to,cc,reply_to,date_header,body_text,links,auth_headers,triage_headers}}`
+- Output: `{"message_id","received_at","total_chars","truncated","next_offset","body_source":"message|pec_inner","attachments":[{"attachment_id","size_bytes","downloadable","text_readable","untrusted_content":{source,notice,filename,mime_type}}],"attachments_truncated":false,"untrusted_content":{source,notice,subject,from,to,cc,reply_to,date_header,body_text,links,auth_headers,triage_headers}}`
 - `attachments` elenca fino a 50 allegati con gli stessi campi e handle di `list_attachments`; `attachments_truncated` indica se ce ne sono altri (indipendente da `truncated`, che riguarda il corpo).
 - `auth_headers` (lista di al massimo 5 valori `Authentication-Results` nell'ordine del messaggio) e `triage_headers` (oggetto con le sole chiavi presenti dall'elenco fisso `list_unsubscribe`, `list_unsubscribe_post`, `list_id`, `auto_submitted`, `precedence`) sono sanificati su una riga (massimo 500 caratteri per valore e 2500 caratteri complessivi per messaggio, con troncamento deterministico). Le intestazioni di autenticazione sono puramente osservative e **non** vengono verificate crittograficamente da `mail-gateway`; nessun URL citato nelle intestazioni viene contattato.
 - Non cambia lo stato di lettura. PEC: il messaggio interno `postacert.eml` è usato (`body_source: pec_inner`) solo se la busta ha `X-Trasporto: posta-certificata`; in quel caso `untrusted_content` porta anche `envelope_from`, il mittente della busta, distinto dal `from` interno, e conserva gli `auth_headers` della busta esterna mentre ricava `triage_headers` dal messaggio interno. Firma e validità legale **non** vengono verificate: intestazione e busta sono falsificabili, `pec_inner` non prova l'autenticità.
@@ -92,7 +92,14 @@ Ogni strumento esposto da `tools/list` dichiara sia `inputSchema` sia `outputSch
 
 ### 4.4 `list_attachments`
 - Input: `account_id` (facoltativo), `message_id`*.
-- Output: `{"attachments":[{"attachment_id","size_bytes","downloadable","untrusted_content":{source,notice,filename,mime_type}}]}` (massimo 50, più `truncated`).
+- Output: `{"attachments":[{"attachment_id","size_bytes","downloadable","text_readable","untrusted_content":{source,notice,filename,mime_type}}]}` (massimo 50, più `truncated`). `text_readable` indica se l'allegato soddisfa i criteri di `read_attachment_text` (tipo/estensione sicuri, nessun byte NUL, entro il tetto in byte).
+
+### 4.4bis `read_attachment_text`
+- Input: `account_id` (facoltativo), `message_id`*, `attachment_id`*; `offset` 0-200000 (default 0); `max_chars` 1-20000 (default 20000). Nessun path, nome file o URL; non scrive mai su disco (utilizzabile anche in modalità `--read-only` e su HTTP senza `--attachments-root`).
+- Consente solo allegati di testo sicuro: tipi MIME `text/plain`, `text/csv`, `text/tab-separated-values`, `text/markdown`, `text/xml`, `application/json`, `application/xml`; oppure `application/octet-stream` solo se l'estensione è tra `.txt`, `.csv`, `.tsv`, `.json`, `.md`, `.xml`, `.log`. Rifiuta sempre estensioni attive/eseguibili (elenco `ACTIVE` di §4.5), HTML grezzo, binari e qualsiasi allegato contenente byte NUL (`INVALID_ARGUMENT`, non ritentabile, senza esporre byte grezzi).
+- Tetto grezzo prima della decodifica: `min(max_attachment_bytes, 1 MiB)` (oltre: `LIMIT_EXCEEDED`). Decodifica con il charset dichiarato della parte MIME o ripiego UTF-8 (`errors="replace"`), sanifica tramite `clean_text` (fino a 200 000 caratteri) e pagina per `offset` e `max_chars`.
+- Output: `{"message_id","attachment_id","size_bytes","sha256","total_chars","truncated","next_offset","untrusted_content":{source,notice,filename,mime_type,text}}`.
+- Predefinito in modo `off` (Spento) nel Gate (§9.1): nascosto da `tools/list` e rifiutato con `TOOL_DISABLED` finché l'utente non lo attiva in `ask` o `free` (entro il tetto `enabled_tools`). In modo `ask` il contesto firmato mostra casella, nome file, tipo MIME, dimensione e SHA-256; se cambiano i byte, il testo risultante o i metadati restituiti prima della consegna risponde `CONTENT_CHANGED`. Conta nei limiti di richieste e letture del Gate e del servizio.
 
 ### 4.5 `save_attachment`
 - Input: `account_id` (facoltativo), `message_id`*, `attachment_id`*. Nient'altro.
@@ -183,15 +190,31 @@ Analisi su OpenMausBot 0.1.199 (documentazione e codice del server), 2026-12-08.
 - OpenMausBot taglia o riassume i risultati dei server stdio oltre 8000 caratteri (`OMB_MCP_RESULT_BUDGET`), meno del `max_chars` di 20000: da provare con `read_message`; se disturba, abbassare `max_chars`. Il bot vedrebbe anche lo strumento di sola interrogazione `query_result`, da ammettere nel criterio sopra.
 
 ## Strumenti attivi (`enabled_tools`)
-`config.json` (root, 0644) può contenere `"enabled_tools": [...]`, lista senza doppioni di nomi tra i otto strumenti; assente = tutti. Qualunque altro nome fa rifiutare la configurazione. È il tetto massimo (`tools_ceiling`) imposto da root. Il servizio rifiuta con `TOOL_DISABLED` l'operazione di uno strumento spento (per `save_attachment` l'operazione socket è `fetch_attachment`). L'operazione interna di sola lettura `get_capabilities` restituisce `{"enabled_tools": [...]}`: non è uno strumento MCP, e il proxy la usa per mostrare in `tools/list` solo gli strumenti utilizzabili (omette anche gli strumenti `ask` finché `keys.json` non è registrato). `SIGHUP` al servizio rilegge `config.json` e `accounts.json`. I modi di §9 si combinano con questo tetto: ciò che qui è escluso resta spento.
+`config.json` (root, 0644) può contenere `"enabled_tools": [...]`, lista senza doppioni di nomi di strumenti; assente = tutti. `set-tools.sh` lascia in `enabled_tools` solo i nomi preesistenti, così le versioni precedenti leggono lo stesso file, e mette il permesso per `read_attachment_text` nel campo `read_attachment_text_ceiling` (vedi sotto). È il tetto massimo (`tools_ceiling`) imposto da root. Il servizio rifiuta con `TOOL_DISABLED` l'operazione di uno strumento spento (per `save_attachment` l'operazione socket è `fetch_attachment`). L'operazione interna di sola lettura `get_capabilities` restituisce `{"enabled_tools": [...]}`: non è uno strumento MCP, e il proxy la usa per mostrare in `tools/list` solo gli strumenti utilizzabili (omette gli strumenti `off` e quelli `ask` finché `keys.json` non è registrato). `SIGHUP` al servizio rilegge `config.json` e `accounts.json`. I modi di §9 si combinano con questo tetto: ciò che qui è escluso resta spento.
+
+**Permesso per `read_attachment_text`.** `read_attachment_text_ceiling` è la copia di `enabled_tools` presa quando root ha incluso il nuovo strumento. Vale solo se coincide esattamente (stessi nomi, stesso ordine) con `enabled_tools`. Se la lista è cambiata o manca, il campo è come assente: con una lista presente lo strumento è chiuso (salvo che la lista lo nomini), senza lista sono attivi tutti. `upgrade.sh` toglie una copia superata, così tornare per caso alla vecchia lista non riapre nulla, e toglie anche una copia che coincide se il codice da sostituire non conosce il campo (vedi sotto). Un valore che non sia un elenco senza doppioni di strumenti preesistenti rende invalida la configurazione; `set-tools.sh set` e `all` lo sostituiscono.
+
+### Ritorno a una versione precedente e riaggiornamento
+Il ritorno passa dallo script di aggiornamento della versione vecchia o da `one-user.sh ripristina`; il riaggiornamento da quello nuovo.
+- **Il permesso di root non sopravvive a una versione che non lo conosce.** Due liste uguali non dicono se nel frattempo sono state riscritte, quindi il segnale è il codice sostituito. Prima dello scambio `upgrade.sh` legge il codice installato, senza eseguirlo, e se non vi riconosce con certezza il campo `read_attachment_text_ceiling` lo toglie da `config.json`. Succede anche dopo un ritorno senza modifiche: con una lista presente gli allegati restano spenti finché root non li riabilita, e lo script stampa il comando. `one-user.sh ripristina` toglie il campo dal salvataggio se non lo conosce il codice installato o quello salvato. Tra versioni che lo conoscono entrambe il permesso resta.
+- **I modi salvati restano**, sia quello di `read_attachment_text` sia quelli preesistenti non predefiniti. Il modo degli allegati torna a valere quando root riabilita lo strumento.
+- **`set-tools.sh` vecchio:** `all` toglie la lista, quindi al riaggiornamento sono attivi tutti (i modi di §9 restano quelli salvati).
+- **Versione a sei strumenti:** scrive `settings.json` solo quando Davide cambia un modo o la scelta degli strumenti, con i soli sei nomi. Al riaggiornamento `list_folders`, `read_messages` e `read_attachment_text` risultano spenti; `modes.json` e il file dedicato vengono aggiornati prima di rimuovere `settings.json`.
+
+**Limiti.**
+- Il controllo sta negli script nuovi: quelli di una versione precedente rimasti in `/var/root/mailgw-deploy` non lo fanno. Vanno ricopiati e verificati prima di riaggiornare (`deploy/README.md` §6). Lo stesso vale per una copia del codice fatta a mano, senza script.
+- Un `set-tools.sh` di una versione che non conosce `read_attachment_text`, usato mentre è installato il codice nuovo, può lasciare attiva la lettura degli allegati. Succede quando la lista che scrive è uguale alla copia: per esempio `set none` se era attivo solo `read_attachment_text`, oppure la stessa lista di prima. Lo script vecchio non tocca `read_attachment_text_ceiling`, quindi `config.json` resta identico a un permesso valido e il servizio non può distinguerli. Può capitare anche dopo un ritorno non riuscito, che rimette il codice nuovo ma lascia gli script vecchi. Per spegnere: ricopiare gli script nuovi e ripetere il comando con quello nuovo, poi controllare con `set-tools.sh show`.
+- `one-user.sh ripristina` riporta la configurazione di quando è stato fatto il salvataggio. Tra versioni che conoscono il campo, un permesso presente allora torna anche se nel frattempo era stato tolto.
+- La versione a sei strumenti rifiuta i modi non predefiniti di `list_folders` e `read_messages` (e li spegne tutti), e rifiuta un `enabled_tools` che li nomina (il servizio non parte), mentre la versione a otto strumenti li richiede. Entrambi i casi restano chiusi e si recuperano riaggiornando. Un cambio di modo fatto in quello stato «tutto spento» salva tutti spenti: i modi precedenti di `modes.json` vanno persi.
+- Se dopo una modifica nella versione a sei strumenti si passa da quella a otto, è la versione a otto a consumare `settings.json` senza conoscere `read_attachment_text`: il suo modo salvato resta e torna valido al riaggiornamento, sempre entro il tetto di root.
 
 ## 9. Gate: modi, approvazioni, cronologia
 Il gate sta davanti a `MailService.dispatch`: dal socket non c'è un'altra strada.
 
 ### 9.1 Modi
-Per ognuno dei otto strumenti: `off` (Spento), `free` (Libero), `ask` (Chiedi). Predefiniti: `ask` per `create_draft` e `save_attachment` (operazione `fetch_attachment`), `free` per gli altri (`list_folders` e `read_messages` inclusi).
-- Stato in `modes.json`, nella cartella di stato di `_mailgw` (0700; file 0600). Assente = predefiniti. Illeggibile, con permessi larghi, link o forma sbagliata = **tutto spento**.
-- Modo effettivo = `off` se lo strumento non è nel tetto `enabled_tools` di `config.json` (di root), altrimenti quello salvato in `state/modes.json`. Uno strumento escluso dal `config.json` di root è bloccato (`locked`) senza modificare `modes.json`.
+Per ognuno dei nove strumenti: `off` (Spento), `free` (Libero), `ask` (Chiedi). Predefiniti: `off` per `read_attachment_text`, `ask` per `create_draft` e `save_attachment` (operazione `fetch_attachment`), `free` per gli altri (`list_folders` e `read_messages` inclusi).
+- I modi degli strumenti esistenti sono in `modes.json`. Quello di `read_attachment_text` è in `read-attachment-text-mode.json`. Entrambi sono nella cartella di stato di `_mailgw` (0700; file 0600). Un file assente usa i predefiniti. `modes.json` contiene solo i modi diversi dal predefinito e mai `read_attachment_text`; `upgrade.sh` riscrive in questa forma i file esistenti. Un `modes.json` non valido spegne tutti gli strumenti. Un file dedicato non valido spegne la sola lettura degli allegati di testo.
+- Il tetto di `config.json` prevale sui modi salvati. Uno strumento escluso è spento e bloccato (`locked`), mantenendo il proprio modo per un eventuale reintegro nel tetto.
 - Cambia solo dall'app con firma dell'approvatore (§10).
 
 ### 9.2 Richiedente

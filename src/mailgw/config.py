@@ -524,11 +524,33 @@ def build_account(name: str, item: dict, secrets_dir: str, providers: dict | Non
     )
 
 
+ATTACHMENT_TEXT_CEILING_KEY = "read_attachment_text_ceiling"
+
+
+def attachment_text_snapshot_matches(raw: dict) -> bool:
+    """Il permesso di root per `read_attachment_text` è la copia di `enabled_tools` presa quando è stato dato.
+
+    Vale solo se coincide esattamente con la lista attuale. Lista assente o cambiata (per esempio dal
+    `set-tools.sh` di una versione precedente) = chiave assente. Un valore malformato è un errore.
+    """
+    if ATTACHMENT_TEXT_CEILING_KEY not in raw:
+        return False
+    snapshot = raw[ATTACHMENT_TEXT_CEILING_KEY]
+    earlier = set(ALL_TOOLS) - {"read_attachment_text"}
+    if (not isinstance(snapshot, list)
+            or any(not isinstance(name, str) or name not in earlier for name in snapshot)
+            or len(set(snapshot)) != len(snapshot)):
+        raise ConfigError(f"{ATTACHMENT_TEXT_CEILING_KEY}: atteso un elenco senza doppioni di strumenti preesistenti")
+    return snapshot == raw.get("enabled_tools")
+
+
 def build(raw: dict, extra_accounts: dict | None = None) -> Config:
     try:
         ceiling = parse_enabled_tools(raw.get("enabled_tools"))
     except ValueError as exc:
         raise ConfigError(str(exc)) from None
+    if attachment_text_snapshot_matches(raw):
+        ceiling |= {"read_attachment_text"}
     providers = check_providers(raw.get("providers"))
     allowed_endpoints = parse_allowed_imap_hosts(raw.get("allowed_imap_hosts"))
     entries = dict(raw.get("accounts", {}))

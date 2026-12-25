@@ -299,7 +299,9 @@ def test_migrate_settings_records_disabled_tools_as_off_and_removes_file(env):
     modes_path = state / "modes.json"
     assert stat.S_IMODE(modes_path.stat().st_mode) == 0o600
     assert json.loads(modes_path.read_text()) == {"modes": {
-        **dict.fromkeys(ALL_TOOLS, "off"), "list_accounts": "free", "create_draft": "ask",
+        tool: "off" for tool in ALL_TOOLS if tool not in {
+            "read_attachment_text", "list_accounts", "create_draft",
+        }
     }}
     assert migrate.migrate_settings(str(state)) is False
 
@@ -316,7 +318,10 @@ def test_migrate_settings_preserves_existing_modes_for_enabled_tools(env):
     assert migrate.migrate_settings(str(state)) is True
     assert not settings.exists()
     assert json.loads(modes_path.read_text())["modes"] == {
-        **dict.fromkeys(ALL_TOOLS, "off"), "list_accounts": "ask", "create_draft": "ask",
+        **{tool: "off" for tool in ALL_TOOLS if tool not in {
+            "read_attachment_text", "list_accounts", "create_draft",
+        }},
+        "list_accounts": "ask",
     }
 
 
@@ -365,9 +370,10 @@ def test_gate_modes_and_get_capabilities_without_keys(env):
     with pytest.raises(GatewayError) as exc:
         gate.dispatch("fetch_attachment", {"account_id": "a", "message_id": "m", "attachment_id": "x"})
     assert exc.value.code == "APPROVAL_UNAVAILABLE"
-    # Con keys.json registrate, compaiono tutti e sei
+    # Con keys.json registrate, compaiono tutti tranne quelli spenti di default (read_attachment_text)
     has_keys[0] = True
-    assert gate.dispatch("get_capabilities", {}) == {"enabled_tools": list(ALL_TOOLS)}
+    expected_default_enabled = [t for t in ALL_TOOLS if gatemod.DEFAULT_MODES[t] != "off"]
+    assert gate.dispatch("get_capabilities", {}) == {"enabled_tools": expected_default_enabled}
     # set_mode scrive solo state/modes.json e mai state/settings.json
     gate.set_mode("read_message", "off")
     assert not (state / "settings.json").exists()

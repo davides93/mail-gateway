@@ -256,6 +256,11 @@ def test_mail_screen_schema_parity_and_validation(apptool):
             {"account_id": "pec", "message_id": "m_1"},
             {"account_address": "io@example.test", "message_from": "a@example.test", "message_subject": "Ciao"},
         ),
+        "read_attachment_text": (
+            {"account_id": "pec", "message_id": "m_1", "attachment_id": "a_1", "offset": 0, "max_chars": 500},
+            {"account_address": "io@example.test", "filename": "note.txt", "mime_type": "text/plain",
+             "size_bytes": 42, "sha256": "0" * 64},
+        ),
         "fetch_attachment": (
             {"account_id": "pec", "message_id": "m_1", "attachment_id": "a_1"},
             {"account_address": "io@example.test", "filename": "doc.pdf", "mime_type": "application/pdf",
