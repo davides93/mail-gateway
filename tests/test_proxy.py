@@ -314,3 +314,205 @@ def test_attachment_store_distinguishes_invalid_roots_and_existing_files(
     assert link_err["retryable"] is False
     assert str(real_dir) not in link_err["message"]
     assert victim.read_text() == "INTACT"
+
+
+def test_save_attachment_validates_root_before_fetching_from_daemon(
+    tmp_path, monkeypatch
+):
+    missing_dir = tmp_path / "manca-segreta"
+
+    unsafe_dir = tmp_path / "permessi-larghi"
+    unsafe_dir.mkdir(mode=0o755)
+    os.chmod(unsafe_dir, 0o777)
+
+    unreadable_dir = tmp_path / "senza-permessi"
+    unreadable_dir.mkdir(mode=0o700)
+    os.chmod(unreadable_dir, 0o000)
+
+    real_dir = tmp_path / "valida"
+    real_dir.mkdir(mode=0o700)
+    os.chmod(real_dir, 0o700)
+
+    symlink_dir = tmp_path / "link-dir"
+    symlink_dir.symlink_to(real_dir)
+
+    not_a_dir = tmp_path / "file-non-dir"
+    not_a_dir.write_text("x")
+
+    root_with_symlink_subdir = tmp_path / "root-symlink-subdir"
+    root_with_symlink_subdir.mkdir(mode=0o700)
+    os.chmod(root_with_symlink_subdir, 0o700)
+    (root_with_symlink_subdir / attachments_mod.SUBDIR).symlink_to(real_dir)
+
+    root_with_dangling_subdir = tmp_path / "root-dangling-subdir"
+    root_with_dangling_subdir.mkdir(mode=0o700)
+    os.chmod(root_with_dangling_subdir, 0o700)
+    (root_with_dangling_subdir / attachments_mod.SUBDIR).symlink_to(
+        tmp_path / "non-esiste"
+    )
+
+    root_with_file_subdir = tmp_path / "root-file-subdir"
+    root_with_file_subdir.mkdir(mode=0o700)
+    os.chmod(root_with_file_subdir, 0o700)
+    (root_with_file_subdir / attachments_mod.SUBDIR).write_text("x")
+
+    root_with_unsafe_subdir = tmp_path / "root-unsafe-subdir"
+    root_with_unsafe_subdir.mkdir(mode=0o700)
+    os.chmod(root_with_unsafe_subdir, 0o700)
+    bad_subdir = root_with_unsafe_subdir / attachments_mod.SUBDIR
+    bad_subdir.mkdir(mode=0o755)
+    os.chmod(bad_subdir, 0o775)
+
+    class _RecordingClient:
+        def __init__(self):
+            self.calls = []
+
+        def call(self, op, params):
+            self.calls.append((op, params))
+            raise AssertionError(f"unexpected daemon call: {op}")
+
+    args = {"account_id": "pec", "message_id": "m1", "attachment_id": "a1"}
+    cases = {
+        "unset": None,
+        "relative": "relativa/cartella",
+        "missing": str(missing_dir),
+        "unsafe_mode": str(unsafe_dir),
+        "permission_denied": str(unreadable_dir),
+        "symlink": str(symlink_dir),
+        "not_a_dir": str(not_a_dir),
+        "subdir_symlink": str(root_with_symlink_subdir),
+        "subdir_dangling_symlink": str(root_with_dangling_subdir),
+        "subdir_not_a_dir": str(root_with_file_subdir),
+        "subdir_unsafe_mode": str(root_with_unsafe_subdir),
+    }
+
+    try:
+        messages = {}
+        for label, root in cases.items():
+            client = _RecordingClient()
+            proxy = McpProxy(client, AttachmentStore(root, 1024))
+            err = _tool_call_error(proxy, "save_attachment", args)
+            assert err["code"] == "ATTACHMENTS_DISABLED", label
+            assert err["retryable"] is False, label
+            assert client.calls == [], label
+            if root:
+                assert root not in err["message"], label
+            messages[label] = err["message"]
+
+        # Owner UID mismatch is also rejected before contacting the daemon
+        other_uid = os.geteuid() + 1
+        monkeypatch.setattr(os, "geteuid", lambda: other_uid)
+        uid_client = _RecordingClient()
+        uid_proxy = McpProxy(uid_client, AttachmentStore(str(real_dir), 1024))
+        uid_err = _tool_call_error(uid_proxy, "save_attachment", args)
+        assert uid_err["code"] == "ATTACHMENTS_DISABLED"
+        assert uid_err["retryable"] is False
+        assert uid_client.calls == []
+        assert str(real_dir) not in uid_err["message"]
+        assert uid_err["message"] == messages["unsafe_mode"]
+        assert not (real_dir / attachments_mod.SUBDIR).exists()
+        monkeypatch.undo()
+
+        # Messages match _directory() categories
+        assert messages["subdir_symlink"] == messages["symlink"]
+        assert messages["subdir_dangling_symlink"] == messages["symlink"]
+        assert messages["subdir_not_a_dir"] == messages["not_a_dir"]
+        assert messages["subdir_unsafe_mode"] == messages["unsafe_mode"]
+        distinct = (
+            "unset",
+            "relative",
+            "missing",
+            "unsafe_mode",
+            "permission_denied",
+            "symlink",
+        )
+        assert len({messages[k] for k in distinct}) == len(distinct), messages
+    finally:
+        os.chmod(unreadable_dir, 0o700)
+
+
+def test_save_attachment_preflight_does_not_create_subdir_and_rechecks_at_write(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(attachments_mod, "_quarantine", lambda fd: None)
+    root = tmp_path / "task"
+    root.mkdir(mode=0o700)
+    os.chmod(root, 0o700)
+    subdir = root / attachments_mod.SUBDIR
+    args = {"account_id": "pec", "message_id": "m1", "attachment_id": "a1"}
+
+    # 1. Valid root passes preflight without creating mail-attachments/ while daemon returns APPROVAL_PENDING
+    class _PendingClient:
+        def __init__(self):
+            self.calls = []
+
+        def call(self, op, params):
+            self.calls.append(op)
+            assert not subdir.exists()
+            raise GatewayError("APPROVAL_PENDING")
+
+    pending_client = _PendingClient()
+    pending_proxy = McpProxy(pending_client, AttachmentStore(str(root), 1024))
+    err = _tool_call_error(pending_proxy, "save_attachment", args)
+    assert err["code"] == "APPROVAL_PENDING"
+    assert pending_client.calls == ["fetch_attachment"]
+    assert not subdir.exists()
+
+    # 2. If root permissions become unsafe after fetch_attachment returns, save() still rejects
+    data = b"contenuto"
+    sha = hashlib.sha256(data).hexdigest()
+
+    class _RaceClient:
+        def __init__(self, mutate):
+            self._mutate = mutate
+
+        def call(self, op, params):
+            assert op == "fetch_attachment"
+            assert not subdir.exists()
+            self._mutate()
+            return {
+                "filename": "doc.pdf",
+                "mime_type": "application/pdf",
+                "size_bytes": len(data),
+                "sha256": sha,
+                "data_base64": base64.b64encode(data).decode(),
+            }
+
+    race_proxy = McpProxy(
+        _RaceClient(lambda: os.chmod(root, 0o777)), AttachmentStore(str(root), 1024)
+    )
+    err = _tool_call_error(race_proxy, "save_attachment", args)
+    assert err["code"] == "ATTACHMENTS_DISABLED"
+    assert not subdir.exists()
+    os.chmod(root, 0o700)
+
+    # 3. If root is replaced with a symlink during fetch_attachment, save() still rejects
+    other = tmp_path / "other"
+    other.mkdir(mode=0o700)
+    os.chmod(other, 0o700)
+
+    def swap_with_symlink():
+        root.rmdir()
+        root.symlink_to(other)
+
+    link_race_proxy = McpProxy(
+        _RaceClient(swap_with_symlink), AttachmentStore(str(root), 1024)
+    )
+    err = _tool_call_error(link_race_proxy, "save_attachment", args)
+    assert err["code"] == "ATTACHMENTS_DISABLED"
+    assert not (other / attachments_mod.SUBDIR).exists()
+
+
+def test_tools_list_advertises_save_attachment_with_root_hint_when_unset():
+    class _CapsClient:
+        def call(self, op, params):
+            assert op == "get_capabilities"
+            return {"enabled_tools": ["list_accounts", "save_attachment"]}
+
+    proxy = McpProxy(_CapsClient(), AttachmentStore(None, 1024))
+    resp = proxy.handle(
+        {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}
+    )
+    tools = {t["name"]: t for t in resp["result"]["tools"]}
+    assert "save_attachment" in tools
+    assert "--attachments-root" in tools["save_attachment"]["description"]

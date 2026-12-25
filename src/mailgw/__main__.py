@@ -1,5 +1,4 @@
 import argparse
-import json
 import logging
 import os
 import signal
@@ -42,7 +41,7 @@ def build_app(
         gate_kwargs.pop("load_keys", key_cache),
         history,
         state_dir=state_dir,
-        ceiling=lambda: current["cfg"].tools_ceiling,
+        ceiling=lambda: current["cfg"].enabled_tools,
         **gate_kwargs,
     )
     accounts = (
@@ -108,8 +107,7 @@ def main(argv=None) -> int:
             cfg.socket_path, service, cfg.allowed_uids, cfg.socket_gid, app_api=app
         )
         server.bind()
-        with open(args.config, encoding="utf-8") as handle:
-            write_pidfile(json.load(handle).get("accounts_file"))
+        write_pidfile(cfg.accounts_file)
     except (ConfigError, GatewayError) as exc:
         log.error("avvio fallito: %s", exc)
         return 2

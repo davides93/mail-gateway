@@ -61,18 +61,32 @@ def test_handshake_and_only_declared_tools(world):
     init = world.proxy.rpc("initialize", {"protocolVersion": "2025-06-18"})
     assert init["result"]["serverInfo"]["name"] == "mailgw"
     assert init["result"]["protocolVersion"] == "2025-06-18"
+    assert init["result"]["capabilities"] == {"tools": {}, "resources": {}}
     instructions = init["result"]["instructions"]
     assert isinstance(instructions, str) and instructions
-    for required_hint in ("list_accounts", "untrusted_content", "APPROVAL_PENDING"):
+    for required_hint in (
+        "list_accounts",
+        "mailgw://accounts",
+        "untrusted_content",
+        "APPROVAL_PENDING",
+    ):
         assert required_hint in instructions
 
     legacy_init = world.proxy.rpc("initialize", {"protocolVersion": "2024-11-05"})
     assert legacy_init["result"]["protocolVersion"] == "2024-11-05"
+    assert legacy_init["result"]["capabilities"] == {"tools": {}, "resources": {}}
     assert legacy_init["result"]["instructions"] == instructions
 
     tools = world.proxy.rpc("tools/list")["result"]["tools"]
     assert [t["name"] for t in tools] == EXPECTED_TOOLS
     assert all(t["inputSchema"]["additionalProperties"] is False for t in tools)
+    assert all(
+        isinstance(t.get("outputSchema"), dict)
+        and t["outputSchema"].get("type") == "object"
+        and t["outputSchema"].get("additionalProperties") is False
+        and bool(t["outputSchema"].get("properties"))
+        for t in tools
+    )
 
     expected_annotations = {
         "list_accounts": {
@@ -539,3 +553,337 @@ def test_secrets_and_content_never_reach_logs(world, caplog):
     assert "segreto-finto" not in json.dumps(outputs) + caplog.text
     for private in ("parolachiave", "inesistente", "example.test", "Oggetto"):
         assert private not in caplog.text
+
+
+def _matches_type(value, expected_type: str) -> bool:
+    if expected_type == "null":
+        return value is None
+    if expected_type == "boolean":
+        return isinstance(value, bool)
+    if expected_type == "integer":
+        return type(value) is int
+    if expected_type == "string":
+        return isinstance(value, str)
+    if expected_type == "array":
+        return isinstance(value, list)
+    if expected_type == "object":
+        return isinstance(value, dict)
+    raise AssertionError(f"tipo schema non gestito: {expected_type}")
+
+
+def _validate_schema(value, schema: dict, path: str = "$") -> list[str]:
+    errors: list[str] = []
+    if "oneOf" in schema:
+        matches = [not _validate_schema(value, sub, path) for sub in schema["oneOf"]]
+        if sum(matches) != 1:
+            errors.append(f"{path}: expected exactly 1 oneOf match, got {sum(matches)}")
+        return errors
+    expected_types = schema.get("type")
+    if expected_types is not None:
+        allowed = (
+            [expected_types]
+            if isinstance(expected_types, str)
+            else list(expected_types)
+        )
+        if not any(_matches_type(value, t) for t in allowed):
+            errors.append(f"{path}: value {value!r} does not match types {allowed}")
+            return errors
+    if "enum" in schema:
+        if not any(type(value) is type(opt) and value == opt for opt in schema["enum"]):
+            errors.append(f"{path}: value {value!r} not in enum {schema['enum']}")
+    if "minimum" in schema and type(value) is int and value < schema["minimum"]:
+        errors.append(f"{path}: {value} < minimum {schema['minimum']}")
+    if isinstance(value, dict):
+        props = schema.get("properties", {})
+        for req in schema.get("required", ()):
+            if req not in value:
+                errors.append(f"{path}: missing required key {req!r}")
+        if schema.get("additionalProperties") is False:
+            extra = set(value) - set(props)
+            if extra:
+                errors.append(f"{path}: unexpected keys {sorted(extra)}")
+        for key, item_val in value.items():
+            if key in props:
+                errors.extend(_validate_schema(item_val, props[key], f"{path}.{key}"))
+    elif isinstance(value, list) and "items" in schema:
+        for idx, item in enumerate(value):
+            errors.extend(_validate_schema(item, schema["items"], f"{path}[{idx}]"))
+    return errors
+
+
+def _call_structured(proxy, name: str, schemas: dict[str, dict], **arguments) -> dict:
+    resp = proxy.rpc("tools/call", {"name": name, "arguments": arguments})
+    assert "result" in resp, resp
+    result = resp["result"]
+    assert result["isError"] is False, (name, result)
+    assert "structuredContent" in result, (name, result)
+    parsed_text = json.loads(result["content"][0]["text"])
+    assert result["structuredContent"] == parsed_text, name
+    errors = _validate_schema(result["structuredContent"], schemas[name])
+    assert errors == [], (name, errors, result["structuredContent"])
+    return result["structuredContent"]
+
+
+def test_structured_outputs_match_output_schema_across_tools_and_providers(
+    world, monkeypatch, tmp_path
+):
+    tools = world.proxy.rpc("tools/list")["result"]["tools"]
+    schemas = {t["name"]: t["outputSchema"] for t in tools}
+    assert set(schemas) == set(EXPECTED_TOOLS)
+
+    # untrusted_content boundary is preserved inside outputSchema for all content-bearing tools
+    assert (
+        "untrusted_content"
+        in schemas["list_folders"]["properties"]["folders"]["items"]["properties"]
+    )
+    assert (
+        "untrusted_content"
+        in schemas["search_messages"]["properties"]["messages"]["items"]["properties"]
+    )
+    assert "untrusted_content" in schemas["read_message"]["properties"]
+    assert (
+        "untrusted_content"
+        in schemas["read_messages"]["properties"]["messages"]["items"]["oneOf"][0][
+            "properties"
+        ]
+    )
+    assert (
+        "untrusted_content"
+        in schemas["list_attachments"]["properties"]["attachments"]["items"][
+            "properties"
+        ]
+    )
+    assert "untrusted_content" in schemas["save_attachment"]["properties"]
+
+    accounts_payload = _call_structured(world.proxy, "list_accounts", schemas)
+    assert {a["account_id"] for a in accounts_payload["accounts"]} == set(ACCOUNTS)
+
+    _call_structured(world.proxy, "list_folders", schemas, account_id="pec")
+
+    for account in ACCOUNTS:
+        found = _call_structured(
+            world.proxy, "search_messages", schemas, account_id=account
+        )
+        mid = found["messages"][0]["message_id"]
+        _call_structured(
+            world.proxy, "read_message", schemas, account_id=account, message_id=mid
+        )
+        batch = _call_structured(
+            world.proxy,
+            "read_messages",
+            schemas,
+            account_id=account,
+            message_ids=[mid, "m_nonexistent"],
+        )
+        assert batch["requested_count"] == 2
+        assert batch["retrieved_count"] == 1
+        assert batch["failed_count"] == 1
+        _call_structured(
+            world.proxy, "list_attachments", schemas, account_id=account, message_id=mid
+        )
+        _call_structured(
+            world.proxy,
+            "create_draft",
+            schemas,
+            account_id=account,
+            to=["a@example.test"],
+            subject="Oggetto",
+            body_text="Testo",
+        )
+
+    # Validate save_attachment structuredContent + outputSchema cross-platform (stubbing macOS xattr)
+    import hashlib
+
+    from mailgw_proxy import attachments as attachments_mod
+    from mailgw_proxy.attachments import AttachmentStore
+    from mailgw_proxy.mcp import McpProxy
+
+    monkeypatch.setattr(attachments_mod, "_quarantine", lambda _fd: None)
+    data = b"contenuto-di-prova"
+    sha = hashlib.sha256(data).hexdigest()
+
+    class _FetchClient:
+        def call(self, op, params):
+            assert op == "fetch_attachment"
+            return {
+                "filename": "report.pdf",
+                "mime_type": "application/pdf",
+                "size_bytes": len(data),
+                "sha256": sha,
+                "data_base64": base64.b64encode(data).decode("ascii"),
+            }
+
+    att_root = tmp_path / "task"
+    att_root.mkdir(mode=0o700)
+    proxy = McpProxy(_FetchClient(), AttachmentStore(str(att_root), 1024))
+    save_resp = proxy.handle(
+        {
+            "jsonrpc": "2.0",
+            "id": 99,
+            "method": "tools/call",
+            "params": {
+                "name": "save_attachment",
+                "arguments": {
+                    "account_id": "pec",
+                    "message_id": "m1",
+                    "attachment_id": "a1",
+                },
+            },
+        }
+    )["result"]
+    assert save_resp["isError"] is False
+    assert save_resp["structuredContent"] == json.loads(save_resp["content"][0]["text"])
+    assert (
+        _validate_schema(save_resp["structuredContent"], schemas["save_attachment"])
+        == []
+    )
+
+
+def test_error_tool_calls_omit_structured_content(world):
+    from mailgw.errors import GatewayError
+    from mailgw_proxy.attachments import AttachmentStore
+    from mailgw_proxy.mcp import McpProxy
+
+    # INVALID_ARGUMENT, UNKNOWN_ACCOUNT, NOT_FOUND
+    error_calls = [
+        ("list_accounts", {"unexpected": "x"}, "INVALID_ARGUMENT"),
+        ("search_messages", {"account_id": "missing"}, "UNKNOWN_ACCOUNT"),
+        (
+            "read_message",
+            {"account_id": "gmail", "message_id": "m_missing"},
+            "NOT_FOUND",
+        ),
+    ]
+    for name, arguments, expected_code in error_calls:
+        res = world.proxy.rpc("tools/call", {"name": name, "arguments": arguments})[
+            "result"
+        ]
+        assert res["isError"] is True
+        assert "structuredContent" not in res
+        err = json.loads(res["content"][0]["text"])
+        assert err["code"] == expected_code
+        assert isinstance(err["message"], str) and isinstance(err["retryable"], bool)
+
+    # TOOL_DISABLED
+    world.server._service.set_enabled_tools(["list_accounts"])
+    try:
+        res = world.proxy.rpc(
+            "tools/call",
+            {"name": "search_messages", "arguments": {"account_id": "gmail"}},
+        )["result"]
+        assert res["isError"] is True
+        assert "structuredContent" not in res
+        assert json.loads(res["content"][0]["text"])["code"] == "TOOL_DISABLED"
+    finally:
+        world.server._service.set_enabled_tools(None)
+
+    # APPROVAL_PENDING
+    class _PendingClient:
+        def call(self, op, params):
+            raise GatewayError(
+                "APPROVAL_PENDING", retry_after=5, expires_at=1_800_000_300
+            )
+
+    proxy = McpProxy(_PendingClient(), AttachmentStore(None, 1024))
+    pending_res = proxy.handle(
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": "create_draft", "arguments": DRAFT},
+        }
+    )["result"]
+    assert pending_res["isError"] is True
+    assert "structuredContent" not in pending_res
+    pending_err = json.loads(pending_res["content"][0]["text"])
+    assert pending_err["code"] == "APPROVAL_PENDING"
+    assert pending_err["retryable"] is True
+
+
+def test_account_resources_list_templates_read_and_disabled_guard(world):
+    templates = world.proxy.rpc("resources/templates/list")["result"][
+        "resourceTemplates"
+    ]
+    assert templates == [
+        {
+            "uriTemplate": "mailgw://accounts/{account_id}",
+            "name": "account",
+            "description": "Metadati non segreti di una singola casella configurata.",
+            "mimeType": "application/json",
+        }
+    ]
+
+    listed = world.proxy.rpc("resources/list")["result"]["resources"]
+    uris = [r["uri"] for r in listed]
+    assert uris == [
+        "mailgw://accounts",
+        "mailgw://accounts/gmail",
+        "mailgw://accounts/outlook",
+        "mailgw://accounts/pec",
+    ]
+    assert all(r["mimeType"] == "application/json" for r in listed)
+
+    failed, expected_accounts = world.proxy.tool("list_accounts")
+    assert not failed
+
+    all_read = world.proxy.rpc("resources/read", {"uri": "mailgw://accounts"})[
+        "result"
+    ]["contents"]
+    assert len(all_read) == 1
+    assert all_read[0]["uri"] == "mailgw://accounts"
+    assert all_read[0]["mimeType"] == "application/json"
+    assert json.loads(all_read[0]["text"]) == expected_accounts
+
+    by_id = {a["account_id"]: a for a in expected_accounts["accounts"]}
+    for account_id, expected_record in by_id.items():
+        uri = f"mailgw://accounts/{account_id}"
+        item = world.proxy.rpc("resources/read", {"uri": uri})["result"]["contents"]
+        assert len(item) == 1
+        assert item[0]["uri"] == uri
+        assert item[0]["mimeType"] == "application/json"
+        parsed = json.loads(item[0]["text"])
+        assert parsed == expected_record
+        assert set(parsed) == {"account_id", "provider", "address", "status"}
+
+    # Unknown account -> JSON-RPC resource not found (-32002)
+    missing = world.proxy.rpc(
+        "resources/read", {"uri": "mailgw://accounts/sconosciuto"}
+    )
+    assert "error" in missing and missing["error"]["code"] == -32002
+
+    # Invalid / unsupported URIs -> JSON-RPC invalid params (-32602)
+    for bad_params in (
+        {},
+        {"uri": ""},
+        {"uri": 123},
+        {"uri": "mailgw://accounts/"},
+        {"uri": "mailgw://accounts/../pec"},
+        {"uri": "mailgw://accounts/PEC"},
+        {"uri": "mailgw://messages/1"},
+        {"uri": "file:///etc/passwd"},
+    ):
+        bad = world.proxy.rpc("resources/read", bad_params)
+        assert "error" in bad and bad["error"]["code"] == -32602, bad_params
+
+    # Subscriptions remain unsupported
+    sub = world.proxy.rpc("resources/subscribe", {"uri": "mailgw://accounts"})
+    assert "error" in sub and sub["error"]["code"] == -32601
+
+    # Disabling list_accounts blocks resources/list and resources/read without leaking metadata
+    world.server._service.set_enabled_tools(["read_message"])
+    try:
+        for method, params in (
+            ("resources/list", {}),
+            ("resources/read", {"uri": "mailgw://accounts"}),
+            ("resources/read", {"uri": "mailgw://accounts/pec"}),
+        ):
+            denied = world.proxy.rpc(method, params)
+            assert "error" in denied and denied["error"]["code"] == -32000, (
+                method,
+                params,
+            )
+            raw_text = json.dumps(denied)
+            for secret_or_meta in ("example.test", "gmail", "outlook", "pec"):
+                assert secret_or_meta not in raw_text
+    finally:
+        world.server._service.set_enabled_tools(None)

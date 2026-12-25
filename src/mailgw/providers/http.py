@@ -111,7 +111,7 @@ class HttpTransport:
         token: Callable[[], str],
         allow_loopback_http: bool = False,
         refresh: Callable[[str], str] | None = None,
-        max_connections: int = 4,
+        max_connections: int = 8,
         idle_ttl: float = 30.0,
         timeout: float = 30.0,
         clock: Callable[[], float] = time.monotonic,

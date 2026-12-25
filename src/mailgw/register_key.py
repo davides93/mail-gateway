@@ -16,7 +16,15 @@ import sys
 
 from .verify import KeyError_, check_trusted, der_to_pem
 
-KEY_PATH = "/Library/Application Support/mailgw/etc/keys.json"
+
+def default_key_path(platform: str | None = None) -> str:
+    plat = sys.platform if platform is None else platform
+    if plat.startswith("linux"):
+        return "/etc/mailgw/keys.json"
+    return "/Library/Application Support/mailgw/etc/keys.json"
+
+
+KEY_PATH = default_key_path()
 TYPED = 16  # caratteri esadecimali (64 bit)
 
 

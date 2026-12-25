@@ -18,6 +18,7 @@ import ssl
 import threading
 import time
 from collections.abc import Callable
+from typing import Any
 
 from .. import mime
 from ..errors import ConfigError, GatewayError
@@ -98,7 +99,7 @@ _MAX_BS_PARTS = 200
 _LITERAL_LEN = re.compile(rb"\{\d+\}\s*$")
 _MONTHS = "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split()
 _DATE = r"\d{2}-[A-Z][a-z]{2}-\d{4}"
-_UID_RANGE = r"UID 1:[1-9]\d*"
+_UID_RANGE = r"UID (?:1:[1-9]\d*|[1-9]\d*:\*)"
 _DATES = rf"(?:SINCE {_DATE}(?: BEFORE {_DATE})?|BEFORE {_DATE})"
 _SEARCH = re.compile(
     rf"ALL"
@@ -200,8 +201,7 @@ def _resolve_public_ips(host: str, port: int) -> list[tuple]:
     if not infos:
         raise GatewayError("PROVIDER_UNAVAILABLE")
     for info in infos:
-        ip = info[4][0]
-        if not isinstance(ip, str) or not _is_public_ip(ip):
+        if not _is_public_ip(str(info[4][0])):
             raise GatewayError("PROVIDER_UNAVAILABLE")
     return infos
 
@@ -475,12 +475,15 @@ class ImapPecProvider:
         with self._pool_lock:
             return frozenset(self._verified_folders)
 
+    @staticmethod
+    def _set_folders(conn: Any, folders: frozenset[str]) -> None:
+        conn.folders = folders
+
     def _remember_verified(self, conn: imaplib.IMAP4, names) -> None:
         with self._pool_lock:
             self._verified_folders.update(names)
             verified = frozenset(self._verified_folders)
-        if isinstance(conn, _CommandGuard):
-            conn.folders = verified
+        self._set_folders(conn, verified)
 
     @staticmethod
     def _shutdown(conn: imaplib.IMAP4) -> None:
@@ -603,14 +606,12 @@ class ImapPecProvider:
                 self._enqueue_logout(conn)
                 continue
             if now - last_used < self._probe_after:
-                if isinstance(conn, _CommandGuard):
-                    conn.folders = self._current_verified()
+                self._set_folders(conn, self._current_verified())
                 return conn, True
             try:
                 status, _ = conn.capability()
                 if status == "OK":
-                    if isinstance(conn, _CommandGuard):
-                        conn.folders = self._current_verified()
+                    self._set_folders(conn, self._current_verified())
                     return conn, False
             except (OSError, imaplib.IMAP4.error):
                 pass
@@ -843,6 +844,8 @@ class ImapPecProvider:
         base: list[str] = []
         if max_uid is not None:
             base += ["UID", f"1:{max_uid}"]
+        elif min_uid is not None:
+            base += ["UID", f"{max(min_uid, 1)}:*"]
         subday = is_subday(criteria.after) or is_subday(criteria.before)
         if criteria.after:
             after_day = as_utc(criteria.after).date()
@@ -920,6 +923,52 @@ class ImapPecProvider:
             one_line(parsed.body, 300) if small else "",
             is_unread=is_unread,
         )
+
+    def _scan_attachments(
+        self,
+        conn,
+        mailbox: str,
+        validity: str,
+        criteria: Criteria,
+        max_uid: int | None,
+        limit: int,
+        scan_budget: int,
+        results: list[Summary],
+        *,
+        min_uid: int | None = None,
+    ) -> tuple[int, int | None, bool]:
+        has_date_bounds = criteria.after is not None or criteria.before is not None
+        uids = self._uids(
+            conn,
+            criteria,
+            limit=None if has_date_bounds else scan_budget,
+            max_uid=max_uid,
+            min_uid=min_uid,
+        )
+        scanned = 0
+        last_scanned: int | None = None
+        for uid in uids:
+            if len(results) >= limit or scanned >= scan_budget:
+                return scanned, last_scanned, True
+            scanned += 1
+            last_scanned = uid
+            meta = None
+            if has_date_bounds:
+                meta = self._meta(conn, str(uid))
+                if not in_range(meta[1], criteria.after, criteria.before):
+                    continue
+            if self._has_attachments(conn, str(uid)) is True:
+                results.append(
+                    self._build_summary(
+                        conn,
+                        mailbox,
+                        validity,
+                        str(uid),
+                        known_has_attachments=True,
+                        meta=meta,
+                    )
+                )
+        return scanned, last_scanned, False
 
     def _ordered_mailboxes(self, conn) -> list[str]:
         folders, _ = self._list_mailboxes(conn)
@@ -1019,7 +1068,7 @@ class ImapPecProvider:
                 )
                 if not uids:
                     continue
-                metas: list[tuple[int, tuple[int | None, str | None, bool | None]]] = []
+                metas: list[tuple[int, tuple]] = []
                 has_more = False
                 for uid in uids:
                     meta = self._meta(conn, str(uid))
@@ -1050,39 +1099,22 @@ class ImapPecProvider:
                             {"m": mailbox, "v": validity, "u": None}
                         )
                     continue
-                uids = self._uids(
+                step_scanned, last_scanned, stopped_early = self._scan_attachments(
                     conn,
+                    mailbox,
+                    validity,
                     criteria,
-                    limit=None if has_date_bounds else scan_budget,
-                    max_uid=max_uid,
+                    max_uid,
+                    limit,
+                    scan_budget,
+                    results,
                     min_uid=min_uid,
                 )
-                if not uids:
-                    continue
-                last_scanned = None
-                for uid in uids:
-                    if len(results) >= limit or scanned >= self._max_bodystructure_scan:
-                        return results, json.dumps(
-                            {"m": mailbox, "v": validity, "u": last_scanned}
-                        )
-                    scanned += 1
-                    last_scanned = uid
-                    meta = None
-                    if has_date_bounds:
-                        meta = self._meta(conn, str(uid))
-                        if not in_range(meta[1], criteria.after, criteria.before):
-                            continue
-                    if self._has_attachments(conn, str(uid)) is True:
-                        results.append(
-                            self._build_summary(
-                                conn,
-                                mailbox,
-                                validity,
-                                str(uid),
-                                known_has_attachments=True,
-                                meta=meta,
-                            )
-                        )
+                scanned += step_scanned
+                if stopped_early:
+                    return results, json.dumps(
+                        {"m": mailbox, "v": validity, "u": last_scanned}
+                    )
         return results, None
 
     def search(self, criteria: Criteria, limit: int, cursor: str | None):
@@ -1124,72 +1156,62 @@ class ImapPecProvider:
                 uids = self._uids(
                     conn, criteria, limit=None, max_uid=max_uid, min_uid=min_uid
                 )
-                metas: list[tuple[int, tuple[int | None, str | None, bool | None]]] = []
+                metas_range: list[tuple[int, tuple]] = []
                 has_more = False
                 for uid in uids:
                     meta = self._meta(conn, str(uid))
                     if not in_range(meta[1], criteria.after, criteria.before):
                         continue
-                    if len(metas) < limit:
-                        metas.append((uid, meta))
+                    if len(metas_range) < limit:
+                        metas_range.append((uid, meta))
                     else:
                         has_more = True
                         break
                 results = [
                     self._build_summary(conn, mailbox, validity, str(uid), meta=meta)
-                    for uid, meta in metas
+                    for uid, meta in metas_range
                 ]
-                more = f"{validity}:{metas[-1][0]}" if has_more and metas else None
+                more = (
+                    f"{validity}:{metas_range[-1][0]}"
+                    if has_more and metas_range
+                    else None
+                )
                 return results, more
 
-            uids = self._uids(
+            results = []
+            _, last_scanned, stopped_early = self._scan_attachments(
                 conn,
+                mailbox,
+                validity,
                 criteria,
-                limit=None if has_date_bounds else self._max_bodystructure_scan,
-                max_uid=max_uid,
+                max_uid,
+                limit,
+                self._max_bodystructure_scan,
+                results,
                 min_uid=min_uid,
             )
-            results = []
-            scanned = 0
-            last_scanned = None
-            more = None
-            for uid in uids:
-                if len(results) >= limit or scanned >= self._max_bodystructure_scan:
-                    if last_scanned is not None:
-                        more = f"{validity}:{last_scanned}"
-                    break
-                scanned += 1
-                last_scanned = uid
-                item_meta: tuple[int | None, str | None, bool | None] | None = None
-                if has_date_bounds:
-                    item_meta = self._meta(conn, str(uid))
-                    if not in_range(item_meta[1], criteria.after, criteria.before):
-                        continue
-                if self._has_attachments(conn, str(uid)) is True:
-                    results.append(
-                        self._build_summary(
-                            conn,
-                            mailbox,
-                            validity,
-                            str(uid),
-                            known_has_attachments=True,
-                            meta=item_meta,
-                        )
-                    )
+            more = (
+                f"{validity}:{last_scanned}"
+                if stopped_early and last_scanned is not None
+                else None
+            )
             return results, more
+
+    def _fetch_uid(self, conn, uid: str) -> Fetched:
+        size, received, _ = self._meta(conn, uid)
+        if size is not None and size > MAX_MESSAGE_BYTES:
+            raise GatewayError("LIMIT_EXCEEDED")
+        raw = self._literal(conn, uid, FETCH_FULL)
+        if len(raw) > MAX_MESSAGE_BYTES:
+            raise GatewayError("LIMIT_EXCEEDED")
+        return Fetched(raw, received)
 
     def fetch(self, native_id: str) -> Fetched:
         mailbox, validity, uid = native_id.rsplit(":", 2)
         with self._read_session(mailbox) as (conn, current_validity):
             if current_validity != validity:
                 raise GatewayError("NOT_FOUND")
-            size, received, _ = self._meta(conn, uid)
-            if size is not None and size > MAX_MESSAGE_BYTES:
-                raise GatewayError("LIMIT_EXCEEDED")
-            raw = self._literal(conn, uid, FETCH_FULL)
-            if len(raw) > MAX_MESSAGE_BYTES:
-                raise GatewayError("LIMIT_EXCEEDED")
-            return Fetched(raw, received)
+            return self._fetch_uid(conn, uid)
 
     def fetch_many(
         self,
@@ -1219,15 +1241,7 @@ class ImapPecProvider:
                             results[native_id] = GatewayError("NOT_FOUND")
                             continue
                         try:
-                            size, received, _ = self._meta(conn, uid)
-                            if size is not None and size > MAX_MESSAGE_BYTES:
-                                results[native_id] = GatewayError("LIMIT_EXCEEDED")
-                                continue
-                            raw = self._literal(conn, uid, FETCH_FULL)
-                            if len(raw) > MAX_MESSAGE_BYTES:
-                                results[native_id] = GatewayError("LIMIT_EXCEEDED")
-                                continue
-                            results[native_id] = Fetched(raw, received)
+                            results[native_id] = self._fetch_uid(conn, uid)
                         except GatewayError as exc:
                             if exc.code in ("NOT_FOUND", "LIMIT_EXCEEDED"):
                                 results[native_id] = exc

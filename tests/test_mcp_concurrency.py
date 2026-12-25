@@ -492,3 +492,75 @@ def test_invalid_pool_limits_raise_value_error():
         McpProxy(client, store, max_workers=0)
     with pytest.raises(ValueError):
         McpProxy(client, store, max_workers=2, max_inflight=0)
+
+
+def test_resource_gateway_routing_and_local_templates():
+    from mailgw_proxy.mcp import _is_gateway_request
+
+    assert _is_gateway_request({"id": 1, "method": "resources/list"}) is True
+    assert (
+        _is_gateway_request(
+            {
+                "id": 2,
+                "method": "resources/read",
+                "params": {"uri": "mailgw://accounts"},
+            }
+        )
+        is True
+    )
+    assert _is_gateway_request({"id": 3, "method": "resources/templates/list"}) is False
+
+    workers = 1
+    started = threading.Event()
+    release = threading.Event()
+
+    def handler(op, params):
+        assert op == "list_accounts"
+        started.set()
+        assert release.wait(timeout=5)
+        return {
+            "accounts": [
+                {
+                    "account_id": "pec",
+                    "provider": "pec",
+                    "address": "a@pec.test",
+                    "status": "ready",
+                }
+            ]
+        }
+
+    send, recv, close, _, _ = _start_pipe_proxy(
+        StubClient(handler), max_workers=workers
+    )
+    try:
+        send(
+            {
+                "jsonrpc": "2.0",
+                "id": "res-read",
+                "method": "resources/read",
+                "params": {"uri": "mailgw://accounts"},
+            }
+        )
+        assert started.wait(timeout=2)
+
+        # resources/templates/list is local and must not block behind a saturated worker pool
+        send({"jsonrpc": "2.0", "id": "res-tpl", "method": "resources/templates/list"})
+        tpl_resp = recv()
+        assert tpl_resp["id"] == "res-tpl"
+        assert (
+            tpl_resp["result"]["resourceTemplates"][0]["uriTemplate"]
+            == "mailgw://accounts/{account_id}"
+        )
+
+        release.set()
+        read_resp = recv()
+        assert read_resp["id"] == "res-read"
+        assert (
+            json.loads(read_resp["result"]["contents"][0]["text"])["accounts"][0][
+                "account_id"
+            ]
+            == "pec"
+        )
+    finally:
+        release.set()
+        close()

@@ -33,7 +33,6 @@ class Config:
     max_attachment_bytes: int
     accounts: dict
     enabled_tools: frozenset = frozenset(ALL_TOOLS)  # tetto in config.json (root)
-    tools_ceiling: frozenset = frozenset(ALL_TOOLS)  # tetto in config.json (root)
     accounts_file: str | None = None
     keys_file: str | None = (
         None  # chiavi pubbliche dell'app, scritte da root (register_key)
@@ -294,13 +293,23 @@ def oauth_account(kind: str, item: dict, secrets: str, providers: dict | None = 
         forbid_send_scope=kind == "outlook",
         keep_refresh=keep,
     )
-    transport = HttpTransport(
-        module.BASE_URL,
-        module.ALLOWED_HOSTS,
-        module.ROUTES,
-        source.token,
-        refresh=source.refresh,
-    )
+    if kind == "gmail":
+        transport = HttpTransport(
+            module.BASE_URL,
+            module.ALLOWED_HOSTS,
+            module.ROUTES,
+            source.token,
+            refresh=source.refresh,
+            max_connections=gmail.MAX_METADATA_WORKERS,
+        )
+    else:
+        transport = HttpTransport(
+            module.BASE_URL,
+            module.ALLOWED_HOSTS,
+            module.ROUTES,
+            source.token,
+            refresh=source.refresh,
+        )
     return cls(item["address"], transport)
 
 
@@ -442,7 +451,6 @@ def build(raw: dict, extra_accounts: dict | None = None) -> Config:
         ),
         accounts=accounts,
         enabled_tools=ceiling,
-        tools_ceiling=ceiling,
         accounts_file=raw.get("accounts_file"),
         keys_file=raw.get("keys_file"),
         allowed_imap_endpoints=allowed_endpoints,

@@ -6,6 +6,7 @@ import errno
 import hashlib
 import os
 import stat
+import sys
 import time
 import unicodedata
 
@@ -16,18 +17,58 @@ MAX_NAME_BYTES = 120
 BLOCKED_SUFFIX = ".bloccato"
 # Estensioni che un doppio clic può eseguire, installare o usare per aprire indirizzi.
 ACTIVE = frozenset(
-    """app applescript command dmg fileloc inetloc jar mobileconfig mpkg pkg
-    prefpane scpt sh terminal tool url webloc workflow""".split()
+    {
+        "app",
+        "appimage",
+        "applescript",
+        "command",
+        "deb",
+        "desktop",
+        "dmg",
+        "fileloc",
+        "inetloc",
+        "jar",
+        "mobileconfig",
+        "mpkg",
+        "pkg",
+        "prefpane",
+        "rpm",
+        "run",
+        "scpt",
+        "sh",
+        "terminal",
+        "tool",
+        "url",
+        "webloc",
+        "workflow",
+    }
 )
 QUARANTINE = b"com.apple.quarantine"
+LINUX_QUARANTINE = "user.xdg.origin.url"
+LINUX_QUARANTINE_VALUE = b"mailgw://attachment"
+_XATTR_UNSUPPORTED_ERRNOS = frozenset((errno.EOPNOTSUPP, errno.ENOTSUP, errno.ENOSYS))
 
 
 def _quarantine(fd: int) -> None:
-    libc = ctypes.CDLL(None, use_errno=True)
-    value = f"0081;{int(time.time()):08x};mailgw;".encode()
-    # int fsetxattr(fd, name, value, size, position, options) su macOS
-    if libc.fsetxattr(fd, QUARANTINE, value, ctypes.c_size_t(len(value)), 0, 0) != 0:
-        raise OSError(ctypes.get_errno(), "quarantena non impostata")
+    if sys.platform == "darwin":
+        libc = ctypes.CDLL(None, use_errno=True)
+        value = f"0081;{int(time.time()):08x};mailgw;".encode()
+        # int fsetxattr(fd, name, value, size, position, options) su macOS
+        if (
+            libc.fsetxattr(fd, QUARANTINE, value, ctypes.c_size_t(len(value)), 0, 0)
+            != 0
+        ):
+            raise OSError(ctypes.get_errno(), "quarantena non impostata")
+        return
+    if sys.platform.startswith("linux"):
+        try:
+            os.setxattr(fd, LINUX_QUARANTINE, LINUX_QUARANTINE_VALUE)
+        except OSError as exc:
+            if exc.errno in _XATTR_UNSUPPORTED_ERRNOS:
+                return
+            raise
+        return
+    raise OSError(errno.ENOSYS, "quarantena non supportata su questa piattaforma")
 
 
 def safe_name(name: str) -> str:
@@ -70,7 +111,7 @@ class AttachmentStore:
         self._root = root
         self.max_bytes = max_bytes
 
-    def _directory(self) -> int:
+    def _open_root_and_subdir(self, *, create: bool) -> int | None:
         # Nessun ripiego su cwd, home o /tmp.
         if not self._root:
             raise GatewayError(
@@ -85,9 +126,16 @@ class AttachmentStore:
         try:
             root_fd = _open_dir(self._root)
             try:
-                with contextlib.suppress(FileExistsError):
-                    os.mkdir(SUBDIR, 0o700, dir_fd=root_fd)
-                return _open_dir(SUBDIR, root_fd)
+                if create:
+                    with contextlib.suppress(FileExistsError):
+                        os.mkdir(SUBDIR, 0o700, dir_fd=root_fd)
+                    return _open_dir(SUBDIR, root_fd)
+                try:
+                    subdir_fd = _open_dir(SUBDIR, root_fd)
+                except FileNotFoundError:
+                    return None
+                os.close(subdir_fd)
+                return None
             finally:
                 os.close(root_fd)
         except _UnsafeDirError:
@@ -117,6 +165,15 @@ class AttachmentStore:
                     "cartella allegati non sicura: il percorso deve essere una cartella reale, non un collegamento",
                 ) from None
             raise GatewayError("ATTACHMENTS_DISABLED") from None
+
+    def validate_root(self) -> None:
+        """Verifica radice ed eventuale sottocartella senza creare directory."""
+        self._open_root_and_subdir(create=False)
+
+    def _directory(self) -> int:
+        fd = self._open_root_and_subdir(create=True)
+        assert fd is not None
+        return fd
 
     def save(self, name: str, data: bytes) -> str:
         """Restituisce il percorso relativo alla radice."""
