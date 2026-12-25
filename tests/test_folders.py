@@ -206,6 +206,14 @@ class _RichImapHandler(socketserver.StreamRequestHandler):
                     if "RFC822.SIZE" in command:
                         self.send(f'* {seq} FETCH (UID {uid} RFC822.SIZE {len(raw)} '
                                   'INTERNALDATE " 7-Dec-2026 10:00:00 +0100")')
+                    elif "BODYSTRUCTURE" in command:
+                        if b"Content-Disposition: attachment" in raw:
+                            bs = ('(("TEXT" "PLAIN" ("CHARSET" "UTF-8") NIL NIL "7BIT" 10 1)'
+                                  '("APPLICATION" "PDF" ("NAME" "doc.pdf") NIL NIL "BASE64" 100 NIL '
+                                  '("ATTACHMENT" ("FILENAME" "doc.pdf"))) "MIXED")')
+                        else:
+                            bs = '("TEXT" "PLAIN" ("CHARSET" "UTF-8") NIL NIL "7BIT" 10 1 NIL NIL NIL)'
+                        self.send(f"* {seq} FETCH (UID {uid} BODYSTRUCTURE {bs})")
                     else:
                         data = raw if "BODY.PEEK[]" in command else raw.split(b"\r\n\r\n")[0] + b"\r\n\r\n"
                         self.wfile.write(
@@ -226,12 +234,13 @@ def _rich_imap(list_lines: list[str], mailboxes: dict):
     return _serve(server)
 
 
-def _imap_provider(fake):
+def _imap_provider(fake, **kwargs):
     ep = ("127.0.0.1", fake.server_address[1])
     return ImapPecProvider(
         "io@pec.example.test", *ep, "Bozze", lambda: "pw",
         allowed_endpoints=frozenset({ep}),
         connect=lambda h, p: GuardedIMAP4(h, p, timeout=5),
+        **kwargs,
     )
 
 
@@ -505,6 +514,90 @@ def test_imap_list_folders_all_mail_pagination_and_uidvalidity():
         fake.server_close()
 
 
+def test_imap_all_mail_has_attachments_scan_budget_and_cursor_pagination():
+    from mailgw.providers.base import Criteria
+
+    list_lines = [
+        '(\\HasNoChildren) "/" "INBOX"',
+        '(\\HasNoChildren \\Sent) "/" "Sent"',
+        '(\\HasNoChildren \\Drafts) "/" "Bozze"',
+        '(\\HasNoChildren \\Archive) "/" "Archive"',
+    ]
+    mailboxes = {
+        "INBOX": {"validity": 10, "messages": {
+            1: _make_email("Inbox Plain 1"),
+            2: _make_email("Inbox Att 2", attachment=("a.pdf", b"%PDF-a")),
+            3: _make_email("Inbox Plain 3"),
+        }},
+        "Sent": {"validity": 20, "messages": {
+            4: _make_email("Sent Att 4", attachment=("b.pdf", b"%PDF-b")),
+            5: _make_email("Sent Plain 5"),
+        }},
+        "Bozze": {"validity": 30, "messages": {}},
+        "Archive": {"validity": 40, "messages": {
+            8: _make_email("Archive Att 8", attachment=("c.pdf", b"%PDF-c")),
+        }},
+    }
+    fake = _rich_imap(list_lines, mailboxes)
+    provider = _imap_provider(fake, max_bodystructure_scan=2)
+    try:
+        service = MailService({"pec": provider})
+
+        # Page 1: scans INBOX UIDs 3, 2 (budget=2) -> finds Inbox Att 2, stops mid-INBOX
+        fake.commands.clear()
+        p1 = service.dispatch("search_messages", {
+            "account_id": "pec", "folder": "all", "has_attachments": True, "limit": 5,
+        })
+        assert [m["untrusted_content"]["subject"] for m in p1["messages"]] == ["Inbox Att 2"]
+        assert p1["next_cursor"] is not None
+        assert sum(1 for c in fake.commands if "BODYSTRUCTURE" in c) == 2
+
+        # Page 2: finishes INBOX UID 1 (budget used=1), then scans Sent UID 5 (budget used=2)
+        fake.commands.clear()
+        p2 = service.dispatch("search_messages", {
+            "account_id": "pec", "folder": "all", "has_attachments": True, "limit": 5,
+            "cursor": p1["next_cursor"],
+        })
+        assert p2["messages"] == []
+        assert p2["next_cursor"] is not None
+        assert sum(1 for c in fake.commands if "BODYSTRUCTURE" in c) == 2
+
+        # Page 3: finishes Sent UID 4 (budget used=1), skips empty Bozze, scans Archive UID 8
+        fake.commands.clear()
+        p3 = service.dispatch("search_messages", {
+            "account_id": "pec", "folder": "all", "has_attachments": True, "limit": 5,
+            "cursor": p2["next_cursor"],
+        })
+        assert [m["untrusted_content"]["subject"] for m in p3["messages"]] == ["Sent Att 4", "Archive Att 8"]
+        assert p3["next_cursor"] is None
+        assert sum(1 for c in fake.commands if "BODYSTRUCTURE" in c) == 2
+
+        # Mailbox-boundary exhaustion emits a JSON cursor with u=None for the next mailbox
+        mailboxes["INBOX"]["messages"].pop(3)  # INBOX now has exactly 2 UIDs (2, 1)
+        criteria = Criteria(folder="all", has_attachments=True)
+        fake.commands.clear()
+        res1, raw_cursor1 = provider.search(criteria, limit=5, cursor=None)
+        assert [s.subject for s in res1] == ["Inbox Att 2"]
+        assert raw_cursor1 is not None
+        assert json.loads(raw_cursor1) == {"m": "Sent", "v": "20", "u": None}
+        assert sum(1 for c in fake.commands if "BODYSTRUCTURE" in c) == 2
+
+        fake.commands.clear()
+        res2, raw_cursor2 = provider.search(criteria, limit=5, cursor=raw_cursor1)
+        assert [s.subject for s in res2] == ["Sent Att 4"]
+        assert raw_cursor2 is not None
+        assert json.loads(raw_cursor2) == {"m": "Archive", "v": "40", "u": None}
+        assert sum(1 for c in fake.commands if "BODYSTRUCTURE" in c) == 2
+
+        res3, raw_cursor3 = provider.search(criteria, limit=5, cursor=raw_cursor2)
+        assert [s.subject for s in res3] == ["Archive Att 8"]
+        assert raw_cursor3 is None
+    finally:
+        provider.close()
+        fake.shutdown()
+        fake.server_close()
+
+
 # ---------------------------------------------------------------------------
 # 4. 200-folder cap enforcement
 # ---------------------------------------------------------------------------
@@ -704,3 +797,66 @@ def test_mcp_schema_and_precheck_for_list_folders():
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_precheck_search_messages_includes_sanitized_custom_folder_name_without_network():
+    from mailgw.providers.base import Folder
+    from mailgw.service import MAX_SHOWN
+
+    list_calls = 0
+
+    class StubProvider:
+        kind = "gmail"
+        address = "io@example.test"
+
+        def list_folders(self):
+            nonlocal list_calls
+            list_calls += 1
+            return (
+                [
+                    Folder(native_id="Label_1", display_name="Fatture\r\n\u202e2026", role="custom"),
+                    Folder(native_id="Label_long", display_name="X" * (MAX_SHOWN + 50), role="custom"),
+                ],
+                False,
+            )
+
+    service = MailService({"gm": StubProvider()})
+    listed = service.dispatch("list_folders", {"account_id": "gm"})
+    assert list_calls == 1
+    fid_sanitized = listed["folders"][0]["folder_id"]
+    fid_long = listed["folders"][1]["folder_id"]
+
+    # Built-in roles and omitted folder omit folder_display_name
+    assert service.precheck("search_messages", {"account_id": "gm"}) == {
+        "account_address": "io@example.test",
+    }
+    for role in ("inbox", "sent", "drafts", "all"):
+        assert service.precheck("search_messages", {"account_id": "gm", "folder": role}) == {
+            "account_address": "io@example.test",
+        }
+
+    # Custom folder handle includes sanitized display name without extra list_folders calls
+    ctx = service.precheck("search_messages", {"account_id": "gm", "folder": fid_sanitized})
+    assert ctx == {
+        "account_address": "io@example.test",
+        "folder_display_name": "Fatture 2026",
+    }
+    assert list_calls == 1
+
+    # Display name is truncated to MAX_SHOWN
+    ctx_long = service.precheck("search_messages", {"account_id": "gm", "folder": fid_long})
+    assert ctx_long["folder_display_name"] == "X" * MAX_SHOWN
+    assert len(ctx_long["folder_display_name"]) == MAX_SHOWN
+
+    # Safe fallback to empty string if a handle exists in _handles without a cached name
+    orphan_fid = service._handles.issue("f", "gm", "Label_orphan")
+    assert service.precheck("search_messages", {"account_id": "gm", "folder": orphan_fid}) == {
+        "account_address": "io@example.test",
+        "folder_display_name": "",
+    }
+    assert list_calls == 1
+
+    # Unknown custom folder handle still raises NOT_FOUND
+    with pytest.raises(GatewayError) as exc:
+        service.precheck("search_messages", {"account_id": "gm", "folder": "f_" + "0" * 32})
+    assert exc.value.code == "NOT_FOUND"
