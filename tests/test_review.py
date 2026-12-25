@@ -5,7 +5,7 @@ import unicodedata
 
 import pytest
 
-from mailgw import mime, validate
+from mailgw import mime, sanitize, validate
 from mailgw.errors import GatewayError
 from mailgw.sanitize import (
     MAX_BODY_CHARS,
@@ -131,27 +131,43 @@ def test_clean_text_unicode_categories_and_multichunk_controls():
     assert clean_text("\x00" * 20_000, 100) == ""
 
 
-def test_clean_text_and_one_line_are_bounded_on_large_inputs():
+def test_clean_text_and_one_line_are_bounded_on_large_inputs(monkeypatch):
+    scanned_chars = 0
+    original_strip = sanitize._strip_controls
+
+    def tracked_strip(chunk: str) -> str:
+        nonlocal scanned_chars
+        scanned_chars += len(chunk)
+        return original_strip(chunk)
+
+    monkeypatch.setattr(sanitize, "_strip_controls", tracked_strip)
+
     ascii_body = ("riga di prova\r\n" * 300_000)  # ~4.5 MB
+    scanned_chars = 0
     start = time.monotonic()
     cleaned_ascii = clean_text(ascii_body)
     elapsed_ascii = time.monotonic() - start
     assert len(cleaned_ascii) == MAX_BODY_CHARS
     assert "\r" not in cleaned_ascii
-    assert elapsed_ascii < 0.5
+    assert scanned_chars <= 2 * (MAX_BODY_CHARS + 1)
+    assert elapsed_ascii < 5.0
 
     unicode_body = ("cafè\u200b prova\r\n" * 250_000)  # ~3.25 MB non-ASCII
+    scanned_chars = 0
     start = time.monotonic()
     cleaned_unicode = clean_text(unicode_body)
     elapsed_unicode = time.monotonic() - start
     assert len(cleaned_unicode) == MAX_BODY_CHARS
     assert "\u200b" not in cleaned_unicode
-    assert elapsed_unicode < 1.0
+    assert scanned_chars <= 2 * (MAX_BODY_CHARS + 1)
+    assert elapsed_unicode < 5.0
 
     huge_header = "Oggetto\u202e lungo " * 10_000  # ~150 KB
+    scanned_chars = 0
     start = time.monotonic()
     cleaned_header = one_line(huge_header)
     elapsed_header = time.monotonic() - start
     assert len(cleaned_header) == 500
     assert "\u202e" not in cleaned_header
-    assert elapsed_header < 0.2
+    assert scanned_chars <= 4096
+    assert elapsed_header < 2.0

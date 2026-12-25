@@ -30,9 +30,21 @@ _MAX_ASC_CURSORS = 64
 _EXCLUDED_LABELS = frozenset({"TRASH", "SPAM"})
 _ROLE_OF_LABEL = {"INBOX": "inbox", "SENT": "sent", "DRAFT": "drafts"}
 MAX_METADATA_WORKERS = 8
+_GMAIL_PARTS_MASK_DEPTH = 6
+
+
+def _parts_field_mask(depth: int) -> str:
+    if depth < 1:
+        raise ValueError("depth must be >= 1")
+    mask = "parts(filename,body/attachmentId)"
+    for _ in range(depth - 1):
+        mask = f"parts(filename,body/attachmentId,{mask})"
+    return mask
+
+
 _GMAIL_FIELDS = (
     "id,threadId,internalDate,sizeEstimate,labelIds,snippet,"
-    "payload(headers,parts(filename,body/attachmentId,parts))"
+    f"payload(headers,{_parts_field_mask(_GMAIL_PARTS_MASK_DEPTH)})"
 )
 _MAX_PART_DEPTH = 20
 
@@ -158,16 +170,42 @@ class GmailProvider:
             ids.reverse()
             scan_id, offset = self._store_asc(ids), 0
 
-        results = []
+        results: list[Summary] = []
         next_offset = offset
-        for idx in range(offset, len(ids)):
-            summary = self._fetch_summary(ids[idx])
-            next_offset = idx + 1
-            if not in_range(summary.received_at, criteria.after, criteria.before):
-                continue
-            results.append(summary)
-            if len(results) == limit:
-                break
+        pos = offset
+        remaining = max(0, len(ids) - offset)
+        has_date_bounds = criteria.after is not None or criteria.before is not None
+        use_pool = limit > 0 and remaining > 1 and (has_date_bounds or limit > 1)
+        executor: ThreadPoolExecutor | None = None
+        if use_pool:
+            pool_cap = remaining if has_date_bounds else min(limit, remaining)
+            executor = ThreadPoolExecutor(
+                max_workers=min(MAX_METADATA_WORKERS, pool_cap),
+                thread_name_prefix="gmail-meta",
+            )
+        try:
+            while pos < len(ids) and len(results) < limit:
+                needed = limit - len(results)
+                if has_date_bounds:
+                    chunk_size = min(max(needed, MAX_METADATA_WORKERS), len(ids) - pos)
+                else:
+                    chunk_size = min(needed, len(ids) - pos)
+                chunk_start = pos
+                summaries = self._fetch_summaries(
+                    ids[chunk_start:chunk_start + chunk_size],
+                    executor=executor,
+                )
+                for i, summary in enumerate(summaries):
+                    next_offset = chunk_start + i + 1
+                    if not in_range(summary.received_at, criteria.after, criteria.before):
+                        continue
+                    results.append(summary)
+                    if len(results) == limit:
+                        break
+                pos += chunk_size
+        finally:
+            if executor is not None:
+                executor.shutdown(wait=True, cancel_futures=True)
         more = f"asc:{scan_id}:{next_offset}" if next_offset < len(ids) else None
         return results, more
 
@@ -218,6 +256,38 @@ class GmailProvider:
             thread_id=meta.get("threadId") or thread_id,
             is_unread=is_unread)
 
+    def _fetch_summaries(
+        self,
+        message_ids: list[str],
+        executor: ThreadPoolExecutor | None = None,
+        thread_ids: dict[str, str | None] | None = None,
+    ) -> list[Summary]:
+        if len(message_ids) <= 1:
+            return [self._fetch_summary(mid, thread_ids.get(mid) if thread_ids else None)
+                    for mid in message_ids]
+        own_executor = executor is None
+        if own_executor:
+            executor = ThreadPoolExecutor(
+                max_workers=min(MAX_METADATA_WORKERS, len(message_ids)),
+                thread_name_prefix="gmail-meta",
+            )
+        try:
+            future_to_index = {
+                executor.submit(
+                    self._fetch_summary,
+                    mid,
+                    thread_ids.get(mid) if thread_ids else None,
+                ): idx
+                for idx, mid in enumerate(message_ids)
+            }
+            results: list[Summary | None] = [None] * len(message_ids)
+            for future in as_completed(future_to_index):
+                results[future_to_index[future]] = future.result()
+            return results  # type: ignore[return-value]
+        finally:
+            if own_executor:
+                executor.shutdown(wait=True, cancel_futures=True)
+
     def close(self) -> None:
         self._http.close()
 
@@ -235,23 +305,10 @@ class GmailProvider:
             params["pageToken"] = cursor
         found = self._http.json("GET", _ROOT + "/messages", params=params)
         items = found.get("messages", [])[:limit]
-        if len(items) <= 1:
-            results = [self._fetch_summary(item["id"], item.get("threadId")) for item in items]
-        else:
-            executor = ThreadPoolExecutor(
-                max_workers=min(MAX_METADATA_WORKERS, len(items)),
-                thread_name_prefix="gmail-meta",
-            )
-            try:
-                future_to_index = {
-                    executor.submit(self._fetch_summary, item["id"], item.get("threadId")): idx
-                    for idx, item in enumerate(items)
-                }
-                results = [None] * len(items)
-                for future in as_completed(future_to_index):
-                    results[future_to_index[future]] = future.result()
-            finally:
-                executor.shutdown(wait=True, cancel_futures=True)
+        results = self._fetch_summaries(
+            [item["id"] for item in items],
+            thread_ids={item["id"]: item.get("threadId") for item in items},
+        )
         if criteria.after is not None or criteria.before is not None:
             results = [s for s in results if in_range(s.received_at, criteria.after, criteria.before)]
         return results, found.get("nextPageToken")
