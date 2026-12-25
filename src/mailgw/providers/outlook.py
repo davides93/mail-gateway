@@ -429,7 +429,7 @@ class OutlookProvider:
         for nid in unique_ids:
             path = f"/v1.0/me/messages/{quote(nid, safe='=')}"
             tasks.append(((nid, "meta"), lambda p=path: self._http.json(
-                "GET", p, params={"$select": "receivedDateTime"})))
+                "GET", p, params={"$select": "receivedDateTime,conversationId"})))
             tasks.append(((nid, "raw"), lambda p=path: self._http.request(
                 "GET", p + "/$value")))
         raw_results = run_concurrent_batch(
@@ -452,7 +452,8 @@ class OutlookProvider:
             elif len(raw) > MAX_MESSAGE_BYTES:
                 results[nid] = GatewayError("LIMIT_EXCEEDED")
             else:
-                results[nid] = Fetched(raw, meta.get("receivedDateTime"))
+                results[nid] = Fetched(raw, meta.get("receivedDateTime"),
+                                       meta.get("conversationId"), native_id=nid)
         return results
 
     def create_draft(self, draft: Draft) -> None:

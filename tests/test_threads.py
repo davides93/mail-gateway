@@ -147,6 +147,7 @@ def test_gmail_thread_id_and_read_thread():
         msg = service.dispatch("read_message", {
             "account_id": "gmail1", "message_id": found["messages"][0]["message_id"]})
         assert msg["thread_id"] == tid
+        _batch_keeps_thread_ids(service, "gmail1", found["messages"])
 
         thread = service.dispatch("read_thread", {"account_id": "gmail1", "thread_id": tid})
         assert thread["thread_id"] == tid
@@ -166,6 +167,13 @@ def test_gmail_thread_id_and_read_thread():
     finally:
         fake.shutdown()
         fake.server_close()
+
+
+def _batch_keeps_thread_ids(service, account, found):
+    """Lo stesso messaggio ha lo stesso thread_id in ricerca e in lettura a gruppi."""
+    batch = service.dispatch("read_messages", {
+        "account_id": account, "message_ids": [m["message_id"] for m in found]})
+    assert [item["thread_id"] for item in batch["messages"]] == [m["thread_id"] for m in found]
 
 
 # ---- Outlook thread support ----------------------------------------------------------------
@@ -196,6 +204,7 @@ def test_outlook_thread_id_and_read_thread():
         read_one = service.dispatch("read_message", {
             "account_id": "outlook1", "message_id": found["messages"][0]["message_id"]})
         assert read_one["thread_id"] == tid
+        _batch_keeps_thread_ids(service, "outlook1", found["messages"])
 
         thread = service.dispatch("read_thread", {"account_id": "outlook1", "thread_id": tid})
         assert thread["total_messages"] == 2
@@ -275,6 +284,7 @@ def test_imap_pec_thread_across_inbox_and_sent_and_null_when_no_headers():
         read_m3 = service.dispatch("read_message", {
             "account_id": "pec1", "message_id": by_subj["Oggetto cambiato"]["message_id"]})
         assert read_m3["thread_id"] == tid_root
+        _batch_keeps_thread_ids(service, "pec1", found["messages"])
 
         # read_thread returns all 3 messages across INBOX and Sent in chronological order
         thread = service.dispatch("read_thread", {"account_id": "pec1", "thread_id": tid_root})
