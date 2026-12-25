@@ -7,6 +7,7 @@ import pwd
 import shlex
 import sys
 
+from mailgw.gate import APP_REQUESTER, REQUESTER, validate_requester
 from mailgw.service import DEFAULT_MAX_ATTACHMENT_BYTES
 
 from .attachments import AttachmentStore
@@ -26,7 +27,15 @@ from .http_transport import (
 )
 from .mcp import McpProxy
 
-DEFAULT_SOCKET = "/var/db/mailgw-run/mailgw.sock"
+
+def default_socket(platform: str | None = None) -> str:
+    plat = sys.platform if platform is None else platform
+    if plat.startswith("linux"):
+        return "/run/mailgw/mailgw.sock"
+    return "/var/db/mailgw-run/mailgw.sock"
+
+
+DEFAULT_SOCKET = default_socket()
 SERVICE_USER = "_mailgw"
 SERVER_NAME = "mail-gateway"
 PLACEHOLDER_HTTP_TOKEN = "YOUR_MAILGW_HTTP_TOKEN"
@@ -68,6 +77,8 @@ def render_client_config(
     host: str = DEFAULT_HOST,
     port: int = DEFAULT_PORT,
 ) -> str:
+    if requester is not None:
+        requester = validate_requester(requester)
     if client == "streamable-http":
         payload = {
             "mcpServers": {
@@ -81,11 +92,10 @@ def render_client_config(
             }
         }
         return json.dumps(payload, indent=2)
-
     proxy_args: list[str] = ["--read-only"] if read_only else []
     if attachments_root:
         proxy_args.extend(["--attachments-root", attachments_root])
-    if requester:
+    if requester is not None:
         proxy_args.extend(["--requester", requester])
     if socket and socket != DEFAULT_SOCKET:
         proxy_args.extend(["--socket", socket])
@@ -130,7 +140,14 @@ def main(argv=None, server_uid=service_uid) -> int:
     parser.add_argument("--read-only", action="store_true", help="Esclude bozze e salvataggio allegati")
     parser.add_argument("--socket", default=os.environ.get("MAILGW_SOCKET", DEFAULT_SOCKET))
     parser.add_argument("--attachments-root", default=os.environ.get("MAILGW_ATTACHMENTS_ROOT"))
-    parser.add_argument("--requester", default=os.environ.get("MAILGW_REQUESTER"))
+    parser.add_argument(
+        "--requester",
+        default=os.environ.get("MAILGW_REQUESTER"),
+        help=(
+            f"Etichetta del client ({REQUESTER.pattern}; '{APP_REQUESTER}' è riservato). "
+            "Predefinito: MAILGW_REQUESTER o sconosciuto."
+        ),
+    )
     parser.add_argument("--transport", choices=("stdio", "streamable-http"), default="stdio")
     parser.add_argument("--host", default=DEFAULT_HOST)
     parser.add_argument("--port", type=int, default=DEFAULT_PORT)
@@ -162,6 +179,12 @@ def main(argv=None, server_uid=service_uid) -> int:
     if args.json and not args.check:
         print("mailgw_proxy: --json può essere usato solo insieme a --check", file=sys.stderr)
         return 2
+    if args.requester is not None:
+        try:
+            args.requester = validate_requester(args.requester)
+        except ValueError as exc:
+            print(f"mailgw_proxy: {exc}", file=sys.stderr)
+            return 2
     if args.print_config:
         try:
             rendered = render_client_config(

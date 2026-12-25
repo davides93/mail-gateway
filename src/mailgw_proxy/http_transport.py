@@ -1,11 +1,15 @@
 """Trasporto MCP Streamable HTTP solo su loopback (libreria standard, endpoint /mcp)."""
 from collections import OrderedDict
 import hmac
+from http import HTTPStatus
+import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import io
 import json
 import secrets
 import socket
 import threading
+import time
 from urllib.parse import urlsplit
 
 from mailgw import frames
@@ -19,6 +23,66 @@ HEALTH_PATH = "/health"
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 MAX_SESSIONS = 1024
 CLIENT_SOCKET_TIMEOUT = 30.0
+# Request line and headers arrive before the token can be checked: give them much less time.
+HEADER_TIMEOUT = 3.0
+KEEPALIVE_IDLE_TIMEOUT = 5.0
+MAX_KEEPALIVE_REQUESTS = 100
+MAX_HTTP_WORKERS = 64
+MAX_BUSY_REPLIES = 32
+BUSY_LINGER = 1.0
+_BUSY_RESPONSE = (
+    b"HTTP/1.1 503 Service Unavailable\r\n"
+    b"Retry-After: 1\r\n"
+    b"Content-Length: 0\r\n"
+    b"Cache-Control: no-store\r\n"
+    b"X-Content-Type-Options: nosniff\r\n"
+    b"Connection: close\r\n\r\n"
+)
+MAX_REQUEST_LINE = 8192
+MAX_HEADER_LINE = 8192
+MAX_HEADERS = 50
+
+
+class _DeadlineReader(io.RawIOBase):
+    """Wraps a socket with a strict monotonic deadline across all recv calls."""
+
+    def __init__(self, sock: socket.socket, deadline: float):
+        self._sock = sock
+        self._deadline = deadline
+
+    def set_deadline(self, deadline: float) -> None:
+        self._deadline = deadline
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, b):
+        remaining = self._deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("request deadline exceeded")
+        self._sock.settimeout(remaining)
+        return self._sock.recv_into(b)
+
+
+class _HeaderLimitFile:
+    """Bounds header line length and header count during HTTP header parsing."""
+
+    def __init__(self, rfile, max_line: int, max_headers: int):
+        self._rfile = rfile
+        self._max_line = max_line
+        self._max_headers = max_headers
+        self._count = 0
+
+    def readline(self, size: int = -1) -> bytes:
+        limit = self._max_line + 1 if size < 0 else min(size, self._max_line + 1)
+        line = self._rfile.readline(limit)
+        if len(line) > self._max_line:
+            raise http.client.LineTooLong("header line")
+        if line not in (b"\r\n", b"\n", b""):
+            self._count += 1
+            if self._count > self._max_headers:
+                raise http.client.HTTPException(f"got more than {self._max_headers} headers")
+        return line
 
 
 def validate_loopback_host(host: str) -> str:
@@ -65,6 +129,7 @@ def allowed_hosts_and_origins(host: str, port: int) -> tuple[frozenset[str], fro
 
 class StreamableHttpServer(ThreadingHTTPServer):
     daemon_threads = True
+    block_on_close = False
     allow_reuse_address = True
 
     def __init__(
@@ -72,11 +137,43 @@ class StreamableHttpServer(ThreadingHTTPServer):
         server_address: tuple[str, int],
         proxy: McpProxy,
         auth_token: str,
+        *,
+        max_workers: int | None = None,
+        request_timeout: float = CLIENT_SOCKET_TIMEOUT,
+        header_timeout: float | None = None,
+        keepalive_idle_timeout: float = KEEPALIVE_IDLE_TIMEOUT,
+        max_keepalive_requests: int = MAX_KEEPALIVE_REQUESTS,
     ):
         host, port = server_address
         normalized_host = validate_loopback_host(host)
         if not auth_token or "\n" in auth_token or "\r" in auth_token:
             raise ValueError("token Bearer mancante o non valido")
+        if max_workers is None:
+            resolved_workers = max(proxy._max_inflight + 4, MAX_HTTP_WORKERS)
+        else:
+            if max_workers < 1:
+                raise ValueError("max_workers deve essere >= 1")
+            resolved_workers = max_workers
+        if request_timeout <= 0:
+            raise ValueError("request_timeout deve essere > 0")
+        if header_timeout is None:
+            header_timeout = min(HEADER_TIMEOUT, request_timeout)
+        if header_timeout <= 0:
+            raise ValueError("header_timeout deve essere > 0")
+        if keepalive_idle_timeout <= 0:
+            raise ValueError("keepalive_idle_timeout deve essere > 0")
+        if max_keepalive_requests < 1:
+            raise ValueError("max_keepalive_requests deve essere >= 1")
+
+        self.max_workers = resolved_workers
+        self.request_timeout = request_timeout
+        self.header_timeout = header_timeout
+        self.keepalive_idle_timeout = keepalive_idle_timeout
+        self.max_keepalive_requests = max_keepalive_requests
+        self._workers = threading.BoundedSemaphore(self.max_workers)
+        self._workers_lock = threading.Lock()
+        self._active_workers = 0
+        self._busy_replies = threading.BoundedSemaphore(MAX_BUSY_REPLIES)
         self.address_family = socket.AF_INET6 if normalized_host == "::1" else socket.AF_INET
         super().__init__((normalized_host, port), McpHttpRequestHandler)
         self.proxy = proxy
@@ -89,6 +186,61 @@ class StreamableHttpServer(ThreadingHTTPServer):
         self.inflight = threading.BoundedSemaphore(proxy._max_inflight)
         self._sessions_lock = threading.Lock()
         self._sessions: OrderedDict[str, bool] = OrderedDict()
+
+    def process_request(self, request, client_address) -> None:
+        if not self._workers.acquire(blocking=False):
+            self._reject_busy(request)
+            return
+        with self._workers_lock:
+            self._active_workers += 1
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            with self._workers_lock:
+                self._active_workers -= 1
+            self._workers.release()
+            raise
+
+    def _reject_busy(self, request) -> None:
+        """Answer 503 outside the accept loop; past MAX_BUSY_REPLIES just close."""
+        if not self._busy_replies.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        try:
+            threading.Thread(target=self._send_busy, args=(request,), daemon=True).start()
+        except BaseException:
+            self._busy_replies.release()
+            self.shutdown_request(request)
+            raise
+
+    def _send_busy(self, request) -> None:
+        try:
+            deadline = time.monotonic() + BUSY_LINGER
+            request.settimeout(BUSY_LINGER)
+            request.sendall(_BUSY_RESPONSE)
+            request.shutdown(socket.SHUT_WR)
+            # Closing with unread input resets the connection and can destroy the reply.
+            while (remaining := deadline - time.monotonic()) > 0:
+                request.settimeout(remaining)
+                if not request.recv(65536):
+                    break
+        except OSError:
+            pass
+        finally:
+            self.shutdown_request(request)
+            self._busy_replies.release()
+
+    def process_request_thread(self, request, client_address) -> None:
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            with self._workers_lock:
+                self._active_workers -= 1
+            self._workers.release()
+
+    def is_under_worker_pressure(self) -> bool:
+        with self._workers_lock:
+            return self._active_workers >= max(1, self.max_workers // 2)
 
     def create_session(self) -> str:
         session_id = secrets.token_urlsafe(32)
@@ -117,23 +269,103 @@ class StreamableHttpServer(ThreadingHTTPServer):
 class McpHttpRequestHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server: StreamableHttpServer
+    max_request_line = MAX_REQUEST_LINE
+    max_header_line = MAX_HEADER_LINE
+    max_headers = MAX_HEADERS
 
     def setup(self) -> None:
         super().setup()
-        self.request.settimeout(CLIENT_SOCKET_TIMEOUT)
+        self.rfile.close()
+        self._requests_handled = 0
+        self._deadline_reader = _DeadlineReader(
+            self.connection,
+            time.monotonic() + self.server.request_timeout,
+        )
+        self.rfile = io.BufferedReader(self._deadline_reader)
 
     def log_message(self, format: str, *args) -> None:
         # Mai loggare token, intestazioni, oggetti o parametri di richiesta.
         return
 
-    def _send_empty(self, status: int, headers: dict[str, str] | None = None, close: bool = False) -> None:
-        if close:
+    def send_error(
+        self,
+        code: int,
+        message: str | None = None,
+        explain: str | None = None,
+    ) -> None:
+        self.close_connection = True
+        self.connection.settimeout(self.server.request_timeout)
+        super().send_error(code, message, explain)
+
+    def _should_close_connection(self) -> bool:
+        return (
+            self._requests_handled >= self.server.max_keepalive_requests
+            or self.server.is_under_worker_pressure()
+        )
+
+    def parse_request(self) -> bool:
+        rfile = self.rfile
+        self.rfile = _HeaderLimitFile(rfile, self.max_header_line, self.max_headers)
+        try:
+            return super().parse_request()
+        finally:
+            self.rfile = rfile
+
+    def handle_one_request(self) -> None:
+        try:
+            if self._requests_handled > 0:
+                self._deadline_reader.set_deadline(
+                    time.monotonic() + self.server.keepalive_idle_timeout
+                )
+            else:
+                self._deadline_reader.set_deadline(
+                    time.monotonic() + self.server.header_timeout
+                )
+            self.raw_requestline = self.rfile.readline(self.max_request_line + 1)
+            if len(self.raw_requestline) > self.max_request_line:
+                self.requestline = ""
+                self.request_version = ""
+                self.command = ""
+                self.close_connection = True
+                self.send_error(HTTPStatus.REQUEST_URI_TOO_LONG)
+                return
+            if not self.raw_requestline:
+                self.close_connection = True
+                return
+            if self._requests_handled > 0:
+                self._deadline_reader.set_deadline(
+                    time.monotonic() + self.server.header_timeout
+                )
+            self._requests_handled += 1
+            if not self.parse_request():
+                self.close_connection = True
+                return
+            # Headers are in: only an authenticated request goes on to read a body.
+            self._deadline_reader.set_deadline(time.monotonic() + self.server.request_timeout)
+            mname = "do_" + self.command
+            if not hasattr(self, mname):
+                self.close_connection = True
+                self.send_error(HTTPStatus.NOT_IMPLEMENTED, "Unsupported method")
+                return
+            getattr(self, mname)()
+            self.wfile.flush()
+        except TimeoutError:
             self.close_connection = True
+            return
+        except OSError:
+            self.close_connection = True
+            return
+
+    def _send_empty(self, status: int, headers: dict[str, str] | None = None, close: bool = False) -> None:
+        should_close = close or self.close_connection or self._should_close_connection()
+        if should_close:
+            self.close_connection = True
+        self.connection.settimeout(self.server.request_timeout)
         self.send_response(status)
         self.send_header("Content-Length", "0")
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
-        if close:
+        if should_close:
             self.send_header("Connection", "close")
         for key, value in (headers or {}).items():
             self.send_header(key, value)
@@ -147,14 +379,16 @@ class McpHttpRequestHandler(BaseHTTPRequestHandler):
         close: bool = False,
     ) -> None:
         data = json.dumps(payload).encode("utf-8")
-        if close:
+        should_close = close or self.close_connection or self._should_close_connection()
+        if should_close:
             self.close_connection = True
+        self.connection.settimeout(self.server.request_timeout)
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(data)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
-        if close:
+        if should_close:
             self.send_header("Connection", "close")
         for key, value in (headers or {}).items():
             self.send_header(key, value)
@@ -282,6 +516,9 @@ class McpHttpRequestHandler(BaseHTTPRequestHandler):
             return
         try:
             raw_body = self.rfile.read(length)
+        except TimeoutError:
+            self.close_connection = True
+            return
         except OSError:
             self._send_json(400, {"error": "Lettura richiesta fallita"}, close=True)
             return
