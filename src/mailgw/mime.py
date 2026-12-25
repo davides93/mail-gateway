@@ -11,6 +11,7 @@ from .sanitize import MAX_HEADER_CHARS, clean_text, html_to_text_and_links, one_
 
 MAX_PARTS = 200
 MAX_DEPTH = 20
+MAX_REFERENCES = 20
 MAX_AUTH_HEADERS = 5
 MAX_CURATED_HEADERS_TOTAL_CHARS = 2_500
 _TRIAGE_HEADER_MAP = (
@@ -23,6 +24,14 @@ _TRIAGE_HEADER_MAP = (
 _TRIAGE_HEADER_LOOKUP = dict(_TRIAGE_HEADER_MAP)
 _CONTENT_TYPE = re.compile(r"[a-z0-9][a-z0-9.+-]{0,60}/[a-z0-9][a-z0-9.+-]{0,80}")
 _MESSAGE_ID = re.compile(r"<[!-;=?-~]{1,250}>")
+
+
+def cap_references(ids: list[str], limit: int = MAX_REFERENCES) -> list[str]:
+    """Deduplica mantenendo l'ordine e limita la catena tenendo radice e ID più recenti."""
+    deduped = list(dict.fromkeys(ids))
+    if len(deduped) <= limit:
+        return deduped
+    return [deduped[0], *deduped[-(limit - 1):]]
 
 
 @dataclass
@@ -41,6 +50,8 @@ class ParsedMessage:
     reply_to: list[str] = field(default_factory=list)
     date: str = ""
     message_id: str = ""
+    in_reply_to: str = ""
+    references: list[str] = field(default_factory=list)
     body: str = ""
     body_source: str = "message"
     envelope_from: str = ""  # PEC: mittente della busta, distinto da quello interno
@@ -167,6 +178,8 @@ def _walk(msg, *, apply_budget: bool = True) -> ParsedMessage:
             data=_payload(part),
         ))
     message_id = _raw_header(msg, "message-id").strip()
+    in_reply_to_ids = _MESSAGE_ID.findall(_raw_header(msg, "in-reply-to"))
+    references = cap_references(_MESSAGE_ID.findall(_raw_header(msg, "references")))
     html_text, links = html_to_text_and_links("\n".join(html)) if html else ("", [])
     auth_headers, triage_headers = _extract_curated_headers(msg)
     if apply_budget:
@@ -179,6 +192,8 @@ def _walk(msg, *, apply_budget: bool = True) -> ParsedMessage:
         reply_to=addresses(_raw_header(msg, "reply-to")),
         date=decode_words(_raw_header(msg, "date")),
         message_id=message_id if _MESSAGE_ID.fullmatch(message_id) else "",
+        in_reply_to=in_reply_to_ids[0] if in_reply_to_ids else "",
+        references=references,
         body=clean_text("\n".join(plain)) if plain else html_text,
         links=links,
         attachments=attachments,
@@ -227,6 +242,8 @@ def parse(raw: bytes, pec: bool = False) -> ParsedMessage:
                     inner.body_source = "pec_inner"
                     inner.envelope_from = outer.sender
                     inner.message_id = outer.message_id
+                    inner.in_reply_to = inner.in_reply_to or outer.in_reply_to
+                    inner.references = inner.references or outer.references
                     inner.attachments = outer.attachments + inner.attachments
                     inner.auth_headers, inner.triage_headers = _apply_header_budget(
                         outer.auth_headers, inner.triage_headers

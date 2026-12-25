@@ -16,8 +16,8 @@ Il **servizio** è il confine di sicurezza: rivalida tutto. Il proxy gira con l'
 - Il servizio non ha nel codice `send`, `delete`, `trash`, `modify`, `move`, `STORE`, `COPY`, `MOVE`, `EXPUNGE`, `SELECT`, SMTP.
 
 ## 2. Trasporto proxy <-> servizio
-- Socket: `/var/db/mailgw-run/mailgw.sock` (non sotto `/var/run`, che macOS svuota al riavvio: `_mailgw` non potrebbe ricreare la cartella). Cartella `_mailgw:mailgwclients` 0750, socket 0660. Nei test il percorso è un argomento di avvio, mai un argomento di tool.
-- Il servizio verifica l'UID del chiamante (`LOCAL_PEERCRED`) contro un elenco fisso. Il proxy verifica che il socket appartenga a `_mailgw`.
+- Socket: su macOS `/var/db/mailgw-run/mailgw.sock` (non sotto `/var/run`, che macOS svuota al riavvio: `_mailgw` non potrebbe ricreare la cartella); su Linux `/run/mailgw/mailgw.sock` (creato e gestito da systemd tramite `RuntimeDirectory=mailgw` e `RuntimeDirectoryMode=0750`). Cartella `_mailgw:mailgwclients` 0750, socket 0660. Nei test il percorso è un argomento di avvio, mai un argomento di tool.
+- Il servizio verifica l'UID del chiamante (`LOCAL_PEERCRED` su macOS, `SO_PEERCRED` su Linux) contro un elenco fisso. Il proxy verifica che il socket appartenga a `_mailgw`.
 - Una richiesta per connessione. Frame: lunghezza 4 byte big-endian + JSON UTF-8. Richiesta massimo 256 KiB, risposta massimo 15 MiB.
 - Richiesta: `{"v":1,"id":"<uuid>","op":"<nome>","params":{}}`
 - Risposta: `{"v":1,"id":"<uuid>","ok":true,"result":{}}` oppure `{"v":1,"id":"<uuid>","ok":false,"error":{"code":"...","message":"...","retryable":false}}`
@@ -49,6 +49,8 @@ Tutto ciò che è scelto da un mittente o dal provider come nome libero (oggetto
 
 ## 4. Tool MCP
 
+Ogni strumento esposto da `tools/list` dichiara sia `inputSchema` sia `outputSchema` statico (`type: "object"`, `additionalProperties: false`, con i contenuti di terzi confinati dentro `untrusted_content`). Ogni `tools/call` riuscito (`isError: false`) restituisce sia `content[0].text` (JSON serializzato per retrocompatibilità MCP `2024-11-05`/`2025-03-26`) sia `structuredContent` (oggetto JSON identico, conforme a `outputSchema`). In caso di errore (`isError: true`), `structuredContent` è omesso e `content[0].text` contiene `{code, message, retryable}`.
+
 ### 4.1 `list_accounts`
 - Input: `{}`
 - Output: `{"accounts":[{"account_id","provider":"gmail|outlook|pec","address","status":"ready|needs_reauth|unavailable"}]}`
@@ -78,7 +80,7 @@ Tutto ciò che è scelto da un mittente o dal provider come nome libero (oggetto
 ### 4.3bis `read_messages`
 - Input: `account_id`*, `message_ids`* (array di 1-10 ID opachi univoci); `max_chars` 1-20000 (default 2000); `max_total_chars` 1-20000 (default 8000).
 - Output: `{"requested_count","retrieved_count","failed_count","messages":[...]}` nello stesso ordine di `message_ids`.
-- Ogni elemento riuscito ha `ok: true` e gli stessi campi di `read_message` (`message_id`, `received_at`, `total_chars`, `truncated`, `next_offset`, `body_source`, `untrusted_content` con `auth_headers`, `triage_headers` ed eventuale `envelope_from` su PEC; le intestazioni di autenticazione restano puramente osservative e non verificate crittograficamente). `max_total_chars` limita i caratteri totali di `body_text` nell'intero batch: esaurito il budget, i messaggi successivi restituiscono `body_text: ""`, `truncated: true` e `next_offset: 0` (se il corpo non è vuoto) per consentire la paginazione con `read_message`.
+- Ogni elemento riuscito ha `ok: true` e gli stessi campi di `read_message` (`message_id`, `received_at`, `total_chars`, `truncated`, `next_offset`, `body_source`, `attachments`, `attachments_truncated`, `untrusted_content` con `subject`, `from`, `to`, `cc`, `reply_to`, `date_header`, `body_text`, `links`, `auth_headers`, `triage_headers` ed eventuale `envelope_from` su PEC; le intestazioni di autenticazione restano puramente osservative e non verificate crittograficamente). `max_total_chars` limita i caratteri totali di `body_text` nell'intero batch: esaurito il budget, i messaggi successivi restituiscono `body_text: ""`, `truncated: true` e `next_offset: 0` (se il corpo non è vuoto) per consentire la paginazione con `read_message`.
 - Gli errori per singolo messaggio (`NOT_FOUND`, `LIMIT_EXCEEDED`, `PROVIDER_UNAVAILABLE`) sono isolati come `{"ok":false,"message_id","error":{"code","message","retryable"}}`; `UNKNOWN_ACCOUNT` e `AUTH_REQUIRED` interrompono subito l'intera chiamata.
 - Non usa endpoint HTTP batch generici (`POST /$batch`, `/batch/gmail/v1`) e mantiene `_CommandGuard` su singoli `UID FETCH` con `BODY.PEEK` (riutilizzando una sessione IMAP e un solo `EXAMINE` per cartella per batch). Scadenza interna di 45 s per batch: oltre il limite gli elementi residui ricevono `PROVIDER_UNAVAILABLE` senza raggiungere il timeout socket di 60 s.
 
@@ -91,21 +93,28 @@ Tutto ciò che è scelto da un mittente o dal provider come nome libero (oggetto
 - `fetch_attachment` (interna) risponde `{filename, mime_type, size_bytes, sha256, data_base64}`. Massimo 10 MiB decodificati. I byte non arrivano mai al modello.
 - Radice: argomento `--attachments-root` fissato all'avvio del proxy, dentro la cartella del task. Se manca o non è valida: `ATTACHMENTS_DISABLED` (nessun ripiego su cwd, home o /tmp). Sottocartella `mail-attachments/` (0700).
 - Nome: lo calcola il proxy come `<primi 8 di sha256>-<basename ripulito>`; NFC, solo lettere, cifre, spazio, `. _ -`, senza punti iniziali, ≤120 byte, ripiego `allegato`.
-- Estensioni eseguibili, installabili o che aprono indirizzi (`app applescript command dmg fileloc inetloc jar mobileconfig mpkg pkg prefpane scpt sh terminal tool url webloc workflow`): il nome riceve il suffisso `.bloccato`. È un elenco di esclusione, non garantisce che gli altri file siano innocui.
-- Quarantena macOS (`com.apple.quarantine`) su **ogni** allegato, impostata prima di scrivere i byte; se fallisce, il file appena creato viene rimosso (`INTERNAL`).
+- Estensioni eseguibili, installabili o che aprono indirizzi (`app appimage applescript command deb desktop dmg fileloc inetloc jar mobileconfig mpkg pkg prefpane rpm run scpt sh terminal tool url webloc workflow`): il nome riceve il suffisso `.bloccato`. È un elenco di esclusione, non garantisce che gli altri file siano innocui.
+- Quarantena su **ogni** allegato, impostata prima di scrivere i byte: su macOS `com.apple.quarantine` obbligatoria (fail-closed: se fallisce, il file appena creato viene rimosso con `INTERNAL`); su Linux attributo esteso `user.xdg.origin.url` tramite `os.setxattr` sul descrittore aperto (fallback sicuro su filesystem privi di xattr che restituiscono `EOPNOTSUPP`, `ENOTSUP` o `ENOSYS`, fail-closed su ogni altro `OSError`), sempre affiancato da permessi `0600` non eseguibili (`os.fchmod`).
 - Scrittura: `openat` relativo alla cartella aperta con `O_NOFOLLOW`; file con `O_CREAT|O_EXCL|O_NOFOLLOW`, 0600. Non sovrascrive, non apre, non estrae archivi, non esegue.
 - Output: `{"relative_path":"mail-attachments/…","size_bytes","sha256","untrusted_content":{source,notice,filename,mime_type}}`. Anche il contenuto del file è non fidato.
 
 ### 4.6 `create_draft`
-- Input: `account_id`*; `to`* (1-20; può essere `[]` solo se `reply_all: true` e i destinatari derivati sono 1-20); `cc` (0-20); `subject`* (≤200); `body_text`* (≤20000 caratteri); `reply_to_message_id`; `quote_original` (booleano, default `false`, richiede `reply_to_message_id`); `reply_all` (booleano, default `false`, richiede `reply_to_message_id`).
+- Input: `account_id`*; `to` (1-20; può essere `[]` o omesso solo se `reply_all: true` e i destinatari derivati sono 1-20); `cc` (0-20); `subject`* (≤200); `body_text`* (≤20000 caratteri); `reply_to_message_id`; `quote_original` (booleano, default `false`, richiede `reply_to_message_id`); `reply_all` (booleano, default `false`, richiede `reply_to_message_id`).
 - Destinatari: solo indirizzo semplice ASCII (`utente@dominio.tld`), senza nome visualizzato, virgole o `<>`.
-- `reply_all: true` (Gmail, Outlook, PEC): il servizio ricava i partecipanti da `From`, `To` e `Cc` del messaggio originale, estrae gli indirizzi nudi ASCII validi (scartando eventuali indirizzi malformati), esclude l'indirizzo della casella (senza distinzione tra maiuscole e minuscole), fonde gli eventuali `to` e `cc` del chiamante senza doppioni e applica i limiti 1-20 su `to` e 0-20 su `cc`. I destinatari risolti e i flag compaiono nella schermata di approvazione prima della firma Touch ID.
+- `reply_all: true` (Gmail, Outlook, PEC): il servizio ricava i partecipanti da `Reply-To` (preferito a `From` quando contiene almeno un indirizzo ASCII valido diverso dalla casella; altrimenti ripiega su `From`), `To` e `Cc` del messaggio originale, estrae gli indirizzi nudi ASCII validi (scartando eventuali indirizzi malformati), esclude l'indirizzo della casella (senza distinzione tra maiuscole e minuscole), fonde gli eventuali `to` e `cc` del chiamante senza doppioni e applica i limiti 1-20 su `to` e 0-20 su `cc`. I destinatari risolti e i flag compaiono nella schermata di approvazione prima della firma Touch ID.
 - `reply_to_message_id` (Gmail e PEC): il servizio ricava `In-Reply-To`, `References` e, se disponibile, il thread. Con `quote_original: false` non copia il testo originale; con `quote_original: true` aggiunge un blocco citato in testo semplice (`text/plain`) sanificato (senza controlli, override bidirezionali, caratteri a larghezza zero o HTML grezzo), con prefisso `> ` e lunghezza complessiva limitata.
 - Outlook: con `reply_to_message_id` il servizio esegue una singola chiamata Graph `POST /v1.0/me/messages/{id}/createReply` (o `/createReplyAll` se `reply_all: true`) senza `PATCH`. Con `quote_original: false` invia `message` (`subject`, `body` `Text`, `toRecipients`, `ccRecipients`) senza `comment`, sostituendo corpo e destinatari senza citare il testo originale. Con `quote_original: true` invia `comment` (`body_text`) e `message` senza `message.body` (mutua esclusione Graph): Graph preserva nella bozza il formato citato del messaggio originale.
 - Il servizio costruisce il MIME con una libreria. Gmail: `drafts.create`. Outlook: creazione messaggio in Bozze. PEC: `APPEND` con flag `\Draft` nella sola cartella Bozze (nome fissato in configurazione).
 - `draft_id` è un riferimento opaco del servizio (`d_` + casuale), non l'ID del provider: non è persistito e nessun tool lo accetta.
 - Output: `{"draft_id","account_id","to","cc","note":"Bozza non inviata. Controlla destinatari e testo prima di inviarla a mano."}`
 - Mai ritentata in automatico. Se l'esito è incerto: `DRAFT_STATE_UNKNOWN` (controllare le Bozze prima di riprovare).
+
+### 4.7 Risorse MCP (sola lettura)
+- `initialize` annuncia `"capabilities": {"tools": {}, "resources": {}}`. Sono supportati esclusivamente `resources/list`, `resources/templates/list` e `resources/read` (nessuna sottoscrizione `resources/subscribe`, nessuna risorsa scrivibile, nessuna risorsa di contenuto email).
+- URI esposti (`mimeType: "application/json"`):
+  - `mailgw://accounts`: restituisce lo stesso payload non segreto di `list_accounts` (`{"accounts":[{"account_id","provider","address","status"}]}`).
+  - `mailgw://accounts/{account_id}` (esposto sia come template in `resources/templates/list` sia come singola risorsa per ciascuna casella configurata in `resources/list`): restituisce il record non segreto `{"account_id","provider","address","status"}` della casella richiesta.
+- Sia `resources/list` sia `resources/read` passano dall'operazione socket `list_accounts`: rispettano quindi `enabled_tools`, i modi del gate e i limiti di frequenza, e falliscono con errore JSON-RPC senza esporre metadati se `list_accounts` è disattivato. URI non validi o non supportati danno errore JSON-RPC `-32602`; un `account_id` sconosciuto dà `-32002`.
 
 ## 5. Errori
 

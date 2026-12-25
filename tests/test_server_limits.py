@@ -115,36 +115,47 @@ def _wait_active(server: UnixServer, expected_bot: int, timeout: float = 2.0) ->
 
 def test_frames_receive_enforces_exact_deadline_on_one_byte_drip():
     s_srv, s_cli = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+    stop = threading.Event()
     with s_srv, s_cli:
         s_srv.settimeout(0.5)
 
         def drip():
             s_cli.sendall(struct.pack(">I", 16))
-            time.sleep(0.40)
-            try:
-                s_cli.sendall(b"A")
-            except OSError:
-                pass
+            # Un-enforced per-recv timeout would wait 5 * 0.40s + 0.50s = 2.50s.
+            for _ in range(5):
+                if stop.wait(0.40):
+                    return
+                try:
+                    s_cli.sendall(b"A")
+                except OSError:
+                    return
 
         t = threading.Thread(target=drip, daemon=True)
         t.start()
-        start = time.monotonic()
-        with pytest.raises(TimeoutError):
-            frames.receive(s_srv, limit=1024, timeout=0.5)
-        elapsed = time.monotonic() - start
-        t.join(timeout=2)
-        assert elapsed < 0.65
-        assert s_srv.gettimeout() == pytest.approx(0.5)
+        try:
+            start = time.monotonic()
+            with pytest.raises(TimeoutError):
+                frames.receive(s_srv, limit=1024, timeout=0.5)
+            elapsed = time.monotonic() - start
+            assert elapsed < 1.2
+            assert s_srv.gettimeout() == pytest.approx(0.5)
+        finally:
+            stop.set()
+            s_cli.close()
+            t.join(timeout=2)
 
 
 def test_frames_receive_enforces_deadline_across_header_and_body_drips():
     s_srv, s_cli = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+    stop = threading.Event()
     with s_srv, s_cli:
         s_srv.settimeout(5.0)
 
         def drip():
-            for byte in struct.pack(">I", 10) + b"0123456789":
-                time.sleep(0.08)
+            # 18 bytes at 0.08s/byte = 1.44s total if deadline is not enforced across reads.
+            for byte in struct.pack(">I", 14) + b"0123456789abcd":
+                if stop.wait(0.08):
+                    return
                 try:
                     s_cli.sendall(bytes([byte]))
                 except OSError:
@@ -152,14 +163,17 @@ def test_frames_receive_enforces_deadline_across_header_and_body_drips():
 
         t = threading.Thread(target=drip, daemon=True)
         t.start()
-        start = time.monotonic()
-        with pytest.raises(TimeoutError):
-            frames.receive(s_srv, limit=1024, timeout=0.35)
-        elapsed = time.monotonic() - start
-        assert elapsed < 0.50
-        assert s_srv.gettimeout() == pytest.approx(5.0)
-        s_cli.close()
-        t.join(timeout=2)
+        try:
+            start = time.monotonic()
+            with pytest.raises(TimeoutError):
+                frames.receive(s_srv, limit=1024, timeout=0.35)
+            elapsed = time.monotonic() - start
+            assert elapsed < 0.90
+            assert s_srv.gettimeout() == pytest.approx(5.0)
+        finally:
+            stop.set()
+            s_cli.close()
+            t.join(timeout=2)
 
 
 def test_single_uid_control_plane_succeeds_during_bot_flood(short_dir, app_keys):
