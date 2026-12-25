@@ -30,12 +30,20 @@ _K = TypeVar("_K")
 _V = TypeVar("_V")
 
 
+def opt_int(value) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        return None
+    return value
+
+
 @dataclass
 class Folder:
     native_id: str
     display_name: str
     role: str
     parent_native_id: str | None = None
+    unread_count: int | None = None
+    total_count: int | None = None
 
 
 @dataclass
@@ -69,6 +77,18 @@ class Summary:
 
 
 @dataclass
+class SearchResult:
+    messages: list[Summary]
+    next_cursor: str | None = None
+    total_count: int | None = None
+    total_estimate: int | None = None
+
+    def __iter__(self):
+        yield self.messages
+        yield self.next_cursor
+
+
+@dataclass
 class Fetched:
     raw: bytes
     received_at: str | None = None
@@ -97,7 +117,7 @@ class Provider(Protocol):
 
     def list_folders(self) -> tuple[list[Folder], bool]: ...
     def search(self, criteria: Criteria, limit: int, cursor: str | None
-               ) -> tuple[list[Summary], str | None]: ...
+               ) -> SearchResult: ...
     def fetch(self, native_id: str) -> Fetched: ...
     def create_draft(self, draft: Draft) -> None: ...
 

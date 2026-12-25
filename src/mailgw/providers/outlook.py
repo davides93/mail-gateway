@@ -6,8 +6,8 @@ from urllib.parse import parse_qs, quote, urlsplit
 from ..errors import GatewayError
 from ..sanitize import one_line
 from .base import (DEFAULT_FETCH_WORKERS, MAX_ASC_SCAN, MAX_FOLDERS, MAX_MESSAGE_BYTES,
-                   AscCursorCache, Criteria, Draft, Fetched, Folder, Summary,
-                   collect_asc_pages, in_range, iso_utc, run_concurrent_batch)
+                   AscCursorCache, Criteria, Draft, Fetched, Folder, SearchResult, Summary,
+                   collect_asc_pages, in_range, iso_utc, opt_int, run_concurrent_batch)
 from .http import HttpTransport
 
 ALLOWED_HOSTS = frozenset({("graph.microsoft.com", 443)})
@@ -173,7 +173,14 @@ class OutlookProvider:
                 if len(out) >= MAX_FOLDERS:
                     return True
                 display_name = one_line(item.get("displayName") or folder_id)
-                out.append(Folder(folder_id, display_name, _folder_role(item), parent_id))
+                out.append(Folder(
+                    folder_id,
+                    display_name,
+                    _folder_role(item),
+                    parent_id,
+                    unread_count=opt_int(item.get("unreadItemCount")),
+                    total_count=opt_int(item.get("totalItemCount")),
+                ))
                 if (item.get("childFolderCount") or 0) > 0:
                     if depth < MAX_FOLDER_DEPTH:
                         child_path = f"/v1.0/me/mailFolders/{quote(folder_id, safe='=')}/childFolders"
@@ -265,14 +272,17 @@ class OutlookProvider:
         page = summaries[offset:offset + limit]
         next_offset = offset + len(page)
         more = AscCursorCache.format_cursor(scan_id, next_offset) if next_offset < len(summaries) else None
-        return page, more
+        return SearchResult(page, more, total_count=len(summaries), total_estimate=None)
 
-    def search(self, criteria: Criteria, limit: int, cursor: str | None):
+    def search(self, criteria: Criteria, limit: int, cursor: str | None) -> SearchResult:
         use_kql = _has_kql(criteria)
         if use_kql and criteria.order == "asc":
             return self._search_kql_asc(criteria, limit, cursor)
         path, select, excluded_ids = self._search_target(criteria)
+        single_folder_filter = criteria.folder != "all" and not use_kql
         params: dict = {"$top": limit, "$select": select}
+        if single_folder_filter:
+            params["$count"] = "true"
         if use_kql:
             params["$search"] = build_search(criteria)
         else:
@@ -296,7 +306,15 @@ class OutlookProvider:
             if in_range(s.received_at, criteria.after, criteria.before)
             and (not (use_kql and criteria.flagged_only) or s.is_flagged is True)
         ]
-        return results, _next_page_token(found)
+        next_token = _next_page_token(found)
+        total_count: int | None = None
+        if single_folder_filter:
+            total_count = opt_int(found.get("@odata.count"))
+            if total_count is None and cursor is None and next_token is None and len(items) <= limit:
+                total_count = len(results)
+        elif cursor is None and next_token is None and len(items) <= limit:
+            total_count = len(results)
+        return SearchResult(results, next_token, total_count=total_count, total_estimate=None)
 
     def _batch_workers(self) -> int:
         pool_size = getattr(self._http, "max_connections", DEFAULT_FETCH_WORKERS)

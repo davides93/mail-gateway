@@ -468,7 +468,7 @@ def test_folder_deleted_with_warm_cache_does_not_break_global_search(workers, ha
     prov = _provider(srv, max_all_workers=workers)
     criteria = Criteria(folder="all", has_attachments=has_attachments)
     try:
-        assert len(prov.search(criteria, limit=20, cursor=None)[0]) == 6
+        assert len(prov.search(criteria, limit=20, cursor=None).messages) == 6
         _remove_folder(srv, "Clienti")
         for _ in range(2):
             results, cursor = prov.search(criteria, limit=20, cursor=None)
