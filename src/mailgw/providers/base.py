@@ -14,6 +14,7 @@ from ..errors import GatewayError
 from ..sanitize import clean_text, one_line
 
 MAX_MESSAGE_BYTES = 25 * 1024 * 1024
+MAX_THREAD_SCAN = 500  # messaggi esaminati al massimo per conversazione: oltre, si dichiara
 MAX_FOLDERS = 200
 MAX_QUOTED_DRAFT_CHARS = 50_000
 MAX_ASC_SCAN = 1000
@@ -98,6 +99,32 @@ class Fetched:
 
 
 @dataclass
+class Thread:
+    """Una pagina di conversazione, in ordine cronologico."""
+
+    messages: list[Fetched]
+    total: int                       # messaggi leggibili, con le opzioni della richiesta
+    next_id: str | None = None       # native_id del primo messaggio dopo la pagina
+    duplicates: int = 0              # copie identiche unite in una
+    limits: tuple[str, ...] = ()     # codici fissi dei limiti che restano
+
+    def __len__(self) -> int:
+        return len(self.messages)
+
+
+def thread_window(items: list, ids: list[str], start_id: str | None, limit: int
+                  ) -> tuple[list, str | None]:
+    """Gli elementi da `start_id` (o dall'inizio), al massimo `limit`, e l'id da cui riprendere."""
+    start = 0
+    if start_id is not None:
+        if start_id not in ids:
+            raise GatewayError("CURSOR_EXPIRED")
+        start = ids.index(start_id)
+    end = start + limit
+    return items[start:end], ids[end] if end < len(ids) else None
+
+
+@dataclass
 class Draft:
     to: list[str]
     cc: list[str]
@@ -121,7 +148,8 @@ class Provider(Protocol):
     def search(self, criteria: Criteria, limit: int, cursor: str | None
                ) -> SearchResult: ...
     def fetch(self, native_id: str) -> Fetched: ...
-    def fetch_thread(self, native_thread_id: str, limit: int) -> list[Fetched]: ...
+    def fetch_thread(self, native_thread_id: str, limit: int, start_id: str | None = None,
+                     include_trash_and_spam: bool = False) -> Thread: ...
     def create_draft(self, draft: Draft) -> None: ...
 
 

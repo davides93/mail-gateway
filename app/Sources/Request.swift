@@ -361,7 +361,7 @@ func mailScreen(op: String, requester: String, details: String) throws -> Screen
     case "read_thread":
         let params = try object(
             root["params"], required: ["account_id", "thread_id"],
-            optional: ["max_messages", "max_chars", "cursor"])
+            optional: ["max_messages", "max_chars", "cursor", "include_trash_and_spam"])
         let context = try object(root["context"], required: ["account_address", "thread_subject"])
         let subject = try string(context, "thread_subject")
         var fields = [
@@ -375,6 +375,9 @@ func mailScreen(op: String, requester: String, details: String) throws -> Screen
         }
         if let cursor = params["cursor"], !(cursor is NSNull) {
             fields.append(Field(label: "Pagina successiva", values: [visible(try string(params, "cursor"))]))
+        }
+        if params["include_trash_and_spam"] != nil, try boolean(params, "include_trash_and_spam") {
+            fields.append(Field(label: "Cestino e Spam", values: ["INCLUSI"]))
         }
         return Screen(
             operation: "LEGGERE UNA CONVERSAZIONE", requester: requester,

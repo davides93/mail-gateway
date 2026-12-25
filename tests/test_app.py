@@ -253,7 +253,8 @@ def test_mail_screen_schema_parity_and_validation(apptool):
              "messages": [{"message_id": "m_1", "from": "a@example.test", "subject": "Ciao"}]},
         ),
         "read_thread": (
-            {"account_id": "pec", "thread_id": "t_1", "max_messages": 5, "max_chars": 500, "cursor": "tc_1"},
+            {"account_id": "pec", "thread_id": "t_1", "max_messages": 5, "max_chars": 500, "cursor": "tc_1",
+             "include_trash_and_spam": False},
             {"account_address": "io@example.test", "thread_subject": "Ciao"},
         ),
         "list_attachments": (
@@ -340,6 +341,24 @@ def test_mail_screen_schema_parity_and_validation(apptool):
     ):
         rejected = parse_screen("search_messages", bad_params, {"account_address": "io@example.test"})
         assert "error" in rejected and "screen" not in rejected, (bad_params, rejected)
+
+
+def test_app_shows_the_trash_choice_of_read_thread(w, tool):
+    assert tool("mode", "read_messages", "ask") == {}
+    # la conversazione segue la lettura anche senza toccare il suo modo
+    assert tool("state")["modes"]["read_thread"] == "ask"
+    w.imap.raw = b"Message-ID: <radice@example.test>\r\n" + w.imap.raw
+    failed, found = w.proxy.tool("search_messages", account_id="pec")
+    assert not failed
+    tid = next(m["thread_id"] for m in found["messages"] if m["thread_id"])
+    params = {"account_id": "pec", "thread_id": tid, "include_trash_and_spam": True}
+    reply = call(w, "read_thread", params, requester="bot-a")
+    assert reply["error"]["code"] == "APPROVAL_PENDING", reply
+    [item] = tool("state")["pending"]
+    assert item["problem"] == ""
+    assert item["screen"]["operation"] == "LEGGERE UNA CONVERSAZIONE"
+    assert values(item["screen"])["Cestino e Spam"] == ["INCLUSI"]
+    assert tool("approve", item["nonce"]) == {}
 
 
 def test_app_reports_expired_approvals(make, apptool):

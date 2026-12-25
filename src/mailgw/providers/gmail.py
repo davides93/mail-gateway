@@ -10,9 +10,9 @@ from ..errors import GatewayError
 from ..mime import addresses, decode_words
 from ..sanitize import one_line
 from .base import (DEFAULT_FETCH_WORKERS, MAX_ASC_SCAN, MAX_FOLDERS, MAX_MESSAGE_BYTES,
-                   AscCursorCache, Criteria, Draft, Fetched, Folder, SearchResult, Summary, as_utc,
-                   build_rfc822, collect_asc_pages, in_range, is_subday, iso,
-                   opt_int, run_concurrent_batch)
+                   AscCursorCache, Criteria, Draft, Fetched, Folder, SearchResult, Summary, Thread,
+                   as_utc, build_rfc822, collect_asc_pages, in_range, is_subday, iso,
+                   opt_int, run_concurrent_batch, thread_window)
 from .http import HttpTransport
 
 ALLOWED_HOSTS = frozenset({("gmail.googleapis.com", 443)})
@@ -358,13 +358,22 @@ class GmailProvider:
                        _when(data.get("internalDate")), data.get("threadId"),
                        native_id=native_id)
 
-    def fetch_thread(self, native_thread_id: str, limit: int) -> list[Fetched]:
+    def fetch_thread(self, native_thread_id: str, limit: int, start_id: str | None = None,
+                     include_trash_and_spam: bool = False) -> Thread:
         data = self._http.json("GET", f"{_ROOT}/threads/{quote(native_thread_id, safe='')}",
                                params={"format": "minimal"})
         items = sorted(data.get("messages", []),
                        key=lambda m: int(m.get("internalDate") or 0))
+        if not include_trash_and_spam:
+            kept = [m for m in items if not _EXCLUDED_LABELS & set(m.get("labelIds") or ())]
+            if items and not kept:
+                raise GatewayError(
+                    "NOT_FOUND", "conversazione solo nel Cestino o in Spam: "
+                                 "per leggerla serve include_trash_and_spam")
+            items = kept
+        page, next_id = thread_window(items, [m.get("id") for m in items], start_id, limit)
         results: list[Fetched] = []
-        for item in items[:limit]:
+        for item in page:
             if "raw" in item:
                 raw = item["raw"]
                 results.append(Fetched(
@@ -374,7 +383,7 @@ class GmailProvider:
                     native_id=item.get("id")))
             else:
                 results.append(self.fetch(item["id"]))
-        return results
+        return Thread(results, len(items), next_id)
 
     def fetch_many(self, native_ids: list[str], deadline: float | None = None,
                    clock: Callable[[], float] | None = None) -> dict[str, Fetched | GatewayError]:

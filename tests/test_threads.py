@@ -11,7 +11,7 @@ from mailgw import mime
 from mailgw.errors import GatewayError
 from mailgw.history import History
 from mailgw.providers import gmail, outlook
-from mailgw.providers.base import MAX_MESSAGE_BYTES, Fetched
+from mailgw.providers.base import MAX_MESSAGE_BYTES, Fetched, Thread, thread_window
 from mailgw.providers.imap_pec import GuardedIMAP4
 from mailgw.service import ALL_TOOLS, MailService
 from mailgw_proxy.mcp import McpProxy
@@ -289,7 +289,7 @@ def test_imap_pec_thread_across_inbox_and_sent_and_null_when_no_headers():
         assert thread["messages"][0]["untrusted_content"]["envelope_from"] == "busta1@pec.example.test"
 
         # Verify HEADER searches used literals, never inline header values
-        header_cmds = [c for c in fake.commands if "HEADER" in c]
+        header_cmds = [c for c in fake.commands if c.startswith("UID SEARCH") and "HEADER" in c]
         assert header_cmds
         assert all(c in (
             "UID SEARCH CHARSET UTF-8 HEADER MESSAGE-ID",
@@ -424,8 +424,10 @@ def test_read_thread_pagination_max_messages_max_chars_and_size_limit():
         def fetch(self, native_id):
             return self._messages[0]
 
-        def fetch_thread(self, native_thread_id, limit):
-            return self._messages[:limit]
+        def fetch_thread(self, native_thread_id, limit, start_id=None, include_trash_and_spam=False):
+            ids = [m.native_id for m in self._messages]
+            page, next_id = thread_window(self._messages, ids, start_id, limit)
+            return Thread(page, len(self._messages), next_id)
 
         def create_draft(self, draft):
             pass

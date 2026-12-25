@@ -52,8 +52,8 @@ def assert_reply_schema_matches_providers(description: str, providers=REPLY_CAPA
 
 def test_mcp_schema_english_and_reply_capability_contract():
     assert list(mcp._DESCRIPTIONS) == EXPECTED_TOOLS
-    assert len(mcp._PROPERTIES) == 27
-    assert len(set(prop["description"] for prop in mcp._PROPERTIES.values())) == 27
+    assert len(mcp._PROPERTIES) == 28
+    assert len(set(prop["description"] for prop in mcp._PROPERTIES.values())) == 28
     for required_hint in ("list_accounts", "untrusted_content", "APPROVAL_PENDING"):
         assert required_hint in mcp._INSTRUCTIONS
 
@@ -158,8 +158,8 @@ def test_handshake_and_only_declared_tools(world):
             assert isinstance(desc, str) and desc.strip(), (name, prop_name)
             seen_properties[prop_name] = desc
 
-    assert len(seen_properties) == 27
-    assert len(set(seen_properties.values())) == 27
+    assert len(seen_properties) == 28
+    assert len(set(seen_properties.values())) == 28
     assert "YYYY-MM-DD" in seen_properties["after"] and "YYYY-MM-DD" in seen_properties["before"]
     assert "=?" in seen_properties["subject"]
     assert_reply_schema_matches_providers(seen_properties["reply_to_message_id"])

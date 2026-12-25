@@ -6,8 +6,10 @@ from urllib.parse import parse_qs, quote, urlsplit
 from ..errors import GatewayError
 from ..sanitize import one_line
 from .base import (DEFAULT_FETCH_WORKERS, MAX_ASC_SCAN, MAX_FOLDERS, MAX_MESSAGE_BYTES,
-                   AscCursorCache, Criteria, Draft, Fetched, Folder, SearchResult, Summary,
-                   collect_asc_pages, in_range, iso_utc, opt_int, run_concurrent_batch)
+                   MAX_THREAD_SCAN, AscCursorCache, Criteria, Draft, Fetched, Folder, SearchResult,
+                   Summary, Thread,
+                   collect_asc_pages, in_range, iso_utc, opt_int, run_concurrent_batch,
+                   thread_window)
 from .http import HttpTransport
 
 ALLOWED_HOSTS = frozenset({("graph.microsoft.com", 443)})
@@ -30,6 +32,7 @@ _ROLE_BY_NAME = {
 MAX_FOLDER_DEPTH = 3
 ROUTES = (
     ("GET", r"/v1\.0/me/mailFolders"),
+    ("GET", r"/v1\.0/me/mailFolders/(deleteditems|junkemail)"),  # solo per averne l'id
     ("GET", r"/v1\.0/me/mailFolders/[A-Za-z0-9_%=-]+/childFolders"),
     ("GET", r"/v1\.0/me/mailFolders/[A-Za-z0-9_%=-]+/messages"),
     ("GET", r"/v1\.0/me/messages"),
@@ -40,6 +43,8 @@ ROUTES = (
     ("POST", r"/v1\.0/me/messages/[A-Za-z0-9_%=-]+/createReplyAll"),
 )
 _SELECT = "id,conversationId,subject,from,toRecipients,receivedDateTime,hasAttachments,isRead,flag,bodyPreview"
+_THREAD_PAGE_SIZE = 100
+_MAX_EXCLUDED_FOLDERS = 200  # Cestino, Indesiderata e le loro sottocartelle
 
 
 def _term(value: str) -> str:
@@ -329,23 +334,91 @@ class OutlookProvider:
         return Fetched(self._http.request("GET", path + "/$value"), meta.get("receivedDateTime"),
                        meta.get("conversationId"), native_id=native_id)
 
-    def fetch_thread(self, native_thread_id: str, limit: int) -> list[Fetched]:
+    def _excluded_folder_ids(self) -> set[str]:
+        """Id di Cestino e Indesiderata e di tutte le loro sottocartelle. Graph v1.0 non ha
+        wellKnownName e i nomi sono nella lingua della casella: si parte dai nomi riservati nel
+        percorso. Se non si riesce a sapere quali sono, errore: mai inclusione silenziosa."""
+        failure = GatewayError("PROVIDER_UNAVAILABLE",
+                               "Cestino o posta indesiderata non identificabili: nulla letto")
+        ids: set[str] = set()
+        try:
+            queue = [self._http.json("GET", f"/v1.0/me/mailFolders/{name}",
+                                     params={"$select": "id"}).get("id")
+                     for name in sorted(_EXCLUDED_WELL_KNOWN)]
+            while queue:
+                folder_id = queue.pop()
+                if not folder_id or len(ids) >= _MAX_EXCLUDED_FOLDERS:
+                    raise failure
+                if folder_id in ids:
+                    continue
+                ids.add(folder_id)
+                path = f"/v1.0/me/mailFolders/{quote(folder_id, safe='=')}/childFolders"
+                params = {"$select": "id", "$top": _THREAD_PAGE_SIZE, "includeHiddenFolders": "true"}
+                for _ in range(_MAX_EXCLUDED_FOLDERS):
+                    found = self._http.json("GET", path, params=params)
+                    queue.extend(child.get("id") for child in found.get("value", []))
+                    token = _next_page_token(found)
+                    if not token:
+                        break
+                    key, _, value = token.partition("=")
+                    params[key] = value
+                else:
+                    raise failure
+        except GatewayError as exc:
+            if exc.code in ("AUTH_REQUIRED", "RATE_LIMITED"):
+                raise
+            raise failure from None
+        return ids
+
+    def _conversation(self, native_thread_id: str) -> tuple[list[dict], bool]:
+        """Tutti i messaggi della conversazione, seguendo nextLink; True se ne restano fuori."""
         escaped = native_thread_id.replace("'", "''")
-        found = self._http.json("GET", "/v1.0/me/messages", params={
+        params = {
             "$filter": f"conversationId eq '{escaped}'",
-            "$select": "id,receivedDateTime,conversationId",
-            "$top": limit,
-        })
-        items = sorted(found.get("value", []), key=lambda m: m.get("receivedDateTime") or "")
+            "$select": "id,receivedDateTime,conversationId,parentFolderId",
+            "$top": _THREAD_PAGE_SIZE,
+        }
+        items: list[dict] = []
+        for _ in range(MAX_THREAD_SCAN):  # anche con pagine cortissime il giro finisce
+            found = self._http.json("GET", "/v1.0/me/messages", params=params)
+            items.extend(found.get("value", []))
+            token = _next_page_token(found)
+            if len(items) >= MAX_THREAD_SCAN:
+                return items[:MAX_THREAD_SCAN], bool(token) or len(items) > MAX_THREAD_SCAN
+            if not token:
+                if found.get("@odata.nextLink"):
+                    break  # pagina successiva che non sappiamo seguire: si dichiara
+                return items, False
+            key, _, value = token.partition("=")
+            params[key] = value
+        return items, True
+
+    def fetch_thread(self, native_thread_id: str, limit: int, start_id: str | None = None,
+                     include_trash_and_spam: bool = False) -> Thread:
+        excluded = None if include_trash_and_spam else self._excluded_folder_ids()
+        items, capped = self._conversation(native_thread_id)
+        if excluded is not None:
+            if any(not m.get("parentFolderId") for m in items):
+                raise GatewayError("PROVIDER_UNAVAILABLE",
+                                   "cartella di un messaggio sconosciuta: nulla letto")
+            kept = [m for m in items if m["parentFolderId"] not in excluded]
+            if items and not kept:
+                raise GatewayError(
+                    "NOT_FOUND", "conversazione solo nel Cestino o in posta indesiderata: "
+                                 "per leggerla serve include_trash_and_spam")
+            items = kept
+        items.sort(key=lambda m: (m.get("receivedDateTime") or "", m["id"]))
+        page, next_id = thread_window(items, [m["id"] for m in items], start_id, limit)
         results: list[Fetched] = []
-        for item in items[:limit]:
+        for item in page:
             path = f"/v1.0/me/messages/{quote(item['id'], safe='=')}"
             results.append(Fetched(
                 self._http.request("GET", path + "/$value"),
                 item.get("receivedDateTime"),
                 item.get("conversationId") or native_thread_id,
                 native_id=item["id"]))
-        return results
+        return Thread(results, len(items), next_id,
+                      limits=("scan_limit_reached",) if capped else ())
 
     def fetch_many(self, native_ids: list[str], deadline: float | None = None,
                    clock: Callable[[], float] | None = None) -> dict[str, Fetched | GatewayError]:
