@@ -90,6 +90,11 @@ class _CountsHttpHandler(BaseHTTPRequestHandler):
             return self._reply(200, json.dumps(match).encode())
 
         # --- Outlook ---
+        if path in ("/v1.0/me/mailFolders/deleteditems", "/v1.0/me/mailFolders/junkemail"):
+            # Graph risponde per nome riservato; una casella vera ha sempre entrambe le cartelle.
+            name = path.rsplit("/", 1)[1]
+            known = {f.get("wellKnownName"): f["id"] for f in self.server.outlook_folders}
+            return self._reply(200, json.dumps({"id": known.get(name, "F_" + name)}).encode())
         if path == "/v1.0/me/mailFolders":
             return self._reply(200, json.dumps({"value": self.server.outlook_folders}).encode())
         if path.startswith("/v1.0/me/mailFolders/") and path.endswith("/childFolders"):

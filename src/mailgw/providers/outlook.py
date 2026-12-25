@@ -17,7 +17,6 @@ ALLOWED_HOSTS = frozenset({("graph.microsoft.com", 443)})
 BASE_URL = "https://graph.microsoft.com"
 _FOLDERS = {"inbox": "inbox", "sent": "sentitems", "drafts": "drafts"}
 _EXCLUDED_WELL_KNOWN = frozenset({"deleteditems", "junkemail"})
-_EXCLUDED_WELL_KNOWN_ORDER = ("deleteditems", "junkemail")
 _EXCLUDED_NAMES = frozenset({"deleted items", "junk email"})
 _ROLE_BY_WELL_KNOWN = {
     "inbox": "inbox",
@@ -33,6 +32,7 @@ _ROLE_BY_NAME = {
 }
 MAX_FOLDER_DEPTH = 3
 MAX_FOLDER_WORKERS = 4
+_FOLDER_SELECT = "id,displayName,childFolderCount,unreadItemCount,totalItemCount"
 ROUTES = (
     ("GET", r"/v1\.0/me/mailFolders"),
     ("GET", r"/v1\.0/me/mailFolders/(deleteditems|junkemail)"),  # solo per averne l'id
@@ -45,7 +45,6 @@ ROUTES = (
     ("POST", r"/v1\.0/me/messages/[A-Za-z0-9_%=-]+/createReply"),
     ("POST", r"/v1\.0/me/messages/[A-Za-z0-9_%=-]+/createReplyAll"),
 )
-_FOLDER_SELECT = "id,displayName,wellKnownName,childFolderCount,unreadItemCount,totalItemCount"
 _SELECT = "id,conversationId,subject,from,toRecipients,receivedDateTime,hasAttachments,isRead,flag,bodyPreview"
 _THREAD_PAGE_SIZE = 100
 _MAX_EXCLUDED_FOLDERS = 200  # Cestino, Indesiderata e le loro sottocartelle
@@ -245,8 +244,8 @@ class OutlookProvider:
                 executor.shutdown(wait=True, cancel_futures=True)
 
         with self._lock:
+            # Solo un'aggiunta: i nomi dipendono dalla lingua, la lettura completa resta da fare.
             self._excluded_ids.update(excluded)
-            self._excluded_loaded = True
         return out, truncated
 
     def _ensure_excluded_ids(self) -> frozenset[str]:
@@ -265,21 +264,7 @@ class OutlookProvider:
                 event.wait()
                 continue
             try:
-                discovered: set[str] = set()
-                for well_known in _EXCLUDED_WELL_KNOWN_ORDER:
-                    try:
-                        found = self._http.json(
-                            "GET",
-                            f"/v1.0/me/mailFolders/{well_known}",
-                            params={"$select": "id"},
-                        )
-                    except GatewayError as exc:
-                        if exc.code == "NOT_FOUND":
-                            continue
-                        raise
-                    folder_id = found.get("id")
-                    if isinstance(folder_id, str) and folder_id:
-                        discovered.add(folder_id)
+                discovered = self._excluded_folder_ids()
                 with self._lock:
                     self._excluded_ids.update(discovered)
                     self._excluded_loaded = True
@@ -289,6 +274,42 @@ class OutlookProvider:
                     if self._excluded_event is event:
                         self._excluded_event = None
                 event.set()
+
+    def _excluded_folder_ids(self) -> set[str]:
+        """Id di Cestino e Indesiderata e di tutte le loro sottocartelle. Graph v1.0 non ha
+        wellKnownName e i nomi sono nella lingua della casella: si parte dai nomi riservati nel
+        percorso. Se non si riesce a sapere quali sono, errore: mai inclusione silenziosa."""
+        failure = GatewayError("PROVIDER_UNAVAILABLE",
+                               "Cestino o posta indesiderata non identificabili: nulla letto")
+        ids: set[str] = set()
+        try:
+            queue = [self._http.json("GET", f"/v1.0/me/mailFolders/{name}",
+                                     params={"$select": "id"}).get("id")
+                     for name in sorted(_EXCLUDED_WELL_KNOWN)]
+            while queue:
+                folder_id = queue.pop()
+                if not folder_id or len(ids) >= _MAX_EXCLUDED_FOLDERS:
+                    raise failure
+                if folder_id in ids:
+                    continue
+                ids.add(folder_id)
+                path = f"/v1.0/me/mailFolders/{quote(folder_id, safe='=')}/childFolders"
+                params = {"$select": "id", "$top": _THREAD_PAGE_SIZE, "includeHiddenFolders": "true"}
+                for _ in range(_MAX_EXCLUDED_FOLDERS):
+                    found = self._http.json("GET", path, params=params)
+                    queue.extend(child.get("id") for child in found.get("value", []))
+                    token = _next_page_token(found)
+                    if not token:
+                        break
+                    key, _, value = token.partition("=")
+                    params[key] = value
+                else:
+                    raise failure
+        except GatewayError as exc:
+            if exc.code in ("AUTH_REQUIRED", "RATE_LIMITED"):
+                raise
+            raise failure from None
+        return ids
 
     def close(self) -> None:
         self._http.close()
@@ -399,42 +420,6 @@ class OutlookProvider:
         meta = self._http.json("GET", path, params={"$select": "receivedDateTime,conversationId"})
         return Fetched(self._http.request("GET", path + "/$value"), meta.get("receivedDateTime"),
                        meta.get("conversationId"), native_id=native_id)
-
-    def _excluded_folder_ids(self) -> set[str]:
-        """Id di Cestino e Indesiderata e di tutte le loro sottocartelle. Graph v1.0 non ha
-        wellKnownName e i nomi sono nella lingua della casella: si parte dai nomi riservati nel
-        percorso. Se non si riesce a sapere quali sono, errore: mai inclusione silenziosa."""
-        failure = GatewayError("PROVIDER_UNAVAILABLE",
-                               "Cestino o posta indesiderata non identificabili: nulla letto")
-        ids: set[str] = set()
-        try:
-            queue = [self._http.json("GET", f"/v1.0/me/mailFolders/{name}",
-                                     params={"$select": "id"}).get("id")
-                     for name in sorted(_EXCLUDED_WELL_KNOWN)]
-            while queue:
-                folder_id = queue.pop()
-                if not folder_id or len(ids) >= _MAX_EXCLUDED_FOLDERS:
-                    raise failure
-                if folder_id in ids:
-                    continue
-                ids.add(folder_id)
-                path = f"/v1.0/me/mailFolders/{quote(folder_id, safe='=')}/childFolders"
-                params = {"$select": "id", "$top": _THREAD_PAGE_SIZE, "includeHiddenFolders": "true"}
-                for _ in range(_MAX_EXCLUDED_FOLDERS):
-                    found = self._http.json("GET", path, params=params)
-                    queue.extend(child.get("id") for child in found.get("value", []))
-                    token = _next_page_token(found)
-                    if not token:
-                        break
-                    key, _, value = token.partition("=")
-                    params[key] = value
-                else:
-                    raise failure
-        except GatewayError as exc:
-            if exc.code in ("AUTH_REQUIRED", "RATE_LIMITED"):
-                raise
-            raise failure from None
-        return ids
 
     def _conversation(self, native_thread_id: str) -> tuple[list[dict], bool]:
         """Tutti i messaggi della conversazione, seguendo nextLink; True se ne restano fuori."""
