@@ -1,0 +1,30 @@
+[Unit]
+Description=mail-gateway privileged mail service
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=_mailgw
+Group=mailgwclients
+SupplementaryGroups=_mailgw
+ExecStart=/usr/bin/python3 -I -B /opt/mailgw/app/launch.py --config /etc/mailgw/config.json
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=30
+RuntimeDirectory=mailgw
+RuntimeDirectoryMode=0750
+ReadWritePaths=/opt/mailgw/secrets /opt/mailgw/state
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+PrivateTmp=yes
+ProtectHome=yes
+ProtectControlGroups=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+
+[Install]
+WantedBy=multi-user.target
