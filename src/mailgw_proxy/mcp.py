@@ -204,6 +204,7 @@ _OUTPUT_SCHEMAS = {
             "body_source": {"type": "string", "enum": ["message", "pec_inner"]},
             "attachments": {"type": "array", "items": _ATTACHMENT_ITEM_SCHEMA},
             "attachments_truncated": dict(_B),
+            "calendar_events_truncated": dict(_B),
             "untrusted_content": _untrusted_schema(
                 {
                     "subject": dict(_S),
@@ -234,6 +235,7 @@ _OUTPUT_SCHEMAS = {
             "body_source",
             "attachments",
             "attachments_truncated",
+            "calendar_events_truncated",
             "untrusted_content",
         ),
     ),
@@ -298,6 +300,7 @@ _OUTPUT_SCHEMAS = {
                                 "body_source": {"type": "string", "enum": ["message", "pec_inner"]},
                                 "attachments": {"type": "array", "items": _ATTACHMENT_ITEM_SCHEMA},
                                 "attachments_truncated": dict(_B),
+                                "calendar_events_truncated": dict(_B),
                                 "untrusted_content": _untrusted_schema(
                                     {
                                         "subject": dict(_S),
@@ -329,6 +332,7 @@ _OUTPUT_SCHEMAS = {
                                 "body_source",
                                 "attachments",
                                 "attachments_truncated",
+                                "calendar_events_truncated",
                                 "untrusted_content",
                             ),
                         ),

@@ -12,6 +12,7 @@ from collections import OrderedDict
 from email.utils import getaddresses
 
 from . import mime, validate
+from .calendar_ics import cap_calendar_output
 from .cache import (
     DEFAULT_CACHE_MAX_BYTES,
     DEFAULT_CACHE_TTL_SECONDS,
@@ -650,6 +651,7 @@ class MailService:
             "body_source": msg.body_source,
             "attachments": attachments,
             "attachments_truncated": attachments_truncated,
+            "calendar_events_truncated": msg.calendar_truncated,
             "untrusted_content": untrusted_content(
                 subject=msg.subject, **{"from": msg.sender}, to=msg.to, cc=msg.cc,
                 reply_to=msg.reply_to, date_header=msg.date,
@@ -665,7 +667,10 @@ class MailService:
     def _read_message(self, account, provider, params):
         offset, size = self._page_of(params)
         fetched, msg = self._load(account, provider, params["message_id"])
-        return self._format_message(account, params["message_id"], fetched, msg, offset, size)
+        payload = self._format_message(account, params["message_id"], fetched, msg, offset, size)
+        [events_cut] = cap_calendar_output([payload["untrusted_content"]])
+        payload["calendar_events_truncated"] = payload["calendar_events_truncated"] or events_cut
+        return payload
 
     def _read_messages(self, account, provider, params):
         ids, max_chars, max_total_chars = self._batch_of(params)
@@ -688,6 +693,11 @@ class MailService:
             remaining -= min(allowed, len(msg.body))
             items.append({"ok": True, **payload})
             retrieved_count += 1
+        # Un solo tetto per gli eventi di tutto il batch.
+        retrieved = [item for item in items if item["ok"]]
+        cuts = cap_calendar_output([item["untrusted_content"] for item in retrieved])
+        for item, cut in zip(retrieved, cuts):
+            item["calendar_events_truncated"] = item["calendar_events_truncated"] or cut
         return {
             "requested_count": len(ids),
             "retrieved_count": retrieved_count,
