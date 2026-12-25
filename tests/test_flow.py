@@ -16,7 +16,7 @@ from mailgw.providers.outlook import OutlookProvider
 from mailgw_proxy import mcp
 
 ACCOUNTS = ["pec", "gmail", "outlook"]
-EXPECTED_TOOLS = ["list_accounts", "list_folders", "search_messages", "read_message", "read_messages", "list_attachments",
+EXPECTED_TOOLS = ["list_accounts", "list_folders", "search_messages", "read_message", "read_messages", "read_thread", "list_attachments",
        "read_attachment_text", "save_attachment", "create_draft"]
 DRAFT = {"account_id": "pec", "to": ["a@example.test"], "subject": "s", "body_text": "t"}
 REPLY_CAPABILITY_PROVIDERS = (
@@ -52,8 +52,8 @@ def assert_reply_schema_matches_providers(description: str, providers=REPLY_CAPA
 
 def test_mcp_schema_english_and_reply_capability_contract():
     assert list(mcp._DESCRIPTIONS) == EXPECTED_TOOLS
-    assert len(mcp._PROPERTIES) == 25
-    assert len(set(prop["description"] for prop in mcp._PROPERTIES.values())) == 25
+    assert len(mcp._PROPERTIES) == 27
+    assert len(set(prop["description"] for prop in mcp._PROPERTIES.values())) == 27
     for required_hint in ("list_accounts", "untrusted_content", "APPROVAL_PENDING"):
         assert required_hint in mcp._INSTRUCTIONS
 
@@ -143,6 +143,7 @@ def test_handshake_and_only_declared_tools(world):
         "search_messages": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True},
         "read_message": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True},
         "read_messages": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True},
+        "read_thread": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True},
         "list_attachments": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True},
         "read_attachment_text": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True},
         "save_attachment": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": True},
@@ -157,8 +158,8 @@ def test_handshake_and_only_declared_tools(world):
             assert isinstance(desc, str) and desc.strip(), (name, prop_name)
             seen_properties[prop_name] = desc
 
-    assert len(seen_properties) == 25
-    assert len(set(seen_properties.values())) == 25
+    assert len(seen_properties) == 27
+    assert len(set(seen_properties.values())) == 27
     assert "YYYY-MM-DD" in seen_properties["after"] and "YYYY-MM-DD" in seen_properties["before"]
     assert "=?" in seen_properties["subject"]
     assert_reply_schema_matches_providers(seen_properties["reply_to_message_id"])

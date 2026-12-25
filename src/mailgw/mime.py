@@ -286,6 +286,45 @@ def _walk(msg, *, apply_budget: bool = True) -> ParsedMessage:
     )
 
 
+def thread_root(parsed: ParsedMessage) -> str | None:
+    """Radice canonica del thread RFC 5322 (primo References, altrimenti In-Reply-To o Message-ID)."""
+    if parsed.references:
+        return parsed.references[0]
+    if parsed.in_reply_to:
+        return parsed.in_reply_to
+    if parsed.message_id:
+        return parsed.message_id
+    return None
+
+
+def message_id_header(raw: bytes) -> str:
+    """Estrae l'intestazione Message-ID esterna se valida, altrimenti stringa vuota."""
+    head = raw[:65536].replace(b"\r\n", b"\n").split(b"\n\n", 1)[0]
+    try:
+        msg = email.parser.BytesHeaderParser(policy=policy.compat32).parsebytes(head)
+    except Exception:
+        return ""
+    message_id = _raw_header(msg, "message-id").strip()
+    return message_id if _MESSAGE_ID.fullmatch(message_id) else ""
+
+
+def thread_root_headers(raw: bytes) -> str | None:
+    """Estrae la radice del thread dalle sole intestazioni esterne senza decodificare il corpo."""
+    head = raw[:65536].replace(b"\r\n", b"\n").split(b"\n\n", 1)[0]
+    try:
+        msg = email.parser.BytesHeaderParser(policy=policy.compat32).parsebytes(head)
+    except Exception:
+        return None
+    references = _MESSAGE_ID.findall(_raw_header(msg, "references"))[:50]
+    if references:
+        return references[0]
+    in_reply_to = _MESSAGE_ID.search(_raw_header(msg, "in-reply-to"))
+    if in_reply_to:
+        return in_reply_to.group(0)
+    message_id = _raw_header(msg, "message-id").strip()
+    return message_id if _MESSAGE_ID.fullmatch(message_id) else None
+
+
 UNREADABLE = "[Messaggio non leggibile: struttura non valida]"
 
 

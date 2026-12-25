@@ -23,6 +23,7 @@ ROUTES = (
     ("GET", _ROOT + r"/labels/[A-Za-z0-9_-]+"),
     ("GET", _ROOT + r"/messages"),
     ("GET", _ROOT + r"/messages/[A-Za-z0-9_-]+"),
+    ("GET", _ROOT + r"/threads/[A-Za-z0-9_-]+"),
     ("POST", _ROOT + r"/drafts"),
 )
 _LABELS = {"inbox": "INBOX", "sent": "SENT", "drafts": "DRAFT"}
@@ -44,7 +45,7 @@ def _parts_field_mask(depth: int) -> str:
 MAX_LABEL_WORKERS = 8
 DEFAULT_LABEL_COUNT_DEADLINE = 15.0
 _GMAIL_FIELDS = (
-    "id,internalDate,sizeEstimate,labelIds,snippet,"
+    "id,threadId,internalDate,sizeEstimate,labelIds,snippet,"
     f"payload(headers,{_parts_field_mask(_GMAIL_PARTS_MASK_DEPTH)})"
 )
 _MAX_PART_DEPTH = 20
@@ -267,7 +268,7 @@ class GmailProvider:
             ))
         return folders, truncated
 
-    def _fetch_summary(self, message_id: str) -> Summary:
+    def _fetch_summary(self, message_id: str, thread_id: str | None = None) -> Summary:
         meta = self._http.json(
             "GET", f"{_ROOT}/messages/{quote(message_id, safe='')}",
             params={"format": "full", "fields": _GMAIL_FIELDS})
@@ -283,6 +284,7 @@ class GmailProvider:
             decode_words(headers.get("subject", "")),
             one_line(decode_words(headers.get("from", "")), 320),
             addresses(headers.get("to", "")), one_line(meta.get("snippet", ""), 300),
+            thread_id=meta.get("threadId") or thread_id,
             is_unread=is_unread,
             is_flagged=is_flagged)
 
@@ -353,7 +355,26 @@ class GmailProvider:
                                params={"format": "raw"})
         raw = data["raw"]
         return Fetched(base64.urlsafe_b64decode(raw + "=" * (-len(raw) % 4)),
-                       _when(data.get("internalDate")), data.get("threadId"))
+                       _when(data.get("internalDate")), data.get("threadId"),
+                       native_id=native_id)
+
+    def fetch_thread(self, native_thread_id: str, limit: int) -> list[Fetched]:
+        data = self._http.json("GET", f"{_ROOT}/threads/{quote(native_thread_id, safe='')}",
+                               params={"format": "minimal"})
+        items = sorted(data.get("messages", []),
+                       key=lambda m: int(m.get("internalDate") or 0))
+        results: list[Fetched] = []
+        for item in items[:limit]:
+            if "raw" in item:
+                raw = item["raw"]
+                results.append(Fetched(
+                    base64.urlsafe_b64decode(raw + "=" * (-len(raw) % 4)),
+                    _when(item.get("internalDate")),
+                    item.get("threadId") or native_thread_id,
+                    native_id=item.get("id")))
+            else:
+                results.append(self.fetch(item["id"]))
+        return results
 
     def fetch_many(self, native_ids: list[str], deadline: float | None = None,
                    clock: Callable[[], float] | None = None) -> dict[str, Fetched | GatewayError]:

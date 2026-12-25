@@ -72,6 +72,7 @@ class Summary:
     sender: str = ""
     to: list[str] = field(default_factory=list)
     snippet: str = ""
+    thread_id: str | None = None
     is_unread: bool | None = None
     is_flagged: bool | None = None
 
@@ -93,6 +94,7 @@ class Fetched:
     raw: bytes
     received_at: str | None = None
     thread_id: str | None = None
+    native_id: str | None = None
 
 
 @dataclass
@@ -119,6 +121,7 @@ class Provider(Protocol):
     def search(self, criteria: Criteria, limit: int, cursor: str | None
                ) -> SearchResult: ...
     def fetch(self, native_id: str) -> Fetched: ...
+    def fetch_thread(self, native_thread_id: str, limit: int) -> list[Fetched]: ...
     def create_draft(self, draft: Draft) -> None: ...
 
 

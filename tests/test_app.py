@@ -252,6 +252,10 @@ def test_mail_screen_schema_parity_and_validation(apptool):
             {"account_address": "io@example.test",
              "messages": [{"message_id": "m_1", "from": "a@example.test", "subject": "Ciao"}]},
         ),
+        "read_thread": (
+            {"account_id": "pec", "thread_id": "t_1", "max_messages": 5, "max_chars": 500, "cursor": "tc_1"},
+            {"account_address": "io@example.test", "thread_subject": "Ciao"},
+        ),
         "list_attachments": (
             {"account_id": "pec", "message_id": "m_1"},
             {"account_address": "io@example.test", "message_from": "a@example.test", "message_subject": "Ciao"},

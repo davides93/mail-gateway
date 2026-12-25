@@ -39,7 +39,7 @@ ROUTES = (
     ("POST", r"/v1\.0/me/messages/[A-Za-z0-9_%=-]+/createReply"),
     ("POST", r"/v1\.0/me/messages/[A-Za-z0-9_%=-]+/createReplyAll"),
 )
-_SELECT = "id,subject,from,toRecipients,receivedDateTime,hasAttachments,isRead,flag,bodyPreview"
+_SELECT = "id,conversationId,subject,from,toRecipients,receivedDateTime,hasAttachments,isRead,flag,bodyPreview"
 
 
 def _term(value: str) -> str:
@@ -107,6 +107,7 @@ def _summary(item: dict) -> Summary:
         one_line(item.get("subject") or ""), _address(item.get("from")),
         [_address(r) for r in (item.get("toRecipients") or [])[:50]],
         one_line(item.get("bodyPreview") or "", 300),
+        thread_id=item.get("conversationId"),
         is_unread=None if item.get("isRead") is None else not bool(item["isRead"]),
         is_flagged=_is_flagged(item))
 
@@ -324,8 +325,27 @@ class OutlookProvider:
 
     def fetch(self, native_id: str) -> Fetched:
         path = f"/v1.0/me/messages/{quote(native_id, safe='=')}"
-        meta = self._http.json("GET", path, params={"$select": "receivedDateTime"})
-        return Fetched(self._http.request("GET", path + "/$value"), meta.get("receivedDateTime"))
+        meta = self._http.json("GET", path, params={"$select": "receivedDateTime,conversationId"})
+        return Fetched(self._http.request("GET", path + "/$value"), meta.get("receivedDateTime"),
+                       meta.get("conversationId"), native_id=native_id)
+
+    def fetch_thread(self, native_thread_id: str, limit: int) -> list[Fetched]:
+        escaped = native_thread_id.replace("'", "''")
+        found = self._http.json("GET", "/v1.0/me/messages", params={
+            "$filter": f"conversationId eq '{escaped}'",
+            "$select": "id,receivedDateTime,conversationId",
+            "$top": limit,
+        })
+        items = sorted(found.get("value", []), key=lambda m: m.get("receivedDateTime") or "")
+        results: list[Fetched] = []
+        for item in items[:limit]:
+            path = f"/v1.0/me/messages/{quote(item['id'], safe='=')}"
+            results.append(Fetched(
+                self._http.request("GET", path + "/$value"),
+                item.get("receivedDateTime"),
+                item.get("conversationId") or native_thread_id,
+                native_id=item["id"]))
+        return results
 
     def fetch_many(self, native_ids: list[str], deadline: float | None = None,
                    clock: Callable[[], float] | None = None) -> dict[str, Fetched | GatewayError]:

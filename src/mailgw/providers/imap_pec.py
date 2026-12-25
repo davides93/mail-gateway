@@ -95,6 +95,7 @@ _SEARCH = re.compile(
     rf"|UNSEEN(?: FLAGGED)?"
     rf"|FLAGGED"
     rf"|CHARSET UTF-8 (?:{_UID_RANGE} )?(?:{_DATES} )?(?:UNSEEN )?(?:FLAGGED )?(?:TEXT|FROM|TO|SUBJECT)"
+    r"|CHARSET UTF-8 HEADER (?:MESSAGE-ID|IN-REPLY-TO|REFERENCES)"
 )
 
 
@@ -1200,6 +1201,7 @@ class ImapPecProvider:
                 f"{folder}:{validity}:{uid}", received, size, has_att,
                 parsed.subject, parsed.sender, parsed.to,
                 one_line(parsed.body, 300) if is_small else "",
+                thread_id=mime.thread_root(parsed),
                 is_unread=is_unread,
                 is_flagged=is_flagged))
         return summaries
@@ -1609,21 +1611,64 @@ class ImapPecProvider:
             total_count = len(results) if cursor is None and not stopped_early else None
             return SearchResult(results, more, total_count=total_count, total_estimate=None)
 
-    def _fetch_uid(self, conn, uid: str) -> Fetched:
+    def _fetch_uid(self, conn, uid: str, native_id: str | None = None) -> Fetched:
         size, received, _, _ = self._meta(conn, uid)
         if size is not None and size > MAX_MESSAGE_BYTES:
             raise GatewayError("LIMIT_EXCEEDED")
         raw = self._literal(conn, uid, FETCH_FULL)
         if len(raw) > MAX_MESSAGE_BYTES:
             raise GatewayError("LIMIT_EXCEEDED")
-        return Fetched(raw, received)
+        return Fetched(raw, received, mime.thread_root_headers(raw), native_id=native_id)
 
     def fetch(self, native_id: str) -> Fetched:
         mailbox, validity, uid = native_id.rsplit(":", 2)
         with self._read_session(mailbox) as (conn, current_validity):
             if current_validity != validity:
                 raise GatewayError("NOT_FOUND")
-            return self._fetch_uid(conn, uid)
+            return self._fetch_uid(conn, uid, native_id)
+
+    def fetch_thread(self, native_thread_id: str, limit: int) -> list[Fetched]:
+        if not mime._MESSAGE_ID.fullmatch(native_thread_id):
+            raise GatewayError("NOT_FOUND")
+        candidates: list[tuple[str, str, str, int, int | None]] = []
+        with self._session() as conn:
+            for folder in ("inbox", "sent"):
+                mailbox = self._folders[folder]
+                validity, _ = self._examine_mailbox(conn, mailbox)
+                found: set[int] = set()
+                for header in ("MESSAGE-ID", "IN-REPLY-TO", "REFERENCES"):
+                    conn.literal = native_thread_id.encode("utf-8")
+                    status, data = conn.uid("SEARCH", "CHARSET", "UTF-8", "HEADER", header)
+                    if status != "OK":
+                        raise GatewayError("PROVIDER_UNAVAILABLE")
+                    found.update(int(u) for u in (data[0] or b"").split())
+                for uid in sorted(found):
+                    size, received, _, _ = self._meta(conn, str(uid))
+                    candidates.append((received or "", mailbox, validity, uid, size))
+            candidates.sort(key=lambda item: (item[0], item[3]))
+            selected = candidates[:limit]
+            results: list[Fetched] = []
+            seen_ids: set[str] = set()
+            current_mailbox: str | None = None
+            for received, mailbox, validity, uid, size in selected:
+                if size is not None and size > MAX_MESSAGE_BYTES:
+                    raise GatewayError("LIMIT_EXCEEDED")
+                if mailbox != current_mailbox:
+                    if self._examine_mailbox(conn, mailbox)[0] != validity:
+                        raise GatewayError("NOT_FOUND")
+                    current_mailbox = mailbox
+                raw = self._literal(conn, str(uid), FETCH_FULL)
+                if len(raw) > MAX_MESSAGE_BYTES:
+                    raise GatewayError("LIMIT_EXCEEDED")
+                parsed_mid = mime.message_id_header(raw)
+                if parsed_mid:
+                    if parsed_mid in seen_ids:
+                        continue
+                    seen_ids.add(parsed_mid)
+                results.append(Fetched(
+                    raw, received or None, native_thread_id,
+                    native_id=f"{mailbox}:{validity}:{uid}"))
+            return results
 
     def fetch_many(self, native_ids: list[str], deadline: float | None = None,
                    clock: Callable[[], float] | None = None) -> dict[str, Fetched | GatewayError]:
@@ -1649,7 +1694,7 @@ class ImapPecProvider:
                             results[native_id] = GatewayError("NOT_FOUND")
                             continue
                         try:
-                            results[native_id] = self._fetch_uid(conn, uid)
+                            results[native_id] = self._fetch_uid(conn, uid, native_id)
                         except GatewayError as exc:
                             if exc.code in ("NOT_FOUND", "LIMIT_EXCEEDED"):
                                 results[native_id] = exc

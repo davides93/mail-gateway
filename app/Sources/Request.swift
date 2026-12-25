@@ -358,6 +358,28 @@ func mailScreen(op: String, requester: String, details: String) throws -> Screen
             fields: fields, body: nil,
             touchID: "far leggere \(ids.count) messaggi da \(shortened(try string(context, "account_address"), 60)), "
                 + asked(requester))
+    case "read_thread":
+        let params = try object(
+            root["params"], required: ["account_id", "thread_id"],
+            optional: ["max_messages", "max_chars", "cursor"])
+        let context = try object(root["context"], required: ["account_address", "thread_subject"])
+        let subject = try string(context, "thread_subject")
+        var fields = [
+            try accountField(params, context),
+            Field(label: "Oggetto", values: [visible(subject)]),
+            Field(label: "ID conversazione", values: [visible(try string(params, "thread_id"))]),
+        ]
+        for (key, label) in [("max_messages", "Massimo messaggi"), ("max_chars", "Caratteri")] where params[key] != nil
+        {
+            fields.append(Field(label: label, values: ["\(try integer(params, key))"]))
+        }
+        if let cursor = params["cursor"], !(cursor is NSNull) {
+            fields.append(Field(label: "Pagina successiva", values: [visible(try string(params, "cursor"))]))
+        }
+        return Screen(
+            operation: "LEGGERE UNA CONVERSAZIONE", requester: requester,
+            fields: fields, body: nil,
+            touchID: "far leggere la conversazione «\(shortened(subject, 40))», \(asked(requester))")
     default:
         throw Refused(reason: "operazione sconosciuta")
     }

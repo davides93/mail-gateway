@@ -5,7 +5,7 @@
 #   sudo /var/root/mailgw-deploy/set-tools.sh all
 #   sudo /var/root/mailgw-deploy/set-tools.sh set list_accounts,search_messages,read_message,read_messages
 #   sudo /var/root/mailgw-deploy/set-tools.sh set none          # tutto spento
-# Strumenti: list_accounts list_folders search_messages read_message read_messages list_attachments read_attachment_text save_attachment create_draft
+# Strumenti: list_accounts list_folders search_messages read_message read_messages read_thread list_attachments read_attachment_text save_attachment create_draft
 # Prova senza privilegi: MAILGW_TEST_ROOT=/cartella/temporanea (solo se non si è root).
 set -euo pipefail
 export PATH=/usr/bin:/bin:/usr/sbin:/sbin
@@ -34,7 +34,7 @@ else
   fi
   TEST=0
 fi
-ALL="list_accounts list_folders search_messages read_message read_messages list_attachments read_attachment_text save_attachment create_draft"
+ALL="list_accounts list_folders search_messages read_message read_messages read_thread list_attachments read_attachment_text save_attachment create_draft"
 CMD="${1:-}"; LIST=""
 case "$CMD" in
   show|all) [ $# -eq 1 ] || { echo "uso: set-tools.sh show|all|set ELENCO" >&2; exit 2; } ;;
