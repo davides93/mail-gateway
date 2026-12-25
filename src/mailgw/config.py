@@ -314,8 +314,8 @@ def check_providers(raw) -> dict:
         required, optional = shape[key]
         if not isinstance(item, dict) or set(item) - required - optional or required - set(item):
             raise ConfigError(f"providers.{key}: campi non validi")
-        for field, value in item.items():
-            if field == "tenant":
+        for field_name, value in item.items():
+            if field_name == "tenant":
                 oauth.microsoft_token_url(value)
             else:
                 validate.account_id(value)

@@ -84,10 +84,9 @@ def _batch_imap(
             selected = None
             while line := self.rfile.readline():
                 text = line.decode("utf-8").rstrip("\r\n")
-                literal = None
                 if match := re.search(r" \{(\d+)\}$", text):
                     self.send("+ ok")
-                    literal = self.rfile.read(int(match[1]))
+                    self.rfile.read(int(match[1]))
                     self.rfile.readline()
                     text = text[:match.start()]
                 tag, command = text.split(" ", 1)

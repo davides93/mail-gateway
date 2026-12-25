@@ -6,8 +6,7 @@ import time
 
 import pytest
 
-from fakes import fake_http, fake_imap
-from conftest import imap_provider
+from fakes import fake_http
 from mailgw import calendar_ics, mime
 from mailgw.cache import MessageMeta, estimate_size
 from mailgw.providers.base import Fetched, Summary

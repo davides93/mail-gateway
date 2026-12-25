@@ -11,7 +11,6 @@ import pytest
 from mailgw.errors import GatewayError
 from mailgw.providers.base import Criteria
 from mailgw.providers.imap_pec import GuardedIMAP4, ImapPecProvider
-from mailgw.service import MailService
 
 
 def _make_email(subject: str, sender: str = "mittente@example.test", body: str = "corpo",

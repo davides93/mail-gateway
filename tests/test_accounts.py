@@ -1257,7 +1257,7 @@ def test_oauth_extend_adds_time_preserves_pkce_caps_at_ten_and_isolates_concurre
     loc_b = start(store, name="gmailb", address="me@gmail.com")
     q_a = {k: v[0] for k, v in parse_qs(urlsplit(loc_a).query).items()}
     state_a = q_a["state"]
-    state_b = parse_qs(urlsplit(loc_b).query)["state"][0]
+    parse_qs(urlsplit(loc_b).query)["state"][0]
     orig_verifier_a = store.app.flows[state_a].verifier
 
     active = {f["name"]: f for f in store.app.active_flows()}

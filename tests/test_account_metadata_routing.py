@@ -2,8 +2,6 @@
 optional account_id default routing, MCP schema/instructions, AppApi listing, and Gate binding."""
 import json
 import os
-import threading
-import time
 
 import pytest
 
@@ -15,8 +13,8 @@ from mailgw.appapi import AppApi
 from mailgw.errors import ConfigError, GatewayError
 from mailgw.gate import Gate, approval_message
 from mailgw.history import History
-from mailgw.providers import gmail, outlook
-from mailgw.service import ALL_TOOLS, MailService
+from mailgw.providers import gmail
+from mailgw.service import MailService
 from mailgw_proxy.attachments import AttachmentStore
 from mailgw_proxy.mcp import TOOLS, _INSTRUCTIONS, McpProxy
 from test_gate import SoftKey
@@ -461,10 +459,11 @@ def test_ambiguous_omission_lists_account_ids_without_addresses_or_secrets():
 
 
 def test_mcp_schemas_and_instructions_reflect_optional_account_id():
-    assert len(TOOLS) == 8
+    assert len(TOOLS) == 10
     by_name = {t["name"]: t for t in TOOLS}
     for name in ("list_folders", "search_messages", "read_message", "read_messages",
-                 "list_attachments", "save_attachment", "create_draft"):
+                 "list_attachments", "save_attachment", "create_draft",
+                 "read_thread", "read_attachment_text"):
         schema = by_name[name]["inputSchema"]
         assert schema["additionalProperties"] is False
         assert "account_id" not in schema["required"]

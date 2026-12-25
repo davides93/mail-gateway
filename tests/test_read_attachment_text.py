@@ -5,7 +5,6 @@ import http.client
 import json
 import os
 import threading
-import time
 from email.message import EmailMessage
 
 import pytest

@@ -1,5 +1,4 @@
 """Test per thread_id opaco e strumento read_thread su Gmail, Outlook e IMAP/PEC."""
-import base64
 from email.message import EmailMessage
 
 import pytest

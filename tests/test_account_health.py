@@ -213,15 +213,15 @@ def test_appapi_account_list_returns_pec_fields_and_missing_secret_status(tmp_pa
 
     assert rows["g_ok"] == {
         "name": "g_ok", "type": "gmail", "address": "ok@gmail.com",
-        "managed": True, "status": "needs_reauth",
+        "managed": True, "default": False, "status": "needs_reauth",
     }
     assert rows["g_lost"] == {
         "name": "g_lost", "type": "gmail", "address": "lost@gmail.com",
-        "managed": True, "status": "needs_reauth",
+        "managed": True, "default": False, "status": "needs_reauth",
     }
     assert rows["p_ok"] == {
         "name": "p_ok", "type": "pec", "address": "ok@pec.it",
-        "managed": True, "status": "ready",
+        "managed": True, "default": False, "status": "ready",
         "host": "mail.postecert.it", "drafts_folder": "Bozze",
     }
 

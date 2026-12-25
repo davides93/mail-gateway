@@ -14,7 +14,6 @@ from mailgw.providers.imap_pec import (
     ALLOWED_DRAFTS,
     ALLOWED_ENDPOINTS,
     ALLOWED_SENT,
-    CURATED_IMAP_PROVIDERS,
     GuardedIMAP4,
     ImapPecProvider,
     default_folders_for_host,

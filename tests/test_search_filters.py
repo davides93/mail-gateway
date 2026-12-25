@@ -929,7 +929,7 @@ def _collect_dict_keys(obj) -> set[str]:
 
 def test_gmail_fields_masks_all_nested_parts_and_excludes_body_data():
     fields = gmail._GMAIL_FIELDS
-    assert fields.startswith("id,internalDate,sizeEstimate,labelIds,snippet,payload(headers,parts(")
+    assert fields.startswith("id,threadId,internalDate,sizeEstimate,labelIds,snippet,payload(headers,parts(")
     assert re.findall(r"\bparts\b(?!\()", fields) == []
     assert len(re.findall(r"\bparts\(", fields)) == gmail._GMAIL_PARTS_MASK_DEPTH
     assert "body/data" not in fields
@@ -937,7 +937,7 @@ def test_gmail_fields_masks_all_nested_parts_and_excludes_body_data():
     assert fields.count("(") == fields.count(")")
 
     parsed = _parse_google_fields(fields)
-    assert set(parsed.keys()) == {"id", "internalDate", "sizeEstimate", "labelIds", "snippet", "payload"}
+    assert set(parsed.keys()) == {"id", "threadId", "internalDate", "sizeEstimate", "labelIds", "snippet", "payload"}
     assert parsed["payload"]["headers"] is None
 
     # Walk the nested parts selector to verify bounded depth and leaf omission of parts.

@@ -488,8 +488,8 @@ def test_read_message_and_read_messages_across_gmail_outlook_and_pec(caplog):
 
 
 def test_schema_and_mcp_tools_unchanged_with_additional_properties_false():
-    assert SCHEMA["read_message"] == (("account_id", "message_id"), ("offset", "max_chars"))
-    assert SCHEMA["read_messages"] == (("account_id", "message_ids"), ("max_chars", "max_total_chars"))
+    assert SCHEMA["read_message"] == (("message_id",), ("account_id", "offset", "max_chars"))
+    assert SCHEMA["read_messages"] == (("message_ids",), ("account_id", "max_chars", "max_total_chars"))
 
     by_name = {t["name"]: t for t in TOOLS}
     assert by_name["read_message"]["inputSchema"]["additionalProperties"] is False
