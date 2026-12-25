@@ -7,17 +7,32 @@
 # Prova senza privilegi: MAILGW_TEST_ROOT=/cartella/temporanea (solo se non si è root).
 set -euo pipefail
 export PATH=/usr/bin:/bin:/usr/sbin:/sbin
+OS=$(uname -s)
+if [ "$OS" = "Linux" ]; then
+  stat_uid() { stat -c '%u' "$1"; }
+  stat_owner_mode() { stat -c '%U %a' "$1"; }
+  ROOT_GROUP="root"
+else
+  stat_uid() { stat -f '%u' "$1"; }
+  stat_owner_mode() { stat -f '%Su %Lp' "$1"; }
+  ROOT_GROUP="wheel"
+fi
 HERE=$(cd "$(dirname "$0")" && pwd)
 if [ -n "${MAILGW_TEST_ROOT:-}" ]; then
   [ "$(id -u)" -ne 0 ] || { echo "MAILGW_TEST_ROOT è solo per prove senza root" >&2; exit 1; }
-  BASE="$MAILGW_TEST_ROOT"; TEST=1; PY="${MAILGW_TEST_PY:-python3}"
+  BASE="$MAILGW_TEST_ROOT"; CFG="$BASE/etc/config.json"; SECRETS="$BASE/secrets"; TEST=1; PY="${MAILGW_TEST_PY:-python3}"
 else
   [ "$(id -u)" -eq 0 ] || { echo "serve root" >&2; exit 1; }
-  [ "$(stat -f '%u' "$0")" = 0 ] && [ "$(stat -f '%u' "$(dirname "$0")")" = 0 ] \
+  [ "$(stat_uid "$0")" = 0 ] && [ "$(stat_uid "$(dirname "$0")")" = 0 ] \
     || { echo "esegui la copia di root verificata (deploy/README.md)" >&2; exit 1; }
-  [ -f "$HERE/commit-config.sh" ] && [ ! -L "$HERE/commit-config.sh" ] && [ "$(stat -f '%u' "$HERE/commit-config.sh")" = 0 ] \
+  [ -f "$HERE/commit-config.sh" ] && [ ! -L "$HERE/commit-config.sh" ] && [ "$(stat_uid "$HERE/commit-config.sh")" = 0 ] \
     || { echo "commit-config.sh mancante o non verificato in $HERE (deploy/README.md)" >&2; exit 1; }
-  BASE="/Library/Application Support/mailgw"; TEST=0; PY="$BASE/python/bin/python3"
+  if [ "$OS" = "Linux" ]; then
+    BASE="/opt/mailgw"; CFG="/etc/mailgw/config.json"; SECRETS="$BASE/secrets"; PY="/usr/bin/python3"
+  else
+    BASE="/Library/Application Support/mailgw"; CFG="$BASE/etc/config.json"; SECRETS="$BASE/secrets"; PY="$BASE/python/bin/python3"
+  fi
+  TEST=0
 fi
 KIND="${1:-}"; NAME="${2:-}"; ADDR="${3:-}"; TENANT="${4:-}"
 case "$KIND" in
@@ -31,18 +46,18 @@ esac
 if [ "$KIND" = outlook ]; then
   [[ "$TENANT" =~ ^([A-Za-z0-9.-]{1,64}|[0-9a-fA-F-]{36})$ ]] || { echo "tenant non valido" >&2; exit 2; }
 fi
-CFG="$BASE/etc/config.json"; SECRETS="$BASE/secrets"
 [ -f "$CFG" ] && [ ! -L "$CFG" ] || { echo "config.json mancante o non regolare" >&2; exit 1; }
 if [ "$TEST" = 0 ]; then
-  [ "$(stat -f '%Su %Lp' "$CFG")" = "root 644" ] || { echo "config.json non è root 0644" >&2; exit 1; }
-  [ "$(stat -f '%Su %Lp' "$SECRETS")" = "_mailgw 700" ] || { echo "cartella segreti non conforme" >&2; exit 1; }
+  [ "$(stat_owner_mode "$CFG")" = "root 644" ] || { echo "config.json non è root 0644" >&2; exit 1; }
+  [ "$(stat_owner_mode "$SECRETS")" = "_mailgw 700" ] || { echo "cartella segreti non conforme" >&2; exit 1; }
 fi
 need() { [ -f "$SECRETS/$1" ] || { echo "manca il segreto $1: usa prima set-secret.sh $1" >&2; exit 1; }; }
 need "$NAME-id"; need "$NAME-refresh"
 [ "$KIND" = outlook ] || need "$NAME-secret"
 
 # Copia di lavoro: si valida PRIMA di toccare il file vero.
-WORK=$(mktemp "$BASE/etc/.config.XXXXXX"); trap 'rm -f "$WORK"' EXIT
+ETC_DIR=$(dirname "$CFG")
+WORK=$(mktemp "$ETC_DIR/.config.XXXXXX"); trap 'rm -f "$WORK"' EXIT
 "$PY" -I -B - "$CFG" "$WORK" "$KIND" "$NAME" "$ADDR" "$TENANT" "$SECRETS" <<'PYEOF'
 import json, os, sys
 src, dst, kind, name, addr, tenant, secrets = sys.argv[1:8]
@@ -69,26 +84,33 @@ echo "config.json aggiornato (copia precedente: config.json.prev)."
 [ "$TEST" = 0 ] || { echo "TEST: nessun riavvio."; exit 0; }
 
 SOCK=$("$PY" -I -B -c 'import json,sys;print(json.load(open(sys.argv[1]))["socket_path"])' "$CFG")
+if [ "$OS" = "Linux" ]; then
+  service_running() { systemctl is-active --quiet mailgw.service; }
+  service_restart() { systemctl restart mailgw.service; }
+else
+  service_running() { grep -q "state = running" < <(launchctl print system/it.mailgw 2>/dev/null); }
+  service_restart() { launchctl kickstart -k system/it.mailgw; }
+fi
 up() {
   for _ in $(seq 1 20); do
     sleep 0.5
-    if [ -S "$SOCK" ] && grep -q "state = running" < <(launchctl print system/it.mailgw 2>/dev/null); then
+    if [ -S "$SOCK" ] && service_running; then
       return 0
     fi
   done
   return 1
 }
-if launchctl kickstart -k system/it.mailgw && up; then
+if service_restart && up; then
   echo "OK: account $NAME attivo, servizio in esecuzione. Verifica con tools/live_check.py."; exit 0
 fi
 echo "ERRORE: il servizio non è ripartito: ripristino la configurazione precedente." >&2
-BACK=$(mktemp "$BASE/etc/.config.XXXXXX")
-if ! { cp -p "$CFG.prev" "$BACK" && chmod 0644 "$BACK" && chown root:wheel "$BACK" && mv -f "$BACK" "$CFG"; }; then
+BACK=$(mktemp "$ETC_DIR/.config.XXXXXX")
+if ! { cp -p "$CFG.prev" "$BACK" && chmod 0644 "$BACK" && chown "root:$ROOT_GROUP" "$BACK" && mv -f "$BACK" "$CFG"; }; then
   rm -f "$BACK"
   echo "RIPRISTINO FALLITO: controlla a mano $CFG e $CFG.prev" >&2
   exit 1
 fi
-if launchctl kickstart -k system/it.mailgw && up; then
+if service_restart && up; then
   echo "Configurazione precedente ripristinata e servizio attivo." >&2
 else
   echo "RIPRISTINO FALLITO: servizio non attivo, controlla a mano." >&2
