@@ -1,5 +1,7 @@
 # Installazione e uso (macOS)
 
+> Per installazioni headless su Linux con `systemd`, vedi [`deploy/README-linux.md`](README-linux.md).
+
 I segreti sono file in `/Library/Application Support/mailgw/secrets/` (di `_mailgw`, 0400, cartella
 0700). Il tuo utente (e quindi i bot) non li legge. Tutte le operazioni quotidiane — richieste di
 approvazione, modi degli strumenti (`Spento` / `Libero` / `Chiedi`), caselle e cronologia — passano

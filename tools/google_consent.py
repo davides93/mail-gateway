@@ -13,7 +13,6 @@ l'invio; il "mai inviare" resta garantito solo dal codice del servizio (CONTRACT
 Un consenso con permessi diversi o più ampi viene rifiutato.
 """
 import getpass
-import http.server
 import secrets
 import subprocess
 import sys
@@ -28,6 +27,10 @@ from mailgw.consent import (
     exchange_google,
     google_auth_url,
     pkce_pair,
+)
+from mailgw.http_hardening import (
+    BoundedThreadingHTTPServer,
+    HardenedRequestHandler,
 )
 from mailgw.providers import oauth
 
@@ -45,15 +48,12 @@ def auth_url(client_id: str, redirect_uri: str, state: str, challenge: str,
                            include_identity=False)
 
 
-class _Server(http.server.ThreadingHTTPServer):
-    daemon_threads = True
-    block_on_close = False
-
+class _Server(BoundedThreadingHTTPServer):
     def handle_error(self, request, client_address):
         pass
 
 
-class _Catcher(http.server.BaseHTTPRequestHandler):
+class _Catcher(HardenedRequestHandler):
     server_version = "mailgw"
     sys_version = ""
     timeout = 5
@@ -99,7 +99,7 @@ class _Catcher(http.server.BaseHTTPRequestHandler):
             self.server.done.set()
 
 
-def listen() -> http.server.ThreadingHTTPServer:
+def listen() -> BoundedThreadingHTTPServer:
     server = _Server(("127.0.0.1", 0), _Catcher)
     server.result = None
     server.done = threading.Event()
