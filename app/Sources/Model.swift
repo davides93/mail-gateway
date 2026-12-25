@@ -99,15 +99,8 @@ final class Model {
             let keys = keys
             api = Api(
                 server: server,
-                channelSign: { try keys.sign(.channel, $0, context: LAContext()) },
+                channelSign: { try await keys.signAsync(.channel, $0, context: LAContext()) },
                 approvalSign: { message, reason in
-                    let context = LAContext()  // nuovo a ogni firma: un Touch ID, una firma
-                    context.localizedReason = reason
-                    context.localizedFallbackTitle = ""
-                    return try keys.sign(.approval, message, context: context)
-                },
-                channelSignAsync: { try await keys.signAsync(.channel, $0, context: LAContext()) },
-                approvalSignAsync: { message, reason in
                     let context = LAContext()  // nuovo a ogni firma: un Touch ID, una firma
                     context.localizedReason = reason
                     context.localizedFallbackTitle = ""
@@ -139,10 +132,10 @@ final class Model {
             do {
                 let polled: PollResult
                 if let since = version {
-                    let reply = try await api.channelAsync("app_events", ["since": since], seconds: 45)
+                    let reply = try await api.channel("app_events", ["since": since], seconds: 45)
                     polled = try PollResult(reply, since: since)
                 } else {
-                    let reply = try await api.channelAsync("app_status")
+                    let reply = try await api.channel("app_status")
                     polled = .state(try ServiceState(reply))
                 }
                 if Task.isCancelled { return }
@@ -227,19 +220,19 @@ final class Model {
     }
 
     func approve(_ item: PendingItem) {
-        run(label: "Approvazione in corso…", { try await $0.approveAsync(item) }) {
+        run(label: "Approvazione in corso…", { try await $0.approve(item) }) {
             self.message = "Approvata. Si esegue quando il bot ripete la richiesta."
         }
     }
 
     func deny(_ item: PendingItem) {
-        run(label: "Rifiuto in corso…", { api -> Void in try await api.channelAsync("app_deny", ["nonce": item.nonce]) }) {
+        run(label: "Rifiuto in corso…", { api -> Void in try await api.channel("app_deny", ["nonce": item.nonce]) }) {
             self.message = "Rifiutata."
         }
     }
 
     func extend(_ item: PendingItem) {
-        run(label: "Estensione scadenza…", { api -> Void in try await api.channelAsync("app_extend", ["nonce": item.nonce]) }) {
+        run(label: "Estensione scadenza…", { api -> Void in try await api.channel("app_extend", ["nonce": item.nonce]) }) {
             self.message = "Scadenza estesa di 5 minuti."
         }
     }
@@ -247,8 +240,8 @@ final class Model {
     func setMode(_ tool: String, _ mode: String) {
         let label = modeNames.first { $0.0 == mode }?.1 ?? mode
         run(label: "Aggiornamento modalità…", { api -> Void in
-            try await api.adminAsync("app_set_mode", ["tool": tool, "mode": mode],
-                                     reason: "impostare «\(toolName(tool))» su \(label)")
+            try await api.admin("app_set_mode", ["tool": tool, "mode": mode],
+                                reason: "impostare «\(toolName(tool))» su \(label)")
         })
     }
 
@@ -263,7 +256,7 @@ final class Model {
                 if generation == accountsGeneration { isLoadingAccounts = false }
             }
             do {
-                let list = AccountList(try await api.channelAsync("app_accounts"))
+                let list = AccountList(try await api.channel("app_accounts"))
                 guard !Task.isCancelled, generation == accountsGeneration, self.api != nil else { return }
                 accounts = list.accounts
                 providers = list.providers.map { ($0.name, $0.configured, $0.needsSecret) }
@@ -279,7 +272,7 @@ final class Model {
     }
 
     private func accountAction(_ op: String, _ args: [String: String], reason: String, label: String) {
-        run(label: label, { api -> AccountOutcome in AccountOutcome(try await api.adminAsync(op, args, reason: reason)) }) { outcome in
+        run(label: label, { api -> AccountOutcome in AccountOutcome(try await api.admin(op, args, reason: reason)) }) { outcome in
             self.message = outcome.messages.map { visible($0) }.joined(separator: " ")
             if let address = outcome.authURL {
                 if let url = loginURL(address) { NSWorkspace.shared.open(url) }
@@ -335,7 +328,7 @@ final class Model {
             }
             do {
                 let args: [String: Any] = before.map { ["before_id": $0, "limit": 100] } ?? ["limit": 100]
-                let page = HistoryPage(try await api.channelAsync("app_history", args))
+                let page = HistoryPage(try await api.channel("app_history", args))
                 guard !Task.isCancelled, generation == historyGeneration, self.api != nil else { return }
                 var seen = more ? Set(history.map(\.id).filter { $0 >= 0 }) : Set<Int>()
                 let unique = page.rows.filter { row in
@@ -376,7 +369,7 @@ final class Model {
 
     func testKey() {
         run(label: "Verifica chiave…",
-            { api -> Void in _ = try await api.approvalSignAsync(Data("prova".utf8), "provare la chiave di approvazione") }) {
+            { api -> Void in _ = try await api.approvalSign(Data("prova".utf8), "provare la chiave di approvazione") }) {
             self.message = "La chiave firma con il Touch ID."
         }
     }
@@ -445,7 +438,7 @@ struct AccountList: Sendable {
                 + [status]
             let summary = fields.map { visible($0 ?? "—") }.joined(separator: " · ")
             let displayName = visible(name ?? "")
-            let reconnectLabel = "Ricollega \(displayName) con Touch ID"
+            let reconnectLabel = reconnectButtonAccessibilityLabel(accountName: name, address: address)
             let disconnectLabel = disconnectButtonAccessibilityLabel(accountName: name, address: address)
             return AccountItem(
                 id: name ?? "#\(index)",
