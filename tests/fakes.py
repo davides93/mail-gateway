@@ -68,6 +68,9 @@ class _ImapHandler(socketserver.StreamRequestHandler):
             messages = self._messages()
             if verb == "CAPABILITY":
                 self.send("* CAPABILITY IMAP4rev1")
+            elif verb == "LIST":
+                for entry in self.server.list_lines:
+                    self.send(f"* LIST {entry}")
             elif verb == "EXAMINE":
                 self.send(f"* {len(messages)} EXISTS")
                 self.send(f"* OK [UIDVALIDITY {self.server.uidvalidity}] ok")
@@ -86,6 +89,11 @@ class _ImapHandler(socketserver.StreamRequestHandler):
                     if bound := re.search(r"\bUID 1:(\d+)\b", command):
                         hi = int(bound[1])
                         matched = [u for u in matched if u <= hi]
+                    elif bound := re.search(r"\bUID (\d+):\*(?=\s|$)", command):
+                        lo = int(bound[1])
+                        if messages:
+                            max_uid = max(messages)
+                            matched = [u for u in matched if u >= lo or u == max_uid]
                 self.send("* SEARCH " + " ".join(map(str, matched)) if matched else "* SEARCH")
             elif command.startswith("UID FETCH"):
                 parts = command.split()
@@ -122,13 +130,14 @@ class _ImapHandler(socketserver.StreamRequestHandler):
 
 
 def fake_imap(raw: bytes = b"", messages: dict[int, dict] | None = None,
-              uids=(5,), search_handler=None, uidvalidity: int = 77):
+              uids=(5,), search_handler=None, uidvalidity: int = 77, list_lines=()):
     server = socketserver.ThreadingTCPServer(("127.0.0.1", 0), _ImapHandler)
     server.daemon_threads = True
     server.raw, server.messages, server.commands, server.literals = raw, messages, [], []
     server.uids = tuple(uids)
     server.search_handler = search_handler
     server.uidvalidity = uidvalidity
+    server.list_lines = tuple(list_lines)
     return _serve(server)
 
 
