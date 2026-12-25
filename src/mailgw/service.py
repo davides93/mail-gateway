@@ -3,7 +3,9 @@ import base64
 import hashlib
 import re
 import secrets
+import threading
 import time
+from collections import OrderedDict
 from email.utils import getaddresses
 
 from . import mime, validate
@@ -14,7 +16,7 @@ from .cache import (
     MessageMeta,
 )
 from .errors import GatewayError
-from .handles import Handles
+from .handles import MAX_HANDLES, Handles
 from .limits import Window
 from .providers.base import FOLDERS, MAX_FOLDERS, MAX_MESSAGE_BYTES, ORDERS, Criteria, Draft, build_quoted_body
 from .sanitize import MAX_BODY_CHARS, one_line, untrusted_content
@@ -39,8 +41,8 @@ SCHEMA = {
     "read_messages": (("account_id", "message_ids"), ("max_chars", "max_total_chars")),
     "list_attachments": (("account_id", "message_id"), ()),
     "fetch_attachment": (("account_id", "message_id", "attachment_id"), ()),
-    "create_draft": (("account_id", "to", "subject", "body_text"),
-                     ("cc", "reply_to_message_id", "quote_original", "reply_all")),
+    "create_draft": (("account_id", "subject", "body_text"),
+                     ("to", "cc", "reply_to_message_id", "quote_original", "reply_all")),
     # Interna, di sola lettura: NON è uno strumento MCP (il proxy la usa per tools/list).
     "get_capabilities": ((), ()),
 }
@@ -92,6 +94,8 @@ class MailService:
         self._fetches = fetches or Window(120, 60, clock=monotonic)
         self._drafts = drafts or Window(10, 3600, clock=monotonic)
         self._handles = Handles()
+        self._folder_names: OrderedDict[str, str] = OrderedDict()
+        self._folder_names_lock = threading.Lock()
         self._cache = MessageCache(
             max_bytes=cache_max_bytes,
             ttl_seconds=cache_ttl_seconds,
@@ -131,6 +135,11 @@ class MailService:
             return context
         if operation == "search_messages":
             self._criteria(account, params)
+            folder = params.get("folder")
+            if isinstance(folder, str) and _FOLDER_HANDLE.fullmatch(folder):
+                with self._folder_names_lock:
+                    display_name = self._folder_names.get(folder, "")
+                context["folder_display_name"] = display_name
         elif operation in ("read_message", "list_attachments"):
             if operation == "read_message":
                 self._page_of(params)
@@ -243,10 +252,18 @@ class MailService:
         if len(found) > MAX_FOLDERS:
             found = found[:MAX_FOLDERS]
             truncated = True
-        handles = {
-            folder.native_id: self._handles.issue("f", account, folder.native_id)
-            for folder in found
-        }
+        handles = {}
+        names = {}
+        for folder in found:
+            handle = self._handles.issue("f", account, folder.native_id)
+            handles[folder.native_id] = handle
+            names[handle] = one_line(folder.display_name)[:MAX_SHOWN]
+        with self._folder_names_lock:
+            for handle, display_name in names.items():
+                self._folder_names[handle] = display_name
+                self._folder_names.move_to_end(handle)
+            while len(self._folder_names) > MAX_HANDLES:
+                self._folder_names.popitem(last=False)
         items = []
         for folder in found:
             entry = {
@@ -390,7 +407,9 @@ class MailService:
             for index, a in enumerate(attachments[:MAX_LISTED_ATTACHMENTS])]
         return items, len(attachments) > MAX_LISTED_ATTACHMENTS
 
-    def _serialize_message(self, account, message_id, fetched, msg, body_slice, next_offset):
+    def _format_message(self, account, message_id, fetched, msg, offset: int, size: int) -> dict:
+        end = offset + size
+        more = end < len(msg.body)
         envelope = {"envelope_from": msg.envelope_from} if msg.envelope_from else {}
         attachments, attachments_truncated = self._format_attachments(
             account, message_id, msg.attachments)
@@ -398,24 +417,21 @@ class MailService:
             "message_id": message_id,
             "received_at": fetched.received_at,
             "total_chars": len(msg.body),
-            "truncated": next_offset is not None,
-            "next_offset": next_offset,
+            "truncated": more,
+            "next_offset": end if more else None,
             "body_source": msg.body_source,
             "attachments": attachments,
             "attachments_truncated": attachments_truncated,
             "untrusted_content": untrusted_content(
                 subject=msg.subject, **{"from": msg.sender}, to=msg.to, cc=msg.cc,
                 reply_to=msg.reply_to, date_header=msg.date,
-                body_text=body_slice, links=msg.links, **envelope),
+                body_text=msg.body[offset:end], links=msg.links, **envelope),
         }
 
     def _read_message(self, account, provider, params):
         offset, size = self._page_of(params)
         fetched, msg = self._load(account, provider, params["message_id"])
-        end = offset + size
-        next_offset = end if end < len(msg.body) else None
-        return self._serialize_message(
-            account, params["message_id"], fetched, msg, msg.body[offset:end], next_offset)
+        return self._format_message(account, params["message_id"], fetched, msg, offset, size)
 
     def _read_messages(self, account, provider, params):
         ids, max_chars, max_total_chars = self._batch_of(params)
@@ -433,13 +449,9 @@ class MailService:
                 continue
             fetched, msg = outcome
             allowed = min(max_chars, remaining)
-            body_slice = msg.body[:allowed]
-            remaining -= len(body_slice)
-            next_offset = len(body_slice) if len(body_slice) < len(msg.body) else None
-            items.append({
-                "ok": True,
-                **self._serialize_message(account, mid, fetched, msg, body_slice, next_offset),
-            })
+            payload = self._format_message(account, mid, fetched, msg, 0, allowed)
+            remaining -= min(allowed, len(msg.body))
+            items.append({"ok": True, **payload})
             retrieved_count += 1
         return {
             "requested_count": len(ids),
@@ -482,7 +494,7 @@ class MailService:
         if has_reply:
             validate.opaque(params["reply_to_message_id"], "reply_to_message_id")
         return Draft(
-            to=validate.recipients(params["to"], "to", 0 if reply_all else 1),
+            to=validate.recipients(params.get("to", []), "to", 0 if reply_all else 1),
             cc=validate.recipients(params.get("cc", []), "cc", 0),
             subject=validate.draft_subject(params["subject"]),
             body=validate.draft_body(params["body_text"]),
@@ -496,7 +508,9 @@ class MailService:
             reply_id = params["reply_to_message_id"]
             draft.reply_to_native_id = self._resolve_message(account, reply_id)
             fetched, original = self._load(account, provider, reply_id)
-            draft.in_reply_to, draft.thread_id = original.message_id, fetched.thread_id
+            draft.in_reply_to = original.message_id
+            draft.references = _build_references(original)
+            draft.thread_id = fetched.thread_id
             if draft.reply_all:
                 draft.to, draft.cc = _resolve_reply_all(
                     provider.address, original, draft.to, draft.cc)
@@ -523,12 +537,24 @@ def _extract_valid_addresses(raw_values: list[str], self_lower: str) -> list[str
     return extracted
 
 
+def _build_references(original: mime.ParsedMessage) -> list[str]:
+    """Costruisce la catena RFC 5322 References ordinata, deduplicata e limitata."""
+    chain = list(original.references) if original.references else (
+        [original.in_reply_to] if original.in_reply_to else []
+    )
+    if original.message_id:
+        chain.append(original.message_id)
+    return mime.cap_references(chain)
+
+
 def _resolve_reply_all(self_address: str, original: mime.ParsedMessage,
                        caller_to: list[str], caller_cc: list[str]) -> tuple[list[str], list[str]]:
-    """Deriva e fonde i destinatari reply-all, escludendo se stessi e deduplicando."""
+    """Deriva e fonde i destinatari reply-all, preferendo Reply-To a From, escludendo se stessi e deduplicando."""
     self_lower = self_address.strip().lower()
-    derived_to = _extract_valid_addresses(
-        ([original.sender] if original.sender else []) + list(original.to), self_lower)
+    primary = _extract_valid_addresses(list(original.reply_to), self_lower)
+    if not primary:
+        primary = _extract_valid_addresses([original.sender] if original.sender else [], self_lower)
+    derived_to = primary + _extract_valid_addresses(list(original.to), self_lower)
     derived_cc = _extract_valid_addresses(list(original.cc), self_lower)
 
     seen: set[str] = set()
