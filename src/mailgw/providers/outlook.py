@@ -1,6 +1,7 @@
 """Microsoft Graph. Nessuna rotta per send, move, delete o PATCH."""
 from collections.abc import Callable
 import threading
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from urllib.parse import parse_qs, quote, urlsplit
 
 from ..errors import GatewayError
@@ -16,6 +17,7 @@ ALLOWED_HOSTS = frozenset({("graph.microsoft.com", 443)})
 BASE_URL = "https://graph.microsoft.com"
 _FOLDERS = {"inbox": "inbox", "sent": "sentitems", "drafts": "drafts"}
 _EXCLUDED_WELL_KNOWN = frozenset({"deleteditems", "junkemail"})
+_EXCLUDED_WELL_KNOWN_ORDER = ("deleteditems", "junkemail")
 _EXCLUDED_NAMES = frozenset({"deleted items", "junk email"})
 _ROLE_BY_WELL_KNOWN = {
     "inbox": "inbox",
@@ -30,6 +32,7 @@ _ROLE_BY_NAME = {
     "archive": "archive",
 }
 MAX_FOLDER_DEPTH = 3
+MAX_FOLDER_WORKERS = 4
 ROUTES = (
     ("GET", r"/v1\.0/me/mailFolders"),
     ("GET", r"/v1\.0/me/mailFolders/(deleteditems|junkemail)"),  # solo per averne l'id
@@ -42,6 +45,7 @@ ROUTES = (
     ("POST", r"/v1\.0/me/messages/[A-Za-z0-9_%=-]+/createReply"),
     ("POST", r"/v1\.0/me/messages/[A-Za-z0-9_%=-]+/createReplyAll"),
 )
+_FOLDER_SELECT = "id,displayName,wellKnownName,childFolderCount,unreadItemCount,totalItemCount"
 _SELECT = "id,conversationId,subject,from,toRecipients,receivedDateTime,hasAttachments,isRead,flag,bodyPreview"
 _THREAD_PAGE_SIZE = 100
 _MAX_EXCLUDED_FOLDERS = 200  # Cestino, Indesiderata e le loro sottocartelle
@@ -156,73 +160,135 @@ class OutlookProvider:
         self._lock = threading.Lock()
         self._excluded_ids: set[str] = set()
         self._excluded_loaded = False
+        self._excluded_event: threading.Event | None = None
 
-    def _fetch_folder_pages(self, path: str, out: list[Folder], parent_id: str | None,
-                            depth: int) -> bool:
-        truncated = False
+    def _fetch_folder_pages(self, path: str, max_items: int) -> tuple[list[dict], list[str], bool]:
+        kept: list[dict] = []
+        excluded: list[str] = []
         token: str | None = None
         while True:
-            params: dict = {"$top": 100}
+            params: dict = {"$top": 100, "$select": _FOLDER_SELECT}
             if token:
                 key, _, value = token.partition("=")
                 params[key] = value
             found = self._http.json("GET", path, params=params)
-            items = found.get("value", [])
-            for idx, item in enumerate(items):
+            for item in found.get("value", []):
                 folder_id = item.get("id")
                 if not isinstance(folder_id, str) or not folder_id:
                     continue
                 if _is_excluded_folder(item):
-                    with self._lock:
-                        self._excluded_ids.add(folder_id)
+                    excluded.append(folder_id)
                     continue
-                if len(out) >= MAX_FOLDERS:
-                    return True
-                display_name = one_line(item.get("displayName") or folder_id)
-                out.append(Folder(
-                    folder_id,
-                    display_name,
-                    _folder_role(item),
-                    parent_id,
-                    unread_count=opt_int(item.get("unreadItemCount")),
-                    total_count=opt_int(item.get("totalItemCount")),
-                ))
-                if (item.get("childFolderCount") or 0) > 0:
-                    if depth < MAX_FOLDER_DEPTH:
-                        child_path = f"/v1.0/me/mailFolders/{quote(folder_id, safe='=')}/childFolders"
-                        if self._fetch_folder_pages(child_path, out, folder_id, depth + 1):
-                            truncated = True
-                            if len(out) >= MAX_FOLDERS:
-                                return True
-                    else:
-                        truncated = True
+                if len(kept) >= max_items:
+                    return kept, excluded, True
+                kept.append(item)
             token = _next_page_token(found)
             if not token:
-                break
-            if len(out) >= MAX_FOLDERS:
-                return True
-        return truncated
+                return kept, excluded, False
+            if len(kept) >= max_items:
+                return kept, excluded, True
 
     def list_folders(self) -> tuple[list[Folder], bool]:
         out: list[Folder] = []
-        truncated = self._fetch_folder_pages("/v1.0/me/mailFolders", out, None, 0)
+        excluded: set[str] = set()
+        truncated = False
+        frontier: list[tuple[str, str | None]] = [("/v1.0/me/mailFolders", None)]
+        executor: ThreadPoolExecutor | None = None
+        try:
+            for depth in range(MAX_FOLDER_DEPTH + 1):
+                if not frontier:
+                    break
+                if len(out) >= MAX_FOLDERS:
+                    truncated = True
+                    break
+                remaining = MAX_FOLDERS - len(out)
+                if len(frontier) == 1:
+                    level_results = [self._fetch_folder_pages(frontier[0][0], remaining)]
+                else:
+                    if executor is None:
+                        executor = ThreadPoolExecutor(
+                            max_workers=MAX_FOLDER_WORKERS,
+                            thread_name_prefix="outlook-folders",
+                        )
+                    future_to_index = {
+                        executor.submit(self._fetch_folder_pages, path, remaining): idx
+                        for idx, (path, _) in enumerate(frontier)
+                    }
+                    level_results = [None] * len(frontier)
+                    for future in as_completed(future_to_index):
+                        level_results[future_to_index[future]] = future.result()
+
+                next_frontier: list[tuple[str, str | None]] = []
+                for (_, parent_id), (items, page_excluded, page_truncated) in zip(frontier, level_results):
+                    excluded.update(page_excluded)
+                    if page_truncated:
+                        truncated = True
+                    for item in items:
+                        if len(out) >= MAX_FOLDERS:
+                            truncated = True
+                            break
+                        folder_id = item["id"]
+                        display_name = one_line(item.get("displayName") or folder_id)
+                        out.append(Folder(
+                            folder_id, display_name, _folder_role(item), parent_id,
+                            unread_count=opt_int(item.get("unreadItemCount")),
+                            total_count=opt_int(item.get("totalItemCount"))))
+                        if (item.get("childFolderCount") or 0) > 0:
+                            if depth < MAX_FOLDER_DEPTH:
+                                child_path = f"/v1.0/me/mailFolders/{quote(folder_id, safe='=')}/childFolders"
+                                next_frontier.append((child_path, folder_id))
+                            else:
+                                truncated = True
+                frontier = next_frontier
+        finally:
+            if executor is not None:
+                executor.shutdown(wait=True, cancel_futures=True)
+
         with self._lock:
+            self._excluded_ids.update(excluded)
             self._excluded_loaded = True
         return out, truncated
 
     def _ensure_excluded_ids(self) -> frozenset[str]:
-        with self._lock:
-            loaded = self._excluded_loaded
-            current = frozenset(self._excluded_ids)
-        if loaded:
-            return current
-        try:
-            self.list_folders()
-        except GatewayError as exc:
-            if exc.code != "NOT_FOUND":
-                raise
-        with self._lock:
-            return frozenset(self._excluded_ids)
+        while True:
+            with self._lock:
+                if self._excluded_loaded:
+                    return frozenset(self._excluded_ids)
+                event = self._excluded_event
+                if event is None:
+                    event = threading.Event()
+                    self._excluded_event = event
+                    leader = True
+                else:
+                    leader = False
+            if not leader:
+                event.wait()
+                continue
+            try:
+                discovered: set[str] = set()
+                for well_known in _EXCLUDED_WELL_KNOWN_ORDER:
+                    try:
+                        found = self._http.json(
+                            "GET",
+                            f"/v1.0/me/mailFolders/{well_known}",
+                            params={"$select": "id"},
+                        )
+                    except GatewayError as exc:
+                        if exc.code == "NOT_FOUND":
+                            continue
+                        raise
+                    folder_id = found.get("id")
+                    if isinstance(folder_id, str) and folder_id:
+                        discovered.add(folder_id)
+                with self._lock:
+                    self._excluded_ids.update(discovered)
+                    self._excluded_loaded = True
+                    return frozenset(self._excluded_ids)
+            finally:
+                with self._lock:
+                    if self._excluded_event is event:
+                        self._excluded_event = None
+                event.set()
 
     def close(self) -> None:
         self._http.close()
