@@ -151,20 +151,23 @@ def _batch_imap(
                             bs = msg.get("bodystructure", _BS_PLAIN)
                             self.send(f"* {seq} FETCH (UID {uid} BODYSTRUCTURE {bs})")
                     else:
-                        uid = int(parts[2])
-                        msg = box["messages"].get(uid)
-                        if msg is None or uid in expunged:
-                            self.send(f"{tag} OK done")
-                            continue
-                        raw = msg["raw"]
-                        data = (
-                            raw if "BODY.PEEK[]" in command
-                            else raw.replace(b"\r\n", b"\n").split(b"\n\n", 1)[0] + b"\n\n"
-                        )
-                        self.wfile.write(
-                            f"* 1 FETCH (UID {uid} BODY[] {{{len(data)}}}\r\n".encode("ascii")
-                            + data + b")\r\n"
-                        )
+                        for seq, uid in enumerate((int(u) for u in parts[2].split(",")), 1):
+                            msg = box["messages"].get(uid)
+                            if msg is None or uid in expunged:
+                                continue
+                            raw = msg["raw"]
+                            if "BODYSTRUCTURE" in command:
+                                bs = msg.get("bodystructure", _BS_PLAIN)
+                                self.send(f"* {seq} FETCH (UID {uid} BODYSTRUCTURE {bs})")
+                            else:
+                                data = (
+                                    raw if "BODY.PEEK[]" in command
+                                    else raw.replace(b"\r\n", b"\n").split(b"\n\n", 1)[0] + b"\n\n"
+                                )
+                                self.wfile.write(
+                                    f"* {seq} FETCH (UID {uid} BODY[] {{{len(data)}}}\r\n"
+                                    .encode("ascii") + data + b")\r\n"
+                                )
                 elif verb == "LOGOUT":
                     self.send("* BYE")
                     self.send(f"{tag} OK")
@@ -197,7 +200,7 @@ def _meta_fetch_commands(commands: list[str]) -> list[str]:
 
 
 # ---------------------------------------------------------------------------
-# 1. _CommandGuard tests for multi-UID FETCH_META vs single-UID items
+# 1. _CommandGuard tests for bounded multi-UID FETCH
 # ---------------------------------------------------------------------------
 
 def test_command_guard_allows_bounded_meta_uid_sets_and_blocks_unsafe_sets():
@@ -212,24 +215,22 @@ def test_command_guard_allows_bounded_meta_uid_sets_and_blocks_unsafe_sets():
         conn.login("a", "b")
         conn.select("INBOX", readonly=True)
 
-        # Allowed: single UID and comma-separated positive ints up to META_BATCH_SIZE (50)
-        for uid_set in (
-            "1",
-            "1,2,3",
-            ",".join(str(i) for i in range(1, META_BATCH_SIZE + 1)),
-        ):
-            status, _ = conn.uid("FETCH", uid_set, FETCH_META)
-            assert status == "OK"
+        # Allowed: single UID and comma-separated positive ints up to META_BATCH_SIZE (50).
+        # Lo stesso limite vale per metadati, strutture e corpi, letti a lotti per pagina.
+        items = (FETCH_META, FETCH_BODYSTRUCTURE, FETCH_HEADERS, FETCH_FULL)
+        for item in items:
+            for uid_set in (
+                "1",
+                "1,2,3",
+                ",".join(str(i) for i in range(1, META_BATCH_SIZE + 1)),
+            ):
+                status, _ = conn.uid("FETCH", uid_set, item)
+                assert status == "OK"
 
-        # Allowed: single UID for BODYSTRUCTURE, HEADERS, FULL
-        for item in (FETCH_BODYSTRUCTURE, FETCH_HEADERS, FETCH_FULL):
-            status, _ = conn.uid("FETCH", "1", item)
-            assert status == "OK"
-
-        # Blocked for FETCH_META: >50 UIDs, ranges, wildcards, whitespace, 0, leading 0, malformed
+        # Blocked for every item: >50 UIDs, ranges, wildcards, whitespace, 0, leading 0, malformed
         sent = list(fake.commands)
         oversized = ",".join(str(i) for i in range(1, META_BATCH_SIZE + 2))
-        bad_meta_sets = [
+        bad_uid_sets = [
             oversized,
             "",
             "0",
@@ -250,14 +251,8 @@ def test_command_guard_allows_bounded_meta_uid_sets_and_blocks_unsafe_sets():
             "1,abc",
             "²",
         ]
-        for bad in bad_meta_sets:
-            with pytest.raises((GatewayError, imaplib.IMAP4.error)):
-                conn.uid("FETCH", bad, FETCH_META)
-
-        # Blocked for single-UID fetch items: comma-separated lists, ranges, wildcards, 0.
-        # BODYSTRUCTURE accepts explicit UID lists too (batched attachment check).
-        for item in (FETCH_HEADERS, FETCH_FULL):
-            for bad in ("1,2", "1:2", "*", "0", "1,2,3"):
+        for item in items:
+            for bad in bad_uid_sets:
                 with pytest.raises((GatewayError, imaplib.IMAP4.error)):
                     conn.uid("FETCH", bad, item)
         for bad in ("1:2", "*", "0"):
@@ -669,7 +664,9 @@ def test_search_all_has_attachments_with_date_bounds_batches_meta():
     ("unsolicited_after", False),   # aggiornamento piu' recente: valgono i nuovi flag
 ])
 @pytest.mark.parametrize("has_attachments", [False, True])
-def test_unsolicited_flags_update_keeps_message_in_date_search(position, unread, has_attachments):
+@pytest.mark.parametrize("dated", [True, False])
+def test_unsolicited_flags_update_keeps_message_and_received_date(
+        position, unread, has_attachments, dated):
     messages = {
         uid: {"date": "16-Dec-2026 10:00:00 +0000", "raw": _attached_email(f"M{uid}"),
               "flags": (), "bodystructure": _BS_PDF}
@@ -682,7 +679,9 @@ def test_unsolicited_flags_update_keeps_message_in_date_search(position, unread,
     )
     prov = _provider(srv)
     try:
-        args = {"account_id": "pec", "after": "2026-12-16", "before": "2026-12-17"}
+        args = {"account_id": "pec"}
+        if dated:
+            args |= {"after": "2026-12-16", "before": "2026-12-17"}
         if has_attachments:
             args["has_attachments"] = True
         res = MailService({"pec": prov}).dispatch("search_messages", args)
