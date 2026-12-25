@@ -114,7 +114,6 @@ func accessControl(_ role: KeyRole) throws -> SecAccessControl {
 }
 
 protocol KeyStore: Sendable {
-    var kind: String { get }
     /// DER SubjectPublicKeyInfo; crea la chiave se non esiste.
     func publicDER(_ role: KeyRole) throws -> Data
     func sign(_ role: KeyRole, _ message: Data, context: LAContext) throws -> Data
@@ -158,8 +157,6 @@ extension KeyStore {
 /// Prodotto: chiavi permanenti nel portachiavi data-protection, in un access group che solo un'app
 /// con quell'entitlement (e il suo provisioning profile) può leggere. Nessun file, nessun ripiego.
 final class KeychainKeys: KeyStore {
-    let kind = "chiavi permanenti nel portachiavi riservato all'app"
-
     private func group() throws -> String {
         guard let group = Bundle.main.object(forInfoDictionaryKey: "MailGWAccessGroup") as? String else {
             throw KeyFailure(text: "App costruita senza provisioning profile: la chiave riservata non è disponibile.")

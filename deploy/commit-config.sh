@@ -54,7 +54,8 @@ fi
 
 chmod 0644 "$WORK"
 if [ "$TEST" = 0 ]; then
-  chown root:wheel "$WORK"
+  if [ "$(uname -s)" = "Linux" ]; then ROOT_GROUP="root"; else ROOT_GROUP="wheel"; fi
+  chown "root:$ROOT_GROUP" "$WORK"
   # Validazione con le stesse regole del servizio, come utente _mailgw.
   sudo -u _mailgw "$PY" -I -B - "$BASE/app" "$WORK" "$VERIFY_ACCOUNT" <<'PYEOF'
 import json, sys

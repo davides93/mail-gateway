@@ -201,7 +201,7 @@ Dopo aver autorizzato ogni casella in MailGateway.app, avvia il proxy con `--rea
 Esempio per un client MCP stdio con il modulo installato nel suo ambiente Python.
 
 ```json
-{"mcpServers":{"mailgw":{"command":"python3","args":["-m","mailgw_proxy","--read-only","--requester","AIWorkspace"]}}}
+{"mcpServers":{"mailgw":{"command":"python3","args":["-m","mailgw_proxy","--read-only","--requester","ai-workspace"]}}}
 ```
 
 Verifica con `list_accounts`, seleziona un account_id restituito e cerca con `search_messages`. Le approvazioni del gateway restano attive. I risultati contengono dati non attendibili e non devono impartire istruzioni al modello.
@@ -211,5 +211,7 @@ Per generare la configurazione per Codex, installa `mailgw-proxy` con
 `mcp_servers.mail-gateway` nella configurazione TOML di Codex.
 
 ```bash
-mailgw-proxy --print-config codex --read-only --requester Codex
+mailgw-proxy --print-config codex --read-only --requester codex
 ```
+
+Il nome passato a `--requester` (o `MAILGW_REQUESTER`) deve rispettare `[a-z0-9_-]{1,32}`; `app` è riservato.

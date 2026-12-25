@@ -191,11 +191,6 @@ private func exchange(_ server: Server, payload: Data, seconds: Int, box: Socket
 }
 
 /// Una richiesta, una risposta. Non invia nulla se il peer non è l'utente del servizio.
-func call(_ server: Server, _ request: [String: Any], seconds: Int = 15) throws -> [String: Any] {
-    let payload = try encodeRequest(request)
-    return try decodeReply(try exchange(server, payload: payload, seconds: seconds))
-}
-
 /// Versione asincrona e cancellabile su coda dedicata fuori dal pool cooperativo Swift.
 func callAsync(_ server: Server, _ request: [String: Any], seconds: Int = 15) async throws -> [String: Any] {
     let payload = try encodeRequest(request)
