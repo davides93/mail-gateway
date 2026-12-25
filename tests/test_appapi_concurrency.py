@@ -174,6 +174,11 @@ def _pec_args(name="pec1", address="me@pec.example.test"):
     }
 
 
+# The slow side holds until it is released, 5 s at most: a call that waited for it would take that
+# long. Anything well below that proves it was not blocked, also on a busy CI runner.
+NOT_BLOCKED_S = 2.0
+
+
 def _wait_listener_closed(api: AppApi, timeout: float = 3.0) -> None:
     deadline = time.monotonic() + timeout
     while api._listener is not None and time.monotonic() < deadline:
@@ -211,19 +216,19 @@ def test_slow_pec_check_does_not_block_oauth_provider_or_callback(env, token_ser
         t0 = time.monotonic()
         r_oauth = api._oauth_start({"provider": "google", "name": "g2", "address": "two@gmail.com"})
         dt_oauth = time.monotonic() - t0
-        assert r_oauth["ok"] and dt_oauth < 0.2
+        assert r_oauth["ok"] and dt_oauth < NOT_BLOCKED_S
 
         t0 = time.monotonic()
         r_prov = api._provider_save({
             "provider": "microsoft", "client_id": "MS-NEW", "replace": "yes",
         })
         dt_prov = time.monotonic() - t0
-        assert r_prov["ok"] and dt_prov < 0.2
+        assert r_prov["ok"] and dt_prov < NOT_BLOCKED_S
 
         t0 = time.monotonic()
         status, _ = _callback_from_url(pre["auth_url"], code="C1")
         dt_cb = time.monotonic() - t0
-        assert status == 200 and dt_cb < 0.2
+        assert status == 200 and dt_cb < NOT_BLOCKED_S
     finally:
         release.set()
         t.join(timeout=5)
@@ -268,11 +273,11 @@ def test_slow_google_revoke_does_not_block_oauth_or_callback(env, token_server):
 
         t0 = time.monotonic()
         r_prov = api._provider_save({"provider": "microsoft", "client_id": "MS-2", "replace": "yes"})
-        assert r_prov["ok"] and (time.monotonic() - t0) < 0.2
+        assert r_prov["ok"] and (time.monotonic() - t0) < NOT_BLOCKED_S
 
         t0 = time.monotonic()
         status, _ = _callback_from_url(second["auth_url"], code="C2")
-        assert status == 200 and (time.monotonic() - t0) < 0.2
+        assert status == 200 and (time.monotonic() - t0) < NOT_BLOCKED_S
     finally:
         release.set()
         t.join(timeout=5)
@@ -316,7 +321,7 @@ def test_slow_oauth_exchange_does_not_block_concurrent_callback_or_admin_and_kee
         # Il secondo callback (su ThreadingHTTPServer) completa subito mentre il primo è in volo
         t0 = time.monotonic()
         status2, _ = _callback_from_url(f2["auth_url"], code="FAST")
-        assert status2 == 200 and (time.monotonic() - t0) < 0.2
+        assert status2 == 200 and (time.monotonic() - t0) < NOT_BLOCKED_S
 
         # Ora app.flows è vuoto, ma il primo callback è ancora in volo: il listener deve restare vivo
         time.sleep(1.2)
