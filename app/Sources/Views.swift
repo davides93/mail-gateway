@@ -64,7 +64,7 @@ struct ContentView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            verbatim(model.status).font(.headline).fixedSize(horizontal: false, vertical: true)
+            SectionHeading(model.status, level: .h1, font: .headline)
             verbatim("Versione \(appVersion)").font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
                 .fixedSize(horizontal: false, vertical: true)
             if !model.message.isEmpty {
@@ -234,19 +234,12 @@ private struct RequestView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            verbatim(shown.operation).font(.title.bold())
-                .fixedSize(horizontal: false, vertical: true)
-            verbatim("Richiedente: \(requesterLabel(shown.requester))").font(.title3.bold())
-                .fixedSize(horizontal: false, vertical: true)
+            SectionHeading(shown.operation, level: .h1, font: .title.bold(), sanitized: true)
+            SectionHeading("Richiedente: \(requesterLabel(shown.requester))", level: .h2, font: .title3.bold(), sanitized: true)
             // Campi fissi: stanno sopra il corpo e il corpo non può spostarli.
             let list = VStack(alignment: .leading, spacing: 4) {
                 ForEach(shown.fields, id: \.label) { field in
-                    AdaptiveLabeledRow(labelWidth: 130, alignment: .top, minContentWidth: 240) {
-                        verbatim(field.label).bold()
-                    } content: {
-                        verbatim(field.values.isEmpty ? "—" : field.values.joined(separator: "\n"))
-                            .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
-                    }
+                    MetadataFieldRow(label: field.label, values: field.values, sanitized: true)
                 }
             }.frame(maxWidth: .infinity, alignment: .leading)
             if shown.fields.reduce(0, { $0 + max(1, $1.values.count) }) > 12 {
@@ -424,12 +417,10 @@ private struct AccountsTab: View {
         let missingTenant = provider == "microsoft" && resolvedMicrosoftTenant.isEmpty
         return VStack(alignment: .leading, spacing: 6) {
             LabeledInputRow("Fornitore") {
-                Picker("Fornitore", selection: $provider) {
+                AccessibleSegmentedPicker("Fornitore", selection: $provider) {
                     verbatim("Google").tag("google")
                     verbatim("Microsoft").tag("microsoft")
                 }
-                .pickerStyle(.segmented)
-                .labelsHidden()
             }
             LabeledInputRow("Nome breve", caption: shortNameFormatHint) {
                 TextField("Nome breve", text: $name, prompt: verbatim("es. gmail1"))
@@ -482,12 +473,10 @@ private struct AccountsTab: View {
         let current = model.providers.first { $0.name == provider }
         return VStack(alignment: .leading, spacing: 6) {
             LabeledInputRow("Fornitore") {
-                Picker("Fornitore", selection: $provider) {
+                AccessibleSegmentedPicker("Fornitore", selection: $provider) {
                     verbatim("Google").tag("google")
                     verbatim("Microsoft").tag("microsoft")
                 }
-                .pickerStyle(.segmented)
-                .labelsHidden()
             }
             if provider == "google" {
                 verbatim("Requisiti app Google: client OAuth «App desktop» con Gmail API e stato "
@@ -593,17 +582,10 @@ private struct HistoryTab: View {
 private struct KeyTab: View {
     let model: Model
     @State private var confirmDelete = false
-    @ScaledMetric(relativeTo: .subheadline) private var statusDotSize: CGFloat = 9
 
     var body: some View {
         AdaptiveScrollContainer {
-            HStack(spacing: 8) {
-                Circle()
-                    .fill(connectionColor)
-                    .frame(width: statusDotSize, height: statusDotSize)
-                verbatim(connectionLabel).font(.subheadline.weight(.medium))
-                    .fixedSize(horizontal: false, vertical: true)
-            }
+            StatusDot(color: connectionColor, label: connectionLabel)
             GroupBox("Come registrare la chiave (una sola volta)") {
                 VStack(alignment: .leading, spacing: 4) {
                     verbatim("1. Copia il comando di registrazione con il pulsante qui sotto.")
