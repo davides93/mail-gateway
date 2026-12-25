@@ -744,6 +744,97 @@ def test_ipv6_loopback_binding_and_host_origin_validation():
             connect_host="::1",
         )
         assert status == 421
+
+        # GET /health su IPv6 loopback senza token
+        status, headers, body = _http_request(
+            port,
+            "GET",
+            path="/health",
+            token=None,
+            host_header=f"[::1]:{port}",
+            origin=f"http://[::1]:{port}",
+            connect_host="::1",
+        )
+        assert status == 200
+        assert json.loads(body) == {"status": "healthy"}
+        assert headers.get("cache-control") == "no-store"
+    finally:
+        _stop_http_server(server, thread)
+
+
+# ---- Sonda di liveness /health ----
+
+
+def test_health_endpoint_loopback_security_and_mcp_isolation(capsys):
+    client = StubClient()
+    proxy = McpProxy(client, AttachmentStore(None, 1024))
+    server, thread = _start_http_server(proxy)
+    try:
+        port = server.bound_port
+
+        # GET /health senza Authorization -> 200 JSON con Cache-Control: no-store
+        status, headers, body = _http_request(port, "GET", path="/health", token=None)
+        assert status == 200
+        assert headers["content-type"].startswith("application/json")
+        assert headers.get("cache-control") == "no-store"
+        assert headers.get("x-content-type-options") == "nosniff"
+        assert json.loads(body) == {"status": "healthy"}
+
+        # GET /health con Origin loopback valido -> 200
+        status, _, body = _http_request(
+            port, "GET", path="/health", token=None, origin=f"http://localhost:{port}"
+        )
+        assert status == 200
+        assert json.loads(body) == {"status": "healthy"}
+
+        # HEAD /health senza Authorization -> 200 corpo vuoto e Cache-Control: no-store
+        status, headers, body = _http_request(port, "HEAD", path="/health", token=None)
+        assert status == 200
+        assert headers.get("cache-control") == "no-store"
+        assert body == b""
+
+        # Host non valido su /health -> 421
+        for bad_host in ("evil.example:8765", f"127.0.0.1:{port + 1}"):
+            status, _, _ = _http_request(
+                port, "GET", path="/health", token=None, host_header=bad_host
+            )
+            assert status == 421, bad_host
+            status, _, _ = _http_request(
+                port, "HEAD", path="/health", token=None, host_header=bad_host
+            )
+            assert status == 421, bad_host
+
+        # Origin non valido su /health -> 403
+        for bad_origin in ("https://evil.example", "http://evil.example", "null"):
+            status, _, _ = _http_request(
+                port, "GET", path="/health", token=None, origin=bad_origin
+            )
+            assert status == 403, bad_origin
+            status, _, _ = _http_request(
+                port, "HEAD", path="/health", token=None, origin=bad_origin
+            )
+            assert status == 403, bad_origin
+
+        # GET /mcp resta 405 e POST /mcp senza token resta 401
+        status, headers, _ = _http_request(port, "GET", path="/mcp")
+        assert status == 405
+        assert "POST" in headers.get("allow", "")
+
+        status, headers, _ = _http_request(
+            port,
+            "POST",
+            path="/mcp",
+            body={"jsonrpc": "2.0", "id": 1, "method": "ping"},
+            token=None,
+        )
+        assert status == 401
+        assert headers.get("www-authenticate") == "Bearer"
+
+        # /health non contatta mai il gateway e non espone segreti
+        assert client.calls == []
+        captured = capsys.readouterr()
+        assert TEST_TOKEN not in captured.out
+        assert TEST_TOKEN not in captured.err
     finally:
         _stop_http_server(server, thread)
 
