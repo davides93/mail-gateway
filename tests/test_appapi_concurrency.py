@@ -1,4 +1,5 @@
 """Concorrenza di AppApi._admin, isolamento messaggi, callback OAuth e probe PEC leggero."""
+
 import base64
 import http.client
 import json
@@ -13,17 +14,26 @@ import pytest
 
 from mailgw import accounts, config, consent
 from mailgw.appapi import AppApi
-from mailgw.providers.imap_pec import ALLOWED_DRAFTS, ALLOWED_ENDPOINTS, GuardedIMAP4, ImapPecProvider
+from mailgw.providers.imap_pec import (
+    ALLOWED_DRAFTS,
+    ALLOWED_ENDPOINTS,
+    GuardedIMAP4,
+    ImapPecProvider,
+)
 from mailgw.service import MailService
 
 CLIENT_ID = "FINTO-client-id"
 CLIENT_SECRET = "FINTO-client-secret"
 REFRESH = "FINTO-refresh-token"
-G_SCOPE = " ".join(consent.GOOGLE_SCOPES + ("openid", "email"))
+G_SCOPE = " ".join((*consent.GOOGLE_SCOPES, "openid", "email"))
 
 
 def _id_token(email: str) -> str:
-    body = base64.urlsafe_b64encode(json.dumps({"email": email}).encode()).decode().rstrip("=")
+    body = (
+        base64.urlsafe_b64encode(json.dumps({"email": email}).encode())
+        .decode()
+        .rstrip("=")
+    )
     return f"x.{body}.y"
 
 
@@ -139,24 +149,45 @@ def token_server():
     server.lock = threading.Lock()
     server.forms = []
     server.hook = None
-    server.reply = (200, {"refresh_token": REFRESH, "scope": G_SCOPE, "id_token": _id_token("me@gmail.com")})
-    threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
+    server.reply = (
+        200,
+        {
+            "refresh_token": REFRESH,
+            "scope": G_SCOPE,
+            "id_token": _id_token("me@gmail.com"),
+        },
+    )
+    threading.Thread(
+        target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True
+    ).start()
     yield server
     server.shutdown()
     server.server_close()
 
 
 def _make_api(env, token_server, pec_check=None):
-    root, cfg, _ = env
+    _root, cfg, _ = env
     port = token_server.server_address[1]
     hosts = frozenset({("127.0.0.1", port)})
     app = accounts.AccountStore(
         str(cfg),
         root_check=lambda p: None,
         reload_service=lambda d: True,
-        google_kwargs={"url": f"http://127.0.0.1:{port}/g", "hosts": hosts, "loopback": True},
-        microsoft_kwargs={"url": f"http://127.0.0.1:{port}/m", "hosts": hosts, "loopback": True},
-        revoke_kwargs={"url": f"http://127.0.0.1:{port}/revoke", "hosts": hosts, "loopback": True},
+        google_kwargs={
+            "url": f"http://127.0.0.1:{port}/g",
+            "hosts": hosts,
+            "loopback": True,
+        },
+        microsoft_kwargs={
+            "url": f"http://127.0.0.1:{port}/m",
+            "hosts": hosts,
+            "loopback": True,
+        },
+        revoke_kwargs={
+            "url": f"http://127.0.0.1:{port}/revoke",
+            "hosts": hosts,
+            "loopback": True,
+        },
         pec_check=pec_check or (lambda *a: True),
     )
     gate = _DummyGate()
@@ -199,7 +230,9 @@ def test_slow_pec_check_does_not_block_oauth_provider_or_callback(env, token_ser
     api, app, _ = _make_api(env, token_server, pec_check=slow_pec)
 
     # Avvia un flusso OAuth prima del PEC lento per testare anche il callback concorrente
-    pre = api._oauth_start({"provider": "google", "name": "g1", "address": "me@gmail.com"})
+    pre = api._oauth_start(
+        {"provider": "google", "name": "g1", "address": "me@gmail.com"}
+    )
     assert pre["ok"]
 
     pec_result = {}
@@ -214,14 +247,20 @@ def test_slow_pec_check_does_not_block_oauth_provider_or_callback(env, token_ser
         assert lock_held_during_probe == [False]
 
         t0 = time.monotonic()
-        r_oauth = api._oauth_start({"provider": "google", "name": "g2", "address": "two@gmail.com"})
+        r_oauth = api._oauth_start(
+            {"provider": "google", "name": "g2", "address": "two@gmail.com"}
+        )
         dt_oauth = time.monotonic() - t0
         assert r_oauth["ok"] and dt_oauth < NOT_BLOCKED_S
 
         t0 = time.monotonic()
-        r_prov = api._provider_save({
-            "provider": "microsoft", "client_id": "MS-NEW", "replace": "yes",
-        })
+        r_prov = api._provider_save(
+            {
+                "provider": "microsoft",
+                "client_id": "MS-NEW",
+                "replace": "yes",
+            }
+        )
         dt_prov = time.monotonic() - t0
         assert r_prov["ok"] and dt_prov < NOT_BLOCKED_S
 
@@ -240,15 +279,19 @@ def test_slow_pec_check_does_not_block_oauth_provider_or_callback(env, token_ser
 
 
 def test_slow_google_revoke_does_not_block_oauth_or_callback(env, token_server):
-    api, app, _ = _make_api(env, token_server)
+    api, _app, _ = _make_api(env, token_server)
 
     # Collega prima gmail1 da scollegare
-    first = api._oauth_start({"provider": "google", "name": "gmail1", "address": "me@gmail.com"})
+    first = api._oauth_start(
+        {"provider": "google", "name": "gmail1", "address": "me@gmail.com"}
+    )
     assert _callback_from_url(first["auth_url"])[0] == 200
     _wait_listener_closed(api)
 
     # Prepara un secondo flusso OAuth il cui callback arriverà durante la revoca lenta
-    second = api._oauth_start({"provider": "google", "name": "gmail2", "address": "two@gmail.com"})
+    second = api._oauth_start(
+        {"provider": "google", "name": "gmail2", "address": "two@gmail.com"}
+    )
     assert second["ok"]
 
     entered = threading.Event()
@@ -261,18 +304,31 @@ def test_slow_google_revoke_does_not_block_oauth_or_callback(env, token_server):
             entered.set()
             release.wait(timeout=5)
             return (200, {})
-        return (200, {"refresh_token": "R2", "scope": G_SCOPE, "id_token": _id_token("two@gmail.com")})
+        return (
+            200,
+            {
+                "refresh_token": "R2",
+                "scope": G_SCOPE,
+                "id_token": _id_token("two@gmail.com"),
+            },
+        )
 
     token_server.hook = hook
     rem_result = {}
-    t = threading.Thread(target=lambda: rem_result.setdefault("v", api._account_remove({"name": "gmail1"})))
+    t = threading.Thread(
+        target=lambda: rem_result.setdefault(
+            "v", api._account_remove({"name": "gmail1"})
+        )
+    )
     t.start()
     assert entered.wait(timeout=2)
     try:
         assert lock_held_during_revoke == [False]
 
         t0 = time.monotonic()
-        r_prov = api._provider_save({"provider": "microsoft", "client_id": "MS-2", "replace": "yes"})
+        r_prov = api._provider_save(
+            {"provider": "microsoft", "client_id": "MS-2", "replace": "yes"}
+        )
         assert r_prov["ok"] and (time.monotonic() - t0) < NOT_BLOCKED_S
 
         t0 = time.monotonic()
@@ -293,8 +349,12 @@ def test_slow_oauth_exchange_does_not_block_concurrent_callback_or_admin_and_kee
 ):
     api, app, _ = _make_api(env, token_server)
 
-    f1 = api._oauth_start({"provider": "google", "name": "g1", "address": "one@gmail.com"})
-    f2 = api._oauth_start({"provider": "google", "name": "g2", "address": "two@gmail.com"})
+    f1 = api._oauth_start(
+        {"provider": "google", "name": "g1", "address": "one@gmail.com"}
+    )
+    f2 = api._oauth_start(
+        {"provider": "google", "name": "g2", "address": "two@gmail.com"}
+    )
     assert f1["ok"] and f2["ok"]
 
     entered = threading.Event()
@@ -306,13 +366,31 @@ def test_slow_oauth_exchange_does_not_block_concurrent_callback_or_admin_and_kee
             lock_held_during_exchange.append(api._admin.locked())
             entered.set()
             release.wait(timeout=5)
-            return (200, {"refresh_token": "R1", "scope": G_SCOPE, "id_token": _id_token("one@gmail.com")})
-        return (200, {"refresh_token": "R2", "scope": G_SCOPE, "id_token": _id_token("two@gmail.com")})
+            return (
+                200,
+                {
+                    "refresh_token": "R1",
+                    "scope": G_SCOPE,
+                    "id_token": _id_token("one@gmail.com"),
+                },
+            )
+        return (
+            200,
+            {
+                "refresh_token": "R2",
+                "scope": G_SCOPE,
+                "id_token": _id_token("two@gmail.com"),
+            },
+        )
 
     token_server.hook = hook
 
     cb1 = {}
-    t = threading.Thread(target=lambda: cb1.setdefault("r", _callback_from_url(f1["auth_url"], code="SLOW")))
+    t = threading.Thread(
+        target=lambda: cb1.setdefault(
+            "r", _callback_from_url(f1["auth_url"], code="SLOW")
+        )
+    )
     t.start()
     assert entered.wait(timeout=2)
     try:
@@ -329,7 +407,9 @@ def test_slow_oauth_exchange_does_not_block_concurrent_callback_or_admin_and_kee
             assert app.flows == {}
             assert api._active_callbacks == 1
             assert api._listener is not None
-        port = urlsplit(parse_qs(urlsplit(f1["auth_url"]).query)["redirect_uri"][0]).port
+        port = urlsplit(
+            parse_qs(urlsplit(f1["auth_url"]).query)["redirect_uri"][0]
+        ).port
         probe_status, _ = _http_get(port, "/oauth/callback?state=unknown")
         assert probe_status == 400
     finally:
@@ -345,8 +425,10 @@ def test_slow_oauth_exchange_does_not_block_concurrent_callback_or_admin_and_kee
 
 
 def test_concurrent_finish_callback_same_state_succeeds_at_most_once(env, token_server):
-    api, app, _ = _make_api(env, token_server)
-    started = api._oauth_start({"provider": "google", "name": "g1", "address": "me@gmail.com"})
+    api, _app, _ = _make_api(env, token_server)
+    started = api._oauth_start(
+        {"provider": "google", "name": "g1", "address": "me@gmail.com"}
+    )
     state = parse_qs(urlsplit(started["auth_url"]).query)["state"][0]
 
     barrier = threading.Barrier(2)
@@ -370,11 +452,15 @@ def test_concurrent_finish_callback_same_state_succeeds_at_most_once(env, token_
     _wait_listener_closed(api)
 
 
-def test_concurrent_admin_actions_isolate_messages_and_preserve_accounts_json(env, token_server):
+def test_concurrent_admin_actions_isolate_messages_and_preserve_accounts_json(
+    env, token_server
+):
     api, app, _ = _make_api(env, token_server)
 
     # Crea una casella gmail1 da rimuovere in parallelo all'aggiunta PEC e al salvataggio provider
-    started = api._oauth_start({"provider": "google", "name": "gmail1", "address": "me@gmail.com"})
+    started = api._oauth_start(
+        {"provider": "google", "name": "gmail1", "address": "me@gmail.com"}
+    )
     assert _callback_from_url(started["auth_url"])[0] == 200
     _wait_listener_closed(api)
 
@@ -402,9 +488,13 @@ def test_concurrent_admin_actions_isolate_messages_and_preserve_accounts_json(en
 
     def run_provider():
         barrier.wait(timeout=3)
-        results["provider"] = api._provider_save({
-            "provider": "microsoft", "client_id": "MS-ISOLATED", "replace": "yes",
-        })
+        results["provider"] = api._provider_save(
+            {
+                "provider": "microsoft",
+                "client_id": "MS-ISOLATED",
+                "replace": "yes",
+            }
+        )
 
     threads = [
         threading.Thread(target=run_pec),
@@ -435,7 +525,9 @@ def test_concurrent_admin_actions_isolate_messages_and_preserve_accounts_json(en
     assert accounts["pec1"]["type"] == "pec"
 
 
-def test_concurrent_same_name_different_type_commit_rejected_under_secrets_lock(env, token_server):
+def test_concurrent_same_name_different_type_commit_rejected_under_secrets_lock(
+    env, token_server
+):
     pec_entered = threading.Event()
     pec_release = threading.Event()
 
@@ -444,14 +536,18 @@ def test_concurrent_same_name_different_type_commit_rejected_under_secrets_lock(
         pec_release.wait(timeout=5)
         return True
 
-    api, app, _ = _make_api(env, token_server, pec_check=gated_pec)
+    api, _app, _ = _make_api(env, token_server, pec_check=gated_pec)
 
     # Entrambi passano la validazione iniziale sullo stesso nome "shared" prima di ogni commit
-    oauth_started = api._oauth_start({"provider": "google", "name": "shared", "address": "me@gmail.com"})
+    oauth_started = api._oauth_start(
+        {"provider": "google", "name": "shared", "address": "me@gmail.com"}
+    )
     assert oauth_started["ok"]
 
     pec_result = {}
-    t = threading.Thread(target=lambda: pec_result.setdefault("v", api._pec_add(_pec_args("shared"))))
+    t = threading.Thread(
+        target=lambda: pec_result.setdefault("v", api._pec_add(_pec_args("shared")))
+    )
     t.start()
     assert pec_entered.wait(timeout=2)
     try:
@@ -469,7 +565,9 @@ def test_concurrent_same_name_different_type_commit_rejected_under_secrets_lock(
     _wait_listener_closed(api)
 
 
-def test_pec_probe_runs_four_commands_and_transfers_under_1kb_on_large_mailbox(tmp_path, monkeypatch):
+def test_pec_probe_runs_four_commands_and_transfers_under_1kb_on_large_mailbox(
+    tmp_path, monkeypatch
+):
     uids_line = "* SEARCH " + " ".join(str(i) for i in range(1, 5001))
     big_body = b"From: a@pec.test\r\nSubject: Big\r\n\r\n" + (b"X" * 200 * 1024)
 
@@ -501,7 +599,7 @@ def test_pec_probe_runs_four_commands_and_transfers_under_1kb_on_large_mailbox(t
                 elif command.startswith("UID FETCH"):
                     if "RFC822.SIZE" in command:
                         self.send_line(
-                            f'* 5000 FETCH (UID 5000 RFC822.SIZE {len(big_body)} '
+                            f"* 5000 FETCH (UID 5000 RFC822.SIZE {len(big_body)} "
                             'INTERNALDATE " 7-Dec-2026 10:00:00 +0100")'
                         )
                     else:
@@ -521,7 +619,9 @@ def test_pec_probe_runs_four_commands_and_transfers_under_1kb_on_large_mailbox(t
     server.commands = []
     server.bytes_sent = 0
     server.bytes_received = 0
-    threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
+    threading.Thread(
+        target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True
+    ).start()
     try:
         host, port = server.server_address
 
@@ -537,7 +637,10 @@ def test_pec_probe_runs_four_commands_and_transfers_under_1kb_on_large_mailbox(t
             )
 
         monkeypatch.setattr(config, "build_account", fake_build)
-        assert accounts.AccountStore._pec_check({"type": "pec"}, str(tmp_path), "probe") is True
+        assert (
+            accounts.AccountStore._pec_check({"type": "pec"}, str(tmp_path), "probe")
+            is True
+        )
         assert server.commands == ["CAPABILITY", "LOGIN", "EXAMINE", "LOGOUT"]
         assert (server.bytes_sent + server.bytes_received) < 1024
     finally:

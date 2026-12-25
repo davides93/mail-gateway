@@ -1,11 +1,11 @@
 #!/bin/bash
-# Sceglie quali dei 8 strumenti sono attivi (campo "enabled_tools" di config.json) e li applica
+# Sceglie quali dei 9 strumenti sono attivi (campo "enabled_tools" di config.json) e li applica
 # subito al servizio con SIGHUP (senza riavvio, senza toccare account e segreti).
 #   sudo /var/root/mailgw-deploy/set-tools.sh show
 #   sudo /var/root/mailgw-deploy/set-tools.sh all
 #   sudo /var/root/mailgw-deploy/set-tools.sh set list_accounts,search_messages,read_message,read_messages
 #   sudo /var/root/mailgw-deploy/set-tools.sh set none          # tutto spento
-# Strumenti: list_accounts list_folders search_messages read_message read_messages list_attachments save_attachment create_draft
+# Strumenti: list_accounts list_folders search_messages read_message read_messages read_thread list_attachments read_attachment_text save_attachment create_draft
 # Prova senza privilegi: MAILGW_TEST_ROOT=/cartella/temporanea (solo se non si è root).
 set -euo pipefail
 export PATH=/usr/bin:/bin:/usr/sbin:/sbin
@@ -34,7 +34,7 @@ else
   fi
   TEST=0
 fi
-ALL="list_accounts list_folders search_messages read_message read_messages list_attachments save_attachment create_draft"
+ALL="list_accounts list_folders search_messages read_message read_messages read_thread list_attachments read_attachment_text save_attachment create_draft"
 CMD="${1:-}"; LIST=""
 case "$CMD" in
   show|all) [ $# -eq 1 ] || { echo "uso: set-tools.sh show|all|set ELENCO" >&2; exit 2; } ;;
@@ -56,8 +56,19 @@ fi
 if [ "$CMD" = show ]; then
   "$PY" -I -B -c '
 import json, sys
-t = json.load(open(sys.argv[1], encoding="utf-8")).get("enabled_tools")
-print("attivi: " + (", ".join(t) if t is not None else "tutti (default)") if t != [] else "attivi: nessuno")' "$CFG"
+cfg = json.load(open(sys.argv[1], encoding="utf-8"))
+name, key = "read_attachment_text", "read_attachment_text_ceiling"
+t = cfg.get("enabled_tools")
+if key in cfg:
+    snapshot, earlier = cfg[key], set(sys.argv[2].split()) - {name}
+    if (not isinstance(snapshot, list) or any(not isinstance(n, str) or n not in earlier for n in snapshot)
+            or len(set(snapshot)) != len(snapshot)):
+        sys.exit(key + " non valido in config.json")
+if t is None:
+    print("attivi: tutti (default)")
+else:
+    if key in cfg and cfg[key] == t and name not in t: t = t + [name]
+    print("attivi: " + (", ".join(t) if t else "nessuno"))' "$CFG" "$ALL"
   exit 0
 fi
 WORK=$(mktemp "$(dirname "$CFG")/.config.XXXXXX"); trap 'rm -f "$WORK"' EXIT
@@ -67,8 +78,18 @@ src, dst, cmd, lst = sys.argv[1:5]
 cfg = json.load(open(src, encoding="utf-8"))
 if cmd == "all":
     cfg.pop("enabled_tools", None)
+    cfg.pop("read_attachment_text_ceiling", None)
 else:
-    cfg["enabled_tools"] = [] if lst == "none" else lst.split(",")
+    tools = [] if lst == "none" else lst.split(",")
+    if len(set(tools)) != len(tools):
+        sys.exit("strumenti duplicati")
+    name = "read_attachment_text"
+    cfg["enabled_tools"] = [tool for tool in tools if tool != name]
+    # Il permesso è legato alla lista di adesso: se qualcuno la cambia senza conoscerlo, decade.
+    if name in tools:
+        cfg["read_attachment_text_ceiling"] = list(cfg["enabled_tools"])
+    else:
+        cfg.pop("read_attachment_text_ceiling", None)
 with open(dst, "w", encoding="utf-8") as fh:
     json.dump(cfg, fh, indent=2, sort_keys=True); fh.write("\n")
 PYEOF

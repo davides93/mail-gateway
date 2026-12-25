@@ -4,6 +4,7 @@ Le chiavi arrivano come ARGOMENTI (base64 del DER), non come file: nessuno può 
 l'autorizzazione. Prima di scrivere, l'utente deve ricopiare l'impronta che vede nella finestra
 dell'app: qui NON viene stampata, altrimenti basterebbe copiarla dal terminale.
 """
+
 from __future__ import annotations
 
 import base64
@@ -33,17 +34,26 @@ def fingerprint(approval: bytes, channel: bytes) -> str:
 
 def ask_terminal() -> str:
     with open("/dev/tty", "r+") as tty:
-        tty.write(f"Scrivi i primi {TYPED} caratteri dell'impronta mostrata nella finestra dell'app: ")
+        tty.write(
+            f"Scrivi i primi {TYPED} caratteri dell'impronta mostrata nella finestra dell'app: "
+        )
         tty.flush()
         return tty.readline()
 
 
-def register(approval_b64: str, channel_b64: str, ask=ask_terminal, path: str = KEY_PATH,
-             required_uid: int = 0) -> str:
+def register(
+    approval_b64: str,
+    channel_b64: str,
+    ask=ask_terminal,
+    path: str = KEY_PATH,
+    required_uid: int = 0,
+) -> str:
     if os.geteuid() != required_uid:
         raise KeyError_("serve l'autorizzazione di amministratore")
     try:
-        approval, channel = (base64.b64decode(v, validate=True) for v in (approval_b64, channel_b64))
+        approval, channel = (
+            base64.b64decode(v, validate=True) for v in (approval_b64, channel_b64)
+        )
     except ValueError:
         raise KeyError_("argomento non valido") from None
     der_to_pem(approval), der_to_pem(channel)
@@ -52,7 +62,9 @@ def register(approval_b64: str, channel_b64: str, ask=ask_terminal, path: str = 
     folder = os.path.dirname(path)
     check_trusted(folder, required_uid)
     if os.path.lexists(path):
-        raise KeyError_("le chiavi sono già registrate (o c'è un symlink al loro posto)")
+        raise KeyError_(
+            "le chiavi sono già registrate (o c'è un symlink al loro posto)"
+        )
     expected = fingerprint(approval, channel)
     if ask().strip().replace(" ", "").lower() != expected[:TYPED]:
         raise KeyError_("impronta diversa: non registro nulla")
@@ -76,7 +88,9 @@ def main(argv) -> int:
         print("uso: register-key.sh BASE64_APPROVAZIONE BASE64_CANALE", file=sys.stderr)
         return 2
     try:
-        check_trusted(os.path.realpath(sys.executable), 0)  # l'interprete deve essere di root
+        check_trusted(
+            os.path.realpath(sys.executable), 0
+        )  # l'interprete deve essere di root
         print("impronta registrata:", register(argv[1], argv[2]))
     except (KeyError_, OSError) as exc:
         print("rifiutato:", exc, file=sys.stderr)

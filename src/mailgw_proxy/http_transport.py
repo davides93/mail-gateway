@@ -1,15 +1,17 @@
 """Trasporto MCP Streamable HTTP solo su loopback (libreria standard, endpoint /mcp)."""
-from collections import OrderedDict
+
 import hmac
-from http import HTTPStatus
 import http.client
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
 import json
 import secrets
 import socket
 import threading
 import time
+from collections import OrderedDict
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any
 from urllib.parse import urlsplit
 
 from mailgw import frames
@@ -19,6 +21,7 @@ from .mcp import McpProxy, _error, _is_gateway_request
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8765
 MCP_PATH = "/mcp"
+HEALTH_PATH = "/health"
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 MAX_SESSIONS = 1024
 CLIENT_SOCKET_TIMEOUT = 30.0
@@ -80,7 +83,9 @@ class _HeaderLimitFile:
         if line not in (b"\r\n", b"\n", b""):
             self._count += 1
             if self._count > self._max_headers:
-                raise http.client.HTTPException(f"got more than {self._max_headers} headers")
+                raise http.client.HTTPException(
+                    f"got more than {self._max_headers} headers"
+                )
         return line
 
 
@@ -88,7 +93,9 @@ def validate_loopback_host(host: str) -> str:
     """Consente solo indirizzi di loopback (127.0.0.1, localhost, ::1)."""
     normalized = host.strip().lower()
     if normalized not in LOOPBACK_HOSTS:
-        raise ValueError("host non di loopback: consentiti solo 127.0.0.1, localhost o ::1")
+        raise ValueError(
+            "host non di loopback: consentiti solo 127.0.0.1, localhost o ::1"
+        )
     return normalized
 
 
@@ -96,23 +103,30 @@ def load_auth_token(token_file: str | None, env_token: str | None) -> str:
     """Carica il token Bearer da file (prioritario) o variabile d'ambiente."""
     if token_file is not None:
         try:
-            with open(token_file, "r", encoding="utf-8") as handle:
+            with open(token_file, encoding="utf-8") as handle:
                 raw = handle.read()
         except OSError as exc:
-            raise ValueError(f"impossibile leggere --auth-token-file: {exc.strerror or exc}") from None
+            raise ValueError(
+                f"impossibile leggere --auth-token-file: {exc.strerror or exc}"
+            ) from None
         token = raw.strip()
         if not token or "\n" in token or "\r" in token:
             raise ValueError("token Bearer assente o non valido in --auth-token-file")
         return token
     token = (env_token or "").strip()
     if not token or "\n" in token or "\r" in token:
-        raise ValueError("token Bearer mancante: imposta MAILGW_HTTP_TOKEN o --auth-token-file")
+        raise ValueError(
+            "token Bearer mancante: imposta MAILGW_HTTP_TOKEN o --auth-token-file"
+        )
     return token
 
 
-def allowed_hosts_and_origins(host: str, port: int) -> tuple[frozenset[str], frozenset[str]]:
+def allowed_hosts_and_origins(
+    host: str, port: int
+) -> tuple[frozenset[str], frozenset[str]]:
     """Calcola gli header Host e Origin ammessi per l'indirizzo di loopback legato."""
     normalized = validate_loopback_host(host)
+    names: tuple[str, ...]
     if normalized == "127.0.0.1":
         names = ("127.0.0.1", "localhost")
     elif normalized == "::1":
@@ -173,7 +187,9 @@ class StreamableHttpServer(ThreadingHTTPServer):
         self._workers_lock = threading.Lock()
         self._active_workers = 0
         self._busy_replies = threading.BoundedSemaphore(MAX_BUSY_REPLIES)
-        self.address_family = socket.AF_INET6 if normalized_host == "::1" else socket.AF_INET
+        self.address_family = (
+            socket.AF_INET6 if normalized_host == "::1" else socket.AF_INET
+        )
         super().__init__((normalized_host, port), McpHttpRequestHandler)
         self.proxy = proxy
         self.bound_host = normalized_host
@@ -206,7 +222,9 @@ class StreamableHttpServer(ThreadingHTTPServer):
             self.shutdown_request(request)
             return
         try:
-            threading.Thread(target=self._send_busy, args=(request,), daemon=True).start()
+            threading.Thread(
+                target=self._send_busy, args=(request,), daemon=True
+            ).start()
         except BaseException:
             self._busy_replies.release()
             self.shutdown_request(request)
@@ -303,8 +321,10 @@ class McpHttpRequestHandler(BaseHTTPRequestHandler):
         )
 
     def parse_request(self) -> bool:
-        rfile = self.rfile
-        self.rfile = _HeaderLimitFile(rfile, self.max_header_line, self.max_headers)
+        rfile: Any = self.rfile
+        self.rfile: Any = _HeaderLimitFile(
+            rfile, self.max_header_line, self.max_headers
+        )
         try:
             return super().parse_request()
         finally:
@@ -340,7 +360,9 @@ class McpHttpRequestHandler(BaseHTTPRequestHandler):
                 self.close_connection = True
                 return
             # Headers are in: only an authenticated request goes on to read a body.
-            self._deadline_reader.set_deadline(time.monotonic() + self.server.request_timeout)
+            self._deadline_reader.set_deadline(
+                time.monotonic() + self.server.request_timeout
+            )
             mname = "do_" + self.command
             if not hasattr(self, mname):
                 self.close_connection = True
@@ -355,7 +377,9 @@ class McpHttpRequestHandler(BaseHTTPRequestHandler):
             self.close_connection = True
             return
 
-    def _send_empty(self, status: int, headers: dict[str, str] | None = None, close: bool = False) -> None:
+    def _send_empty(
+        self, status: int, headers: dict[str, str] | None = None, close: bool = False
+    ) -> None:
         should_close = close or self.close_connection or self._should_close_connection()
         if should_close:
             self.close_connection = True
@@ -415,14 +439,21 @@ class McpHttpRequestHandler(BaseHTTPRequestHandler):
         parts = auths[0].split(" ", 1)
         if len(parts) != 2 or parts[0].lower() != "bearer":
             return False
-        return hmac.compare_digest(parts[1].encode("utf-8"), self.server.auth_token_bytes)
+        return hmac.compare_digest(
+            parts[1].encode("utf-8"), self.server.auth_token_bytes
+        )
 
-    def _check_security_and_path(self) -> bool:
+    def _check_loopback_headers(self) -> bool:
         if not self._host_ok():
             self._send_json(421, {"error": "Host non valido"}, close=True)
             return False
         if not self._origin_ok():
             self._send_json(403, {"error": "Origin non valido"}, close=True)
+            return False
+        return True
+
+    def _check_security_and_path(self) -> bool:
+        if not self._check_loopback_headers():
             return False
         if not self._auth_ok():
             self._send_json(
@@ -447,9 +478,19 @@ class McpHttpRequestHandler(BaseHTTPRequestHandler):
         )
 
     def do_GET(self) -> None:
+        if urlsplit(self.path).path == HEALTH_PATH:
+            if not self._check_loopback_headers():
+                return
+            self._send_json(200, {"status": "healthy"})
+            return
         self._method_not_allowed()
 
     def do_HEAD(self) -> None:
+        if urlsplit(self.path).path == HEALTH_PATH:
+            if not self._check_loopback_headers():
+                return
+            self._send_empty(200)
+            return
         if not self._check_security_and_path():
             return
         self._send_empty(405, headers={"Allow": "POST, DELETE"})
@@ -467,7 +508,11 @@ class McpHttpRequestHandler(BaseHTTPRequestHandler):
         if not self._check_security_and_path():
             return
         session_headers = self.headers.get_all("Mcp-Session-Id")
-        if not session_headers or len(session_headers) != 1 or not session_headers[0].strip():
+        if (
+            not session_headers
+            or len(session_headers) != 1
+            or not session_headers[0].strip()
+        ):
             self._send_json(400, {"error": "Mcp-Session-Id mancante"})
             return
         session_id = session_headers[0].strip()
@@ -479,9 +524,13 @@ class McpHttpRequestHandler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         if not self._check_security_and_path():
             return
-        content_type = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+        content_type = (
+            (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+        )
         if content_type != "application/json":
-            self._send_json(415, {"error": "Content-Type deve essere application/json"}, close=True)
+            self._send_json(
+                415, {"error": "Content-Type deve essere application/json"}, close=True
+            )
             return
         raw_length = self.headers.get("Content-Length")
         if raw_length is None:

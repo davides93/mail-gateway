@@ -1,4 +1,5 @@
 """add-account.sh in modalità prova (senza root, senza launchd)."""
+
 import json
 import os
 import subprocess
@@ -14,14 +15,25 @@ SCRIPT = Path(__file__).resolve().parents[1] / "deploy" / "add-account.sh"
 def root(tmp_path):
     (tmp_path / "etc").mkdir()
     (tmp_path / "secrets").mkdir()
-    (tmp_path / "etc" / "config.json").write_text(json.dumps(
-        {"socket_path": "/x", "allowed_uids": [501], "accounts": {}}))
+    (tmp_path / "etc" / "config.json").write_text(
+        json.dumps({"socket_path": "/x", "allowed_uids": [501], "accounts": {}})
+    )
     return tmp_path
 
 
 def run(root, *args):
-    env = {"PATH": "/usr/bin:/bin", "MAILGW_TEST_ROOT": str(root), "MAILGW_TEST_PY": sys.executable}
-    return subprocess.run(["/bin/bash", str(SCRIPT), *args], env=env, capture_output=True, text=True)
+    env = {
+        "PATH": "/usr/bin:/bin",
+        "MAILGW_TEST_ROOT": str(root),
+        "MAILGW_TEST_PY": sys.executable,
+    }
+    return subprocess.run(
+        ["/bin/bash", str(SCRIPT), *args],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
 
 
 def secrets(root, *names):
@@ -38,8 +50,12 @@ def test_adds_gmail_account_and_keeps_backup(root):
     r = run(root, "gmail", "gmail1", "me@gmail.com")
     assert r.returncode == 0, r.stderr
     assert cfg(root)["accounts"]["gmail1"] == {
-        "type": "gmail", "address": "me@gmail.com", "client_id_name": "gmail1-id",
-        "client_secret_name": "gmail1-secret", "refresh_token_name": "gmail1-refresh"}
+        "type": "gmail",
+        "address": "me@gmail.com",
+        "client_id_name": "gmail1-id",
+        "client_secret_name": "gmail1-secret",
+        "refresh_token_name": "gmail1-refresh",
+    }
     assert cfg(root)["socket_path"] == "/x"
     assert json.loads((root / "etc" / "config.json.prev").read_text())["accounts"] == {}
     assert oct((root / "etc" / "config.json").stat().st_mode & 0o777) == "0o644"
@@ -52,6 +68,22 @@ def test_update_is_idempotent(root):
     assert run(root, "gmail", "gmail1", "new@gmail.com").returncode == 0
     assert cfg(root)["accounts"]["gmail1"]["address"] == "new@gmail.com"
     assert len(cfg(root)["accounts"]) == 1
+
+
+def test_update_keeps_description_and_default(root):
+    secrets(root, "gmail1-id", "gmail1-secret", "gmail1-refresh")
+    assert run(root, "gmail", "gmail1", "me@gmail.com").returncode == 0
+    data = cfg(root)
+    data["accounts"]["gmail1"].update(description="Casella di lavoro", default=True)
+    (root / "etc" / "config.json").write_text(json.dumps(data))
+    r = run(root, "gmail", "gmail1", "new@gmail.com")
+    assert r.returncode == 0, r.stderr
+    item = cfg(root)["accounts"]["gmail1"]
+    assert item["address"] == "new@gmail.com"
+    assert (item.get("description"), item.get("default")) == (
+        "Casella di lavoro",
+        True,
+    ), item
 
 
 def test_outlook_secret_optional(root):
@@ -69,10 +101,19 @@ def test_missing_secret_blocks_and_leaves_config_untouched(root):
     assert (root / "etc" / "config.json").read_text() == before
 
 
-@pytest.mark.parametrize("args", [
-    ("gmail", "Bad Name", "a@b.com"), ("gmail", "../x", "a@b.com"), ("gmail", "g", "no-at"),
-    ("gmail", "g", "a@b.com; rm"), ("sms", "g", "a@b.com"), ("gmail", "g"),
-    ("outlook", "o", "a@b.com"), ("outlook", "o", "a@b.com", "x/y")])
+@pytest.mark.parametrize(
+    "args",
+    [
+        ("gmail", "Bad Name", "a@b.com"),
+        ("gmail", "../x", "a@b.com"),
+        ("gmail", "g", "no-at"),
+        ("gmail", "g", "a@b.com; rm"),
+        ("sms", "g", "a@b.com"),
+        ("gmail", "g"),
+        ("outlook", "o", "a@b.com"),
+        ("outlook", "o", "a@b.com", "x/y"),
+    ],
+)
 def test_bad_arguments(root, args):
     before = (root / "etc" / "config.json").read_text()
     assert run(root, *args).returncode == 2

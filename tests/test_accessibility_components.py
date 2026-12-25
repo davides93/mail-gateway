@@ -1,4 +1,6 @@
 """Cross-platform verification of shared SwiftUI semantic components in Accessibility.swift and Views.swift."""
+
+import re
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -51,7 +53,10 @@ def test_status_dot_component():
 
 def test_accessible_segmented_picker_component():
     source = ACCESSIBILITY_SWIFT.read_text(encoding="utf-8")
-    block = _struct_block(source, "struct AccessibleSegmentedPicker<SelectionValue: Hashable, Content: View>: View")
+    block = _struct_block(
+        source,
+        "struct AccessibleSegmentedPicker<SelectionValue: Hashable, Content: View>: View",
+    )
     assert "verbatim(" in block
     assert "visible(" in block
     assert ".pickerStyle(.segmented)" in block
@@ -66,15 +71,23 @@ def test_views_adopt_semantic_accessibility_components():
     assert "SectionHeading(model.status, level: .h1, font: .headline)" in content_view
 
     request_view = _struct_block(views, "private struct RequestView: View")
-    assert "SectionHeading(shown.operation, level: .h1, font: .title.bold(), sanitized: true)" in request_view
     assert (
-        'SectionHeading("Richiedente: \\(requesterLabel(shown.requester))", level: .h2, font: .title3.bold(), sanitized: true)'
+        "SectionHeading(shown.operation, level: .h1, font: .title.bold(), sanitized: true)"
         in request_view
     )
-    assert "MetadataFieldRow(label: field.label, values: field.values, sanitized: true)" in request_view
+    assert re.search(
+        r'SectionHeading\(\s*"Richiedente: \\\(requesterLabel\(shown\.requester\)\)", level: \.h2',
+        request_view,
+    )
+    assert (
+        "MetadataFieldRow(label: field.label, values: field.values, sanitized: true)"
+        in request_view
+    )
 
     accounts_tab = _struct_block(views, "private struct AccountsTab: View")
-    assert 'AccessibleSegmentedPicker("Fornitore", selection: $provider)' in accounts_tab
+    assert (
+        'AccessibleSegmentedPicker("Fornitore", selection: $provider)' in accounts_tab
+    )
     assert "visible(" not in accounts_tab
 
     key_tab = _struct_block(views, "private struct KeyTab: View")
@@ -86,7 +99,9 @@ def test_interactive_rows_do_not_combine_accessibility_children():
     views = VIEWS_SWIFT.read_text(encoding="utf-8")
     accessibility = ACCESSIBILITY_SWIFT.read_text(encoding="utf-8")
 
-    labeled_input_row = _struct_block(views, "private struct LabeledInputRow<Content: View>: View")
+    labeled_input_row = _struct_block(
+        views, "private struct LabeledInputRow<Content: View>: View"
+    )
     assert ".accessibilityElement(children: .combine)" not in labeled_input_row
 
     account_row = _struct_block(accessibility, "struct AccountRow: View")

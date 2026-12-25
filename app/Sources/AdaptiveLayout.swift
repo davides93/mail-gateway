@@ -98,3 +98,44 @@ struct AdaptiveActionRow<Content: View>: View {
         }
     }
 }
+
+/// Riga con contenuto principale a larghezza variabile e controlli finali che impila in verticale quando lo spazio manca.
+struct AdaptiveTrailingRow<Primary: View, Trailing: View>: View {
+    private let alignment: VerticalAlignment
+    private let spacing: CGFloat
+    private let stackedSpacing: CGFloat
+    private let primary: Primary
+    private let trailing: Trailing
+
+    init(
+        alignment: VerticalAlignment = .center,
+        spacing: CGFloat = 8,
+        stackedSpacing: CGFloat = 6,
+        @ViewBuilder primary: () -> Primary,
+        @ViewBuilder trailing: () -> Trailing
+    ) {
+        self.alignment = alignment
+        self.spacing = spacing
+        self.stackedSpacing = stackedSpacing
+        self.primary = primary()
+        self.trailing = trailing()
+    }
+
+    var body: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(alignment: alignment, spacing: spacing) {
+                primary
+                Spacer(minLength: 0)
+                trailing
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+            VStack(alignment: .leading, spacing: stackedSpacing) {
+                primary
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                trailing
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+}

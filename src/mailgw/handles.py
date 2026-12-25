@@ -2,6 +2,7 @@
 
 La mappa è in memoria: dopo un riavvio gli ID danno NOT_FOUND e si ripete la ricerca.
 """
+
 import hashlib
 import hmac
 import secrets
@@ -18,7 +19,9 @@ class Handles:
         self._lock = threading.Lock()
 
     def issue(self, prefix: str, *value) -> str:
-        digest = hmac.new(self._key, repr((prefix, value)).encode(), hashlib.sha256).hexdigest()
+        digest = hmac.new(
+            self._key, repr((prefix, value)).encode(), hashlib.sha256
+        ).hexdigest()
         handle = f"{prefix}_{digest[:32]}"
         with self._lock:
             self._items[handle] = value

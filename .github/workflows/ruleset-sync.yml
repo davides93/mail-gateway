@@ -1,0 +1,65 @@
+name: ruleset-sync
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - ".github/rulesets/main.json"
+      - "tools/sync_ruleset.py"
+      - ".github/workflows/ruleset-sync.yml"
+  # Il controllo giornaliero parte solo con la variabile di repository RULESET_GUARD=true.
+  schedule:
+    - cron: "0 6 * * *"
+  workflow_dispatch:
+    inputs:
+      apply:
+        description: "Apply .github/rulesets/main.json to the live GitHub ruleset (requires RULESET_ADMIN_TOKEN)"
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  check:
+    if: >-
+      github.event_name == 'pull_request' ||
+      (github.event_name == 'schedule' && vars.RULESET_GUARD == 'true') ||
+      (github.event_name == 'workflow_dispatch' && !inputs.apply)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check live main branch ruleset against manifest
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            python3 tools/sync_ruleset.py --plan
+          else
+            python3 tools/sync_ruleset.py --check
+          fi
+
+  apply:
+    # Le protezioni cambiano solo con un avvio manuale esplicito, mai per effetto di un merge.
+    if: github.event_name == 'workflow_dispatch' && inputs.apply
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Apply main branch ruleset from manifest
+        env:
+          RULESET_ADMIN_TOKEN: ${{ secrets.RULESET_ADMIN_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: python3 tools/sync_ruleset.py --apply

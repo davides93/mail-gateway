@@ -8,14 +8,14 @@ MESSAGES = {
     "CURSOR_EXPIRED": "cursore scaduto: ripetere la ricerca",
     "LIMIT_EXCEEDED": "dimensione o lunghezza oltre il limite",
     "RATE_LIMITED": "troppe richieste: riprovare più tardi",
-    "AUTH_REQUIRED": "l'account va ricollegato da Davide",
+    "AUTH_REQUIRED": "l'account va ricollegato dall'amministratore",
     "PROVIDER_UNAVAILABLE": "provider non raggiungibile o richiesta rifiutata",
     "ATTACHMENTS_DISABLED": "cartella allegati non fissata o non sicura",
     "FILE_EXISTS": "il file di destinazione esiste già",
     "DRAFT_STATE_UNKNOWN": "la bozza potrebbe essere stata creata: controllare le Bozze",
     "SERVICE_UNAVAILABLE": "servizio di posta non disponibile o accesso negato",
     "UNSUPPORTED_VERSION": "versione del protocollo non supportata",
-    "TOOL_DISABLED": "strumento disattivato da Davide",
+    "TOOL_DISABLED": "strumento disattivato dall'amministratore",
     "APPROVAL_PENDING": "in attesa di approvazione: ripetere la stessa identica richiesta",
     "APPROVAL_EXPIRED": "richiesta di approvazione scaduta o annullata: ripeti l'operazione se ancora necessaria",
     "APPROVAL_DENIED": "richiesta rifiutata dall'utente",
@@ -28,7 +28,9 @@ MESSAGES = {
     "TOOL_LOCKED": "strumento bloccato dalla configurazione di amministratore",
     "INTERNAL": "errore interno",
 }
-RETRYABLE = frozenset({"RATE_LIMITED", "PROVIDER_UNAVAILABLE", "SERVICE_UNAVAILABLE", "APPROVAL_PENDING"})
+RETRYABLE = frozenset(
+    {"RATE_LIMITED", "PROVIDER_UNAVAILABLE", "SERVICE_UNAVAILABLE", "APPROVAL_PENDING"}
+)
 
 
 class GatewayError(Exception):
@@ -47,7 +49,11 @@ class GatewayError(Exception):
         super().__init__(self.message)
 
     def as_dict(self) -> dict:
-        data = {"code": self.code, "message": self.message, "retryable": self.code in RETRYABLE}
+        data = {
+            "code": self.code,
+            "message": self.message,
+            "retryable": self.code in RETRYABLE,
+        }
         if self.retry_after is not None:
             data["retry_after"] = int(self.retry_after)
         if self.expires_at is not None:

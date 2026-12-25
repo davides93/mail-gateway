@@ -1,7 +1,8 @@
 """Cross-platform verification of Italian bundle localization metadata for MailGateway.app (WCAG 2.2 SC 3.1.1)."""
-from pathlib import Path
+
 import plistlib
 import re
+from pathlib import Path
 
 APP_DIR = Path(__file__).resolve().parent.parent / "app"
 INFO_PLIST = APP_DIR / "Info.plist"
@@ -21,7 +22,9 @@ def test_build_app_creates_it_lproj_before_codesign():
         script,
         re.MULTILINE,
     )
-    assert mkdir_match is not None, "build-app.sh must create $APP/Contents/Resources/it.lproj via mkdir -p"
+    assert mkdir_match is not None, (
+        "build-app.sh must create $APP/Contents/Resources/it.lproj via mkdir -p"
+    )
 
     codesign_match = re.search(r"^\s*codesign\b", script, re.MULTILINE)
     assert codesign_match is not None, "build-app.sh must invoke codesign"

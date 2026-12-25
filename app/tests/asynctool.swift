@@ -13,8 +13,9 @@ enum AsyncTool {
     /// asynctool SOCKET UID CHIAVE_APPROVAZIONE CHIAVE_CANALE COMANDO
     static func main() async {
         var output: [String: Any]
-        do { output = try await run(Array(CommandLine.arguments.dropFirst())) }
-        catch { output = ["error": error.localizedDescription] }
+        do { output = try await run(Array(CommandLine.arguments.dropFirst())) } catch {
+            output = ["error": error.localizedDescription]
+        }
         print(String(decoding: try! JSONSerialization.data(withJSONObject: output), as: UTF8.self))
     }
 
@@ -28,7 +29,7 @@ enum AsyncTool {
         case "cancel-events":
             let status = try await api.channel("app_status")
             guard let version = status["version"] as? Int else {
-                throw ServiceError(code: "versione assente")
+                throw ServiceError(message: "versione assente")
             }
             let poll = Task {
                 _ = try await api.channel("app_events", ["since": version], seconds: 45)
@@ -90,7 +91,7 @@ enum AsyncTool {
             ]
 
         default:
-            throw ServiceError(code: "comando sconosciuto")
+            throw ServiceError(message: "comando sconosciuto")
         }
     }
 }

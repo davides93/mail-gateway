@@ -1,4 +1,5 @@
 """Unit test cross-platform per diagnostica proxy: GatewayClient, McpProxy e AttachmentStore."""
+
 import base64
 import errno
 import hashlib
@@ -6,7 +7,6 @@ import json
 import os
 import socket
 import stat
-from pathlib import Path
 
 import pytest
 
@@ -20,24 +20,30 @@ from mailgw_proxy.mcp import McpProxy
 
 
 def _tool_call_error(proxy: McpProxy, name: str, arguments: dict) -> dict:
-    resp = proxy.handle({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "tools/call",
-        "params": {"name": name, "arguments": arguments},
-    })
+    resp = proxy.handle(
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": name, "arguments": arguments},
+        }
+    )
     assert resp["result"]["isError"] is True
     return json.loads(resp["result"]["content"][0]["text"])
 
 
 def _tools_list_error(proxy: McpProxy) -> dict:
-    resp = proxy.handle({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
+    resp = proxy.handle(
+        {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}
+    )
     assert "error" in resp and resp["error"]["code"] == -32000
     return resp["error"]
 
 
 class _FakeSocket:
-    def __init__(self, *, connect_exc=None, send_exc=None, recv_exc=None, response=None):
+    def __init__(
+        self, *, connect_exc=None, send_exc=None, recv_exc=None, response=None
+    ):
         self._connect_exc = connect_exc
         self._send_exc = send_exc
         self._recv_exc = recv_exc
@@ -61,16 +67,45 @@ def test_client_and_mcp_distinguish_socket_and_identity_errors(monkeypatch, tmp_
     secret_sock_path = str(tmp_path / "percorso-segreto" / "mailgw.sock")
     scenarios = [
         ("missing_uid", None, None, None, None, None),
-        ("enoent", 501, FileNotFoundError(errno.ENOENT, "no such file", secret_sock_path), None, None, 501),
-        ("econnrefused", 501, ConnectionRefusedError(errno.ECONNREFUSED, "refused"), None, None, 501),
-        ("eacces", 501, PermissionError(errno.EACCES, "denied", secret_sock_path), None, None, 501),
+        (
+            "enoent",
+            501,
+            FileNotFoundError(errno.ENOENT, "no such file", secret_sock_path),
+            None,
+            None,
+            501,
+        ),
+        (
+            "econnrefused",
+            501,
+            ConnectionRefusedError(errno.ECONNREFUSED, "refused"),
+            None,
+            None,
+            501,
+        ),
+        (
+            "eacces",
+            501,
+            PermissionError(errno.EACCES, "denied", secret_sock_path),
+            None,
+            None,
+            501,
+        ),
         ("timeout", 501, None, TimeoutError("timed out"), None, 501),
         ("bad_json", 501, None, None, b"{non-json", 501),
         ("peer_mismatch", 501, None, None, None, 999),
     ]
 
     messages = {}
-    for label, server_uid, connect_exc, recv_exc, raw_resp, actual_peer_uid in scenarios:
+    for (
+        label,
+        server_uid,
+        connect_exc,
+        recv_exc,
+        raw_resp,
+        actual_peer_uid,
+    ) in scenarios:
+
         def make_socket(*args, _ce=connect_exc, _re=recv_exc, _rr=raw_resp, **kwargs):
             return _FakeSocket(connect_exc=_ce, recv_exc=_re, response=_rr)
 
@@ -115,13 +150,21 @@ def test_create_draft_preserves_draft_state_unknown_after_send(monkeypatch):
         "body_text": "corpo",
     }
 
-    for recv_exc in (TimeoutError("timed out"), ValueError("bad frame"), BrokenPipeError("eof")):
+    for recv_exc in (
+        TimeoutError("timed out"),
+        ValueError("bad frame"),
+        BrokenPipeError("eof"),
+    ):
         monkeypatch.setattr(socket, "socket", lambda *a, **kw: _FakeSocket())
         monkeypatch.setattr(client_mod, "peer_uid", lambda s: 501)
         monkeypatch.setattr(frames, "send", lambda s, p: None)
-        monkeypatch.setattr(frames, "receive", lambda s, m, t, _e=recv_exc: (_ for _ in ()).throw(_e))
+        monkeypatch.setattr(
+            frames, "receive", lambda s, m, t, _e=recv_exc: (_ for _ in ()).throw(_e)
+        )
 
-        proxy = McpProxy(GatewayClient("/tmp/s", server_uid=501), AttachmentStore(None, 1024))
+        proxy = McpProxy(
+            GatewayClient("/tmp/s", server_uid=501), AttachmentStore(None, 1024)
+        )
         err = _tool_call_error(proxy, "create_draft", draft_args)
         assert err["code"] == "DRAFT_STATE_UNKNOWN"
         assert err["retryable"] is False
@@ -130,9 +173,13 @@ def test_create_draft_preserves_draft_state_unknown_after_send(monkeypatch):
     monkeypatch.setattr(
         socket,
         "socket",
-        lambda *a, **kw: _FakeSocket(connect_exc=FileNotFoundError(errno.ENOENT, "missing")),
+        lambda *a, **kw: _FakeSocket(
+            connect_exc=FileNotFoundError(errno.ENOENT, "missing")
+        ),
     )
-    proxy = McpProxy(GatewayClient("/tmp/s", server_uid=501), AttachmentStore(None, 1024))
+    proxy = McpProxy(
+        GatewayClient("/tmp/s", server_uid=501), AttachmentStore(None, 1024)
+    )
     err = _tool_call_error(proxy, "create_draft", draft_args)
     assert err["code"] == "SERVICE_UNAVAILABLE"
 
@@ -155,11 +202,18 @@ def test_client_propagates_retry_after_and_expires_at(monkeypatch):
     monkeypatch.setattr(frames, "send", lambda s, p: None)
     monkeypatch.setattr(frames, "receive", lambda s, m, t: json.dumps(payload).encode())
 
-    proxy = McpProxy(GatewayClient("/tmp/s", server_uid=501), AttachmentStore(None, 1024))
+    proxy = McpProxy(
+        GatewayClient("/tmp/s", server_uid=501), AttachmentStore(None, 1024)
+    )
     err = _tool_call_error(
         proxy,
         "create_draft",
-        {"account_id": "pec", "to": ["a@example.test"], "subject": "s", "body_text": "t"},
+        {
+            "account_id": "pec",
+            "to": ["a@example.test"],
+            "subject": "s",
+            "body_text": "t",
+        },
     )
     assert err["code"] == "APPROVAL_PENDING"
     assert err["retryable"] is True
@@ -167,7 +221,9 @@ def test_client_propagates_retry_after_and_expires_at(monkeypatch):
     assert err["expires_at"] == 1_800_000_300
 
 
-def test_attachment_store_distinguishes_invalid_roots_and_existing_files(tmp_path, monkeypatch):
+def test_attachment_store_distinguishes_invalid_roots_and_existing_files(
+    tmp_path, monkeypatch
+):
     missing_dir = tmp_path / "manca-segreta"
     unsafe_dir = tmp_path / "permessi-larghi"
     unsafe_dir.mkdir(mode=0o755)
@@ -203,7 +259,9 @@ def test_attachment_store_distinguishes_invalid_roots_and_existing_files(tmp_pat
         messages[label] = exc.value.message
 
     distinct_categories = ("unset", "relative", "missing", "unsafe_mode", "symlink")
-    assert len({messages[k] for k in distinct_categories}) == len(distinct_categories), messages
+    assert len({messages[k] for k in distinct_categories}) == len(
+        distinct_categories
+    ), messages
     assert messages["symlink"] == messages["not_a_dir"]
 
     # Test FILE_EXISTS (regular file vs symlink) via McpProxy tools/call
@@ -227,10 +285,14 @@ def test_attachment_store_distinguishes_invalid_roots_and_existing_files(tmp_pat
     args = {"account_id": "pec", "message_id": "m1", "attachment_id": "a1"}
 
     # First save succeeds with mode 0600
-    first = proxy.handle({
-        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
-        "params": {"name": "save_attachment", "arguments": args},
-    })
+    first = proxy.handle(
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": "save_attachment", "arguments": args},
+        }
+    )
     assert first["result"]["isError"] is False
     saved = json.loads(first["result"]["content"][0]["text"])
     saved_path = real_dir / saved["relative_path"]
@@ -254,7 +316,9 @@ def test_attachment_store_distinguishes_invalid_roots_and_existing_files(tmp_pat
     assert victim.read_text() == "INTACT"
 
 
-def test_save_attachment_validates_root_before_fetching_from_daemon(tmp_path, monkeypatch):
+def test_save_attachment_validates_root_before_fetching_from_daemon(
+    tmp_path, monkeypatch
+):
     missing_dir = tmp_path / "manca-segreta"
 
     unsafe_dir = tmp_path / "permessi-larghi"
@@ -283,7 +347,9 @@ def test_save_attachment_validates_root_before_fetching_from_daemon(tmp_path, mo
     root_with_dangling_subdir = tmp_path / "root-dangling-subdir"
     root_with_dangling_subdir.mkdir(mode=0o700)
     os.chmod(root_with_dangling_subdir, 0o700)
-    (root_with_dangling_subdir / attachments_mod.SUBDIR).symlink_to(tmp_path / "non-esiste")
+    (root_with_dangling_subdir / attachments_mod.SUBDIR).symlink_to(
+        tmp_path / "non-esiste"
+    )
 
     root_with_file_subdir = tmp_path / "root-file-subdir"
     root_with_file_subdir.mkdir(mode=0o700)
@@ -352,13 +418,22 @@ def test_save_attachment_validates_root_before_fetching_from_daemon(tmp_path, mo
         assert messages["subdir_dangling_symlink"] == messages["symlink"]
         assert messages["subdir_not_a_dir"] == messages["not_a_dir"]
         assert messages["subdir_unsafe_mode"] == messages["unsafe_mode"]
-        distinct = ("unset", "relative", "missing", "unsafe_mode", "permission_denied", "symlink")
+        distinct = (
+            "unset",
+            "relative",
+            "missing",
+            "unsafe_mode",
+            "permission_denied",
+            "symlink",
+        )
         assert len({messages[k] for k in distinct}) == len(distinct), messages
     finally:
         os.chmod(unreadable_dir, 0o700)
 
 
-def test_save_attachment_preflight_does_not_create_subdir_and_rechecks_at_write(tmp_path, monkeypatch):
+def test_save_attachment_preflight_does_not_create_subdir_and_rechecks_at_write(
+    tmp_path, monkeypatch
+):
     monkeypatch.setattr(attachments_mod, "_quarantine", lambda fd: None)
     root = tmp_path / "task"
     root.mkdir(mode=0o700)
@@ -403,7 +478,9 @@ def test_save_attachment_preflight_does_not_create_subdir_and_rechecks_at_write(
                 "data_base64": base64.b64encode(data).decode(),
             }
 
-    race_proxy = McpProxy(_RaceClient(lambda: os.chmod(root, 0o777)), AttachmentStore(str(root), 1024))
+    race_proxy = McpProxy(
+        _RaceClient(lambda: os.chmod(root, 0o777)), AttachmentStore(str(root), 1024)
+    )
     err = _tool_call_error(race_proxy, "save_attachment", args)
     assert err["code"] == "ATTACHMENTS_DISABLED"
     assert not subdir.exists()
@@ -418,7 +495,9 @@ def test_save_attachment_preflight_does_not_create_subdir_and_rechecks_at_write(
         root.rmdir()
         root.symlink_to(other)
 
-    link_race_proxy = McpProxy(_RaceClient(swap_with_symlink), AttachmentStore(str(root), 1024))
+    link_race_proxy = McpProxy(
+        _RaceClient(swap_with_symlink), AttachmentStore(str(root), 1024)
+    )
     err = _tool_call_error(link_race_proxy, "save_attachment", args)
     assert err["code"] == "ATTACHMENTS_DISABLED"
     assert not (other / attachments_mod.SUBDIR).exists()
@@ -431,8 +510,9 @@ def test_tools_list_advertises_save_attachment_with_root_hint_when_unset():
             return {"enabled_tools": ["list_accounts", "save_attachment"]}
 
     proxy = McpProxy(_CapsClient(), AttachmentStore(None, 1024))
-    resp = proxy.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}})
+    resp = proxy.handle(
+        {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}
+    )
     tools = {t["name"]: t for t in resp["result"]["tools"]}
     assert "save_attachment" in tools
     assert "--attachments-root" in tools["save_attachment"]["description"]
-

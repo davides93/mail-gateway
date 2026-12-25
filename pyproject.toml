@@ -5,8 +5,27 @@ build-backend = "hatchling.build"
 [project]
 name = "mail-gateway"
 version = "0.1.0"
+description = "MCP proxy and privileged mail gateway for Gmail, Outlook, and PEC"
+readme = "README.md"
+license = "MIT"
 requires-python = ">=3.12"
 dependencies = []  # solo libreria standard: nulla di terzi nel servizio privilegiato
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "Intended Audience :: End Users/Desktop",
+    "Operating System :: MacOS",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Communications :: Email",
+]
+
+[project.urls]
+Homepage = "https://github.com/davides93/mail-gateway"
+Repository = "https://github.com/davides93/mail-gateway"
+Issues = "https://github.com/davides93/mail-gateway/issues"
 
 [project.scripts]
 mailgw-proxy = "mailgw_proxy.__main__:main"
@@ -14,7 +33,9 @@ mailgw-proxy = "mailgw_proxy.__main__:main"
 [dependency-groups]
 dev = [
     "actionlint-py",
+    "mypy>=2.4",
     "pytest>=8",
+    "ruff>=0.17",
     "shellcheck-py",
 ]
 
@@ -28,3 +49,25 @@ addopts = "-p no:cacheprovider"
 markers = [
     "macos: tests requiring macOS (xattr quarantine, osacompile, or xcrun/swiftc)",
 ]
+
+[tool.ruff]
+target-version = "py312"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "W", "F", "I", "B", "UP", "BLE", "PLW", "RUF"]
+ignore = ["E501"]
+# Characters that the app and the test messages use on purpose.
+allowed-confusables = ["‹", "›", "，", "\u00a0", "\u2009", "\u202f"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["mailgw", "mailgw_proxy"]
+
+[tool.ruff.format]
+quote-style = "double"
+indent-style = "space"
+
+[tool.mypy]
+python_version = "3.12"
+mypy_path = "src"
+warn_unused_configs = true

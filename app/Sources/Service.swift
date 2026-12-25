@@ -30,8 +30,12 @@ struct Api: Sendable {
     func channel(_ op: String, _ args: [String: Any] = [:], seconds: Int = 15) async throws -> [String: Any] {
         let raw = try encoded(args), ts = Int(Date().timeIntervalSince1970), salt = randomSalt()
         let signature = try await channelSign(channelMessage(op: op, args: raw, ts: ts, salt: salt))
-        return try await send(op, ["args": String(decoding: raw, as: UTF8.self), "ts": ts, "salt": salt,
-                                   "signature": signature.base64EncodedString()], seconds: seconds)
+        return try await send(
+            op,
+            [
+                "args": String(decoding: raw, as: UTF8.self), "ts": ts, "salt": salt,
+                "signature": signature.base64EncodedString(),
+            ], seconds: seconds)
     }
 
     /// Cambi di modo e caselle: sfida monouso del servizio, poi Touch ID sugli esatti byte inviati.
@@ -39,19 +43,25 @@ struct Api: Sendable {
     func admin(_ op: String, _ args: [String: Any], reason: String) async throws -> [String: Any] {
         let raw = try encoded(args)
         guard let challenge = try await channel("app_challenge")["challenge"] as? String,
-              challenge.range(of: "^[0-9a-f]{32}$", options: .regularExpression) != nil else {
-            throw ServiceError(code: "sfida non valida")
+            challenge.range(of: "^[0-9a-f]{32}$", options: .regularExpression) != nil
+        else {
+            throw ServiceError(message: "sfida non valida")
         }
         let signature = try await approvalSign(adminMessage(op: op, args: raw, challenge: challenge), reason)
         // Aprire il login o salvare una PEC può parlare con la rete: attesa più lunga.
-        return try await send(op, ["args": String(decoding: raw, as: UTF8.self), "challenge": challenge,
-                                   "signature": signature.base64EncodedString()], seconds: 90)
+        return try await send(
+            op,
+            [
+                "args": String(decoding: raw, as: UTF8.self), "challenge": challenge,
+                "signature": signature.base64EncodedString(),
+            ], seconds: 90)
     }
 
     func approve(_ item: PendingItem) async throws {
-        guard let shown = item.screen else { throw ServiceError(code: "richiesta non leggibile: non si firma") }
-        let message = approvalMessage(requester: item.requester, op: item.op, details: item.details,
-                                      nonce: item.nonce, expires: item.expires)
+        guard let shown = item.screen else { throw ServiceError(message: "richiesta non leggibile: non si firma") }
+        let message = approvalMessage(
+            requester: item.requester, op: item.op, details: item.details,
+            nonce: item.nonce, expires: item.expires)
         let signature = try await approvalSign(message, shown.touchID)
         _ = try await send("app_approve", ["nonce": item.nonce, "signature": signature.base64EncodedString()])
     }
@@ -65,8 +75,9 @@ struct PendingItem: Identifiable, Sendable {
 
     init?(_ item: [String: Any]) {
         guard let nonce = item["nonce"] as? String, let op = item["op"] as? String,
-              let requester = item["requester"] as? String, let details = item["details"] as? String,
-              let expires = item["expires"] as? Int else { return nil }
+            let requester = item["requester"] as? String, let details = item["details"] as? String,
+            let expires = item["expires"] as? Int
+        else { return nil }
         self.nonce = nonce; self.op = op; self.requester = requester
         self.details = details; self.expires = expires
         self.extensionsLeft = item["extensions_left"] as? Int ?? 0
@@ -87,9 +98,36 @@ struct Summary: Identifiable, Sendable {
 
     init?(_ item: [String: Any]) {
         guard let nonce = item["nonce"] as? String, let op = item["op"] as? String,
-              let requester = item["requester"] as? String, let expires = item["expires"] as? Int else { return nil }
+            let requester = item["requester"] as? String, let expires = item["expires"] as? Int
+        else { return nil }
         self.nonce = nonce; self.op = op; self.requester = requester; self.expires = expires
         approved = item["approved"] as? Bool ?? true
+    }
+}
+
+/// Accesso OAuth in sospeso nel servizio (senza mai esporre `state` o verificatore PKCE).
+struct OAuthFlowStatus: Identifiable, Sendable, Equatable {
+    let flowID: String
+    let provider: String
+    let name: String
+    let address: String
+    let expiresEpoch: Int
+    let extensionsRemaining: Int
+    var id: String { flowID }
+
+    init?(_ item: [String: Any]) {
+        guard let flowID = item["flow_id"] as? String, !flowID.isEmpty,
+            let provider = item["provider"] as? String,
+            let name = item["name"] as? String,
+            let address = item["address"] as? String,
+            let expiresEpoch = item["expires_epoch"] as? Int
+        else { return nil }
+        self.flowID = flowID
+        self.provider = visible(provider)
+        self.name = visible(name)
+        self.address = visible(address)
+        self.expiresEpoch = expiresEpoch
+        self.extensionsRemaining = item["extensions_remaining"] as? Int ?? 0
     }
 }
 
@@ -100,18 +138,26 @@ struct ServiceState: Sendable {
     let modes: [String: String]
     let locked: [String]
     let accountResult: [String]
+    let oauthFlows: [OAuthFlowStatus]
+    let expiredOAuthFlows: Set<String>
+    let accountResultOk: Bool
 
     init(_ reply: [String: Any]) throws {
         guard let version = reply["version"] as? Int, let pending = reply["pending"] as? [[String: Any]],
-              let modes = reply["modes"] as? [String: String] else { throw ServiceError(code: "stato non valido") }
+            let modes = reply["modes"] as? [String: String]
+        else { throw ServiceError(message: "stato non valido") }
         self.version = version
         self.modes = modes
         self.pending = pending.compactMap(PendingItem.init)
         approved = (reply["approved"] as? [[String: Any]] ?? []).compactMap(Summary.init)
         expired = (reply["expired"] as? [[String: Any]] ?? []).compactMap(Summary.init)
         locked = reply["locked"] as? [String] ?? []
-        accountResult = ((reply["last_account_result"] as? [String: Any])?["messages"] as? [String] ?? [])
+        let lastResult = reply["last_account_result"] as? [String: Any]
+        accountResult = (lastResult?["messages"] as? [String] ?? [])
             .map { visible($0) }
+        oauthFlows = (reply["oauth_flows"] as? [[String: Any]] ?? []).compactMap(OAuthFlowStatus.init)
+        expiredOAuthFlows = Set(reply["expired_oauth_flows"] as? [String] ?? [])
+        accountResultOk = lastResult?["ok"] as? Bool ?? true
     }
 }
 
@@ -120,7 +166,7 @@ enum PollResult: Sendable {
     case state(ServiceState)
 
     init(_ reply: [String: Any], since: Int? = nil) throws {
-        guard let version = reply["version"] as? Int else { throw ServiceError(code: "stato non valido") }
+        guard let version = reply["version"] as? Int else { throw ServiceError(message: "stato non valido") }
         if reply["unchanged"] as? Bool == true || version == since {
             self = .unchanged(version: version)
             return
@@ -132,6 +178,7 @@ enum PollResult: Sendable {
 /// L'indirizzo di login arriva dal servizio: si apre solo se è di Google o Microsoft, in https.
 func loginURL(_ text: String) -> URL? {
     guard let url = URL(string: text), url.scheme == "https", url.user(percentEncoded: false) == nil, url.port == nil,
-          ["accounts.google.com", "login.microsoftonline.com"].contains(url.host(percentEncoded: false) ?? "") else { return nil }
+        ["accounts.google.com", "login.microsoftonline.com"].contains(url.host(percentEncoded: false) ?? "")
+    else { return nil }
     return url
 }

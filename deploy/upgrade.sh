@@ -2,14 +2,15 @@
 # Aggiorna un'installazione v2 esistente: codice, cartella di stato, app per provider, migrazione modi.
 # Rimuove la vecchia mini-app browser. Non cancella account né segreti. Si può rieseguire.
 #
-#   sudo ./upgrade.sh --esegui PROGETTO MANIFEST_SHA256
+#   sudo ./upgrade.sh --execute PROJECT MANIFEST_SHA256
+#   (alias italiano: --esegui)
 #
 # Eseguire la COPIA di root verificata (deploy/README.md), mai il file nel progetto.
 set -euo pipefail
 export PATH=/usr/bin:/bin:/usr/sbin:/sbin
 umask 022
 
-[ "${1:-}" = "--esegui" ] && [ $# -eq 3 ] || { sed -n '2,7p' "$0"; exit 2; }
+{ [ "${1:-}" = "--execute" ] || [ "${1:-}" = "--esegui" ]; } && [ $# -eq 3 ] || { sed -n '2,8p' "$0"; exit 2; }
 [ "$(id -u)" -eq 0 ] || { echo "serve root" >&2; exit 1; }
 [ "$(stat -f '%u' "$0")" = 0 ] && [ "$(stat -f '%u' "$(dirname "$0")")" = 0 ] \
   || { echo "esegui la copia di root verificata (deploy/README.md)" >&2; exit 1; }
@@ -18,6 +19,9 @@ HERE=$(cd "$(dirname "$0")" && pwd)
   || { echo "manifest.sh mancante o non verificato in $HERE (deploy/README.md)" >&2; exit 1; }
 [ -f "$HERE/commit-config.sh" ] && [ ! -L "$HERE/commit-config.sh" ] && [ "$(stat -f '%u' "$HERE/commit-config.sh")" = 0 ] \
   || { echo "commit-config.sh mancante o non verificato in $HERE (deploy/README.md)" >&2; exit 1; }
+[ -f "$HERE/revoke-stale-permit.sh" ] && [ ! -L "$HERE/revoke-stale-permit.sh" ] \
+  && [ "$(stat -f '%u' "$HERE/revoke-stale-permit.sh")" = 0 ] \
+  || { echo "revoke-stale-permit.sh mancante o non verificato in $HERE (deploy/README.md)" >&2; exit 1; }
 SRC=$(cd "$2" && pwd) MANIFEST_SHA=$3
 cd /
 
@@ -77,6 +81,10 @@ find "$STAGE" -name __pycache__ -prune -exec rm -rf {} +
 got=$("$HERE/manifest.sh" "$STAGE" | shasum -a 256 | cut -d' ' -f1)
 [ "$got" = "$MANIFEST_SHA" ] || { echo "il codice non coincide con quello revisionato" >&2; exit 1; }
 cmp -s "$STAGE/deploy/it.mailgw.plist" "$PLIST" || PLIST_CHANGED=1
+
+# Permesso per read_attachment_text: il segnale è il codice che sta per essere sostituito. Va deciso
+# prima dello scambio (dopo, un rilancio troverebbe già quello nuovo); se non riesce ci si ferma qui.
+"$HERE/revoke-stale-permit.sh" "$BASE/app" "$CFG" "$PY"
 
 # 2. Codice nuovo accanto al vecchio, poi scambio.
 rm -rf "$BASE/app.new" "$BASE/app.prev"

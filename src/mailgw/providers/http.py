@@ -2,6 +2,7 @@
 
 Usa http.client: non segue redirect e ignora le variabili d'ambiente dei proxy.
 """
+
 import collections
 import contextlib
 import http.client
@@ -23,7 +24,7 @@ _SSL_CONTEXT: ssl.SSLContext | None = None
 
 
 def _default_ssl_context() -> ssl.SSLContext:
-    global _SSL_CONTEXT
+    global _SSL_CONTEXT  # noqa: PLW0603
     if _SSL_CONTEXT is None:
         with _SSL_CONTEXT_LOCK:
             if _SSL_CONTEXT is None:
@@ -46,18 +47,32 @@ def check_endpoint(url: str, allowed_hosts: frozenset, allow_loopback_http: bool
     return parts, port
 
 
-def open_connection(scheme: str, host: str, port: int, timeout: float = 30,
-                    context: ssl.SSLContext | None = None):
+def open_connection(
+    scheme: str,
+    host: str,
+    port: int,
+    timeout: float = 30,
+    context: ssl.SSLContext | None = None,
+):
     if scheme == "https":
         return http.client.HTTPSConnection(
-            host, port, timeout=timeout,
+            host,
+            port,
+            timeout=timeout,
             context=_default_ssl_context() if context is None else context,
         )
     return http.client.HTTPConnection(host, port, timeout=timeout)
 
 
-def post_form(scheme: str, host: str, port: int, path: str, body: dict | bytes,
-              max_bytes: int, timeout: float = 30) -> tuple[int, bytes]:
+def post_form(
+    scheme: str,
+    host: str,
+    port: int,
+    path: str,
+    body: dict | bytes,
+    max_bytes: int,
+    timeout: float = 30,
+) -> tuple[int, bytes]:
     """POST application/x-www-form-urlencoded verso un endpoint già verificato.
 
     Non segue redirect, legge al massimo `max_bytes` e chiude sempre la connessione.
@@ -65,10 +80,16 @@ def post_form(scheme: str, host: str, port: int, path: str, body: dict | bytes,
     payload = body if isinstance(body, bytes) else urlencode(body).encode()
     conn = open_connection(scheme, host, port, timeout=timeout)
     try:
-        conn.request("POST", path, body=payload, headers={
-            "Content-Type": "application/x-www-form-urlencoded",
-            "Accept": "application/json"})
-        response = conn.getresponse()      # nessun redirect seguito
+        conn.request(
+            "POST",
+            path,
+            body=payload,
+            headers={
+                "Content-Type": "application/x-www-form-urlencoded",
+                "Accept": "application/json",
+            },
+        )
+        response = conn.getresponse()  # nessun redirect seguito
         return response.status, response.read(max_bytes)
     finally:
         conn.close()
@@ -80,12 +101,19 @@ def _lost(method: str) -> str:
 
 
 class HttpTransport:
-    def __init__(self, base_url: str, allowed_hosts: frozenset, routes: tuple,
-                 token: Callable[[], str], allow_loopback_http: bool = False,
-                 refresh: Callable[[str], str] | None = None,
-                 max_connections: int = 8, idle_ttl: float = 30.0,
-                 timeout: float = 30.0,
-                 clock: Callable[[], float] = time.monotonic):
+    def __init__(
+        self,
+        base_url: str,
+        allowed_hosts: frozenset,
+        routes: tuple,
+        token: Callable[[], str],
+        allow_loopback_http: bool = False,
+        refresh: Callable[[str], str] | None = None,
+        max_connections: int = 8,
+        idle_ttl: float = 30.0,
+        timeout: float = 30.0,
+        clock: Callable[[], float] = time.monotonic,
+    ):
         url, port = check_endpoint(base_url, allowed_hosts, allow_loopback_http)
         if url.path not in ("", "/") or url.query:
             raise ConfigError("base_url deve contenere solo schema, host e porta")
@@ -96,9 +124,15 @@ class HttpTransport:
         self._idle_ttl = idle_ttl
         self._timeout = timeout
         self._clock = clock
-        self._pool: collections.deque[tuple[http.client.HTTPConnection, float]] = collections.deque()
+        self._pool: collections.deque[tuple[http.client.HTTPConnection, float]] = (
+            collections.deque()
+        )
         self._pool_lock = threading.Lock()
         self._closed = False
+
+    @property
+    def max_connections(self) -> int:
+        return self._max_connections
 
     @staticmethod
     def _close_conn(conn: http.client.HTTPConnection) -> None:
@@ -123,7 +157,9 @@ class HttpTransport:
             self._close_conn(old)
         if conn is not None:
             return conn, True
-        return open_connection(self._scheme, self._host, self._port, timeout=self._timeout), False
+        return open_connection(
+            self._scheme, self._host, self._port, timeout=self._timeout
+        ), False
 
     def _release(self, conn: http.client.HTTPConnection) -> None:
         discard: list[http.client.HTTPConnection] = []
@@ -148,8 +184,13 @@ class HttpTransport:
         for conn, _ in idle:
             self._close_conn(conn)
 
-    def request(self, method: str, path: str, params: dict | None = None,
-                payload: dict | None = None) -> bytes:
+    def request(
+        self,
+        method: str,
+        path: str,
+        params: dict | None = None,
+        payload: dict | None = None,
+    ) -> bytes:
         if not any(m == method and p.fullmatch(path) for m, p in self._routes):
             raise GatewayError("INTERNAL", "chiamata API non consentita")
         target = path + ("?" + urlencode(params, doseq=True) if params else "")
@@ -162,7 +203,9 @@ class HttpTransport:
         status, data = self._send(method, target, body, headers, token)
         # Un 401 è un rifiuto certo (nulla è stato creato): un solo nuovo tentativo.
         if status == 401 and self._refresh:
-            status, data = self._send(method, target, body, headers, self._refresh(token))
+            status, data = self._send(
+                method, target, body, headers, self._refresh(token)
+            )
         if not 200 <= status < 300:
             if status >= 500:
                 raise GatewayError(_lost(method))
@@ -176,9 +219,12 @@ class HttpTransport:
         if method == "GET":
             conn, reused = self._acquire()
         else:
-            conn, reused = open_connection(
-                self._scheme, self._host, self._port, timeout=self._timeout
-            ), False
+            conn, reused = (
+                open_connection(
+                    self._scheme, self._host, self._port, timeout=self._timeout
+                ),
+                False,
+            )
         while True:
             reusable = False
             retry = False
