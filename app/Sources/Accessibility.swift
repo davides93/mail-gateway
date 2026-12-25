@@ -220,6 +220,10 @@ final class VoiceOverAnnouncer {
         self.poster = poster ?? Self.postToSystem
     }
 
+    func reset() {
+        lastAnnouncement = nil
+    }
+
     @discardableResult
     func announce(
         _ text: String,

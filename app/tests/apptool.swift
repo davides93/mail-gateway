@@ -156,12 +156,16 @@ enum AppTool {
             let payload = try JSONSerialization.jsonObject(with: Data(argv[1].utf8)) as! [String: Any]
             let items = payload["items"] as? [String] ?? []
             let sanitized = payload["sanitized"] as? Bool ?? false
+            let resetBeforeEach = payload["reset_before_each"] as? Bool ?? false
             let posted: [String] = await MainActor.run {
                 var captured: [String] = []
                 let announcer = VoiceOverAnnouncer { text, _ in
                     captured.append(text)
                 }
                 for item in items {
+                    if resetBeforeEach {
+                        announcer.reset()
+                    }
                     announcer.announce(item, sanitized: sanitized)
                 }
                 return captured

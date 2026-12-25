@@ -533,6 +533,12 @@ def test_voiceover_announcer_sanitizes_skips_empty_and_deduplicates(apptool):
         check=True, capture_output=True)
     assert json.loads(out.stdout) == {"announced": ["Ultimo esito: OK‹U+A›"]}
 
+    reset_repeated = ["Errore nel modulo: Inserisci un nome breve.", "Errore nel modulo: Inserisci un nome breve."]
+    out = subprocess.run(
+        [apptool, "a11y-announce", json.dumps({"items": reset_repeated, "sanitized": False, "reset_before_each": True})],
+        check=True, capture_output=True)
+    assert json.loads(out.stdout) == {"announced": reset_repeated}
+
 
 @pytest.mark.parametrize("values,sanitized,expected", [
     ([], False, "—"),
