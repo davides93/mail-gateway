@@ -188,7 +188,7 @@ def test_live_check_passes_for_read_only_and_forwards_flags(monkeypatch, capsys)
     assert ["--socket", "/tmp/custom.sock"] == recorded["cmd"][
         recorded["cmd"].index("--socket"):recorded["cmd"].index("--socket") + 2
     ]
-    assert "OK   tools/list = 6/8 tool validi" in out
+    assert "OK   tools/list = 8/10 tool validi" in out
     assert "--read-only" in out
     assert "OK   list_accounts" in out
 
@@ -213,7 +213,7 @@ def test_live_check_passes_without_registered_app_keys_and_explains_missing(monk
     rc = live_check.main([])
     out = capsys.readouterr().out
     assert rc == 0
-    assert "OK   tools/list = 6/8 tool validi" in out
+    assert "OK   tools/list = 8/10 tool validi" in out
     assert "create_draft" in out and "save_attachment" in out
     assert "MailGateway.app" in out
 

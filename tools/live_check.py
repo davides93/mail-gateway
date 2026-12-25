@@ -18,7 +18,9 @@ KNOWN_TOOLS = frozenset({
     "search_messages",
     "read_message",
     "read_messages",
+    "read_thread",
     "list_attachments",
+    "read_attachment_text",
     "save_attachment",
     "create_draft",
 })
@@ -28,7 +30,9 @@ READ_ONLY_TOOLS = frozenset({
     "search_messages",
     "read_message",
     "read_messages",
+    "read_thread",
     "list_attachments",
+    "read_attachment_text",
 })
 WRITE_TOOLS = KNOWN_TOOLS - READ_ONLY_TOOLS
 
