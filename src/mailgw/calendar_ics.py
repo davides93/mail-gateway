@@ -2,12 +2,12 @@
 
 Nessuna dipendenza esterna, nessuna richiesta di rete, nessuna eccezione propagata.
 """
-import codecs
 from dataclasses import dataclass, field
 import json
 import re
 from urllib.parse import urlsplit
 
+from .charsets import decode_text
 from .sanitize import MAX_HEADER_CHARS, _safe_url, clean_text, one_line
 
 MAX_CALENDAR_PART_BYTES = 1024 * 1024  # 1 MiB per parte calendario
@@ -21,8 +21,6 @@ MAX_CALENDAR_DESCRIPTION_CHARS = 2_000
 MAX_CALENDAR_TOTAL_BYTES = 2 * MAX_CALENDAR_PART_BYTES
 # Caratteri JSON degli eventi in una risposta (tutto il batch), come una pagina di corpo.
 MAX_CALENDAR_OUTPUT_CHARS = 20_000
-# Codec della libreria standard con decodifica quadratica o fatta per i nomi di dominio.
-_UNSAFE_CHARSETS = frozenset({"punycode", "idna"})
 
 CALENDAR_CONTENT_TYPES = frozenset({
     "text/calendar",
@@ -320,17 +318,6 @@ def _has_fields(event: CalendarEvent) -> bool:
     ))
 
 
-def _decode_calendar(raw: bytes, charset: str | None) -> str:
-    """Il charset lo sceglie il mittente: quelli non sicuri o sconosciuti diventano UTF-8."""
-    try:
-        codec = codecs.lookup(charset or "utf-8").name
-        if codec not in _UNSAFE_CHARSETS:
-            return raw.decode(codec, "replace")
-    except (LookupError, ValueError):
-        pass
-    return raw.decode("utf-8", "replace")
-
-
 def parse_ics(
     raw: bytes,
     *,
@@ -345,7 +332,7 @@ def parse_ics(
     try:
         if not raw or len(raw) > MAX_CALENDAR_PART_BYTES or limit <= 0:
             return []
-        text = _decode_calendar(raw, charset)
+        text = decode_text(raw, charset)
 
         events: list[CalendarEvent] = []
         stack: list[str] = []

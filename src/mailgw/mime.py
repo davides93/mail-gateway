@@ -15,6 +15,7 @@ from .calendar_ics import (
     is_calendar_part,
     parse_ics,
 )
+from .charsets import SafeMessage, decode_text, safe_charset
 from .sanitize import MAX_HEADER_CHARS, clean_text, html_to_text_and_links, one_line
 
 MAX_PARTS = 200
@@ -198,9 +199,17 @@ class _CalendarBudget:
         return events
 
 
+def _safe_word(chunk, charset: str | None):
+    """Riscrive in utf-8 le parole codificate il cui charset non va usato."""
+    if charset is None or safe_charset(charset) == charset:
+        return chunk, charset
+    return decode_text(chunk, "utf-8").encode("utf-8"), "utf-8"
+
+
 def decode_words(raw: str) -> str:
     try:
-        return one_line(str(make_header(decode_header(raw))))
+        words = [_safe_word(chunk, charset) for chunk, charset in decode_header(raw)]
+        return one_line(str(make_header(words)))
     except Exception:
         return one_line(raw)
 
@@ -299,10 +308,7 @@ def _payload(part) -> bytes:
 
 
 def decode_bytes(data: bytes, charset: str | None = None) -> str:
-    try:
-        return data.decode(charset or "utf-8", "replace")
-    except (LookupError, ValueError):
-        return data.decode("utf-8", "replace")
+    return decode_text(data, charset)
 
 
 def _decode(part) -> str:
@@ -368,7 +374,7 @@ def _extract_attached_message(
                         child_msg = item
                         break
         elif data.strip():
-            child_msg = email.message_from_bytes(data, policy=policy.compat32)
+            child_msg = email.message_from_bytes(data, _class=SafeMessage, policy=policy.compat32)
         if child_msg is None:
             return None
         attached_budget[0] -= 1
@@ -538,7 +544,7 @@ def _unreadable(raw: bytes) -> ParsedMessage:
     head = raw[:65536].replace(b"\r\n", b"\n").split(b"\n\n", 1)[0]
     parsed = ParsedMessage(body=UNREADABLE, calendar_truncated=True)  # nessuna parte esaminata
     try:
-        msg = email.parser.BytesHeaderParser(policy=policy.compat32).parsebytes(head)
+        msg = email.parser.BytesHeaderParser(SafeMessage, policy=policy.compat32).parsebytes(head)
         parsed.subject = decode_words(_raw_header(msg, "subject"))
         parsed.sender = one_line(decode_words(_raw_header(msg, "from")), 320)
         parsed.to = addresses(_raw_header(msg, "to"))
@@ -558,14 +564,14 @@ def parse(raw: bytes, pec: bool = False) -> ParsedMessage:
     La firma NON è verificata: quell'intestazione non prova l'autenticità.
     """
     try:
-        message = email.message_from_bytes(raw, policy=policy.compat32)
+        message = email.message_from_bytes(raw, _class=SafeMessage, policy=policy.compat32)
         is_pec_envelope = pec and _raw_header(message, "x-trasporto").strip().lower() == "posta-certificata"
         outer = _walk(message, apply_budget=False, _skip_attached=is_pec_envelope)
         if is_pec_envelope:
             for attachment in outer.attachments:
                 if attachment.name.lower() == "postacert.eml":
                     inner = _walk(
-                        email.message_from_bytes(attachment.data, policy=policy.compat32),
+                        email.message_from_bytes(attachment.data, _class=SafeMessage, policy=policy.compat32),
                         apply_budget=False,
                     )
                     inner.calendar_truncated = inner.calendar_truncated or attachment.unreadable
