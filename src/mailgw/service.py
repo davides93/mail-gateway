@@ -631,7 +631,8 @@ class MailService:
             for index, a in enumerate(attachments[:MAX_LISTED_ATTACHMENTS])]
         return items, len(attachments) > MAX_LISTED_ATTACHMENTS
 
-    def _format_message(self, account, message_id, fetched, msg, offset: int, size: int) -> dict:
+    def _format_message(self, account, message_id, fetched, msg, offset: int, size: int,
+                        *, compact: bool = False) -> dict:
         end = offset + size
         more = end < len(msg.body)
         envelope = {"envelope_from": msg.envelope_from} if msg.envelope_from else {}
@@ -654,6 +655,10 @@ class MailService:
                 reply_to=msg.reply_to, date_header=msg.date,
                 body_text=msg.body[offset:end], links=msg.links,
                 auth_headers=msg.auth_headers, triage_headers=msg.triage_headers,
+                calendar_events=[e.to_compact_dict() if compact else e.to_dict()
+                                 for e in msg.calendar_events],
+                attached_messages=[m.to_compact_dict() if compact else m.to_dict()
+                                   for m in msg.attached_messages],
                 **envelope),
         }
 
@@ -678,7 +683,8 @@ class MailService:
                 continue
             fetched, msg = outcome
             allowed = min(max_chars, remaining)
-            payload = self._format_message(account, mid, fetched, msg, 0, allowed)
+            payload = self._format_message(account, mid, fetched, msg, 0, allowed,
+                                           compact=True)
             remaining -= min(allowed, len(msg.body))
             items.append({"ok": True, **payload})
             retrieved_count += 1

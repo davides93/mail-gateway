@@ -1,0 +1,403 @@
+"""Estrazione limitata di eventi iCalendar (RFC 5545) con sola libreria standard.
+
+Nessuna dipendenza esterna, nessuna richiesta di rete, nessuna eccezione propagata.
+"""
+from dataclasses import dataclass, field
+import re
+from urllib.parse import urlsplit
+
+from .sanitize import MAX_HEADER_CHARS, _safe_url, clean_text, one_line
+
+MAX_CALENDAR_PART_BYTES = 1024 * 1024  # 1 MiB per parte calendario
+MAX_CALENDAR_EVENTS = 20
+MAX_CALENDAR_ATTENDEES = 50
+MAX_CALENDAR_URLS = 20
+MAX_CALENDAR_COMPACT_URLS = 3
+MAX_CALENDAR_DESCRIPTION_CHARS = 2_000
+
+CALENDAR_CONTENT_TYPES = frozenset({
+    "text/calendar",
+    "application/ics",
+    "text/x-vcalendar",
+})
+
+_ICAL_ESCAPE = re.compile(r"\\([nN,;\\])")
+_ICAL_DATE = re.compile(r"^(\d{4})(\d{2})(\d{2})$")
+_ICAL_DATETIME = re.compile(r"^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})([Zz])?$")
+_URL_RE = re.compile(r"https?://[^\s<>\"'{}|\\^`\[\]]+", re.IGNORECASE)
+_TRAILING_URL_PUNCT = ".,;:!?)>]\"'"
+
+
+def is_calendar_part(content_type: str, filename: str | None) -> bool:
+    """Riconosce parti calendario per MIME type o estensione .ics."""
+    if content_type.lower() in CALENDAR_CONTENT_TYPES:
+        return True
+    if filename:
+        return filename.strip().lower().endswith(".ics")
+    return False
+
+
+@dataclass
+class CalendarEvent:
+    method: str = ""
+    status: str = ""
+    uid: str = ""
+    recurrence_id: str = ""
+    summary: str = ""
+    start: str = ""
+    end: str = ""
+    timezone: str = ""
+    duration: str = ""
+    recurrence: str = ""
+    location: str = ""
+    organizer: str = ""
+    description: str = ""
+    attendees: list[dict[str, str]] = field(default_factory=list)
+    meeting_urls: list[str] = field(default_factory=list)
+
+    def to_dict(self) -> dict:
+        return {
+            "method": self.method,
+            "status": self.status,
+            "uid": self.uid,
+            "recurrence_id": self.recurrence_id,
+            "summary": self.summary,
+            "start": self.start,
+            "end": self.end,
+            "timezone": self.timezone,
+            "duration": self.duration,
+            "recurrence": self.recurrence,
+            "location": self.location,
+            "organizer": self.organizer,
+            "description": self.description,
+            "attendees": list(self.attendees),
+            "meeting_urls": list(self.meeting_urls),
+        }
+
+    def to_compact_dict(self) -> dict:
+        return {
+            "method": self.method,
+            "status": self.status,
+            "summary": self.summary,
+            "start": self.start,
+            "end": self.end,
+            "timezone": self.timezone,
+            "location": self.location,
+            "organizer": self.organizer,
+            "attendees_count": len(self.attendees),
+            "meeting_urls": list(self.meeting_urls[:MAX_CALENDAR_COMPACT_URLS]),
+        }
+
+
+def _unescape_text(raw: str) -> str:
+    def _replace(match: re.Match[str]) -> str:
+        ch = match.group(1)
+        if ch in ("n", "N"):
+            return "\n"
+        return ch
+
+    return _ICAL_ESCAPE.sub(_replace, raw)
+
+
+def _unfold_lines(text: str) -> list[str]:
+    if text.startswith("\ufeff"):
+        text = text[1:]
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+    unfolded: list[str] = []
+    for line in normalized.split("\n"):
+        if line and line[0] in (" ", "\t") and unfolded:
+            unfolded[-1] += line[1:]
+        else:
+            unfolded.append(line)
+    return unfolded
+
+
+def _split_property(line: str) -> tuple[str, dict[str, str], str] | None:
+    """Divide `NAME;P1=V1;P2="V:2":VALUE` gestendo i parametri tra virgolette."""
+    in_quotes = False
+    colon_idx = -1
+    for idx, ch in enumerate(line):
+        if ch == '"':
+            in_quotes = not in_quotes
+        elif ch == ":" and not in_quotes:
+            colon_idx = idx
+            break
+    if colon_idx <= 0:
+        return None
+    head = line[:colon_idx]
+    value = line[colon_idx + 1:]
+
+    segments: list[str] = []
+    start = 0
+    in_quotes = False
+    for idx, ch in enumerate(head):
+        if ch == '"':
+            in_quotes = not in_quotes
+        elif ch == ";" and not in_quotes:
+            segments.append(head[start:idx])
+            start = idx + 1
+    segments.append(head[start:])
+
+    name = segments[0].strip().upper()
+    if not name:
+        return None
+
+    params: dict[str, str] = {}
+    for seg in segments[1:]:
+        if "=" not in seg:
+            continue
+        p_name, p_val = seg.split("=", 1)
+        p_key = p_name.strip().upper()
+        p_val = p_val.strip()
+        if len(p_val) >= 2 and p_val[0] == '"' and p_val[-1] == '"':
+            p_val = p_val[1:-1]
+        if p_key:
+            params[p_key] = p_val
+    return name, params, value
+
+
+def _format_ical_time(raw: str) -> tuple[str, bool]:
+    """Normalizza data/ora iCalendar in ISO-8601 leggibile; restituisce (valore, is_utc)."""
+    cleaned = one_line(raw, 128)
+    if not cleaned:
+        return "", False
+    match = _ICAL_DATETIME.fullmatch(cleaned)
+    if match:
+        y, mo, d, h, mi, s, z = match.groups()
+        iso = f"{y}-{mo}-{d}T{h}:{mi}:{s}" + ("Z" if z else "")
+        return iso, bool(z)
+    match = _ICAL_DATE.fullmatch(cleaned)
+    if match:
+        y, mo, d = match.groups()
+        return f"{y}-{mo}-{d}", False
+    return cleaned, False
+
+
+def _strip_mailto(value: str) -> str:
+    stripped = value.strip()
+    if stripped.lower().startswith("mailto:"):
+        return stripped[7:].strip()
+    return stripped
+
+
+def _format_person(params: dict[str, str], value: str) -> str:
+    addr = one_line(_strip_mailto(value), 320)
+    cn = one_line(params.get("CN", ""), 320)
+    if cn and addr and cn.lower() != addr.lower():
+        return one_line(f"{cn} <{addr}>", 320)
+    return addr or cn
+
+
+def _format_attendee(params: dict[str, str], value: str) -> dict[str, str] | None:
+    addr = one_line(_strip_mailto(value), 320)
+    cn = one_line(params.get("CN", ""), 320)
+    partstat = one_line(params.get("PARTSTAT", ""), 64).upper()
+    role = one_line(params.get("ROLE", ""), 64).upper()
+    if not addr and not cn:
+        return None
+    entry: dict[str, str] = {}
+    if addr:
+        entry["address"] = addr
+    if cn:
+        entry["name"] = cn
+    if partstat:
+        entry["status"] = partstat
+    if role:
+        entry["role"] = role
+    return entry
+
+
+def _safe_http_url(raw: str) -> str | None:
+    safe = _safe_url(raw)
+    if safe is None:
+        return None
+    try:
+        scheme = urlsplit(safe).scheme.lower()
+    except ValueError:
+        return None
+    if scheme not in ("http", "https"):
+        return None
+    return safe
+
+
+def _extract_meeting_urls(url_prop: str, location: str, description: str) -> list[str]:
+    urls: list[str] = []
+    seen: set[str] = set()
+
+    def _add(candidate: str) -> None:
+        if len(urls) >= MAX_CALENDAR_URLS:
+            return
+        safe = _safe_http_url(candidate)
+        if safe and safe not in seen:
+            seen.add(safe)
+            urls.append(safe)
+
+    if url_prop:
+        _add(url_prop)
+    for text in (location, description):
+        if not text or len(urls) >= MAX_CALENDAR_URLS:
+            continue
+        for match in _URL_RE.finditer(text):
+            if len(urls) >= MAX_CALENDAR_URLS:
+                break
+            candidate = match.group(0).rstrip(_TRAILING_URL_PUNCT)
+            _add(candidate)
+    return urls
+
+
+def _build_event(raw_event: dict, cal_method: str, cal_tz: str) -> CalendarEvent:
+    start_val, start_is_utc = _format_ical_time(raw_event["dtstart"])
+    end_val, end_is_utc = _format_ical_time(raw_event["dtend"])
+    rec_val, _ = _format_ical_time(raw_event["recurrence_id"])
+
+    timezone = one_line(raw_event["dtstart_tz"], 128)
+    if not timezone and start_is_utc:
+        timezone = "UTC"
+    if not timezone:
+        timezone = one_line(raw_event["dtend_tz"], 128)
+    if not timezone and end_is_utc:
+        timezone = "UTC"
+    if not timezone and cal_tz:
+        timezone = one_line(cal_tz, 128)
+
+    raw_location = _unescape_text(raw_event["location"])
+    raw_description = _unescape_text(raw_event["description"])
+    raw_url = raw_event["url"]
+
+    meeting_urls = _extract_meeting_urls(raw_url, raw_location, raw_description)
+
+    return CalendarEvent(
+        method=one_line(cal_method, 64).upper(),
+        status=one_line(raw_event["status"], 64).upper(),
+        uid=one_line(raw_event["uid"], 256),
+        recurrence_id=rec_val,
+        summary=one_line(_unescape_text(raw_event["summary"]), MAX_HEADER_CHARS),
+        start=start_val,
+        end=end_val,
+        timezone=timezone,
+        duration=one_line(raw_event["duration"], 64),
+        recurrence=one_line(raw_event["rrule"], MAX_HEADER_CHARS),
+        location=one_line(raw_location, MAX_HEADER_CHARS),
+        organizer=raw_event["organizer"],
+        description=clean_text(raw_description, MAX_CALENDAR_DESCRIPTION_CHARS),
+        attendees=raw_event["attendees"],
+        meeting_urls=meeting_urls,
+    )
+
+
+def _new_raw_event() -> dict:
+    return {
+        "status": "",
+        "uid": "",
+        "recurrence_id": "",
+        "summary": "",
+        "dtstart": "",
+        "dtstart_tz": "",
+        "dtend": "",
+        "dtend_tz": "",
+        "duration": "",
+        "rrule": "",
+        "location": "",
+        "organizer": "",
+        "description": "",
+        "url": "",
+        "attendees": [],
+    }
+
+
+def parse_ics(
+    raw: bytes,
+    *,
+    charset: str | None = None,
+    content_type_method: str = "",
+    limit: int = MAX_CALENDAR_EVENTS,
+) -> list[CalendarEvent]:
+    """Estrae fino a `limit` eventi VEVENT da un payload iCalendar. Non solleva mai."""
+    try:
+        if not raw or len(raw) > MAX_CALENDAR_PART_BYTES or limit <= 0:
+            return []
+        try:
+            text = raw.decode(charset or "utf-8", "replace")
+        except (LookupError, ValueError):
+            text = raw.decode("utf-8", "replace")
+
+        events: list[CalendarEvent] = []
+        stack: list[str] = []
+        cal_method = one_line(content_type_method, 64).upper()
+        cal_tz = ""
+        current: dict | None = None
+
+        for line in _unfold_lines(text):
+            if not line:
+                continue
+            parsed = _split_property(line)
+            if parsed is None:
+                continue
+            name, params, value = parsed
+            if name == "BEGIN":
+                comp = value.strip().upper()
+                stack.append(comp)
+                if comp == "VEVENT" and len(stack) >= 1 and current is None:
+                    current = _new_raw_event()
+                continue
+            if name == "END":
+                comp = value.strip().upper()
+                if comp == "VEVENT" and stack and stack[-1] == "VEVENT":
+                    stack.pop()
+                    if current is not None:
+                        events.append(_build_event(current, cal_method, cal_tz))
+                        current = None
+                        if len(events) >= limit:
+                            break
+                elif stack and stack[-1] == comp:
+                    stack.pop()
+                continue
+
+            top = stack[-1] if stack else ""
+            if top == "VCALENDAR":
+                if name == "METHOD" and value.strip():
+                    cal_method = one_line(value, 64).upper()
+                elif name == "X-WR-TIMEZONE" and value.strip() and not cal_tz:
+                    cal_tz = value
+                continue
+
+            if top != "VEVENT" or current is None:
+                continue
+
+            if name == "STATUS":
+                current["status"] = value
+            elif name == "UID":
+                current["uid"] = value
+            elif name == "RECURRENCE-ID":
+                current["recurrence_id"] = value
+            elif name == "SUMMARY":
+                current["summary"] = value
+            elif name == "DTSTART":
+                current["dtstart"] = value
+                if "TZID" in params:
+                    current["dtstart_tz"] = params["TZID"]
+            elif name == "DTEND":
+                current["dtend"] = value
+                if "TZID" in params:
+                    current["dtend_tz"] = params["TZID"]
+            elif name == "DURATION":
+                current["duration"] = value
+            elif name == "RRULE":
+                current["rrule"] = value
+            elif name == "LOCATION":
+                current["location"] = value
+            elif name == "ORGANIZER":
+                current["organizer"] = _format_person(params, value)
+            elif name == "DESCRIPTION":
+                current["description"] = value
+            elif name == "URL":
+                current["url"] = value
+            elif name == "ATTENDEE":
+                if len(current["attendees"]) < MAX_CALENDAR_ATTENDEES:
+                    attendee = _format_attendee(params, value)
+                    if attendee is not None:
+                        current["attendees"].append(attendee)
+
+        return events
+    except Exception:
+        return []

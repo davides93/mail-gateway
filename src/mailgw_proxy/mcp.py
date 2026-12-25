@@ -84,6 +84,43 @@ _TRIAGE_SCHEMA = {
 }
 _LINK_ITEM_SCHEMA = _obj_schema({"text": dict(_S), "url": dict(_S)}, ("text", "url"))
 
+_ATTENDEE_SCHEMA = _obj_schema({k: dict(_S) for k in ("address", "name", "status", "role")}, ())
+_EVENT_KEYS = ("method", "status", "summary", "start", "end", "timezone", "location", "organizer")
+_EVENT_SCHEMA = _obj_schema(
+    {
+        **{k: dict(_S) for k in (*_EVENT_KEYS, "uid", "recurrence_id", "duration", "recurrence", "description")},
+        "attendees": {"type": "array", "items": _ATTENDEE_SCHEMA},
+        "meeting_urls": dict(_S_ARRAY),
+    },
+    (),
+)
+_COMPACT_EVENT_SCHEMA = _obj_schema(
+    {**{k: dict(_S) for k in _EVENT_KEYS}, "attendees_count": dict(_INT0), "meeting_urls": dict(_S_ARRAY)},
+    (),
+)
+
+
+def _attached_messages_schema(compact: bool, depth: int = 3) -> dict:
+    """Email allegate, annidate al massimo quanto il parser."""
+    if depth == 0:
+        return {"type": "array"}
+    properties = {
+        **{k: dict(_S) for k in ("headers_warning", "subject", "from", "date_header")},
+        "to": dict(_S_ARRAY),
+        "cc": dict(_S_ARRAY),
+        "calendar_events": {"type": "array", "items": _COMPACT_EVENT_SCHEMA if compact else _EVENT_SCHEMA},
+        "attached_messages": _attached_messages_schema(compact, depth - 1),
+    }
+    if compact:
+        properties["attachments_count"] = dict(_INT0)
+    else:
+        properties["body_text"] = dict(_S)
+        properties["body_truncated"] = dict(_B)
+        properties["attachments"] = {"type": "array", "items": _obj_schema(
+            {"filename": dict(_S), "mime_type": dict(_S), "size_bytes": dict(_INT0)}, ())}
+    return {"type": "array", "items": _obj_schema(properties, ("headers_warning",))}
+
+
 _BATCH_ERROR_SCHEMA = _obj_schema(
     {
         "code": dict(_S),
@@ -179,10 +216,12 @@ _OUTPUT_SCHEMAS = {
                     "links": {"type": "array", "items": _LINK_ITEM_SCHEMA},
                     "auth_headers": dict(_S_ARRAY),
                     "triage_headers": dict(_TRIAGE_SCHEMA),
+                    "calendar_events": {"type": "array", "items": _EVENT_SCHEMA},
+                    "attached_messages": _attached_messages_schema(False),
                     "envelope_from": dict(_S),
                 },
                 ("subject", "from", "to", "cc", "reply_to", "date_header", "body_text", "links",
-                 "auth_headers", "triage_headers"),
+                 "auth_headers", "triage_headers", "calendar_events", "attached_messages"),
             ),
         },
         (
@@ -271,10 +310,12 @@ _OUTPUT_SCHEMAS = {
                                         "links": {"type": "array", "items": _LINK_ITEM_SCHEMA},
                                         "auth_headers": dict(_S_ARRAY),
                                         "triage_headers": dict(_TRIAGE_SCHEMA),
+                                        "calendar_events": {"type": "array", "items": _COMPACT_EVENT_SCHEMA},
+                                        "attached_messages": _attached_messages_schema(True),
                                         "envelope_from": dict(_S),
                                     },
                                     ("subject", "from", "to", "cc", "reply_to", "date_header", "body_text", "links",
-                 "auth_headers", "triage_headers"),
+                                     "auth_headers", "triage_headers", "calendar_events", "attached_messages"),
                                 ),
                             },
                             (
