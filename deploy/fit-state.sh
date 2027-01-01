@@ -22,6 +22,7 @@ import json, os, sys, tempfile
 
 app, config_path, state = sys.argv[1:4]
 NAME = "set-aside.json"
+STRICTNESS = {"free": 0, "ask": 1}   # tutto il resto vale quanto spento
 if not os.path.lexists(state):
     sys.exit(0)
 sys.path.insert(0, app)
@@ -78,7 +79,8 @@ def fit_modes():
     unknown = {tool: mode for tool, mode in modes.items() if tool not in tools}
     if not unknown:
         return
-    aside["modes"].update(unknown)
+    for tool, mode in unknown.items():   # rieseguendo resta il più chiuso, mai l'ultimo scritto
+        aside["modes"][tool] = max(aside["modes"].get(tool, mode), mode, key=lambda m: STRICTNESS.get(m, 2))
     write(state, NAME, aside)   # prima si mette da parte: la versione nuova, se è ancora in funzione, lo legge
     write(state, "modes.json", {"modes": {t: m for t, m in modes.items() if t in tools}})
     print("Modi messi da parte (strumenti che questa versione non ha): " + ", ".join(sorted(unknown)))

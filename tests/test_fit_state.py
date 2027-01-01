@@ -11,8 +11,10 @@ import pytest
 
 from fakes import install_six_tool_code
 from mailgw import config, migrate
-from mailgw.errors import ConfigError
-from mailgw.gate import DEFAULT_MODES, read_mode_overrides
+from mailgw.errors import ConfigError, GatewayError
+from mailgw.gate import DEFAULT_MODES, Gate, read_mode_overrides
+from mailgw.history import History
+from mailgw.service import MailService
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "deploy" / "fit-state.sh"
@@ -285,6 +287,37 @@ def test_interrupted_upgrade_keeps_the_set_aside_state_and_converges(
     box.upgrade()
     assert box.accounts() == ACCOUNTS
     assert box.get("modes.json") == {"modes": MODES}
+
+
+@pytest.mark.parametrize(
+    "first,second,kept",
+    [("off", "free", "off"), ("ask", "free", "ask"), ("free", "ask", "ask")],
+)
+def test_running_again_keeps_the_stricter_mode(box, first, second, kept):
+    for mode in (first, second):
+        box.put("modes.json", {"modes": {"list_folders": mode}})
+        assert box.fit().returncode == 0
+    assert box.get(ASIDE)["modes"] == {"list_folders": kept}
+
+
+@pytest.mark.parametrize("damaged", [False, True])
+def test_mode_change_waits_while_modes_are_set_aside(box, damaged):
+    """Il servizio nuovo resta in funzione fino al riavvio: non deve disfare il ripristino."""
+    assert box.fit().returncode == 0
+    if damaged:
+        box.put(ASIDE, "{non json")
+    before = box.files()
+    gate = Gate(
+        MailService({}), lambda: (b"k1", b"k2"), History(None), state_dir=str(box.state)
+    )
+    with pytest.raises(GatewayError) as refused:
+        gate.set_mode("read_message", "free")
+    assert refused.value.code == "INTERNAL"
+    assert box.files() == before
+    if not damaged:
+        box.upgrade()
+        gate.set_mode("read_message", "free")
+        assert gate.modes()["read_message"] == "free"
 
 
 @pytest.mark.parametrize("name", ["modes.json", "accounts.json", ASIDE])

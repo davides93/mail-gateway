@@ -244,6 +244,22 @@ class _Windows:
         times.extend([now] * cost)
 
 
+def _require_no_pending_restore(state_dir: str) -> None:
+    """Con modi ancora da parte (ripristino in corso) o non leggibili, riscrivere `modes.json`
+    rimetterebbe nomi che la versione ripristinata rifiuta o perderebbe i modi salvati."""
+    try:
+        aside = config.read_set_aside(state_dir) or {"modes": {}}
+    except (ConfigError, OSError):
+        raise GatewayError(
+            "INTERNAL", f"{config.SET_ASIDE_NAME} non leggibile: modo non cambiato"
+        ) from None
+    if set(aside["modes"]) & set(ALL_TOOLS):
+        raise GatewayError(
+            "INTERNAL",
+            "ripristino di una versione precedente in corso: modo non cambiato",
+        )
+
+
 class Gate:
     def __init__(
         self,
@@ -389,6 +405,7 @@ class Gate:
                 "INTERNAL", "nessuna cartella di stato: i modi non si possono salvare"
             )
         with self._modes_write_lock:
+            _require_no_pending_restore(self._state_dir)
             try:
                 try:
                     split_attachment_text_mode(self._state_dir)
