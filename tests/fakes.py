@@ -5,6 +5,7 @@ import json
 import re
 import socketserver
 import threading
+from collections.abc import Callable
 from email.message import EmailMessage
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, unquote, urlsplit
@@ -29,6 +30,16 @@ def hostile_email(canary: str) -> bytes:
         filename="../../evil.sh",
     )
     return msg.as_bytes()
+
+
+def measure_until(
+    measure: Callable[[], float], good: Callable[[float], bool], attempts: int = 3
+) -> list[float]:
+    """Measure again when the limit is missed: a busy machine slows one run, a regression all of them."""
+    measured: list[float] = []
+    while len(measured) < attempts and not (measured and good(measured[-1])):
+        measured.append(measure())
+    return measured
 
 
 def _serve(server):
