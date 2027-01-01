@@ -50,8 +50,9 @@ jobs:
           fi
 
   apply:
-    # Le protezioni cambiano solo con un avvio manuale esplicito, mai per effetto di un merge.
-    if: github.event_name == 'workflow_dispatch' && inputs.apply
+    # Le protezioni cambiano solo con un avvio manuale esplicito, mai per effetto di un merge,
+    # e solo con il manifesto di main: un altro ramo non riceve il token di amministrazione.
+    if: github.event_name == 'workflow_dispatch' && inputs.apply && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

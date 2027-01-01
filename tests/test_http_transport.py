@@ -338,14 +338,26 @@ def test_cli_subprocess_exits_nonzero_for_bad_host_and_missing_token():
     assert TEST_TOKEN not in res_bad_host.stderr
 
 
+@pytest.mark.parametrize("mode", [0o644, 0o640, 0o620, 0o602])
+def test_load_auth_token_refuses_a_file_open_to_others(tmp_path, mode):
+    token_file = tmp_path / "token"
+    token_file.write_text("file-token-123\n", encoding="utf-8")
+    token_file.chmod(mode)
+    with pytest.raises(ValueError, match="chmod 600") as refused:
+        load_auth_token(str(token_file), "env-token-456")
+    assert "file-token-123" not in str(refused.value)
+
+
 def test_load_auth_token_from_file_and_precedence(tmp_path):
     token_file = tmp_path / "token"
     token_file.write_text("file-token-123\n", encoding="utf-8")
+    token_file.chmod(0o600)
     assert load_auth_token(str(token_file), "env-token-456") == "file-token-123"
     assert load_auth_token(None, "  env-token-456  ") == "env-token-456"
 
     empty_file = tmp_path / "empty"
     empty_file.write_text("   \n", encoding="utf-8")
+    empty_file.chmod(0o600)
     with pytest.raises(ValueError):
         load_auth_token(str(empty_file), "env-token-456")
 

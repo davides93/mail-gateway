@@ -487,9 +487,13 @@ def read_state_file(path: str, what: str):
         while chunk := os.read(fd, 65536):
             data += chunk
         try:
-            return json.loads(data.decode("utf-8"))
+            value = json.loads(data.decode("utf-8"))
         except (ValueError, RecursionError):
             raise ConfigError(f"{what}: JSON non valido") from None
+        if value is None:
+            # `null` non deve passare per un file assente: varrebbero i predefiniti.
+            raise ConfigError(f"{what}: forma non valida")
+        return value
     finally:
         os.close(fd)
 

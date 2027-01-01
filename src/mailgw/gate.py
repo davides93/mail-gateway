@@ -293,12 +293,12 @@ class Gate:
     # ---- modi -------------------------------------------------------------------------------
 
     def _modes_fingerprint(self, path: str) -> tuple:
-        """Cartella, modes.json e file di estensione: un cambio a uno qualsiasi annulla la cache."""
+        """Cartella e file da cui dipendono i modi: un cambio a uno qualsiasi annulla la cache."""
         folder = os.path.dirname(path)
         files: list[tuple | None] = []
-        for name in (path, os.path.join(folder, ATTACHMENT_TEXT_MODE_NAME)):
+        for name in (MODES_NAME, ATTACHMENT_TEXT_MODE_NAME, config.SET_ASIDE_NAME):
             try:
-                files.append(_stat_tuple(os.lstat(name)))
+                files.append(_stat_tuple(os.lstat(os.path.join(folder, name))))
             except FileNotFoundError:
                 files.append(None)
         return (_stat_tuple(os.lstat(folder)), *files)

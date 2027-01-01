@@ -23,6 +23,14 @@ func toolName(_ id: String) -> String {
     toolNames.first { $0.0 == (id == "fetch_attachment" ? "save_attachment" : id) }?.1 ?? visible(id)
 }
 
+/// Il servizio può applicare un modo più chiuso di quello scelto: si annuncia quello che vale davvero.
+func modeOutcome(_ tool: String, chosen: String, applied: String?) -> (text: String, severity: FeedbackSeverity) {
+    func label(_ mode: String) -> String { modeNames.first { $0.0 == mode }?.1 ?? visible(mode) }
+    let text = "«\(toolName(tool))» impostato su \(label(chosen))"
+    guard let applied, applied != chosen else { return (text + ".", .success) }
+    return (text + ", ma vale \(label(applied)): segue il più chiuso fra gli strumenti di lettura.", .warning)
+}
+
 private func quoted(_ text: String) -> String { "'" + text.replacingOccurrences(of: "'", with: "'\\''") + "'" }
 
 enum AppTab: Hashable {
@@ -503,13 +511,15 @@ final class Model {
         let label = modeNames.first { $0.0 == mode }?.1 ?? mode
         run(
             tab: .tools, label: "Aggiornamento modalità…",
-            { api -> Void in
-                try await api.admin(
+            { api -> String? in
+                let reply = try await api.admin(
                     "app_set_mode", ["tool": tool, "mode": mode],
                     reason: "impostare «\(toolName(tool))» su \(label)")
+                return (reply["modes"] as? [String: Any])?[tool] as? String
             }
-        ) {
-            self.showBanner("«\(toolName(tool))» impostato su \(label).", severity: .success, tab: .tools)
+        ) { applied in
+            let outcome = modeOutcome(tool, chosen: mode, applied: applied)
+            self.showBanner(outcome.text, severity: outcome.severity, tab: .tools)
         }
     }
 

@@ -63,8 +63,8 @@ Apri `MailGateway.app`: ogni modifica a caselle o modi richiede **Touch ID**.
   il login nel browser (il servizio ascolta su `127.0.0.1` solo finché l'accesso è in sospeso).
 - **PEC (IMAP):** nome breve, indirizzo, server, cartella bozze e password; il login in sola lettura
   è provato prima di salvare.
-- **Strumenti** (scheda **Strumenti**): imposta `Spento`, `Libero` o `Chiedi` per ciascuno dei 6
-  strumenti (salvato in `state/modes.json`, modo 0600).
+- **Strumenti** (scheda **Strumenti**): imposta `Spento`, `Libero` o `Chiedi` per ciascuno dei 10
+  strumenti (salvato nella cartella `state`, file con modo 0600).
 - **Richieste e Cronologia:** approva o rifiuta le chiamate in modo `Chiedi` e consulta lo storico.
 
 ## 6. Aggiornare un'installazione esistente

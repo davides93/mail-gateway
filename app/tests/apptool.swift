@@ -344,6 +344,11 @@ enum AppTool {
         case "deny": try await api.channel("app_deny", ["nonce": rest[0]])
         case "extend": return try await api.channel("app_extend", ["nonce": rest[0]])
         case "mode": try await api.admin("app_set_mode", ["tool": rest[0], "mode": rest[1]], reason: "prova")
+        case "mode-outcome":
+            let reply = try await api.admin("app_set_mode", ["tool": rest[0], "mode": rest[1]], reason: "prova")
+            let applied = (reply["modes"] as? [String: Any])?[rest[0]] as? String
+            let outcome = modeOutcome(rest[0], chosen: rest[1], applied: applied)
+            return ["text": outcome.text, "warning": outcome.severity == .warning]
         case "oauth-extend": return try await api.channel("app_oauth_extend", ["flow_id": rest[0]])
         case "admin":
             let args = try JSONSerialization.jsonObject(with: Data(rest[1].utf8)) as! [String: Any]

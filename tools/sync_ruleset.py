@@ -505,7 +505,12 @@ def check_ruleset(
         ok=True,
         action="in-sync",
         ruleset_id=ruleset_id,
-        message=f"Live ruleset {name!r} (id={ruleset_id}) matches manifest.",
+        message=f"Live ruleset {name!r} (id={ruleset_id}) matches manifest."
+        + (
+            ""
+            if "bypass_actors" in live
+            else " WARNING: bypass_actors not verified, this token cannot see them."
+        ),
     )
 
 

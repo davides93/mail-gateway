@@ -245,6 +245,7 @@ def test_mode_set_aside_never_reopens_while_it_waits(box, current):
     [
         "{non json",
         "[]",
+        "null",
         "{}",
         '{"modes": {"read_thread": "x"}, "fields": {}, "accounts": {}}',
         '{"modes": {}, "fields": {"uno": {}}, "accounts": {}}',
@@ -284,6 +285,15 @@ def test_interrupted_upgrade_keeps_the_set_aside_state_and_converges(
     box.upgrade()
     assert box.accounts() == ACCOUNTS
     assert box.get("modes.json") == {"modes": MODES}
+
+
+@pytest.mark.parametrize("name", ["modes.json", "accounts.json", ASIDE])
+def test_null_is_reported_by_the_older_version_and_never_overwritten(box, name):
+    """Le versioni precedenti leggono `null` come file assente."""
+    box.put(name, "null")
+    res = box.fit()
+    assert res.returncode != 0 and "stato non adattato" in res.stderr
+    assert (box.state / name).read_text() == "null"
 
 
 @pytest.mark.parametrize("name", ["modes.json", "accounts.json"])

@@ -62,7 +62,7 @@ Modalità Streamable HTTP locale (endpoint `/mcp` e sonda di salute `/health`, s
       --transport streamable-http --host 127.0.0.1 --port 8765 \
       --attachments-root /percorso/assoluto/del/task
 
-In alternativa a `MAILGW_HTTP_TOKEN` è possibile leggere il token da un file con permessi ristretti (`0600`) tramite `--auth-token-file /percorso/al/token` (il token non viene mai accettato come argomento CLI in chiaro). Il proxy verifica gli header `Host`, `Origin` e `Authorization: Bearer <token>` su `/mcp` prima di elaborare le richieste JSON-RPC, espone `GET /health` (e `HEAD /health`) su loopback con verifica `Host`/`Origin` e `Cache-Control: no-store` (`{"status": "healthy"}`), e accetta il servizio solo se gira come `_mailgw`.
+In alternativa a `MAILGW_HTTP_TOKEN` è possibile leggere il token da un file con permessi ristretti (`0600`) tramite `--auth-token-file /percorso/al/token` (se altri utenti possono aprirlo il proxy non parte; il token non viene mai accettato come argomento CLI in chiaro). Il proxy verifica gli header `Host`, `Origin` e `Authorization: Bearer <token>` su `/mcp` prima di elaborare le richieste JSON-RPC, espone `GET /health` (e `HEAD /health`) su loopback con verifica `Host`/`Origin` e `Cache-Control: no-store` (`{"status": "healthy"}`), e accetta il servizio solo se gira come `_mailgw`.
 
 ## Account e app OAuth
 

@@ -50,7 +50,11 @@ def write(folder, name, data):
 
 def read_map(name, *keys):
     """Il file di stato con le sole chiavi attese, ognuna un oggetto. Assente = None."""
-    raw = read(os.path.join(state, name), name)
+    path = os.path.join(state, name)
+    present = os.path.lexists(path)
+    raw = read(path, name)
+    if raw is None and present:   # `null`: le versioni precedenti lo leggono come assente
+        raise ValueError(name + ": forma non valida")
     if raw is not None and not (isinstance(raw, dict) and set(raw) <= set(keys)
                                 and all(isinstance(value, dict) for value in raw.values())):
         raise ValueError(name + ": forma non valida")
