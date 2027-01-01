@@ -5,6 +5,7 @@ import json
 import re
 import socketserver
 import threading
+import time
 from collections.abc import Callable
 from email.message import EmailMessage
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -40,6 +41,22 @@ def measure_until(
     while len(measured) < attempts and not (measured and good(measured[-1])):
         measured.append(measure())
     return measured
+
+
+def timed_wait(server, seconds: float) -> None:
+    """Simulated network latency, recording how much longer than asked the machine really slept."""
+    start = time.perf_counter()
+    time.sleep(seconds)
+    stretch = (time.perf_counter() - start) / seconds
+    with server.lock:
+        server.stretches.append(stretch)
+
+
+def wait_stretch(server) -> float:
+    """Mean real/nominal wait. A virtualized macOS runner turns 20 ms into 100 or more: dividing by
+    this keeps a limit about round trips, which is what it checks, equally strict on any machine."""
+    with server.lock:
+        return sum(server.stretches) / len(server.stretches)
 
 
 def _serve(server):

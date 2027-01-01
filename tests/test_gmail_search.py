@@ -9,7 +9,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 
 import pytest
 
-from fakes import _serve, measure_until
+from fakes import _serve, measure_until, timed_wait, wait_stretch
 from mailgw.errors import GatewayError
 from mailgw.providers import gmail, oauth
 from mailgw.providers.base import Criteria
@@ -64,7 +64,7 @@ class _GmailStubHandler(BaseHTTPRequestHandler):
 
         if path == "/gmail/v1/users/me/messages":
             if s.rtt:
-                time.sleep(s.rtt)
+                timed_wait(s, s.rtt)
             with s.lock:
                 s.list_calls += 1
                 if s.valid_token is not None and token != s.valid_token:
@@ -99,7 +99,7 @@ class _GmailStubHandler(BaseHTTPRequestHandler):
                             s.barrier_broken = True
                 delay = s.delays.get(msg_id, s.rtt)
                 if delay:
-                    time.sleep(delay)
+                    timed_wait(s, delay)
                 with s.lock:
                     valid_token = s.valid_token
                 if valid_token is not None and token != valid_token:
@@ -160,6 +160,7 @@ def gmail_stub():
     server.delays = {}
     server.fail_status = {}
     server.rtt = 0.0
+    server.stretches = []
     server.in_flight = 0
     server.max_conc = 0
     server.meta_barrier = None
@@ -450,6 +451,7 @@ def test_asc_50_message_benchmark_under_250ms_and_bounded_concurrency(gmail_stub
         gmail_stub.list_calls = 0
         gmail_stub.meta_calls.clear()
         gmail_stub.max_conc = 0
+        gmail_stub.stretches.clear()
         provider = _make_provider(gmail_stub.server_address[1])
         start = time.perf_counter()
         results, cursor = provider.search(
@@ -462,7 +464,7 @@ def test_asc_50_message_benchmark_under_250ms_and_bounded_concurrency(gmail_stub
         assert gmail_stub.list_calls == 1
         assert len(gmail_stub.meta_calls) == 50
         assert 1 < gmail_stub.max_conc <= gmail.MAX_METADATA_WORKERS
-        return elapsed
+        return elapsed / wait_stretch(gmail_stub)
 
     measured = measure_until(elapsed_ms, lambda ms: ms < 250.0)
     assert min(measured) < 250.0, (
@@ -502,6 +504,7 @@ def test_asc_boundary_rejections_parallel_exact_order_and_cursor(gmail_stub):
     def elapsed_ms() -> float:
         gmail_stub.meta_calls.clear()
         gmail_stub.max_conc = 0
+        gmail_stub.stretches.clear()
         provider = _make_provider(gmail_stub.server_address[1])
         start = time.perf_counter()
         results, cursor = provider.search(criteria, 50, None)
@@ -512,7 +515,7 @@ def test_asc_boundary_rejections_parallel_exact_order_and_cursor(gmail_stub):
         assert len(gmail_stub.meta_calls) == 150
         assert 1 < gmail_stub.max_conc <= gmail.MAX_METADATA_WORKERS
         runs.append((provider, cursor))
-        return elapsed
+        return elapsed / wait_stretch(gmail_stub)
 
     measured = measure_until(elapsed_ms, lambda ms: ms < 700.0)
     assert min(measured) < 700.0, (
