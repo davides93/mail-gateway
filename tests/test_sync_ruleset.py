@@ -179,6 +179,20 @@ def test_check_passes_when_live_ruleset_matches_manifest() -> None:
     assert result.diffs == ()
 
 
+def test_check_says_when_the_token_cannot_see_bypass_actors() -> None:
+    desired = _load_real_manifest()
+    live = _live_from_manifest(desired, ruleset_id=42)
+    client = FakeGitHubClient(
+        rulesets=[{"id": 42, "name": "main", "source_type": "Repository"}],
+        details={42: live},
+    )
+    assert "WARNING" not in sync_ruleset.check_ruleset(client, desired).message
+    del client.details[42]["bypass_actors"]
+    result = sync_ruleset.check_ruleset(client, desired)
+    assert result.ok is True
+    assert "bypass_actors not verified" in result.message
+
+
 def test_check_fails_when_no_rulesets_exist() -> None:
     desired = _load_real_manifest()
     client = FakeGitHubClient(rulesets=[])

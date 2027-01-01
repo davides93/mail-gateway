@@ -291,6 +291,7 @@ def account_secret_name(item: dict) -> str:
 
 PROVIDER_OF = {"gmail": "google", "outlook": "microsoft"}
 PID_NAME, HEALTH_NAME = "mailgw.pid", "health.json"
+SET_ASIDE_NAME = "set-aside.json"
 ALLOWED_HEALTH_STATUSES = frozenset({"needs_reauth"})
 # Campi ammessi per ciascun tipo di casella in accounts.json (file di stato del servizio): un campo
 # sconosciuto è un rifiuto e le app OAuth NON si scelgono da lì (solo providers di config.json, di root).
@@ -486,9 +487,13 @@ def read_state_file(path: str, what: str):
         while chunk := os.read(fd, 65536):
             data += chunk
         try:
-            return json.loads(data.decode("utf-8"))
+            value = json.loads(data.decode("utf-8"))
         except (ValueError, RecursionError):
             raise ConfigError(f"{what}: JSON non valido") from None
+        if value is None:
+            # `null` non deve passare per un file assente: varrebbero i predefiniti.
+            raise ConfigError(f"{what}: forma non valida")
+        return value
     finally:
         os.close(fd)
 
@@ -525,6 +530,31 @@ def load_accounts_file(path: str, allowed_endpoints=ALLOWED_ENDPOINTS) -> dict:
             validate_pec_item(name, item, allowed_endpoints=allowed_endpoints)
     _check_single_default(raw["accounts"], "accounts.json")
     return raw["accounts"]
+
+
+def read_set_aside(state_dir: str) -> dict[str, dict] | None:
+    """Ciò che `deploy/fit-state.sh` ha tolto dallo stato perché una versione precedente lo leggesse.
+
+    `modes`: modi di strumenti che quella versione non ha. `fields`: campi tolti da una casella.
+    `accounts`: caselle intere che non accettava. Assente = None.
+    """
+    raw = read_state_file(os.path.join(state_dir, SET_ASIDE_NAME), SET_ASIDE_NAME)
+    if raw is None:
+        return None
+    if (
+        not isinstance(raw, dict)
+        or set(raw) != {"modes", "fields", "accounts"}
+        or any(not isinstance(value, dict) for value in raw.values())
+        or any(
+            not isinstance(saved, dict)
+            or set(saved) != {"address", "fields"}
+            or not isinstance(saved["fields"], dict)
+            for saved in raw["fields"].values()
+        )
+        or any(not isinstance(item, dict) for item in raw["accounts"].values())
+    ):
+        raise ConfigError(f"{SET_ASIDE_NAME}: forma non valida")
+    return raw
 
 
 def _health_lock(secrets_dir: str | None, locked: bool):

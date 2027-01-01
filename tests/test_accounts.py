@@ -999,6 +999,68 @@ def test_failure_while_saving_rolls_back_to_previous_state(store, monkeypatch):
     ).read_text() == REFRESH  # token vecchio ripristinato
 
 
+@pytest.mark.parametrize(
+    "broken,address,secret,message",
+    [
+        # accounts.json mai scritto: basta rimettere la credenziale, qualunque cosa faccia quel file
+        ({"accounts"}, "me@gmail.com", REFRESH, "nulla è stato cambiato"),
+        ({"accounts", "restore"}, "me@gmail.com", None, "è stata tolta"),
+        # accounts.json già nuovo e non più ripristinabile
+        ({"health", "rollback"}, "altro@gmail.com", None, "è stata tolta"),
+        ({"health", "restore"}, "me@gmail.com", None, "è stata tolta"),
+        (
+            {"accounts", "restore", "remove"},
+            "me@gmail.com",
+            "NUOVO",
+            "può essere di un altro indirizzo",
+        ),
+    ],
+)
+def test_second_failure_never_leaves_a_credential_under_another_address(
+    store, monkeypatch, broken, address, secret, message
+):
+    configure_google(store)
+    finish(store, start(store))
+    store.tokens.reply = (
+        200,
+        {
+            "refresh_token": "NUOVO",
+            "scope": G_SCOPE,
+            "id_token": id_token("altro@gmail.com"),
+        },
+    )
+    location = start(store)
+    write_json, write_secret = accounts_mod.write_json_atomic, accounts_mod.write_secret
+    full = OSError("disco pieno")
+
+    def json_writer(path, data):
+        new = data["accounts"].get("gmail1", {}).get("address") == "altro@gmail.com"
+        if "accounts" in broken or ("rollback" in broken and not new):
+            raise full
+        return write_json(path, data)
+
+    def secret_writer(folder, name, value):
+        if "restore" in broken and value == REFRESH:
+            raise full
+        return write_secret(folder, name, value)
+
+    def fail(*args, **kwargs):
+        raise full
+
+    monkeypatch.setattr(accounts_mod, "write_json_atomic", json_writer)
+    monkeypatch.setattr(accounts_mod, "write_secret", secret_writer)
+    if "health" in broken:
+        monkeypatch.setattr(config, "clear_account_health", fail)
+    if "remove" in broken:
+        monkeypatch.setattr(accounts_mod, "remove_secret", fail)
+    text = finish(store, location)
+    assert saved_accounts(store)["gmail1"]["address"] == address
+    path = store.root / "secrets" / "gmail1-refresh"
+    assert (path.read_text() if path.exists() else None) == secret
+    assert message in text
+    assert ("Ricollega la casella gmail1" in text) is (secret != REFRESH)
+
+
 # ------------------------------------------------------------------ PEC
 PEC = {
     "name": "pec1",

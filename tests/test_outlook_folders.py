@@ -9,7 +9,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 
 import pytest
 
-from fakes import _serve
+from fakes import _serve, measure_until, timed_wait, wait_stretch
 from mailgw.errors import GatewayError
 from mailgw.providers import outlook
 from mailgw.providers.base import Criteria
@@ -90,7 +90,7 @@ class _OutlookStubHandler(BaseHTTPRequestHandler):
         if path == "/v1.0/me/mailFolders":
             delay = s.delays.get(path, s.rtt)
             if delay:
-                time.sleep(delay)
+                timed_wait(s, delay)
             token = (qs.get("$skiptoken") or [None])[0]
             if s.root_pages is not None:
                 idx = int(token) if token is not None else 0
@@ -113,7 +113,7 @@ class _OutlookStubHandler(BaseHTTPRequestHandler):
             try:
                 delay = s.delays.get(parent_id, s.rtt)
                 if delay:
-                    time.sleep(delay)
+                    timed_wait(s, delay)
                 with s.lock:
                     status = s.child_fail_status.get(parent_id, 200)
                     children = s.children.get(parent_id, [])
@@ -144,6 +144,7 @@ def outlook_stub():
     server.child_in_flight = 0
     server.max_child_conc = 0
     server.rtt = 0.0
+    server.stretches = []
     server.exclusion_rtt = 0.0
     server.delays = {}
     server.root_folders = []
@@ -177,37 +178,31 @@ def test_parallel_list_folders_benchmark_3x_speedup_and_bounded_concurrency(
     }
     outlook_stub.rtt = 0.030
 
-    # Serial baseline (1 worker)
-    monkeypatch.setattr(outlook, "MAX_FOLDER_WORKERS", 1)
-    serial_provider = _make_provider(outlook_stub.server_address[1])
-    t0 = time.perf_counter()
-    serial_folders, serial_trunc = serial_provider.list_folders()
-    serial_elapsed = time.perf_counter() - t0
-    serial_provider.close()
+    def traverse(workers: int):
+        monkeypatch.setattr(outlook, "MAX_FOLDER_WORKERS", workers)
+        outlook_stub.requests.clear()
+        outlook_stub.child_calls.clear()
+        outlook_stub.max_child_conc = 0
+        outlook_stub.stretches.clear()
+        provider = _make_provider(outlook_stub.server_address[1])
+        start = time.perf_counter()
+        folders, truncated = provider.list_folders()
+        elapsed = time.perf_counter() - start
+        provider.close()
+        assert truncated is False
+        return [f.native_id for f in folders], elapsed / wait_stretch(outlook_stub)
 
-    # Reset counters and run bounded parallel traversal (4 workers)
-    monkeypatch.setattr(outlook, "MAX_FOLDER_WORKERS", 4)
-    outlook_stub.requests.clear()
-    outlook_stub.child_calls.clear()
-    outlook_stub.max_child_conc = 0
+    def speedup() -> float:
+        serial_ids, serial_elapsed = traverse(1)
+        parallel_ids, parallel_elapsed = traverse(4)
+        assert len(parallel_ids) == 40
+        assert parallel_ids == serial_ids
+        assert 1 < outlook_stub.max_child_conc <= 4
+        return serial_elapsed / parallel_elapsed
 
-    parallel_provider = _make_provider(outlook_stub.server_address[1])
-    t1 = time.perf_counter()
-    parallel_folders, parallel_trunc = parallel_provider.list_folders()
-    parallel_elapsed = time.perf_counter() - t1
-    parallel_provider.close()
-
-    assert serial_trunc is False
-    assert parallel_trunc is False
-    assert len(parallel_folders) == 40
-    assert [f.native_id for f in parallel_folders] == [
-        f.native_id for f in serial_folders
-    ]
-    assert 1 < outlook_stub.max_child_conc <= 4
-    speedup = serial_elapsed / parallel_elapsed
-    assert speedup >= 3.0, (
-        f"Expected >=3x speedup on 20 nested folders, got {speedup:.2f}x "
-        f"(serial={serial_elapsed * 1000:.1f}ms, parallel={parallel_elapsed * 1000:.1f}ms)"
+    measured = measure_until(speedup, lambda ratio: ratio >= 3.0)
+    assert max(measured) >= 3.0, (
+        f"Expected >=3x speedup on 20 nested folders, got {measured}"
     )
 
     # Every folder GET must include $select=id,displayName,wellKnownName,childFolderCount

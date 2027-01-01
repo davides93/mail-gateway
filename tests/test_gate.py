@@ -2390,3 +2390,37 @@ def test_modes_cache_follows_attachment_text_mode_file(short_dir):
     assert gate.modes()["read_message"] == gatemod.FREE
     os.chmod(extension, 0o600)
     assert gate.modes()["read_attachment_text"] == gatemod.ASK
+
+
+def test_modes_cache_follows_the_set_aside_file(short_dir):
+    """Anche una modifica sul posto, che non tocca la cartella, deve valere subito."""
+    state_dir = short_dir / "aside_mode_state"
+    state_dir.mkdir(mode=0o700)
+    gate = gatemod.Gate(
+        MailService({}), lambda: (b"k1", b"k2"), History(None), state_dir=str(state_dir)
+    )
+    assert gate.modes()["read_messages"] == gatemod.FREE
+    aside = state_dir / config.SET_ASIDE_NAME
+    content = {"modes": {"read_messages": "off"}, "fields": {}, "accounts": {}}
+    config.write_json_atomic(str(aside), content)
+    assert gate.modes()["read_messages"] == gatemod.OFF
+    aside.write_text(json.dumps({**content, "modes": {"read_messages": "ask"}}))
+    assert gate.modes()["read_messages"] == gatemod.ASK
+    aside.write_text("null")
+    assert set(gate.modes().values()) == {gatemod.OFF}
+
+
+@pytest.mark.parametrize(
+    "name", [gatemod.MODES_NAME, gatemod.ATTACHMENT_TEXT_MODE_NAME]
+)
+def test_null_state_file_is_not_an_absent_one(short_dir, name):
+    state_dir = short_dir / "null_state"
+    state_dir.mkdir(mode=0o700)
+    config.write_json_atomic(str(state_dir / name), None)
+    gate = gatemod.Gate(
+        MailService({}), lambda: (b"k1", b"k2"), History(None), state_dir=str(state_dir)
+    )
+    modes = gate.modes()
+    assert modes["read_attachment_text"] == gatemod.OFF
+    if name == gatemod.MODES_NAME:
+        assert set(modes.values()) == {gatemod.OFF}

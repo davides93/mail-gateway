@@ -76,7 +76,8 @@ jobs:
           cd release
           gh release create "$TAG" ./* --repo "$REPO" --verify-tag --title "$TAG" --notes-file IMPRONTE.txt
   publish-pypi:
-    needs: build
+    # Solo dopo la release su GitHub: se quella fallisce, su PyPI non va nulla.
+    needs: publish
     # Spento finché non si imposta la variabile PUBLISH_PYPI=true e il publisher su PyPI.
     if: github.ref_type == 'tag' && vars.PUBLISH_PYPI == 'true'
     runs-on: ubuntu-latest

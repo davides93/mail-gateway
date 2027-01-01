@@ -4,6 +4,7 @@ import hmac
 import http.client
 import io
 import json
+import os
 import secrets
 import socket
 import threading
@@ -104,11 +105,16 @@ def load_auth_token(token_file: str | None, env_token: str | None) -> str:
     if token_file is not None:
         try:
             with open(token_file, encoding="utf-8") as handle:
-                raw = handle.read()
+                shared = os.fstat(handle.fileno()).st_mode & 0o077
+                raw = "" if shared else handle.read()
         except OSError as exc:
             raise ValueError(
                 f"impossibile leggere --auth-token-file: {exc.strerror or exc}"
             ) from None
+        if shared:
+            raise ValueError(
+                "--auth-token-file accessibile ad altri utenti: esegui chmod 600 sul file"
+            )
         token = raw.strip()
         if not token or "\n" in token or "\r" in token:
             raise ValueError("token Bearer assente o non valido in --auth-token-file")

@@ -9,7 +9,7 @@ import os
 import sys
 
 from . import config
-from .errors import ConfigError
+from .errors import ConfigError, GatewayError
 from .gate import (
     ATTACHMENT_TEXT_MODE_NAME,
     DEFAULT_MODES,
@@ -71,6 +71,87 @@ def migrate_settings(state_dir: str) -> bool:
         config.write_json_atomic(modes_path, {"modes": legacy_mode_overrides(merged)})
     os.unlink(settings_path)
     return True
+
+
+def _accepted(name: str, item: dict, endpoints: frozenset) -> bool:
+    try:
+        config.check_account_item(name, item, strict=True)
+        if item["type"] == "pec":
+            config.validate_pec_item(name, item, allowed_endpoints=endpoints)
+    except (ConfigError, GatewayError, TypeError):
+        return False
+    return True
+
+
+def restore_set_aside(
+    state_dir: str, accounts_file: str, config_path: str
+) -> list[str]:
+    """Riprende ciò che `deploy/fit-state.sh` aveva messo da parte per una versione precedente.
+
+    Le scelte fatte nel frattempo prevalgono: un modo può solo restare uguale o chiudersi; i campi
+    tornano solo sulla stessa casella (nome e indirizzo); una casella torna solo se nome e indirizzo
+    sono ancora liberi. Ciò che neppure questa versione accetta resta da parte.
+    Lo stato si scrive prima di aggiornare `set-aside.json`: dopo un'interruzione si può rieseguire.
+    Restituisce i messaggi per chi aggiorna.
+    """
+    aside = config.read_set_aside(state_dir)
+    if aside is None:
+        return []
+    with open(config_path, encoding="utf-8") as fh:
+        cfg = json.load(fh)
+    endpoints = config.parse_allowed_imap_hosts(cfg.get("allowed_imap_hosts"))
+    config.write_json_atomic(
+        os.path.join(state_dir, MODES_NAME),
+        {"modes": legacy_mode_overrides(read_mode_overrides(state_dir))},
+    )
+
+    fixed = cfg.get("accounts", {})  # caselle di config.json: stessi nomi, altro file
+    accounts = dict(config.load_accounts_file(accounts_file, endpoints))
+    left: dict[str, dict] = {"fields": {}, "accounts": {}}
+
+    def without_second_default(item: dict) -> dict:
+        others = [*fixed.values(), *accounts.values()]
+        if any(other.get("default") is True for other in others):
+            return {key: value for key, value in item.items() if key != "default"}
+        return item
+
+    for name, saved in aside["fields"].items():
+        item = accounts.get(name)
+        if item is None or item["address"] != saved["address"]:
+            continue
+        candidate = {**without_second_default(saved["fields"]), **item}
+        if _accepted(name, candidate, endpoints):
+            accounts[name] = candidate
+        else:
+            left["fields"][name] = saved
+    back = []
+    for name, item in aside["accounts"].items():
+        taken = {other["address"] for other in [*fixed.values(), *accounts.values()]}
+        if name in fixed or name in accounts or item.get("address") in taken:
+            continue
+        candidate = without_second_default(item)
+        if _accepted(name, candidate, endpoints):
+            accounts[name] = candidate
+            back.append(name)
+        else:
+            left["accounts"][name] = item
+    config.write_json_atomic(accounts_file, {"accounts": accounts})
+
+    left["modes"] = {t: m for t, m in aside["modes"].items() if t not in ALL_TOOLS}
+    path = os.path.join(state_dir, config.SET_ASIDE_NAME)
+    if any(left.values()):
+        config.write_json_atomic(path, left)
+    else:
+        os.unlink(path)
+    messages = ["Ripresi i modi e le caselle messi da parte dal ripristino"]
+    if back:
+        messages.append("Caselle di nuovo attive: " + ", ".join(sorted(back)))
+    if left["accounts"]:
+        messages.append(
+            "Caselle ancora da parte, server o cartella non ammessi: "
+            + ", ".join(sorted(left["accounts"]))
+        )
+    return messages
 
 
 def migrate(cfg: dict, state_dir: str) -> dict:

@@ -470,10 +470,12 @@ class AccountStore:
             had_secret = secret_exists(secrets_dir, secret_name)
             old_secret = None
             previous = dict(accounts)
+            secret_written = accounts_written = False
             try:
                 if had_secret:
                     old_secret = config.file_secret(secrets_dir, secret_name)()
                 write_secret(secrets_dir, secret_name, secret_value)
+                secret_written = True
                 # ricollegare non tocca i metadati scritti dall'operatore
                 kept = {
                     k: v
@@ -483,17 +485,30 @@ class AccountStore:
                 accounts[name] = {**kept, **item}
                 config.check_account_item(name, accounts[name], strict=True)
                 write_json_atomic(accounts_file, {"accounts": accounts})
+                accounts_written = True
                 self._load_accounts(accounts_file, allowed_endpoints)
                 config.clear_account_health(state_dir, secrets_dir, name, locked=True)
             except (OSError, ConfigError, GatewayError):
                 try:  # niente a metà: si torna a com'era
-                    write_json_atomic(accounts_file, {"accounts": previous})
-                    if old_secret is not None:
+                    if accounts_written:
+                        write_json_atomic(accounts_file, {"accounts": previous})
+                    if secret_written and old_secret is not None:
                         write_secret(secrets_dir, secret_name, old_secret)
-                    elif not had_secret:
+                    elif secret_written:
                         remove_secret(secrets_dir, secret_name)
                 except (OSError, GatewayError):
-                    pass
+                    # Mai un indirizzo con la credenziale di un altro: senza, la casella non legge nulla.
+                    try:
+                        remove_secret(secrets_dir, secret_name)
+                        detail = "per sicurezza la sua credenziale è stata tolta"
+                    except OSError:
+                        detail = "la sua credenziale può essere di un altro indirizzo"
+                    self.say(
+                        f"Salvataggio non riuscito e non annullato del tutto: {detail}. "
+                        f"Ricollega la casella {name} prima di usarla.",
+                        "err",
+                    )
+                    return False
                 self.say("Salvataggio non riuscito: nulla è stato cambiato.", "err")
                 return False
         self.say(

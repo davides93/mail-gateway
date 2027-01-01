@@ -83,6 +83,8 @@ case "${1:-}" in
     [ -f "$HERE/revoke-stale-permit.sh" ] && [ ! -L "$HERE/revoke-stale-permit.sh" ] \
       && [ "$(stat -f '%u' "$HERE/revoke-stale-permit.sh")" = 0 ] \
       || fail "revoke-stale-permit.sh mancante o non verificato in $HERE (deploy/README.md)"
+    [ -f "$HERE/fit-state.sh" ] && [ ! -L "$HERE/fit-state.sh" ] && [ "$(stat -f '%u' "$HERE/fit-state.sh")" = 0 ] \
+      || fail "fit-state.sh mancante o non verificato in $HERE (deploy/README.md)"
     # Il permesso salvato resta solo se lo conoscono sia il codice installato sia quello da ripristinare.
     # Si toglie dal salvataggio, e la configurazione va al suo posto PRIMA del codice: così un arresto
     # a metà non lascia il codice nuovo accanto a un permesso superato.
@@ -103,6 +105,9 @@ case "${1:-}" in
         PLIST_RESTORED=1
       fi
     fi
+    # Lo stato non è nel salvataggio: resta quello attuale, adattato al codice appena ripristinato.
+    "$HERE/fit-state.sh" "$BASE/app" "$BASE/etc/config.json" "$BASE/state" "$BASE/python/bin/python3" \
+      || echo "ATTENZIONE: caselle o modi potrebbero non essere leggibili dalla versione ripristinata" >&2
     sudo -u _mailgw rm -f "$BASE/state/mailgw.pid"
     if [ "$PLIST_RESTORED" = 1 ]; then
       launchctl bootout system/it.mailgw 2>/dev/null || true

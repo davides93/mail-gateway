@@ -5,6 +5,7 @@ import json
 import re
 import socketserver
 import threading
+import time
 from collections.abc import Callable
 from email.message import EmailMessage
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -40,6 +41,22 @@ def measure_until(
     while len(measured) < attempts and not (measured and good(measured[-1])):
         measured.append(measure())
     return measured
+
+
+def timed_wait(server, seconds: float) -> None:
+    """Simulated network latency, recording how much longer than asked the machine really slept."""
+    start = time.perf_counter()
+    time.sleep(seconds)
+    stretch = (time.perf_counter() - start) / seconds
+    with server.lock:
+        server.stretches.append(stretch)
+
+
+def wait_stretch(server) -> float:
+    """Mean real/nominal wait. A virtualized macOS runner turns 20 ms into 100 or more: dividing by
+    this keeps a limit about round trips, which is what it checks, equally strict on any machine."""
+    with server.lock:
+        return sum(server.stretches) / len(server.stretches)
 
 
 def _serve(server):
@@ -628,3 +645,60 @@ def fake_http(
     server.outlook_page_cap = 1000
     server.post_status = 201
     return _serve(server)
+
+
+# Regole della versione a sei strumenti (app-v0.2.0) che contano per lo stato: nomi degli strumenti,
+# campi e server ammessi. Un solo nome o campo sconosciuto fa rifiutare l'intero file.
+SIX_TOOL_SERVICE = """
+ALL_TOOLS = ("list_accounts", "search_messages", "read_message", "list_attachments",
+             "save_attachment", "create_draft")
+"""
+SIX_TOOL_CONFIG = """
+import json, os, stat
+
+class ConfigError(Exception):
+    pass
+
+ACCOUNT_KEYS = {
+    "gmail": ({"type", "address", "refresh_token_name"}, set()),
+    "outlook": ({"type", "address", "refresh_token_name"}, {"tenant"}),
+    "pec": ({"type", "address", "host", "port", "drafts_folder", "secret_name"}, {"sent_folder"}),
+}
+
+def read_state_file(path, what):
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(info.st_mode) or info.st_mode & 0o077 or os.lstat(os.path.dirname(path)).st_mode & 0o077:
+        raise ConfigError(what + ": non conforme")
+    with open(path, encoding="utf-8") as fh:
+        return json.load(fh)
+
+def load_accounts_file(path):
+    raw = read_state_file(path, "accounts.json")
+    if raw is None:
+        return {}
+    for name, item in raw["accounts"].items():
+        required, optional = ACCOUNT_KEYS[item["type"]]
+        if set(item) - required - optional or required - set(item):
+            raise ConfigError("account " + name + ": campi non ammessi")
+        if item["type"] == "pec" and item["host"] not in ("mail.postecert.it", "mail.postecertifica.it"):
+            raise ConfigError("account " + name + ": server non ammesso")
+    return raw["accounts"]
+
+def build(raw, extra_accounts=None, settings=None):
+    for name, item in (extra_accounts or {}).items():
+        # la cartella della posta inviata si controlla solo costruendo la casella
+        if name in raw.get("accounts", {}) or item.get("sent_folder", "Sent") not in ("Sent", "Inviata"):
+            raise ConfigError("account " + name)
+    return raw
+"""
+
+
+def install_six_tool_code(app):
+    package = app / "mailgw"
+    package.mkdir(parents=True, exist_ok=True)
+    (package / "__init__.py").write_text("")
+    (package / "service.py").write_text(SIX_TOOL_SERVICE)
+    (package / "config.py").write_text(SIX_TOOL_CONFIG)

@@ -22,6 +22,8 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 [ -f "$HERE/revoke-stale-permit.sh" ] && [ ! -L "$HERE/revoke-stale-permit.sh" ] \
   && [ "$(stat -f '%u' "$HERE/revoke-stale-permit.sh")" = 0 ] \
   || { echo "revoke-stale-permit.sh mancante o non verificato in $HERE (deploy/README.md)" >&2; exit 1; }
+[ -f "$HERE/fit-state.sh" ] && [ ! -L "$HERE/fit-state.sh" ] && [ "$(stat -f '%u' "$HERE/fit-state.sh")" = 0 ] \
+  || { echo "fit-state.sh mancante o non verificato in $HERE (deploy/README.md)" >&2; exit 1; }
 SRC=$(cd "$2" && pwd) MANIFEST_SHA=$3
 cd /
 
@@ -65,6 +67,9 @@ finish() {
     [ "$NEWPLIST" = 1 ] && [ -f "$STAGE/it.mailgw.plist.prev" ] && cp -p "$STAGE/it.mailgw.plist.prev" "$PLIST"
     [ "$NEWCFG" = 1 ] && mv -f "$CFG.prev" "$CFG"
     [ "$SWAPPED" = 1 ] && rm -rf "$BASE/app" && mv "$BASE/app.prev" "$BASE/app"
+    # Lo stato può contenere ciò che solo il codice nuovo conosce: va adattato prima del riavvio.
+    [ "$SWAPPED" = 1 ] && { "$HERE/fit-state.sh" "$BASE/app" "$CFG" "$STATE" "$PY" >&2 \
+      || echo "ATTENZIONE: caselle o modi potrebbero non essere leggibili dalla versione precedente" >&2; }
     restart vecchio "$NEWPLIST" || echo "RIPRISTINO FALLITO: controlla /var/log/mailgw.log" >&2
   fi
   rm -rf "$STAGE" "$BASE/app.new"
@@ -98,7 +103,7 @@ mv "$BASE/app" "$BASE/app.prev"; SWAPPED=1; mv "$BASE/app.new" "$BASE/app"
 
 # 3. Stato e segreti: tutto ciò che sta in cartelle di _mailgw si scrive COME _mailgw.
 [ -d "$STATE" ] || install -d -o _mailgw -g _mailgw -m 0700 "$STATE"
-sudo -u _mailgw "$PY" -I -B - "$BASE/app" "$SECRETS" "$STATE/accounts.json" "$STATE" <<'PYEOF'
+sudo -u _mailgw "$PY" -I -B - "$BASE/app" "$SECRETS" "$STATE/accounts.json" "$STATE" "$CFG" <<'PYEOF'
 import os, sys
 sys.path.insert(0, sys.argv[1])
 from mailgw import accounts, config, migrate
@@ -111,6 +116,8 @@ if not os.path.lexists(accounts_file):
     accounts.write_json_atomic(accounts_file, {"accounts": {}})
 if migrate.migrate_settings(state_dir):
     print("settings.json migrato in modes.json e rimosso")
+for line in migrate.restore_set_aside(state_dir, accounts_file, sys.argv[5]):
+    print(line)
 PYEOF
 
 # 4. Configurazione: aggiunge accounts_file e providers, validata come _mailgw prima di sostituire.

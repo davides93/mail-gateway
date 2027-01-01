@@ -67,9 +67,14 @@ def legacy_mode_overrides(modes: dict) -> dict:
 
 
 def read_mode_overrides(state_dir: str) -> dict:
+    """I modi salvati, compresi quelli messi da parte da un ripristino e non ancora ripresi.
+
+    Tra i due vale il più chiuso, così uno strumento spento non si riapre né mentre il ripristino è
+    in corso né se l'aggiornamento successivo non li riprende.
+    """
     raw = config.read_state_file(os.path.join(state_dir, MODES_NAME), MODES_NAME)
     if raw is None:
-        return {}
+        raw = {"modes": {}}
     if (
         not isinstance(raw, dict)
         or set(raw) != {"modes"}
@@ -78,7 +83,17 @@ def read_mode_overrides(state_dir: str) -> dict:
         or any(mode not in MODES for mode in raw["modes"].values())
     ):
         raise ConfigError("modes.json: forma non valida")
-    return raw["modes"]
+    modes = raw["modes"]
+    aside = (config.read_set_aside(state_dir) or {"modes": {}})["modes"]
+    for tool in set(aside) & set(ALL_TOOLS):
+        if aside[tool] not in MODES:
+            raise ConfigError(f"{config.SET_ASIDE_NAME}: modo non valido")
+        modes[tool] = max(
+            modes.get(tool, DEFAULT_MODES[tool]),
+            aside[tool],
+            key=_STRICTNESS.__getitem__,
+        )
+    return modes
 
 
 def split_attachment_text_mode(state_dir: str) -> None:
@@ -229,6 +244,22 @@ class _Windows:
         times.extend([now] * cost)
 
 
+def _require_no_pending_restore(state_dir: str) -> None:
+    """Con modi ancora da parte (ripristino in corso) o non leggibili, riscrivere `modes.json`
+    rimetterebbe nomi che la versione ripristinata rifiuta o perderebbe i modi salvati."""
+    try:
+        aside = config.read_set_aside(state_dir) or {"modes": {}}
+    except (ConfigError, OSError):
+        raise GatewayError(
+            "INTERNAL", f"{config.SET_ASIDE_NAME} non leggibile: modo non cambiato"
+        ) from None
+    if set(aside["modes"]) & set(ALL_TOOLS):
+        raise GatewayError(
+            "INTERNAL",
+            "ripristino di una versione precedente in corso: modo non cambiato",
+        )
+
+
 class Gate:
     def __init__(
         self,
@@ -278,12 +309,12 @@ class Gate:
     # ---- modi -------------------------------------------------------------------------------
 
     def _modes_fingerprint(self, path: str) -> tuple:
-        """Cartella, modes.json e file di estensione: un cambio a uno qualsiasi annulla la cache."""
+        """Cartella e file da cui dipendono i modi: un cambio a uno qualsiasi annulla la cache."""
         folder = os.path.dirname(path)
         files: list[tuple | None] = []
-        for name in (path, os.path.join(folder, ATTACHMENT_TEXT_MODE_NAME)):
+        for name in (MODES_NAME, ATTACHMENT_TEXT_MODE_NAME, config.SET_ASIDE_NAME):
             try:
-                files.append(_stat_tuple(os.lstat(name)))
+                files.append(_stat_tuple(os.lstat(os.path.join(folder, name))))
             except FileNotFoundError:
                 files.append(None)
         return (_stat_tuple(os.lstat(folder)), *files)
@@ -374,6 +405,7 @@ class Gate:
                 "INTERNAL", "nessuna cartella di stato: i modi non si possono salvare"
             )
         with self._modes_write_lock:
+            _require_no_pending_restore(self._state_dir)
             try:
                 try:
                     split_attachment_text_mode(self._state_dir)

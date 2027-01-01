@@ -12,12 +12,14 @@ from pathlib import Path
 
 import pytest
 
+from fakes import install_six_tool_code
 from mailgw import config
 from mailgw.gate import DEFAULT_MODES
 
 ROOT = Path(__file__).resolve().parents[1]
 DEPLOY = ROOT / "deploy"
 PERMIT_HELPER = "revoke-stale-permit.sh"
+STATE_HELPER = "fit-state.sh"
 APP = ROOT / "app"
 
 
@@ -37,9 +39,10 @@ def test_app_scripts_pass_posix_sh_syntax_check():
 
 def _copy_permit_helper(box: Path):
     """upgrade.sh e one-user.sh la cercano accanto a sé, come le altre copie di root."""
-    if (DEPLOY / PERMIT_HELPER).exists():
-        shutil.copy2(DEPLOY / PERMIT_HELPER, box / PERMIT_HELPER)
-        (box / PERMIT_HELPER).chmod(0o755)
+    for helper in (PERMIT_HELPER, STATE_HELPER):
+        if (DEPLOY / helper).exists():
+            shutil.copy2(DEPLOY / helper, box / helper)
+            (box / helper).chmod(0o755)
 
 
 def _prepare_installer(
@@ -1565,3 +1568,148 @@ def test_permit_helper_is_among_the_verified_root_copies():
     assert f"deploy/{PERMIT_HELPER}" in (DEPLOY / "README.md").read_text()
     for script in ("upgrade.sh", "one-user.sh"):
         assert f'"$HERE/{PERMIT_HELPER}"' in (DEPLOY / script).read_text(), script
+
+
+# --- lo stato quando si torna a una versione precedente (regole in test_fit_state.py) ------------
+
+MAILBOX = {"type": "gmail", "address": "a@example.com", "refresh_token_name": "a-token"}
+NEWER_MODES = {"list_folders": "off", "read_message": "ask"}
+
+
+def _put_state(base: Path, name: str, data):
+    (base / "state").mkdir(mode=0o700, exist_ok=True)
+    (base / "state").chmod(0o700)
+    path = base / "state" / name
+    path.write_text(json.dumps(data))
+    path.chmod(0o600)
+
+
+def _get_state(base: Path, name: str):
+    return json.loads((base / "state" / name).read_text())
+
+
+def _assert_state_fits_the_six_tool_version(base: Path):
+    assert _get_state(base, "modes.json") == {"modes": {"read_message": "ask"}}
+    assert _get_state(base, "accounts.json") == {"accounts": {"uno": MAILBOX}}
+    aside = _get_state(base, config.SET_ASIDE_NAME)
+    assert aside["modes"] == {"list_folders": "off"}
+    assert aside["fields"]["uno"]["fields"] == {"description": "Lavoro"}
+
+
+def _set_aside_state(base: Path):
+    """Stato lasciato da un ripristino alla versione a sei strumenti."""
+    _put_state(base, "modes.json", {"modes": {"read_message": "ask"}})
+    _put_state(base, "accounts.json", {"accounts": {"uno": MAILBOX}})
+    fields = {"address": MAILBOX["address"], "fields": {"description": "Lavoro"}}
+    _put_state(
+        base,
+        config.SET_ASIDE_NAME,
+        {"modes": {"list_folders": "off"}, "fields": {"uno": fields}, "accounts": {}},
+    )
+
+
+@unprivileged
+@pytest.mark.parametrize("plist_differs", [False, True])
+def test_failed_upgrade_leaves_state_the_previous_version_can_read(box, plist_differs):
+    base, _, log, run = _fake_v2_cross_platform(
+        box, healthy=False, plist_differs=plist_differs
+    )
+    install_six_tool_code(base / "app")
+    _set_aside_state(base)
+    # All'avvio fallito della versione nuova lo stato è già stato ripreso: il ripristino lo riadatta.
+    seen = box / "seen.json"
+    launchctl = box / "bin/launchctl"
+    launchctl.write_text(
+        launchctl.read_text().replace(
+            "  bootstrap|kickstart)",
+            f"  bootstrap|kickstart) [ -e '{seen}' ] || cp '{base}/state/modes.json' '{seen}';",
+        )
+    )
+    res = run()
+    assert res.returncode != 0 and "ripristino codice" in res.stderr, res.stderr
+    assert "RIPRISTINO FALLITO" not in res.stderr and "ATTENZIONE" not in res.stderr
+    assert json.loads(seen.read_text()) == {"modes": NEWER_MODES}
+    assert (base / "app/mailgw/vecchio").exists() and log.exists()
+    _assert_state_fits_the_six_tool_version(base)
+
+
+@unprivileged
+def test_successful_upgrade_takes_back_the_set_aside_state(box):
+    base, _, _, run = _fake_v2_cross_platform(box, healthy=True, plist_differs=False)
+    install_six_tool_code(base / "app")
+    _set_aside_state(base)
+    res = run()
+    assert res.returncode == 0, res.stderr
+    assert _get_state(base, "modes.json") == {"modes": NEWER_MODES}
+    assert _get_state(base, "accounts.json") == {
+        "accounts": {"uno": {**MAILBOX, "description": "Lavoro"}}
+    }
+    assert not (base / "state" / config.SET_ASIDE_NAME).exists()
+
+
+def _restore_six_tool_version(box: Path):
+    base, backup, run = _one_user_restore(box, NEW_CONFIG_PY, OLD_CONFIG_PY, [])
+    install_six_tool_code(backup / "app")
+    _put_state(base, "modes.json", {"modes": NEWER_MODES})
+    _put_state(
+        base,
+        "accounts.json",
+        {"accounts": {"uno": {**MAILBOX, "description": "Lavoro"}}},
+    )
+    return base, run
+
+
+@unprivileged
+def test_restore_leaves_state_the_saved_version_can_read(box):
+    base, run = _restore_six_tool_version(box)
+    res = run()
+    assert res.returncode == 0 and "ATTENZIONE" not in res.stderr, res.stderr
+    _assert_state_fits_the_six_tool_version(base)
+
+
+@unprivileged
+@pytest.mark.parametrize("when", ["before", "after"])
+def test_interrupted_restore_can_be_repeated_without_losing_state(box, when):
+    base, run = _restore_six_tool_version(box)
+    script = box / "one-user.sh"
+    original = script.read_text()
+    point = {
+        "before": '    "$HERE/fit-state.sh" ',
+        "after": '    sudo -u _mailgw rm -f "$BASE/state/mailgw.pid"',
+    }[when]
+    assert original.count(point) == 1
+    script.write_text(original.replace(point, f"    kill -9 $$\n{point}"))
+    assert run().returncode == -9
+    script.write_text(original)
+    assert run().returncode == 0
+    _assert_state_fits_the_six_tool_version(base)
+
+
+@unprivileged
+def test_restore_warns_and_restarts_if_the_state_cannot_be_adapted(box):
+    base, run = _restore_six_tool_version(box)
+    (base / "state/modes.json").write_text("{non json")
+    res = run()
+    assert res.returncode == 0 and "state = running" in res.stdout, res.stderr
+    assert "ATTENZIONE" in res.stderr
+
+
+@unprivileged
+@pytest.mark.parametrize("script", ["upgrade.sh", "one-user.sh"])
+def test_scripts_stop_before_any_change_without_the_state_helper(box, script):
+    if script == "upgrade.sh":
+        base, run = _permit_upgrade(box, [])
+    else:
+        base, _, run = _one_user_restore(box, OLD_CONFIG_PY, NEW_CONFIG_PY, [])
+    before = (base / "etc/config.json").read_bytes()
+    (box / STATE_HELPER).unlink()
+    res = run()
+    assert res.returncode != 0 and "fit-state.sh mancante" in res.stderr
+    assert (base / "etc/config.json").read_bytes() == before
+    assert (base / "app/mailgw/config.py").read_text() == OLD_CONFIG_PY
+
+
+def test_state_helper_is_among_the_verified_root_copies():
+    assert f"deploy/{STATE_HELPER}" in (DEPLOY / "README.md").read_text()
+    for script in ("upgrade.sh", "one-user.sh"):
+        assert f'"$HERE/{STATE_HELPER}"' in (DEPLOY / script).read_text(), script

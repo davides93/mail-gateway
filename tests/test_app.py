@@ -237,6 +237,18 @@ def test_app_deny_modes_accounts_and_wrong_peer(w, tool):  # noqa: F811
     assert "non è il servizio" in tool("state", uid=os.getuid() + 1)["error"]
 
 
+def test_app_announces_the_mode_that_really_applies(tool):
+    assert tool("mode-outcome", "read_message", "ask") == {
+        "text": "«Leggi messaggio» impostato su Chiedi.",
+        "warning": False,
+    }
+    assert tool("mode-outcome", "read_thread", "free") == {
+        "text": "«Leggi conversazione» impostato su Libero, ma vale Chiedi: "
+        "segue il più chiuso fra gli strumenti di lettura.",
+        "warning": True,
+    }
+
+
 def test_app_shows_and_approves_read_messages_batch(w, tool):  # noqa: F811
     assert tool("mode", "read_messages", "ask") == {}
     assert tool("state")["modes"]["read_messages"] == "ask"

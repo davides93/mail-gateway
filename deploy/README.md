@@ -11,7 +11,7 @@ da **`MailGateway.app`**.
 Mai `sudo` su un file dentro il progetto: si copia in un'area di root e si verifica lì.
 
     sudo install -d -o root -g wheel -m 0700 /var/root/mailgw-deploy
-    sudo install -o root -g wheel -m 0700 deploy/install.sh deploy/upgrade.sh deploy/manifest.sh deploy/commit-config.sh deploy/uninstall.sh deploy/set-tools.sh deploy/one-user.sh deploy/revoke-stale-permit.sh /var/root/mailgw-deploy/
+    sudo install -o root -g wheel -m 0700 deploy/install.sh deploy/upgrade.sh deploy/manifest.sh deploy/commit-config.sh deploy/uninstall.sh deploy/set-tools.sh deploy/one-user.sh deploy/revoke-stale-permit.sh deploy/fit-state.sh /var/root/mailgw-deploy/
     sudo sh -c 'shasum -a 256 /var/root/mailgw-deploy/*.sh'   # devono coincidere con la review
 
 Le impronte da annotare alla review (non dal progetto non verificato):
@@ -63,8 +63,8 @@ Apri `MailGateway.app`: ogni modifica a caselle o modi richiede **Touch ID**.
   il login nel browser (il servizio ascolta su `127.0.0.1` solo finché l'accesso è in sospeso).
 - **PEC (IMAP):** nome breve, indirizzo, server, cartella bozze e password; il login in sola lettura
   è provato prima di salvare.
-- **Strumenti** (scheda **Strumenti**): imposta `Spento`, `Libero` o `Chiedi` per ciascuno dei 6
-  strumenti (salvato in `state/modes.json`, modo 0600).
+- **Strumenti** (scheda **Strumenti**): imposta `Spento`, `Libero` o `Chiedi` per ciascuno dei 10
+  strumenti (salvato nella cartella `state`, file con modo 0600).
 - **Richieste e Cronologia:** approva o rifiuta le chiamate in modo `Chiedi` e consulta lo storico.
 
 ## 6. Aggiornare un'installazione esistente
@@ -81,11 +81,18 @@ Salva il servizio attuale in `/var/root/mailgw-backup` ed esegue `upgrade.sh --e
 - migra eventuali strumenti spenti da `state/settings.json` in `state/modes.json` prima di
   rimuovere `settings.json`;
 - rimuove eventuali copie residue della vecchia `Configura Mail Gateway.app`;
-- riavvia il servizio e ripristina automaticamente codice e configurazione precedenti se non parte.
+- riprende da `state/set-aside.json` ciò che un ripristino aveva messo da parte (vedi sotto);
+- riavvia il servizio; se non parte ripristina codice e configurazione precedenti e adatta lo stato.
 
 Per tornare al salvataggio precedente: `sudo /var/root/mailgw-deploy/one-user.sh restore` (alias italiano: `ripristina`).
 Il permesso per `read_attachment_text` torna solo se lo conoscono sia la versione installata sia quella
 salvata (vedi `CONTRACT.md`, «Strumenti attivi»).
+
+Caselle e modi non tornano indietro: restano quelli attuali, resi leggibili dalla versione
+ripristinata. Ciò che quella versione non accetta (modi di strumenti che non ha, descrizione e
+casella predefinita, caselle su server che non ammette) finisce in `state/set-aside.json`; lo script
+elenca i nomi e il prossimo aggiornamento li riprende. Se compare `ATTENZIONE`, lo stato non è stato
+adattato del tutto: il servizio può restare fermo o con gli strumenti spenti finché non si riaggiorna.
 
 ## 7. Tetto agli strumenti (solo root, emergenza)
 `sudo /var/root/mailgw-deploy/set-tools.sh show|all|set ELENCO|set none` scrive `enabled_tools`
