@@ -67,9 +67,14 @@ def legacy_mode_overrides(modes: dict) -> dict:
 
 
 def read_mode_overrides(state_dir: str) -> dict:
+    """I modi salvati, compresi quelli messi da parte da un ripristino e non ancora ripresi.
+
+    Tra i due vale il più chiuso, così uno strumento spento non si riapre né mentre il ripristino è
+    in corso né se l'aggiornamento successivo non li riprende.
+    """
     raw = config.read_state_file(os.path.join(state_dir, MODES_NAME), MODES_NAME)
     if raw is None:
-        return {}
+        raw = {"modes": {}}
     if (
         not isinstance(raw, dict)
         or set(raw) != {"modes"}
@@ -78,7 +83,17 @@ def read_mode_overrides(state_dir: str) -> dict:
         or any(mode not in MODES for mode in raw["modes"].values())
     ):
         raise ConfigError("modes.json: forma non valida")
-    return raw["modes"]
+    modes = raw["modes"]
+    aside = (config.read_set_aside(state_dir) or {"modes": {}})["modes"]
+    for tool in set(aside) & set(ALL_TOOLS):
+        if aside[tool] not in MODES:
+            raise ConfigError(f"{config.SET_ASIDE_NAME}: modo non valido")
+        modes[tool] = max(
+            modes.get(tool, DEFAULT_MODES[tool]),
+            aside[tool],
+            key=_STRICTNESS.__getitem__,
+        )
+    return modes
 
 
 def split_attachment_text_mode(state_dir: str) -> None:
